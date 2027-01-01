@@ -51,24 +51,10 @@ struct Target {
 #[async_trait]
 impl BulkTransport for Target {
     async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
-        let mut requests = batch.to_vec();
-        {
-            let mut versions = self.versions.lock().unwrap();
-            for request in &mut requests {
-                if request.id.starts_with("wf~")
-                    && !versions.contains(&request.version)
-                    && request.version < (2 << 20)
-                {
-                    request
-                        .document
-                        .as_mut()
-                        .unwrap()
-                        .insert("HistoryLength".into(), serde_json::json!("not-a-long"));
-                }
-                versions.push(request.version);
-            }
-        }
-        self.http.submit(&requests).await
+        self.versions.lock().unwrap().extend(batch.iter().map(|r| r.version));
+        let response = self.http.submit(batch).await;
+        println!("Elasticsearch bulk {response:?}");
+        response
     }
 }
 struct Startup {
@@ -79,7 +65,7 @@ struct Startup {
 impl Services for Startup {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
         let mut shared = shared.clone();
-        let values = [
+        let mut values: std::collections::BTreeMap<_, _> = [
             ("system.secondaryvisibilitywritingmode", "dual"),
             ("history.shardfirstupdateinterval", "0s"),
             ("history.shardupdatemininterval", "0s"),
@@ -96,6 +82,9 @@ impl Services for Startup {
             )
         })
         .collect();
+        if std::env::var_os("MAPPING_DLQ").is_some() {
+            values.insert("history.taskdlqunexpectederrorattempts".to_string(), Arc::new(Values::from(vec![ConstrainedValue::new(Constraints::default(), Value::Int(2))])));
+        }
         shared.dynamic_config = Collection::new(Arc::new(StaticClient::new(values)));
         let target = ElasticsearchVisibility {
             processor: BulkProcessor::new(
@@ -317,7 +306,10 @@ async fn lifecycle(
 }
 async fn service(settled: bool, outage: bool) {
     assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
-    let mut cfg = config("history_eval");
+    let mapping = std::env::var_os("MAPPING_REJECT").is_some();
+    let dlq = std::env::var_os("MAPPING_DLQ").is_some();
+    let database = if dlq { "mapping_dlq" } else { "history_eval" };
+    let mut cfg = config(database);
     temporal_common::log::init(&cfg.log).unwrap();
     // PostgreSQL stores the membership port in a signed SMALLINT.
     let history = cfg.services.get_mut("history").unwrap();
@@ -326,7 +318,7 @@ async fn service(settled: bool, outage: bool) {
     cfg.persistence.num_history_shards = 1;
     cfg.persistence.data_stores.get_mut("db").unwrap().sql = Some(Sql {
         plugin_name: "postgres12".into(),
-        database_name: "history_eval".into(),
+        database_name: database.into(),
         user: "postgres".into(),
         password: "disposable".into(),
         connect_addr: "127.0.0.1:5432".into(),
@@ -354,7 +346,7 @@ async fn service(settled: bool, outage: bool) {
         .get(&Category::VISIBILITY.id)
         .map(|s| convert::key_from_proto(s.exclusive_reader_high_watermark.as_ref()).task_id);
     if !settled {
-        assert_eq!(starts.len(), 2);
+        assert_eq!(starts.len(), if outage || mapping { 2 } else { 1 });
         println!(
             "PostgreSQL tasks={:?}",
             starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
@@ -425,7 +417,24 @@ async fn service(settled: bool, outage: bool) {
     .unwrap();
     let shard = controller.shard(1).unwrap();
     assert!(shard.range_id() > saved.range_id);
-    if outage {
+    if mapping {
+        let bad = starts.iter().find(|t| t.workflow_key.workflow_id == "wf").unwrap();
+        let good = starts.iter().find(|t| t.workflow_key.workflow_id == "123").unwrap();
+        eventually("mapping rejection and independent peer acknowledgement", async || {
+            let info = db.shard_manager().unwrap().get_or_create_shard(1,None).await.unwrap();
+            let state = info.queue_states.get(&Category::VISIBILITY.id)?;
+            let versions = target.versions.lock().unwrap();
+            (versions.iter().filter(|&&id| id == bad.task_id).count() >= 2
+                && convert::is_task_acked(good,state).unwrap()
+                && !convert::is_task_acked(bad,state).unwrap()).then_some(())
+        }).await;
+        assert_eq!(target.versions.lock().unwrap().iter().filter(|&&id| id == good.task_id).count(),1);
+        println!("mapping peer acked={} rejected pending={}",good.task_id,bad.task_id);
+    } else if dlq && !settled {
+        checkpoint(&db, starts[0].task_id).await;
+        assert_eq!(*target.versions.lock().unwrap(), vec![starts[0].task_id;2]);
+        println!("mapping DLQ checkpoint after two attempts");
+    } else if outage {
         eventually("secondary retry", async || {
             let versions = target.versions.lock().unwrap();
             starts
@@ -464,18 +473,10 @@ async fn service(settled: bool, outage: bool) {
     let versions = target.versions.lock().unwrap();
     if settled {
         assert!(versions.is_empty());
-    } else {
-        assert_eq!(versions.len(), 5);
-        for t in starts {
-            assert_eq!(
-                versions.iter().filter(|&&id| id == t.task_id).count(),
-                if t.workflow_key.workflow_id == "wf" {
-                    2
-                } else {
-                    1
-                }
-            );
-        }
+    } else if !mapping && !dlq {
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0], starts[0].task_id);
+        assert!(versions.windows(2).all(|w| w[0] < w[1]));
     }
     println!("History service stopped cleanly, bulk versions {versions:?}");
 }

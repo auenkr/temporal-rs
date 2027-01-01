@@ -133,15 +133,49 @@ for attempt in {1..90}; do
   sleep 2
 done
 curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
+# A numeric subfield rejects the unmodified workflow ID wf but accepts 123.
+index=temporal_visibility_v1_eval_history_rust
+mapping='{"properties":{"WorkflowId":{"type":"keyword","fields":{"numeric":{"type":"long","ignore_malformed":false}}}}}'
+curl -fsS -X PUT "$base/$index/_mapping" -H 'Content-Type: application/json' --data-binary "$mapping" | jq -e '.acknowledged'
+curl -fsS -X PUT "$base/temporal_visibility_v1_eval_mapping_go" -H 'Content-Type: application/json' --data-binary "{\"mappings\":$mapping}" | jq -e '.acknowledged'
+(cd rust && MAPPING_REJECT=1 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+  elasticsearch_service::recover -- --exact --nocapture 2>&1 | tee ../results/mapping-reject.log)
+grep -F 'mapping peer acked=' results/mapping-reject.log
+grep -E 'status: 400.*mapper_parsing_exception' results/mapping-reject.log
+grep -F '"error":"visibility task received NACK","error-type":"serviceerror.Unavailable"' results/mapping-reject.log
+bad_id=$(tail -1 results/pending.ids)
+peer_id=$(head -1 results/pending.ids)
+test "$(pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1')" = "$bad_id"
+test "$(pg_history -Atc "SELECT count(*) FROM queue_messages WHERE left(queue_name,2)='4_'")" -eq 0
+peer_run=$(pg_primary -Atc "SELECT trim(run_id) FROM executions_visibility WHERE workflow_id='123'")
+curl -fsS "$base/$index/_doc/123~$peer_run" | tee results/mapping-peer.json | jq -e --argjson id "$peer_id" '._version==$id'
+mapping_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$mapping_range" -gt "$outage_range"
+# Fork the pending checkpoint to compare exhaustion and repair independently.
+pg_dlq() {
+  PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d mapping_dlq "$@"
+}
+PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres -c 'CREATE DATABASE mapping_dlq TEMPLATE history_eval'
+pg_dlq -c "UPDATE schema_version SET db_name='mapping_dlq'"
+for phase in recover settled; do
+  (cd rust && MAPPING_DLQ=1 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+    "elasticsearch_service::$phase" -- --exact --nocapture 2>&1 | tee "../results/mapping-dlq-$phase.log")
+  test "$(pg_dlq -Atc "SELECT count(*) FROM queue_messages WHERE left(queue_name,2)='4_'")" -eq 1
+  test "$(pg_dlq -Atc 'SELECT count(*) FROM visibility_tasks')" -eq 0
+done
+grep -F 'mapping DLQ checkpoint after two attempts' results/mapping-dlq-recover.log
+grep -F 'deliveries=0' results/mapping-dlq-settled.log
+curl -fsS -X PUT "$base/$index/_mapping" -H 'Content-Type: application/json' --data-binary "${mapping/false/true}" | jq -e '.acknowledged'
 HISTORY_FRONTEND=1 compare_frontends history-frontend
 recovered_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
-test "$recovered_range" -gt "$outage_range"
+test "$recovered_range" -gt "$mapping_range"
 test "$(pg_primary -Atc 'SELECT count(*) FROM executions_visibility')" -eq 2
 pg_primary -Atc "SELECT _version FROM executions_visibility WHERE workflow_id='wf' AND status=2 AND search_attributes->>'Keyword01'='blue' AND close_time IS NOT NULL" | grep -Fx "$(cat results/close.task)"
 test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
 grep -Fx "$(cat results/start.task)" results/pending.ids
-grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
-echo "PostgreSQL shard reacquired range $seed_range -> $both_range -> $outage_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
+grep -F "tasks=[$bad_id]" results/history-rust.log
+curl -fsS "$base/$index/_doc/123~$peer_run" | jq -e --slurpfile peer results/mapping-peer.json '. == $peer[0]'
+echo "PostgreSQL shard reacquired range $seed_range -> $both_range -> $outage_range -> $mapping_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
 # A new process must restore the committed checkpoint and advance without redelivery.
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::settled -- --exact --nocapture | tee ../results/history-settled.log)
@@ -160,6 +194,8 @@ cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"
 (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
   -run '^TestESVisibilitySuite$/^TestHistoryNode$' "./$pkg" | tee ../results/history-go.log)
 grep -F 'History close matched version' results/history-go.log
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestExecutableSuite$/^TestVisibilityMappingRestart$' ./service/history/queues | tee ../results/mapping-queue-go.log)
+grep -F 'PASS: TestExecutableSuite/TestVisibilityMappingRestart' results/mapping-queue-go.log
 
 export RUST_LIST_EVAL="$PWD/rust/target/debug/examples/elasticsearch_list"
 curl -fsS -X PUT "$base/temporal_visibility_v1_eval_list" -H 'Content-Type: application/json' \

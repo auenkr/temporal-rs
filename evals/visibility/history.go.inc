@@ -11,6 +11,8 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+    "go.temporal.io/api/serviceerror"
+    "google.golang.org/grpc/codes"
 	pb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -65,6 +67,25 @@ func (s *ESVisibilitySuite) TestHistoryNode() {
 		}
 		switch stage {
 		case "start":
+            original := v.index
+            v.index = "temporal_visibility_v1_eval_mapping_go"
+            peer := *base
+            peer.WorkflowID = "123"
+            peer.TaskID++
+            s.NoError(v.RecordWorkflowExecutionStarted(ctx, &store.InternalRecordWorkflowExecutionStartedRequest{InternalVisibilityRequestBase: &peer}))
+            s.True(readNode(s.T(),v.index,GetDocID(peer.WorkflowID,peer.RunID)).Found)
+            for range 2 {
+                rejection := v.RecordWorkflowExecutionStarted(ctx, &store.InternalRecordWorkflowExecutionStartedRequest{InternalVisibilityRequestBase: base})
+                s.Error(rejection)
+                st := serviceerror.ToStatus(rejection)
+                s.Equal(codes.Unavailable, st.Code())
+                s.Equal("visibility task received NACK",st.Message())
+                s.False(readNode(s.T(),v.index,GetDocID(base.WorkflowID,base.RunID)).Found)
+                encoded, err := proto.Marshal(st.Proto())
+                s.NoError(err)
+                s.NoError(os.WriteFile(dir+"mapping-go.status",encoded,0600))
+            }
+            v.index = original
 			s.NoError(v.RecordWorkflowExecutionStarted(ctx, &store.InternalRecordWorkflowExecutionStartedRequest{InternalVisibilityRequestBase: base}))
 		case "upsert":
 			s.NoError(v.UpsertWorkflowExecution(ctx, &store.InternalUpsertWorkflowExecutionRequest{InternalVisibilityRequestBase: base}))
