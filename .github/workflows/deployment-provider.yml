@@ -5,7 +5,7 @@ on:
       controller_lifecycle:
         description: Inspect the pinned controller contract or compare isolated controller Workers
         type: choice
-        options: [none, contract, live, validation]
+        options: [none, contract, live, validation, ecs-loopback]
         default: none
       controller_cleanup:
         description: Verify the parent rollback activity before and after scoped Worker restart
@@ -59,6 +59,73 @@ on:
 permissions:
   contents: read
 jobs:
+  ecs-loopback:
+    if: inputs.controller_lifecycle == 'ecs-loopback'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+      - working-directory: go
+        run: |
+          set -euo pipefail
+          mkdir ../contract ecsprobe
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go list -m go.temporal.io/sdk go.temporal.io/auto-scaled-workers github.com/aws/aws-sdk-go-v2{,/config,/service/ecs} | tee ../contract/modules.txt
+          grep -F 782664acf475 ../contract/modules.txt
+          gofmt -w ../evals/worker/testdata/controller_ecs_*_test.go
+          (cd .. && git diff -- evals/worker/testdata/controller_ecs_*_test.go > contract/format.patch)
+          cp ../evals/worker/testdata/controller_ecs_*_test.go ecsprobe/
+          go test -c -o "$RUNNER_TEMP/ecsprobe" ./ecsprobe
+          cd ../rust
+          rustup toolchain install --no-self-update
+          test "$(git hash-object evals/ecs_supervisor_878bd5ea9.rs)" = f012225dee083125eb1830865607465ab01501e1
+          cargo fmt -p temporal-worker
+          rustfmt --edition 2024 evals/ecs_private.rs evals/ecs_supervisor.rs crates/temporal-worker/src/deployment/ecs_loopback.rs
+          git diff -- crates/temporal-worker evals/ecs_private.rs evals/ecs_supervisor.rs >> ../contract/format.patch
+          test ! -s ../contract/format.patch
+          cargo fmt -p temporal-worker --check
+          rustfmt --check --edition 2024 evals/ecs_private.rs evals/ecs_supervisor.rs
+          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features ecs-loopback-eval -- -D warnings
+          cargo test --locked -p temporal-worker --features ecs-loopback-eval --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/rust-test-path"
+          cp "$(cat "$RUNNER_TEMP/rust-test-path")" "$RUNNER_TEMP/ecs-rust"
+          cd ../go
+          # Set up only loopback. Drop privileges before running the test binary.
+          cp ../evals/worker/testdata/resize_failover.sh "$RUNNER_TEMP/claim-promotion.sh"
+          pg_bin=$(find /usr/lib/postgresql -name pg_ctl -type f | sort -V | tail -1 | xargs dirname)
+          sudo unshare --net -- bash -ec 'ip link set lo up; ip -brief link; exec runuser -u "$1" -- env -i PATH="$3:/usr/bin:/bin" HOME="$2" GITHUB_ACTIONS=true CLAIM_SCRIPT="$2/claim-promotion.sh" RUST_PROBE="$2/ecs-rust" "$2/ecsprobe" -test.v -test.timeout=420s' _ "$(id -un)" "$RUNNER_TEMP" "$pg_bin" | tee ../contract/ecs.log
+          for state in active released ambiguous journal; do
+            grep -F -- "--- PASS: TestPlannedCutover/upgrade-$state (" ../contract/ecs.log
+          done
+          grep -F -- '--- PASS: TestPlannedCutover/shutdown ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/startup ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/children ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/ambiguous-child ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/supervisors ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/clean ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/unresolved ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPrivateECS' ../contract/ecs.log
+          for handoff in wrapped-go-rust rust-wrapped-go wrapped-go-wrapped-go; do
+            grep -F -- "--- PASS: TestPrivateECS/$handoff (" ../contract/ecs.log
+          done
+          grep -F -- '--- PASS: TestECSClaimPromotion' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPostgresECSClaims' ../contract/ecs.log
+          grep -F -- '--- PASS: TestRustECSLoopback' ../contract/ecs.log
+          grep -F -- '--- PASS: TestECSLoopback' ../contract/ecs.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ecs-loopback
+          path: contract
   controller-contract:
     if: inputs.controller_lifecycle == 'contract'
     runs-on: ubuntu-24.04
@@ -157,7 +224,7 @@ jobs:
           name: controller-contract
           path: contract
   lifecycle:
-    if: inputs.controller_lifecycle != 'contract'
+    if: inputs.controller_lifecycle != 'contract' && inputs.controller_lifecycle != 'ecs-loopback'
     strategy:
       fail-fast: false
       matrix:

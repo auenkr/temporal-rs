@@ -14,7 +14,7 @@ use temporal_proto::temporal::api::{
 };
 
 use super::{
-    operations::{Caller, Failed},
+    operations::{Caller, Failed, Retry},
     targets::Target,
 };
 
@@ -93,7 +93,7 @@ impl Caller<'_> {
             let message = "unable to find any scheduled or completed task";
             return Err(Failed {
                 error: ServiceError::unknown(message),
-                non_retryable: true,
+                retry: Retry::Never,
             });
         }
         Ok(scheduled)

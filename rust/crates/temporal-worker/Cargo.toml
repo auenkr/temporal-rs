@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }
 gethostname = "1.1"
+reqwest = { version = "0.13", default-features = false, optional = true }
 murmur3 = "0.6.1"
 futures = "0.3"
 anyhow = { workspace = true, optional = true }
@@ -57,6 +59,8 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [features]
+ecs-loopback-eval = ["dep:reqwest", "dep:sqlx"]
+batch-journal = ["dep:sqlx", "sqlx/tls-rustls-ring-native-roots"]
 delete-namespace-eval = []
 sdk = ["dep:anyhow", "dep:temporalio-sdk", "dep:temporalio-workflow", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
@@ -91,3 +95,7 @@ required-features = ["sdk"]
 [[example]]
 name = "application_worker"
 required-features = ["sdk"]
+
+[[example]]
+name = "planned_handoff"
+required-features = ["batch-journal"]

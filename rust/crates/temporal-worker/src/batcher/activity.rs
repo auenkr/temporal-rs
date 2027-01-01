@@ -1,5 +1,8 @@
 //! The activity of a batch (`BatchActivityWithProtobuf`).
 
+#[cfg(feature = "batch-journal")]
+mod recovery;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -33,6 +36,8 @@ use tokio::{
 };
 use tonic::Status;
 
+#[cfg(feature = "batch-journal")]
+use super::operations::Retry;
 use super::{
     Batcher, DEFAULT_HEARTBEAT_TIMEOUT, Progress,
     admin::is_delegated,
@@ -53,6 +58,8 @@ struct Task {
 
 /// Which executions a batch works on.
 struct Selection {
+    #[cfg(feature = "batch-journal")]
+    journal: Option<recovery::Journal>,
     kind: Kind,
     /// Empty for a batch in all namespaces.
     namespace: String,
@@ -220,6 +227,8 @@ impl Batcher {
             (None, None) => Default::default(),
         };
         let selection = Selection {
+            #[cfg(feature = "batch-journal")]
+            journal: recovery::Journal::configured(context, &input)?,
             kind: Kind::of(input.request.as_ref()),
             all_namespaces: admin.is_some_and(|admin| admin.all_namespaces),
             namespace,
@@ -266,6 +275,14 @@ impl Batcher {
         token: Bytes,
     ) -> Result<Page, Error> {
         let query = selection.query.clone();
+        #[cfg(feature = "batch-journal")]
+        if let Some(journal) = &selection.journal
+            && let Some(page) = journal.lookup(context, &query, number, &token).await?
+        {
+            return Ok(page);
+        }
+        #[cfg(feature = "batch-journal")]
+        let cursor = token.clone();
         let list = async {
             if selection.all_namespaces {
                 return self.list_everywhere(query, token).await;
@@ -282,6 +299,12 @@ impl Batcher {
             let message = format!("failed to fetch next page: {text}");
             Error::application(message, "wrapError", false).with_cause(cause)
         })?;
+        #[cfg(feature = "batch-journal")]
+        if let Some(journal) = &selection.journal {
+            journal
+                .save(&selection.query, number, cursor, &targets, &next_token)
+                .await?;
+        }
         Ok(Page::new(number, targets, next_token))
     }
 
@@ -307,6 +330,8 @@ impl Batcher {
         let (results, mut finished) = mpsc::channel(concurrency);
         let mut heartbeat = heartbeat(&input);
         let processor = Arc::new(Processor {
+            #[cfg(feature = "batch-journal")]
+            journal: selection.journal.clone(),
             batcher: self.clone(),
             limiter: self.limiter(&input, &selection.namespace),
             namespace: selection.namespace.clone(),
@@ -350,7 +375,19 @@ impl Batcher {
                     }
                 }
                 result = finished.recv() => {
-                    let (page, success) = result.ok_or_else(stopped)?;
+                    let (page, outcome) = result.ok_or_else(stopped)?;
+                    #[cfg(not(feature = "batch-journal"))]
+                    let Outcome::Count(success) = outcome;
+                    #[cfg(feature = "batch-journal")]
+                    let Outcome::Count(success) = outcome else {
+                        // Leave the interrupted page out of the completed prefix.
+                        context.heartbeat(Some(value::single(value::json(&progress))));
+                        return Err(Error::application(
+                            "batch journal target retries exhausted",
+                            "BatchJournalUnavailable",
+                            false,
+                        ));
+                    };
                     pages.record(page, success, &mut progress);
                 }
                 // Without this the server gives up on an activity that waits for the limiter.
@@ -396,14 +433,23 @@ fn heartbeat(input: &BatchOperationInput) -> tokio::time::Interval {
     interval
 }
 
+#[derive(Clone, Copy)]
+enum Outcome {
+    Count(bool),
+    #[cfg(feature = "batch-journal")]
+    RetryJournal,
+}
+
 struct Processor {
+    #[cfg(feature = "batch-journal")]
+    journal: Option<recovery::Journal>,
     batcher: Arc<Batcher>,
     input: BatchOperationInput,
     namespace: String,
     limiter: Arc<dyn RateLimiter>,
     metrics: Handler,
     tasks: Mutex<mpsc::Receiver<Task>>,
-    results: mpsc::Sender<(usize, bool)>,
+    results: mpsc::Sender<(usize, Outcome)>,
 }
 
 impl Processor {
@@ -411,21 +457,27 @@ impl Processor {
         loop {
             let task = self.tasks.lock().await.recv().await;
             let Some(mut task) = task else { return };
-            let success = self.process(&mut task.target).await;
-            if self.results.send((task.page, success)).await.is_err() {
+            let outcome = self.process(&mut task.target).await;
+            if self.results.send((task.page, outcome)).await.is_err() {
+                return;
+            }
+            #[cfg(feature = "batch-journal")]
+            if matches!(outcome, Outcome::RetryJournal) {
+                // Stay alive until the coordinator receives the retry signal.
+                self.results.closed().await;
                 return;
             }
         }
     }
 
     /// `processTaskWithRetries`: tries again at once, because the rate limiter slows it down.
-    async fn process(&self, target: &mut Target) -> bool {
+    async fn process(&self, target: &mut Target) -> Outcome {
         let batch_type = self.input.batch_type();
         let mut attempts = 1;
         loop {
             let Err(failed) = self.attempt(target).await else {
                 BATCHER_PROCESSOR_SUCCESS.with(&self.metrics).record(1);
-                return true;
+                return Outcome::Count(true);
             };
             if !failed.is_expected(batch_type) {
                 BATCHER_PROCESSOR_FAILURES.with(&self.metrics).record(1);
@@ -437,10 +489,15 @@ impl Processor {
                     "Failed to process batch operation task"
                 );
             }
-            if attempts > self.input.attempts_on_retryable_error
-                || !failed.is_retryable(batch_type, &self.input.non_retryable_errors)
-            {
-                return false;
+            if !failed.is_retryable(batch_type, &self.input.non_retryable_errors) {
+                return Outcome::Count(false);
+            }
+            if attempts > self.input.attempts_on_retryable_error {
+                #[cfg(feature = "batch-journal")]
+                if failed.retry == Retry::Journal {
+                    return Outcome::RetryJournal;
+                }
+                return Outcome::Count(false);
             }
             attempts += 1;
         }
@@ -454,9 +511,17 @@ impl Processor {
             slot.map_err(|error| ServiceError::unknown(error.to_string()))?;
             self.call(target, deadline).await
         };
+        #[cfg(feature = "batch-journal")]
+        let untracked = self.journal.is_none();
+        #[cfg(not(feature = "batch-journal"))]
+        let untracked = true;
         match timeout_at(deadline, call).await {
             // It is closed or deleted.
-            Ok(Err(failed)) if matches!(failed.error.kind(), ErrorKind::NotFound(_)) => Ok(()),
+            Ok(Err(failed))
+                if untracked && matches!(failed.error.kind(), ErrorKind::NotFound(_)) =>
+            {
+                Ok(())
+            }
             Ok(result) => result,
             Err(_) => Err(ServiceError::deadline_exceeded("context deadline exceeded").into()),
         }
@@ -478,6 +543,10 @@ impl Processor {
                     batch,
                     deadline,
                 };
+                #[cfg(feature = "batch-journal")]
+                if let Some(journal) = &self.journal {
+                    return journal.apply(batcher, &caller, target).await;
+                }
                 caller.apply(target).await
             }
             (_, None) => Err(ServiceError::unknown("unknown batch type").into()),
