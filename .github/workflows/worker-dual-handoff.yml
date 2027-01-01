@@ -1,8 +1,6 @@
 name: Simultaneous Worker claims and journal outage
 on:
-  push:
-    branches: [wip/jan01-dual-276280052]
-    paths: [.github/workflows/worker-dual-handoff.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
