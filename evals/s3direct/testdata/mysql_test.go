@@ -8,8 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	pb "go.temporal.io/server/api/persistence/v1"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
+	"google.golang.org/protobuf/proto"
 )
 
 // Only the fixture loader can write the isolated MySQL copy. Neither reader
@@ -66,5 +69,44 @@ func mysqlFixture(ctx context.Context, t *testing.T) (*sql.DB, func()) {
 			check(rows.Close())
 		}
 		check(dst.Commit())
+	}
+}
+
+// Unlike mysqlFixture, these connections only inspect service-written rows.
+func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run string) (func() string, func() bool) {
+	t.Helper()
+	driver, dsn, bind := "pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+name+"?sslmode=disable", "$1"
+	if backend == "mysql" {
+		driver, dsn, bind = "mysql", "temporal:temporal@tcp(127.0.0.1:33306)/"+name, "?"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	id := uuid.MustParse(run)
+	return func() string {
+		t.Helper()
+		var taskID, next, version int64
+		var data, current []byte
+		err := db.QueryRowContext(ctx, `SELECT t.task_id,t.data,e.next_event_id,e.db_record_version,c.run_id
+FROM executions e JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
+JOIN current_executions c ON c.shard_id=e.shard_id AND c.namespace_id=e.namespace_id AND c.workflow_id=e.workflow_id
+WHERE e.run_id=`+bind, id[:]).Scan(&taskID, &data, &next, &version, &current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var task pb.ArchivalTaskInfo
+		if proto.Unmarshal(data, &task) != nil || task.RunId != run || task.TaskId != taskID || next != 8 {
+			t.Fatal("inconsistent service-created archive task")
+		}
+		return fmt.Sprintf("%d/%x/%d/%x", taskID, data, version, current)
+	}, func() bool {
+		t.Helper()
+		var count int
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM executions WHERE run_id="+bind, id[:]).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count == 0
 	}
 }

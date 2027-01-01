@@ -91,6 +91,32 @@ jobs:
           go test -mod=mod -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
+          # Service-owned databases are separate from the mirrored inventory.
+          for pair in go_rust_mysql rust_go_mysql go_rust_postgres rust_go_postgres; do
+            (
+              cp archival/restart.yaml "$DYNAMIC_CONFIG"
+              writers=${pair%_*}
+              export FIRST=${writers%_*} SECOND=${writers#*_} ARCHIVE_MODE=${pair##*_}
+              export DBNAME="archive_restart_$pair" VISIBILITY_DBNAME="archive_restart_visibility_$pair"
+              export RESULTS="$GITHUB_WORKSPACE/logs/$pair"
+              if [[ "$ARCHIVE_MODE" == mysql ]]; then
+                export SQL_PORT=33306 SQL_PLUGIN=mysql8 SQL_USER=root
+                for db in "$DBNAME" "$VISIBILITY_DBNAME"; do
+                  kind=temporal
+                  if [[ "$db" == "$VISIBILITY_DBNAME" ]]; then kind=visibility; fi
+                  "$SQL_TOOL" --db "$db" create
+                  "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+                  "$SQL_TOOL" --db "$db" update-schema -d "$GITHUB_WORKSPACE/go/schema/mysql/v8/$kind/versioned"
+                done
+                docker exec ${{ job.services.mysql.id }} mysql -uroot -ptemporal -e "GRANT SELECT ON $DBNAME.* TO 'temporal'@'%';"
+              else
+                bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
+              fi
+              echo "Planned service handoff $pair"
+              "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log"
+              grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log"
+            )
+          done
           for pair in rust_go_inventory go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
                       go_rust_failback rust_go_failback rust_rust_failback go_go_final go_rust_final rust_go_final \
                       go_go_outage go_rust_outage rust_go_outage rust_rust_outage \
