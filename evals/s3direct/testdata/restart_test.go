@@ -647,7 +647,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if successor.RunId == run || successor.RunId == "" {
 			t.Fatal("missing distinct successor")
 		}
-		evidence, deleted = serviceEvidence(ctx, t, backend, db, run)
+		evidence, deleted = serviceEvidence(ctx, t, backend, db, run, successor.RunId)
 		task = evidence()
 	} else {
 		task = sql(pending)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
 	"google.golang.org/protobuf/proto"
@@ -73,7 +74,7 @@ func mysqlFixture(ctx context.Context, t *testing.T) (*sql.DB, func()) {
 }
 
 // Unlike mysqlFixture, these connections only inspect service-written rows.
-func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run string) (func() string, func() bool) {
+func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, successor string) (func() string, func() bool) {
 	t.Helper()
 	driver, dsn, bind := "pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+name+"?sslmode=disable", "$1"
 	if backend == "mysql" {
@@ -85,7 +86,7 @@ func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run strin
 	}
 	t.Cleanup(func() { db.Close() })
 	id := uuid.MustParse(run)
-	return func() string {
+	evidence := func() string {
 		t.Helper()
 		var taskID, next, version int64
 		var data, current []byte
@@ -100,8 +101,30 @@ WHERE e.run_id=`+bind, id[:]).Scan(&taskID, &data, &next, &version, &current)
 		if proto.Unmarshal(data, &task) != nil || task.RunId != run || task.TaskId != taskID || next != 8 {
 			t.Fatal("inconsistent service-created archive task")
 		}
+		if actual, err := uuid.FromBytes(current); err != nil || actual.String() != successor {
+			t.Fatal("current execution does not match successor")
+		}
+		timers, err := db.QueryContext(ctx, "SELECT data FROM timer_tasks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer timers.Close()
+		for timers.Next() {
+			var raw []byte
+			var timer pb.TimerTaskInfo
+			if timers.Scan(&raw) != nil || proto.Unmarshal(raw, &timer) != nil {
+				t.Fatal("unreadable timer task")
+			}
+			if timer.RunId == run && timer.TaskType == enumsspb.TASK_TYPE_DELETE_HISTORY_EVENT {
+				t.Fatal("premature retention timer")
+			}
+		}
+		if err := timers.Err(); err != nil {
+			t.Fatal(err)
+		}
 		return fmt.Sprintf("%d/%x/%d/%x", taskID, data, version, current)
-	}, func() bool {
+	}
+	deleted := func() bool {
 		t.Helper()
 		var count int
 		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM executions WHERE run_id="+bind, id[:]).Scan(&count); err != nil {
@@ -109,4 +132,5 @@ WHERE e.run_id=`+bind, id[:]).Scan(&taskID, &data, &next, &version, &current)
 		}
 		return count == 0
 	}
+	return evidence, deleted
 }
