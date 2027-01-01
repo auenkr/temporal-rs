@@ -120,7 +120,8 @@ pub fn record(
         let Some(start) = starts.iter().find(|b| b.request_id == *id) else {
             continue;
         };
-        if active::request(ctx.data(root)?, start)? != outcome.request {
+        if !start.run_id.is_empty(){continue;}
+        if active::dispatch_request(&ctx.as_context(), root, start)? != outcome.request {
             return Err(ServiceError::unavailable("scheduler request changed"));
         }
         match outcome.result {
@@ -150,6 +151,7 @@ pub fn record(
         });
     // This also runs the generator. Go does not run it for a dropped start, but relies on its timer.
     invoker::record_successes(ctx, root, &succeeded)?;
+    manual::select(ctx,root,inv)?;
     add_tasks(ctx, inv)?;
     Ok(true)
 }
@@ -247,6 +249,7 @@ impl PureTaskHandler for Process {
                 return add_tasks(ctx, h);
             }
             active::pending(&ctx.as_context(), root)?;
+            manual::select(ctx,root,h)?;
         } else if !i.cancel_workflows.is_empty() || !i.terminate_workflows.is_empty() {
             return Err(ServiceError::failed_precondition("pending invoker work"));
         }

@@ -1,4 +1,4 @@
-//! Bounded manual ALLOW_ALL actions use the normal durable Invoker queue.
+//! Bounded manual actions use the normal durable Invoker queue.
 //! Build the entire batch before appending anything. Larger ranges need a
 //! resumable Backfiller component and must never silently truncate.
 use super::*;
@@ -18,9 +18,14 @@ fn invalid() -> ServiceError {
     ServiceError::failed_precondition("unsupported manual schedule action")
 }
 
-fn check_policy(policy: i32, default: i32) -> Result<(), ServiceError> {
-    if policy == ALLOW_ALL || (policy == 0 && default == ALLOW_ALL) {
-        Ok(())
+pub(super) fn tracked(policy:i32)->bool {
+    matches!(ScheduleOverlapPolicy::try_from(policy), Ok(ScheduleOverlapPolicy::Skip | ScheduleOverlapPolicy::BufferOne | ScheduleOverlapPolicy::BufferAll))
+}
+
+fn check_policy(policy: i32, default: i32, paused:bool) -> Result<i32, ServiceError> {
+    let policy=if policy==0 {default} else {policy};
+    if policy == ALLOW_ALL || (paused && tracked(policy)) {
+        Ok(policy)
     } else {
         Err(invalid())
     }
@@ -58,19 +63,23 @@ pub(super) fn enqueue(
     let overflow =
         || ServiceError::failed_precondition("manual schedule batch exceeds available capacity");
     let mut starts = Vec::new();
-    let mut append = |at, id: Uuid| -> Result<(), ServiceError> {
-        starts.push(active::buffered_start(s, s.conflict_token, at, Some(id))?);
+    let paused=schedule.state.as_ref().is_some_and(|v|v.paused);
+    let mut append = |at, id: Uuid, policy| -> Result<(), ServiceError> {
+        let mut b=active::buffered_start(s,s.conflict_token,at,Some(id))?;
+        b.overlap_policy=policy;
+        if tracked(policy) { b.attempt=0; }
+        starts.push(b);
         Ok(())
     };
     let mut left = limit;
     if let Some(trigger) = &patch.trigger_immediately {
-        check_policy(trigger.overlap_policy, default)?;
+        let policy=check_policy(trigger.overlap_policy, default,paused)?;
         left = left.checked_sub(1).ok_or_else(overflow)?;
         // Pinned CHASM uses History time, even with a frontend scheduled_time.
-        append(now, Uuid::new_v4())?;
+        append(now, Uuid::new_v4(),policy)?;
     }
     for range in &patch.backfill_request {
-        check_policy(range.overlap_policy, default)?;
+        let policy=check_policy(range.overlap_policy, default,paused)?;
         let (Some(start), Some(end)) = (range.start_time, range.end_time) else {
             return Err(ServiceError::invalid_argument("missing backfill range"));
         };
@@ -85,7 +94,7 @@ pub(super) fn enqueue(
         left = left.checked_sub(times.len()).ok_or_else(overflow)?;
         let id = Uuid::new_v4();
         for time in times {
-            append(from_proto_timestamp(Some(&time)), id)?;
+            append(from_proto_timestamp(Some(&time)), id,policy)?;
         }
     }
     if starts.is_empty() {
@@ -94,6 +103,7 @@ pub(super) fn enqueue(
     let i = ctx.data_mut(inv)?;
     i.last_processed_time = Some(to_proto_timestamp(now));
     i.buffered_starts.extend(starts);
+    select(ctx,root,inv)?;
     retry::add_tasks(ctx, inv)
 }
 
@@ -110,13 +120,34 @@ pub(super) fn valid(s: &SchedulerState, b: &BufferedStart) -> bool {
         return false;
     };
     b.manual
-        && b.overlap_policy == ALLOW_ALL
+        && (b.overlap_policy == ALLOW_ALL || tracked(b.overlap_policy))
         && b.nominal_time == Some(time)
-        && b.desired_time.is_none_or(|v| v == time)
+        && (tracked(b.overlap_policy) || b.desired_time.is_none_or(|v| v == time))
         && Uuid::parse_str(id).is_ok()
         && suffix
             .strip_prefix('-')
             .is_some_and(|v| Uuid::parse_str(v).is_ok())
         && active::start(s, s.conflict_token, from_proto_timestamp(Some(&time)))
             .is_ok_and(|expected| expected.workflow_id == b.workflow_id)
+}
+
+// A selected start blocks further tracked starts even before its RPC returns.
+pub(super) fn select(ctx:&mut MutableContext<'_>,root:Handle<Scheduler>,inv:Handle<invoker::Invoker>)->Result<(),ServiceError>{
+    let starts=&mut ctx.data_mut(inv)?.buffered_starts;
+    let mut busy=starts.iter().any(|b|tracked(b.overlap_policy)&&b.completed.is_none()&&b.attempt>0);
+    let mut deferred=false;
+    let mut skipped=0;
+    starts.retain_mut(|b|{
+        if !b.manual || !tracked(b.overlap_policy) || b.attempt>0 || b.completed.is_some(){return true}
+        if !busy {busy=true; b.attempt=1;}
+        else if b.overlap_policy==ScheduleOverlapPolicy::BufferAll as i32 || (!deferred && b.overlap_policy==ScheduleOverlapPolicy::BufferOne as i32) {
+            b.attempt=-1; deferred=true;
+        } else {skipped+=1;return false}
+        true
+    });
+    if skipped>0 {
+        let info=ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
+        info.overlap_skipped=info.overlap_skipped.checked_add(skipped).ok_or_else(invalid)?;
+    }
+    Ok(())
 }

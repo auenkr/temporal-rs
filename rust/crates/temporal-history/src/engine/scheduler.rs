@@ -386,6 +386,19 @@ impl WorkflowApi {
         frontend: &dyn WorkflowService,
     ) -> Result<()> {
         shard.assert_ownership().await?;
+        // Authorize only the normalized request reconstructed from this live transfer.
+        // A different History process cannot consume a local authorization.
+        let _permits=attempts.iter().filter(|(_,r)|!r.completion_callbacks.is_empty()).map(|(_,r)|{
+            let mut request=r.clone();
+            use temporal_proto::temporal::api::enums::v1::{WorkflowIdConflictPolicy,TaskQueueKind};
+            request.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::Fail);
+            request.task_queue.as_mut().ok_or_else(||Error::invalid_argument("missing scheduler queue"))?.kind=TaskQueueKind::Normal as i32;
+            self.prepare_start(&request.namespace.clone(),&mut request)?;
+            Permit::issue(api::StartWorkflowExecutionRequest{
+                namespace_id:task.workflow_key.namespace_id.clone(),start_request:Some(request),attempt:1,
+                first_workflow_task_backoff:Some(Default::default()),..Default::default()
+            })
+        }).collect::<Result<Vec<_>>>()?;
         let calls: Vec<_> = attempts
             .into_iter()
             .map(|(attempt, request)| {
@@ -509,7 +522,7 @@ impl WorkflowApi {
             );
         }
         #[cfg(not(feature = "eval-scheduler-chain"))]
-        let SchedulerDispatch::Starts(mut pending) = dispatch;
+        let SchedulerDispatch::Starts(pending) = dispatch;
         #[cfg(feature = "eval-scheduler-chain")]
         let mut pending = match dispatch {
             SchedulerDispatch::Starts(starts) => starts,
@@ -567,6 +580,7 @@ impl WorkflowApi {
                     .release();
             }
         };
+        #[cfg(feature = "eval-scheduler-chain")]
         if let Some(tracked) = pending.pop_if(|r| !r.completion_callbacks.is_empty()) {
             #[cfg(feature = "eval-scheduler-chain")]
             if c.destination.is_empty() {
@@ -602,12 +616,6 @@ impl WorkflowApi {
             .then(|| state.scheduler_attempt(&tracked.request_id))
             .transpose()?;
             lease.release()?;
-            #[cfg(not(feature = "eval-scheduler-chain"))]
-            {
-                drop(tracked);
-                return Err(Error::NotPorted("tracked scheduler transfer"));
-            }
-            #[cfg(feature = "eval-scheduler-chain")]
             return self
                 .dispatch_tracked_start(&shard, task, c, tracked, frontend, retry)
                 .await;
@@ -1074,4 +1082,35 @@ fn stale_rejection_is_one_log_record() {
         log.0,
         format!("{expected}Shard engine stopped\n").as_bytes()
     );
+}
+
+// Short-lived, single-use, exact-envelope admission. The guard removes unused
+// decisions on cancellation as well as on normal RPC completion.
+static IN_FLIGHT:std::sync::Mutex<std::collections::BTreeMap<String,Option<api::StartWorkflowExecutionRequest>>>=std::sync::Mutex::new(std::collections::BTreeMap::new());
+struct Permit(String);
+impl Permit {
+    fn issue(input:api::StartWorkflowExecutionRequest)->Result<Self>{
+        let id=input.start_request.as_ref().unwrap().request_id.clone();
+        let mut map=IN_FLIGHT.lock().unwrap();
+        if map.contains_key(&id){return Err(Error::unavailable("scheduler transfer in progress"))}
+        map.insert(id.clone(),Some(input));
+        Ok(Self(id))
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self){IN_FLIGHT.lock().unwrap().remove(&self.0);}
+}
+
+tokio::task_local! {pub(super) static REGISTRATION: Option<String>;}
+pub(super) fn claim(input:&api::StartWorkflowExecutionRequest)->Option<String>{
+    let r=input.start_request.as_ref()?;
+    if r.completion_callbacks.is_empty(){return None}
+    let mut map=IN_FLIGHT.lock().unwrap();
+    let slot=map.get_mut(&r.request_id)?;
+    if slot.as_ref()!=Some(input){return None}
+    slot.take();
+    Some(r.request_id.clone())
+}
+pub(crate) fn admitted(id:&str)->bool{
+    REGISTRATION.try_with(|current|current.as_deref()==Some(id)).unwrap_or(false)
 }
