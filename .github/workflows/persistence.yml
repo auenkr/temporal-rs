@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c70195139d357ea7a1e3fd516b9910711f38d9f2
+          ref: 862ee95c5bf7180d2b70e361662aaf2815771cb1
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -206,6 +206,8 @@ jobs:
         run: |
           file=crates/temporal-frontend/src/workflow_handler/task_queues.rs
           rustfmt --edition 2024 --check "$file" "${file%/*}/tests/task_queues.rs"
+          rustfmt --edition 2024 --check crates/temporal-matching/src/{config,engine}.rs
+          cargo test --locked -p temporal-matching --lib describe::tests
           cargo test --locked -p temporal-frontend --lib workflow_handler::tests::task_queues
           cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
