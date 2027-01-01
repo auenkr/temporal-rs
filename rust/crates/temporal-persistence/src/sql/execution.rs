@@ -654,7 +654,7 @@ impl ExecutionStore for SqlExecutionStore {
         // Keep the first node, tree metadata, current pointer and execution
         // under the same range lock until PostgreSQL finishes COMMIT.
         const OP: &str = "CreateWorkflowExecution";
-        let mut tx = self.db.begin(OP).await?;
+        let mut tx = self.db.begin_new_branch(OP).await?;
         let result = async {
             read_lock_shard(&mut tx, request.shard_id, request.range_id).await?;
             for batch in batches {

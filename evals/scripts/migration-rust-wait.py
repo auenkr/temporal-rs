@@ -31,10 +31,11 @@ site = 'let result = with_timeout(create).await;'
 patch(history + 'shard/write.rs', site, mark('acquired', 'workflow_id') + site + mark('write-return', 'workflow_id'))
 site = 'if state.phase != from {\n            tracing::info!'
 patch(history + 'shard/context.rs', site, 'if state.phase != from {\n' + mark('phase', 'format!("{}:{:?}", self.id, state.phase)') + 'tracing::info!')
-# Expose the two awaits in sqlx 0.8.6 Pool::begin without changing pool options.
 for driver in ('Postgres', 'MySql'):
-    site = f'Pool::{driver}(p) => p.begin().await.map(TxInner::{driver}),'
+    site = (f'Pool::{driver}(p) => {{\n'
+            '                let conn = p.acquire_fail_on_refused().await.map_err(failure)?;')
     patch('temporal-persistence/src/sql/db.rs', site,
-          f'Pool::{driver}(p) => async {{\n' + mark('pool', 'op') +
-          'let conn = p.acquire().await?;\n' + mark('connected', 'op') +
-          f'sqlx::Transaction::<sqlx::{driver}>::begin(conn, None).await.map(TxInner::{driver}) }}.await,')
+          f'Pool::{driver}(p) => {{\n' + mark('pool', 'op') +
+          'let result = p.acquire_fail_on_refused().await;\n' +
+          mark('pool-return', 'format!("{}:{:?}", op, result.as_ref().err())') +
+          'let conn = result.map_err(failure)?;')

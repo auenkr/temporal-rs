@@ -251,6 +251,7 @@ jobs:
               grep -hF "SQL History invoke" "$RESULTS"/namespace-logs/*frontend*.log > "$RESULTS/sql-history-trace.log"
               grep -hF "SQL Rust us=" "$RESULTS"/namespace-logs/*history-rust.log > "$RESULTS/sql-rust-wait.log"
               test "$(grep -Fc "phase=down " "$RESULTS/migration-frontend.log")" -eq 4
+              python3 scripts/migration-sql-verify.py
             fi
             if [[ "$MIGRATION_INFLIGHT" == true ]]; then
               if [[ "$MIGRATION_LIVE_SQL" == true ]]; then

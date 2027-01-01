@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/h2", "vendor/scylla"]
+exclude = ["vendor/h2", "vendor/scylla", "vendor/sqlx-core"]
 
 [patch.crates-io]
+# New history branches return refused dials to Temporal (vendor/sqlx-core/TEMPORAL.md).
+sqlx-core = { path = "vendor/sqlx-core" }
 # grpc-go membership targets have an empty :authority (see vendor/h2/TEMPORAL.md).
 h2 = { path = "vendor/h2" }
 
