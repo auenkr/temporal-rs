@@ -323,6 +323,14 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if (offset != 0 && os.Getenv("DISPLACED_SOURCE") == "true") || (offset == 0 && os.Getenv("DISPLACED_RUST_RECEIVER") == "true") {
 		mode = "history"
 	}
+	if mode == "wait-progress" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "wait_progress" {
+		// The wait driver owns Worker startup and must reap it before replacement.
+		peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "wait-peers", "matching", "history")
+		if err == nil {
+			c.peers = append(c.peers, peer)
+		}
+		return err
+	}
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
