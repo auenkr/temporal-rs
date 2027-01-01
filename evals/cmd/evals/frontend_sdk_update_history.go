@@ -191,11 +191,11 @@ func sdkUpdateHistory(ctx context.Context, ns string, api wf.WorkflowServiceClie
 			return err
 		}
 		next.check = func(id string, events int, closed bool) error {
-			q := memberSQL("SELECT COUNT(*) FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id) WHERE e.namespace_id=? AND e.workflow_id=? AND c.run_id=? AND (e.run_id=? OR (e.run_id=c.run_id AND e.next_event_id=?))")
+			q := memberSQL("SELECT COUNT(*), SUM(CASE WHEN e.run_id=? OR (e.run_id=c.run_id AND e.next_event_id=?) THEN 1 ELSE 0 END) FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id) WHERE e.namespace_id=? AND e.workflow_id=? AND c.run_id=?")
 			old, current := uuid.MustParse(p.ref.RunID), uuid.MustParse(id)
-			var n int
-			if err := db.QueryRowContext(ctx, q, nsID[:], p.ref.WorkflowID, current[:], old[:], events+1).Scan(&n); err != nil || n != 2 {
-				return fmt.Errorf("reuse rows=%d: %v", n, err)
+			var n, matched int
+			if err := db.QueryRowContext(ctx, q, old[:], events+1, nsID[:], p.ref.WorkflowID, current[:]).Scan(&n, &matched); err != nil || n != 2 || matched != 2 {
+				return fmt.Errorf("reuse rows=%d matched=%d: %v", n, matched, err)
 			}
 			return nil
 		}
@@ -242,19 +242,32 @@ func (p *sdkPending) finishSDK(ctx context.Context, c client.Client, want int) e
 func (p *sdkPending) reuseSDK(ctx context.Context, ns, queue string, first, second client.Client) (*sdkPending, error) {
 	opts := client.StartWorkflowOptions{ID: p.ref.WorkflowID, TaskQueue: queue, WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, WorkflowIDConflictPolicy: enums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING}
 	u := client.UpdateWorkflowOptions{UpdateID: p.ref.UpdateID, UpdateName: "add", Args: []interface{}{-1}, WaitForStage: client.WorkflowUpdateStageCompleted}
-	var h client.WorkflowUpdateHandle
-	var err error
+	// History checks completed IDs on the current run before applying reuse policy.
+	submit := func() (client.WorkflowUpdateHandle, error) {
+		return first.UpdateWithStartWorkflow(ctx, client.UpdateWithStartWorkflowOptions{StartWorkflowOperation: first.NewWithStartWorkflowOperation(opts, "ValidationCounter"), UpdateOptions: u})
+	}
 	if p.multi {
-		h, err = first.UpdateWithStartWorkflow(ctx, client.UpdateWithStartWorkflowOptions{StartWorkflowOperation: first.NewWithStartWorkflowOperation(opts, "ValidationCounter"), UpdateOptions: u})
-	} else {
-		run, startErr := first.ExecuteWorkflow(ctx, opts, "ValidationCounter")
-		if startErr != nil {
-			return nil, startErr
+		old, err := submit()
+		if err != nil || old.RunID() != p.ref.RunID || old.UpdateID() != p.ref.UpdateID {
+			return nil, fmt.Errorf("closed multi replay %v: %v", p.ref, err)
 		}
+		var result int
+		if err := old.Get(ctx, &result); err != nil || result != 1 {
+			return nil, fmt.Errorf("closed multi result %d: %v", result, err)
+		}
+	}
+	run, err := first.ExecuteWorkflow(ctx, opts, "ValidationCounter")
+	if err != nil || run.GetRunID() == p.ref.RunID {
+		return nil, fmt.Errorf("expected successor for %v: %v", p.ref, err)
+	}
+	var h client.WorkflowUpdateHandle
+	if p.multi {
+		h, err = submit()
+	} else {
 		u.WorkflowID, u.RunID = p.ref.WorkflowID, run.GetRunID()
 		h, err = first.UpdateWorkflow(ctx, u)
 	}
-	if err != nil || h.RunID() == "" || h.RunID() == p.ref.RunID || h.UpdateID() != p.ref.UpdateID || !p.multi && u.RunID != h.RunID() {
+	if err != nil || h.RunID() == "" || h.RunID() != run.GetRunID() || h.UpdateID() != p.ref.UpdateID {
 		return nil, fmt.Errorf("reuse handle %v: %v", h, err)
 	}
 	var n int
