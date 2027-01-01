@@ -1,175 +1,257 @@
 package main
 
 import (
-"context"
-"fmt"
-"os"
-"os/exec"
-"path/filepath"
-"strconv"
-"testing"
-"time"
-"github.com/google/uuid"
-"github.com/stretchr/testify/require"
-common "go.temporal.io/api/common/v1"
-enums "go.temporal.io/api/enums/v1"
-op "go.temporal.io/api/operatorservice/v1"
-rep "go.temporal.io/api/replication/v1"
-ws "go.temporal.io/api/workflowservice/v1"
-"go.temporal.io/sdk/client"
-"go.temporal.io/sdk/temporal"
-"go.temporal.io/sdk/worker"
-"go.temporal.io/sdk/workflow"
-hs "go.temporal.io/server/api/historyservice/v1"
-"go.temporal.io/server/common/primitives"
-"google.golang.org/grpc"
-"google.golang.org/grpc/credentials/insecure"
-"google.golang.org/grpc/metadata"
-"google.golang.org/protobuf/proto"
-"google.golang.org/protobuf/types/known/durationpb"
+	"context"
+	"fmt"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	op "go.temporal.io/api/operatorservice/v1"
+	rep "go.temporal.io/api/replication/v1"
+	ws "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/common/primitives"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
 )
 
-type progressRoute struct{ Queue,Name string }
+type progressRoute struct{ Queue, Name string }
 
-func progressDriver(ctx workflow.Context,route progressRoute,ns string,minimum int64,attempts int32) error{
-ctx=workflow.WithActivityOptions(ctx,workflow.ActivityOptions{TaskQueue:route.Queue,HeartbeatTimeout:8*time.Second,StartToCloseTimeout:3*time.Minute,RetryPolicy:&temporal.RetryPolicy{MaximumAttempts:attempts}})
-return workflow.ExecuteActivity(ctx,route.Name,map[string]any{"Namespace":ns,"RemoteCluster":"standby","ShardCount":4,"WaitForTaskIds":map[string]int64{"1":minimum},"AllowedLaggingTasks":1000000000,"AllowedLagging":0}).Get(ctx,nil)
+func progressDriver(ctx workflow.Context, route progressRoute, ns string, minimum int64, attempts int32) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: route.Queue, HeartbeatTimeout: 8 * time.Second, StartToCloseTimeout: 3 * time.Minute, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts}})
+	return workflow.ExecuteActivity(ctx, route.Name, map[string]any{"Namespace": ns, "RemoteCluster": "standby", "ShardCount": 4, "WaitForTaskIds": map[string]int64{"1": minimum}, "AllowedLaggingTasks": 1000000000, "AllowedLagging": 0}).Get(ctx, nil)
 }
 
-func TestMigrationWaitProgress(t *testing.T){
-for k,v:=range map[string]string{"GITHUB_ACTIONS":"true","SQL_HOST":"127.0.0.1","SQL_PORT":"5432","SQL_PLUGIN":"postgres12","EVALS_SCENARIO":"wait_progress"}{require.Equal(t,v,os.Getenv(k))}
-ctx,cancel:=context.WithTimeout(t.Context(),10*time.Minute)
-defer cancel()
-require.NoError(t,os.MkdirAll(filepath.Join(os.Getenv("RESULTS"),"namespace-logs"),0700))
-a,b:=&restoreCluster{name:"active"},&restoreCluster{name:"standby"}
-defer func(){require.NoError(t,a.close())}()
-defer func(){require.NoError(t,b.close())}()
-require.NoError(t,a.startWithPeers(ctx,0,"wait-progress"))
-require.NoError(t,b.startWithPeers(ctx,1000,"wait-progress"))
-db:=&workerCluster{restoreCluster:a}
-for _,pair:=range [][2]*restoreCluster{{a,b},{b,a}}{
-_,err:=pair[0].operator.AddOrUpdateRemoteCluster(ctx,&op.AddOrUpdateRemoteClusterRequest{FrontendAddress:pair[1].address,EnableRemoteClusterConnection:true,EnableReplication:true})
-require.NoError(t,err)
-}
-ns:="evals-migration-"+uuid.NewString()
-bootstrap:="evals-migration-"+uuid.NewString()
-_,err:=b.workflow.RegisterNamespace(ctx,&ws.RegisterNamespaceRequest{Namespace:bootstrap,WorkflowExecutionRetentionPeriod:durationpb.New(72*time.Hour)})
-require.NoError(t,err)
-var owner *exec.Cmd
-defer func(){if owner!=nil&&owner.ProcessState==nil{_ = owner.Process.Kill();_ = owner.Wait()}}()
-launch:=func(c *restoreCluster,kind,label,scope string){
-require.Nil(t,owner)
-old:=c.env
-c.env=append(c.env,"TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+scope,"TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1","TEMPORAL_WORKER_MIGRATION_COUNTS=1","TEMPORAL_WORKER_MIGRATION_WATERMARK_NAMESPACE="+scope,"TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER=standby","EVALS_SEED_WORKER_NAMESPACE="+scope)
-binary:=map[string]string{"go":os.Getenv("GO_SERVER"),"rust":os.Getenv("RUST_SERVER")}[kind]
-owner,err=c.launch(ctx,binary,label,"worker")
-c.env=old
-require.NoError(t,err)
-_,err=verifiedExecutable(owner.Process.Pid,kind)
-require.NoError(t,err)
-t.Logf("owner=%s kind=%s pid=%d scope=%s",label,kind,owner.Process.Pid,scope)
-}
-stop:=func(crash bool){
-pid:=owner.Process.Pid
-if crash{require.NoError(t,owner.Process.Kill());require.Error(t,owner.Wait());require.Equal(t,-1,owner.ProcessState.ExitCode())}else{require.NoError(t,stopRestoreServer(owner))}
-_,err:=os.Stat(fmt.Sprintf("/proc/%d",pid));require.True(t,os.IsNotExist(err));owner=nil
-}
-launch(b,"go","namespace-bootstrap",bootstrap)
-require.NoError(t,awaitRestore(ctx,"registered global wait namespace",func(call context.Context)error{
-_,e:=a.workflow.RegisterNamespace(call,&ws.RegisterNamespaceRequest{Namespace:ns,IsGlobalNamespace:true,ActiveClusterName:"active",Clusters:[]*rep.ClusterReplicationConfig{{ClusterName:"active"},{ClusterName:"standby"}},WorkflowExecutionRetentionPeriod:durationpb.New(72*time.Hour)})
-return e
-}))
-require.NoError(t,b.waitState(ctx,ns,enums.NAMESPACE_STATE_REGISTERED,""))
-stop(false)
-desc,err:=a.workflow.DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns})
-require.NoError(t,err)
-cli,err:=client.DialContext(ctx,client.Options{HostPort:a.address,Namespace:ns});require.NoError(t,err);defer cli.Close()
-const queue="evals-progress-driver"
-driver:=worker.New(cli,queue,worker.Options{LocalActivityWorkerOnly:true,DisableEagerActivities:true})
-driver.RegisterWorkflow(progressDriver);require.NoError(t,driver.Start());defer driver.Stop()
-conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()));require.NoError(t,err);defer conn.Close()
-hc:=hs.NewHistoryServiceClient(conn)
-status:=func()(int64,int64){
-var ack,max int64
-require.Eventually(t,func()bool{
-call,end:=context.WithTimeout(ctx,2*time.Second);defer end()
-s,e:=hc.GetReplicationStatus(call,&hs.GetReplicationStatusRequest{RemoteClusters:[]string{"standby"}})
-if e!=nil||len(s.Shards)!=4{return false}
-seen:=map[int32]bool{}
-for _,sh:=range s.Shards{
-r:=sh.RemoteClusters["standby"];if r==nil||r.AckedTaskId<=0{return false}
-seen[sh.ShardId]=true
-if sh.ShardId==1{ack,max=r.AckedTaskId,sh.MaxReplicationTaskId}
-}
-return len(seen)==4&&seen[1]
-},90*time.Second,time.Second,"initial native acknowledgements")
-return ack,max
-}
-const def=primitives.DefaultWorkerTaskQueue
-routes:=[]progressRoute{{def,"WaitReplication"},{def,"ShardedWaitReplication"},{primitives.MigrationActivityTQ,"WaitReplication"},{primitives.MigrationShardedActivityTQ,"ShardedWaitReplication"}}
-host,err:=os.Hostname();require.NoError(t,err)
-local:=metadata.AppendToOutgoingContext(ctx,"xdc-redirection","false")
-for wave,pair:=range [][2]string{{"rust","go"},{"go","rust"}}{
-status()
-require.NoError(t,b.close());*b=restoreCluster{name:"standby"}
-req:=smokeStartRequest(ns)
-req.WorkflowId=shardOnePrefixed(desc.NamespaceInfo.Id,"wait-progress-")
-req.WorkflowExecutionTimeout=durationpb.New(15*time.Minute)
-start,e:=a.workflow.StartWorkflowExecution(ctx,req);require.NoError(t,e)
-run:=&common.WorkflowExecution{WorkflowId:req.WorkflowId,RunId:start.RunId}
-require.NoError(t,uuid.Validate(run.RunId))
-raw,e:=db.sql(ctx,fmt.Sprintf("SELECT max(task_id) FROM replication_tasks WHERE shard_id=1 AND position(convert_to('%s','UTF8') IN data)>0",run.RunId));require.NoError(t,e)
-minimum,e:=strconv.ParseInt(raw,10,64);require.NoError(t,e)
-behind:=func(){ack,max:=status();t.Logf("wave=%d frozen ack=%d required=%d max=%d",wave,ack,minimum,max);require.Less(t,ack,minimum);require.GreaterOrEqual(t,max,minimum)}
-behind()
-launch(a,pair[0],fmt.Sprintf("sender-%d",wave),ns)
-submit:=func(route progressRoute,n int32)client.WorkflowRun{
-r,e:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:uuid.NewString(),TaskQueue:queue,WorkflowExecutionTimeout:5*time.Minute},progressDriver,route,ns,minimum,n)
-require.NoError(t,e);return r
-}
-var runs []client.WorkflowRun
-for _,route:=range routes{runs=append(runs,submit(route,2))}
-timeout:=submit(routes[2],1)
-heartbeat:=func(r client.WorkflowRun,attempt int32){
-require.Eventually(t,func()bool{
-d,e:=cli.DescribeWorkflowExecution(ctx,r.GetID(),r.GetRunID());if e!=nil||len(d.PendingActivities)!=1{return false}
-p:=d.PendingActivities[0]
-return p.Attempt==attempt&&p.LastWorkerIdentity=="temporal-system@"+host&&p.LastHeartbeatTime!=nil&&p.LastStartedTime!=nil&&p.LastHeartbeatTime.AsTime().After(p.LastStartedTime.AsTime())&&len(p.HeartbeatDetails.GetPayloads())==0
-},55*time.Second,200*time.Millisecond,"heartbeat attempt %d run %s",attempt,r.GetRunID())
-}
-for _,r:=range runs{heartbeat(r,1)}
-heartbeat(timeout,1)
-behind()
-stop(true)
-launch(a,pair[1],fmt.Sprintf("receiver-%d",wave),ns)
-for _,r:=range runs{heartbeat(r,2)}
-behind()
-require.Error(t,timeout.Get(ctx,nil))
-it:=cli.GetWorkflowHistory(ctx,timeout.GetID(),timeout.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-var timed int
-for it.HasNext(){ev,e:=it.Next();require.NoError(t,e);if x:=ev.GetActivityTaskTimedOutEventAttributes();x!=nil{require.Equal(t,enums.TIMEOUT_TYPE_HEARTBEAT,x.Failure.GetTimeoutFailureInfo().GetTimeoutType());timed++}}
-require.Equal(t,1,timed)
-require.NoError(t,b.startWithPeers(ctx,1000,"wait-progress"))
-want,e:=fullLocalHistory(local,a.workflow,ns,run);require.NoError(t,e);require.Len(t,want.Events,2)
-require.NoError(t,awaitRestore(local,"native delivery and durable cursor",func(call context.Context)error{
-got,e:=fullLocalHistory(call,b.workflow,ns,run)
-if e!=nil||!proto.Equal(want,got){return fmt.Errorf("local histories differ: %v",e)}
-_,next,e:=pollCheckpoint(call);if e!=nil||next<=minimum{return fmt.Errorf("cursor %d required >%d: %v",next,minimum,e)}
-return nil
-}))
-for i,r:=range runs{
-require.NoError(t,r.Get(ctx,nil))
-it:=cli.GetWorkflowHistory(ctx,r.GetID(),r.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-var schedule,started,completed int64
-for it.HasNext(){ev,e:=it.Next();require.NoError(t,e)
-if x:=ev.GetActivityTaskScheduledEventAttributes();x!=nil{require.Zero(t,schedule);schedule=ev.EventId;require.Equal(t,routes[i].Queue,x.TaskQueue.Name);require.Equal(t,routes[i].Name,x.ActivityType.Name)}
-if x:=ev.GetActivityTaskStartedEventAttributes();x!=nil{require.Zero(t,started);started=ev.EventId;require.Equal(t,schedule,x.ScheduledEventId);require.EqualValues(t,2,x.Attempt);require.Equal(t,enums.TIMEOUT_TYPE_HEARTBEAT,x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())}
-if x:=ev.GetActivityTaskCompletedEventAttributes();x!=nil{require.Zero(t,completed);completed=ev.EventId;require.Equal(t,schedule,x.ScheduledEventId);require.Equal(t,started,x.StartedEventId)}
-}
-require.Positive(t,completed)
-ack,_:=status();require.GreaterOrEqual(t,ack,minimum)
-t.Logf("progress=%s-to-%s route=%v minimum=%d ack=%d attempt=2",pair[0],pair[1],routes[i],minimum,ack)
-}
-stop(false)
-}
+func TestMigrationWaitProgress(t *testing.T) {
+	for k, v := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "SQL_PLUGIN": "postgres12", "EVALS_SCENARIO": "wait_progress"} {
+		require.Equal(t, v, os.Getenv(k))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	require.NoError(t, os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0700))
+	a, b := &restoreCluster{name: "active"}, &restoreCluster{name: "standby"}
+	defer func() { require.NoError(t, a.close()) }()
+	defer func() { require.NoError(t, b.close()) }()
+	require.NoError(t, a.startWithPeers(ctx, 0, "wait-progress"))
+	require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+	db := &workerCluster{restoreCluster: a}
+	for _, pair := range [][2]*restoreCluster{{a, b}, {b, a}} {
+		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true})
+		require.NoError(t, err)
+	}
+	ns := "evals-migration-" + uuid.NewString()
+	bootstrap := "evals-migration-" + uuid.NewString()
+	_, err := b.workflow.RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: bootstrap, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
+	require.NoError(t, err)
+	var owner *exec.Cmd
+	defer func() {
+		if owner != nil && owner.ProcessState == nil {
+			_ = owner.Process.Kill()
+			_ = owner.Wait()
+		}
+	}()
+	launch := func(c *restoreCluster, kind, label, scope string) {
+		require.Nil(t, owner)
+		old := c.env
+		c.env = append(c.env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+scope, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1", "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_WATERMARK_NAMESPACE="+scope, "TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER=standby", "EVALS_SEED_WORKER_NAMESPACE="+scope)
+		binary := map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}[kind]
+		owner, err = c.launch(ctx, binary, label, "worker")
+		c.env = old
+		require.NoError(t, err)
+		_, err = verifiedExecutable(owner.Process.Pid, kind)
+		require.NoError(t, err)
+		t.Logf("owner=%s kind=%s pid=%d scope=%s", label, kind, owner.Process.Pid, scope)
+	}
+	stop := func(crash bool) {
+		pid := owner.Process.Pid
+		if crash {
+			require.NoError(t, owner.Process.Kill())
+			require.Error(t, owner.Wait())
+			require.Equal(t, -1, owner.ProcessState.ExitCode())
+		} else {
+			require.NoError(t, stopRestoreServer(owner))
+		}
+		_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+		require.True(t, os.IsNotExist(err))
+		owner = nil
+	}
+	launch(b, "go", "namespace-bootstrap", bootstrap)
+	require.NoError(t, awaitRestore(ctx, "registered global wait namespace", func(call context.Context) error {
+		_, e := a.workflow.RegisterNamespace(call, &ws.RegisterNamespaceRequest{Namespace: ns, IsGlobalNamespace: true, ActiveClusterName: "active", Clusters: []*rep.ClusterReplicationConfig{{ClusterName: "active"}, {ClusterName: "standby"}}, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
+		return e
+	}))
+	require.NoError(t, b.waitState(ctx, ns, enums.NAMESPACE_STATE_REGISTERED, ""))
+	stop(false)
+	desc, err := a.workflow.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+	require.NoError(t, err)
+	cli, err := client.DialContext(ctx, client.Options{HostPort: a.address, Namespace: ns})
+	require.NoError(t, err)
+	defer cli.Close()
+	const queue = "evals-progress-driver"
+	driver := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true, DisableEagerActivities: true})
+	driver.RegisterWorkflow(progressDriver)
+	require.NoError(t, driver.Start())
+	defer driver.Stop()
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	hc := hs.NewHistoryServiceClient(conn)
+	status := func() (int64, int64) {
+		var ack, max int64
+		require.Eventually(t, func() bool {
+			call, end := context.WithTimeout(ctx, 2*time.Second)
+			defer end()
+			s, e := hc.GetReplicationStatus(call, &hs.GetReplicationStatusRequest{RemoteClusters: []string{"standby"}})
+			if e != nil || len(s.Shards) != 4 {
+				return false
+			}
+			seen := map[int32]bool{}
+			for _, sh := range s.Shards {
+				r := sh.RemoteClusters["standby"]
+				if r == nil || r.AckedTaskId <= 0 {
+					return false
+				}
+				seen[sh.ShardId] = true
+				if sh.ShardId == 1 {
+					ack, max = r.AckedTaskId, sh.MaxReplicationTaskId
+				}
+			}
+			return len(seen) == 4 && seen[1]
+		}, 90*time.Second, time.Second, "initial native acknowledgements")
+		return ack, max
+	}
+	const def = primitives.DefaultWorkerTaskQueue
+	routes := []progressRoute{{def, "WaitReplication"}, {def, "ShardedWaitReplication"}, {primitives.MigrationActivityTQ, "WaitReplication"}, {primitives.MigrationShardedActivityTQ, "ShardedWaitReplication"}}
+	host, err := os.Hostname()
+	require.NoError(t, err)
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	for wave, pair := range [][2]string{{"rust", "go"}, {"go", "rust"}} {
+		status()
+		require.NoError(t, b.close())
+		*b = restoreCluster{name: "standby"}
+		req := smokeStartRequest(ns)
+		req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "wait-progress-")
+		req.WorkflowExecutionTimeout = durationpb.New(15 * time.Minute)
+		start, e := a.workflow.StartWorkflowExecution(ctx, req)
+		require.NoError(t, e)
+		run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		require.NoError(t, uuid.Validate(run.RunId))
+		raw, e := db.sql(ctx, fmt.Sprintf("SELECT max(task_id) FROM replication_tasks WHERE shard_id=1 AND position(convert_to('%s','UTF8') IN data)>0", run.RunId))
+		require.NoError(t, e)
+		minimum, e := strconv.ParseInt(raw, 10, 64)
+		require.NoError(t, e)
+		behind := func() {
+			ack, max := status()
+			t.Logf("wave=%d frozen ack=%d required=%d max=%d", wave, ack, minimum, max)
+			require.Less(t, ack, minimum)
+			require.GreaterOrEqual(t, max, minimum)
+		}
+		behind()
+		launch(a, pair[0], fmt.Sprintf("sender-%d", wave), ns)
+		submit := func(route progressRoute, n int32) client.WorkflowRun {
+			r, e := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 5 * time.Minute}, progressDriver, route, ns, minimum, n)
+			require.NoError(t, e)
+			return r
+		}
+		var runs []client.WorkflowRun
+		for _, route := range routes {
+			runs = append(runs, submit(route, 2))
+		}
+		timeout := submit(routes[2], 1)
+		heartbeat := func(r client.WorkflowRun, attempt int32) {
+			require.Eventually(t, func() bool {
+				d, e := cli.DescribeWorkflowExecution(ctx, r.GetID(), r.GetRunID())
+				if e != nil || len(d.PendingActivities) != 1 {
+					return false
+				}
+				p := d.PendingActivities[0]
+				return p.Attempt == attempt && p.LastWorkerIdentity == "temporal-system@"+host && p.LastHeartbeatTime != nil && p.LastStartedTime != nil && p.LastHeartbeatTime.AsTime().After(p.LastStartedTime.AsTime()) && len(p.HeartbeatDetails.GetPayloads()) == 0
+			}, 55*time.Second, 200*time.Millisecond, "heartbeat attempt %d run %s", attempt, r.GetRunID())
+		}
+		for _, r := range runs {
+			heartbeat(r, 1)
+		}
+		heartbeat(timeout, 1)
+		behind()
+		stop(true)
+		launch(a, pair[1], fmt.Sprintf("receiver-%d", wave), ns)
+		for _, r := range runs {
+			heartbeat(r, 2)
+		}
+		behind()
+		require.Error(t, timeout.Get(ctx, nil))
+		it := cli.GetWorkflowHistory(ctx, timeout.GetID(), timeout.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var timed int
+		for it.HasNext() {
+			ev, e := it.Next()
+			require.NoError(t, e)
+			if x := ev.GetActivityTaskTimedOutEventAttributes(); x != nil {
+				require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, x.Failure.GetTimeoutFailureInfo().GetTimeoutType())
+				timed++
+			}
+		}
+		require.Equal(t, 1, timed)
+		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		want, e := fullLocalHistory(local, a.workflow, ns, run)
+		require.NoError(t, e)
+		require.Len(t, want.Events, 2)
+		require.NoError(t, awaitRestore(local, "native delivery and durable cursor", func(call context.Context) error {
+			got, e := fullLocalHistory(call, b.workflow, ns, run)
+			if e != nil || !proto.Equal(want, got) {
+				return fmt.Errorf("local histories differ: %v", e)
+			}
+			_, next, e := pollCheckpoint(call)
+			if e != nil || next <= minimum {
+				return fmt.Errorf("cursor %d required >%d: %v", next, minimum, e)
+			}
+			return nil
+		}))
+		for i, r := range runs {
+			require.NoError(t, r.Get(ctx, nil))
+			it := cli.GetWorkflowHistory(ctx, r.GetID(), r.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var schedule, started, completed int64
+			for it.HasNext() {
+				ev, e := it.Next()
+				require.NoError(t, e)
+				if x := ev.GetActivityTaskScheduledEventAttributes(); x != nil {
+					require.Zero(t, schedule)
+					schedule = ev.EventId
+					require.Equal(t, routes[i].Queue, x.TaskQueue.Name)
+					require.Equal(t, routes[i].Name, x.ActivityType.Name)
+				}
+				if x := ev.GetActivityTaskStartedEventAttributes(); x != nil {
+					require.Zero(t, started)
+					started = ev.EventId
+					require.Equal(t, schedule, x.ScheduledEventId)
+					require.EqualValues(t, 2, x.Attempt)
+					require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+				}
+				if x := ev.GetActivityTaskCompletedEventAttributes(); x != nil {
+					require.Zero(t, completed)
+					completed = ev.EventId
+					require.Equal(t, schedule, x.ScheduledEventId)
+					require.Equal(t, started, x.StartedEventId)
+				}
+			}
+			require.Positive(t, completed)
+			ack, _ := status()
+			require.GreaterOrEqual(t, ack, minimum)
+			t.Logf("progress=%s-to-%s route=%v minimum=%d ack=%d attempt=2", pair[0], pair[1], routes[i], minimum, ack)
+		}
+		stop(false)
+	}
 }
