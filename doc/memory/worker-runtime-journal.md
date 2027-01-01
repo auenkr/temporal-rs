@@ -2,7 +2,9 @@
 
 The Rust Worker batch activity now contains the PostgreSQL backend in
 `rust/crates/temporal-worker/src/batcher/activity/recovery.rs`.
-The normal `worker-batch` server build includes it. With
+The normal `worker-batch` build excludes it. Build the server with
+`--features worker-batch,temporal-worker/batch-journal` to include it.
+The `planned_handoff` example requires `--features batch-journal`. With
 `TEMPORAL_WORKER_BATCH_JOURNAL_URL` absent the activity uses the original
 visibility, dispatch and closed-target behavior. No journal connection or
 schema is required. There is no automatic migration or default database.
