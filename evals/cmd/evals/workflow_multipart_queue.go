@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -88,9 +89,15 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			identities["worker-1-0"], identities["worker-1-1"] = true, true
 		}
 		var tokens [][]byte
+		fixed := replacements == nil && os.Getenv("EVALS_FIXED_DRAIN") == "true"
+		var order fixedQueueOrder
 		cut, refresh := queueBatch/2, -1
 		for i := 0; i <= queueBatch; i++ {
-			if i == 0 || i == cut || i == refresh || i == queueBatch {
+			if fixed && i > 0 && i < queueBatch && i%6 == 0 {
+				if err := order.observe(ctx, ns, owner, queue.Name, apis, kind, pending, identities); err != nil {
+					return fmt.Errorf("phase=%d: %w", phase, err)
+				}
+			} else if i == 0 || i == cut || i == refresh || i == queueBatch {
 				canAdvance := replacements != nil && (i == cut && cut < queueBatch/2+3 || i == refresh && refresh < cut+5)
 				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities, canAdvance)
 				if errors.Is(err, errPendingAck) {
@@ -101,6 +108,12 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 					}
 				} else if err != nil {
 					return fmt.Errorf("phase=%d: %w", phase, err)
+				}
+				if fixed && i == 0 {
+					order, err = readFixedOrder(ctx, queue.Name, phase, runs)
+					if err != nil {
+						return err
+					}
 				}
 				if replacements != nil && i == cut {
 					refresh = cut + 2
