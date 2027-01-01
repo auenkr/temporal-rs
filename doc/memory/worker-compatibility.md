@@ -53,3 +53,37 @@ Both runtime suites used the combined features.
 
 The final follow-up removes only the temporary workflow and updates notes.
 No full CI was requested or run for this check.
+
+## Transient recovery integration above b1300d86a
+
+For an integration branch already at `b1300d86a`, apply the net diff to the
+final tip of `wip/jan01-worker-transient-b1300d86a`. This includes
+`e92c6f866c1070127ed68da84ec5e961f1a7b32d` and gates the journal failure
+classification, interrupted-page signal and activity retry behind
+`batch-journal`. Keep the explicit feature selection in the manual
+`worker-transient-journal.yml` workflow. The manifests, lockfile, default
+registration, admission guard and supervisor are unchanged. The temporary
+push workflow is removed from the final tree.
+
+[Focused Actions 53079735842](https://github.com/auenkr/temporal-rs/actions/runs/53079735842)
+passed 19/19 jobs on attempt one at `69aee006451a06e7c62a28689d84e605b7ffe1af`.
+Formatting and locked all-target Worker Clippy with warnings denied passed
+for default, ECS alone, journal alone and both. Runtime fixtures enabled both
+features with pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
+
+* All six ECS groups passed including planned cutover and private supervision.
+* Both stable handoffs reported 11/11 after checkpoints four and eight.
+  New IDs lacked an admission fence and reused IDs had closed originals.
+  All four refusals retained four saved, four visible, zero replacements and
+  two exclusions. The paced Go-source case passed without a rerun.
+* Disabled and clean controls reported 11/11. Missing intent and foreign
+  winner each reported ten successes and one failure. Offline access blocked
+  dispatch.
+* The six [transient cases](worker-transient-journal.md) covered one refused
+  reconnect or 51. Each extended case recovered page five on activity attempt
+  three. Both intent and confirmation outages retained eleven Worker dispatches
+  and zero failures. Competing winners retained ten Worker dispatches and one
+  failure. Every case had eleven effects and two exclusions.
+
+These isolated jobs test coexistence in combined builds. They do not certify
+arbitrary concurrent crashes, uninterrupted page saves or automatic failover.
