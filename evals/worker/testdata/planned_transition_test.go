@@ -35,13 +35,20 @@ import (
 func TestPlannedTransition(t *testing.T) {
 	kind := os.Getenv("GLOBAL_KIND")
 	require.Contains(t, []string{"go", "rust"}, kind)
-	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + kind, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + kind} {
+	historyMatrix:=os.Getenv("TRANSITION_SCOPE")=="heartbeat-history"
+ historyKind,dbSuffix:="go",kind
+ if historyMatrix {
+ historyKind=os.Getenv("PLANNED_HISTORY")
+ require.Contains(t,[]string{"go","rust"},historyKind)
+ dbSuffix=historyKind+"_"+kind
+ }
+ for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + dbSuffix, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + dbSuffix} {
 		require.Equal(t, want, os.Getenv(k))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
-	heartbeat := os.Getenv("TRANSITION_SCOPE") == "heartbeat"
+	heartbeat := historyMatrix || os.Getenv("TRANSITION_SCOPE") == "heartbeat"
 	pickup := heartbeat || os.Getenv("TRANSITION_SCOPE") == "start-to-close"
 	executionLimit := 25 * time.Second
 	const heartbeatLimit = 20 * time.Second
@@ -65,9 +72,18 @@ func TestPlannedTransition(t *testing.T) {
 	}
 	env, err := serverEnvironment()
 	require.NoError(t, err)
-	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": "go", "frontend": "go", "worker": "go"}, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
+	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": historyKind, "frontend": "go", "worker": "go"}, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
 	require.NoError(t, err)
 	defer c.Kill()
+ historyPID:=c.PIDs()["history"]
+ verifyHistory:=func(){
+ if !historyMatrix{return}
+ require.Positive(t,historyPID);require.Equal(t,historyPID,c.PIDs()["history"])
+ actual,e:=os.Stat(fmt.Sprintf("/proc/%d/exe",historyPID));require.NoError(t,e)
+ expected,e:=os.Stat(os.Getenv(strings.ToUpper(historyKind)+"_SERVER"));require.NoError(t,e);require.True(t,os.SameFile(actual,expected))
+ t.Logf("verified history=%s pid=%d initialMatching=%s",historyKind,historyPID,kind)
+ }
+ verifyHistory()
 	ns := "evals-planned-" + uuid.NewString()
 	q := "private-" + uuid.NewString()
 	const fleet = "planned-fleet"
@@ -480,6 +496,7 @@ func TestPlannedTransition(t *testing.T) {
 					owner = map[string]string{"go": "rust", "rust": "go"}[owner]
 					require.NoError(t, c.SwapMatching(ctx, owner))
 					verifyRoute(target, 0)
+ verifyHistory()
 					require.True(t, running())
 					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-running-%d", phase), 0, 75))
 					expected[blue.GetRunID()] = []string{"private-blue/1"}
@@ -803,6 +820,7 @@ func TestPlannedTransition(t *testing.T) {
 				require.NoError(t, err)
 			}
 			stopGreen()
+ verifyHistory()
 			mu.Lock()
 			defer mu.Unlock()
 			if paired {
