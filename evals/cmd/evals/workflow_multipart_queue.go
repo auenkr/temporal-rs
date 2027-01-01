@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	cmd "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
@@ -63,9 +64,10 @@ func (s queueSnapshot) matches(n int64, identities map[string]bool) bool {
 		s.hints[0]+s.hints[1] == n && s.legacy == n && s.enhanced == n && maps.Equal(union, identities) && maps.Equal(s.pollers, identities)
 }
 
-func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.WorkflowServiceClient) error {
+func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.WorkflowServiceClient, c *cluster.Cluster, replacements []string) error {
 	queue := smokeStartRequest(ns).TaskQueue
 	runs := map[string]string{}
+	started := map[string]int64{}
 	for range queueBatch {
 		r := smokeStartRequest(ns)
 		r.TaskQueue = queue
@@ -80,14 +82,33 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 	for phase, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_WORKFLOW} {
 		pending := maps.Clone(runs)
 		identities := map[string]bool{}
-		if phase == 2 {
+		if phase == 2 && replacements == nil {
 			identities["worker-1-0"], identities["worker-1-1"] = true, true
 		}
 		var tokens [][]byte
 		for i := 0; i <= queueBatch; i++ {
-			if i%(queueBatch/2) == 0 {
-				if err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities); err != nil {
+			if i%(queueBatch/2) == 0 || replacements != nil && i == queueBatch/2+2 {
+				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities)
+				if err != nil {
 					return fmt.Errorf("phase=%d: %w", phase, err)
+				}
+				if replacements != nil && i == queueBatch/2 {
+					next := replacements[phase]
+					if err := c.SwapMatching(ctx, next); err != nil {
+						return err
+					}
+					for _, peer := range apis {
+						if err := waitForQueuePeer(ctx, ns, peer); err != nil {
+							return err
+						}
+					}
+					clear(identities)
+					after, err := awaitMultipart(ctx, ns, next, queue.Name, apis, kind, int64(len(pending)), identities)
+					if err != nil || before != after {
+						return fmt.Errorf("phase=%d %s to %s hints=%v then %v: %v", phase, owner, next, before, after, err)
+					}
+					fmt.Printf("Mid-drain phase=%d %s to %s retained=%v\n", phase, owner, next, after)
+					owner = next
 				}
 			}
 			if i == queueBatch {
@@ -95,6 +116,9 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			}
 			api := apis[i%2]
 			identity := fmt.Sprintf("worker-%d-%d", kind, i%2)
+			if replacements != nil && i >= queueBatch/2 {
+				identity += "-fresh"
+			}
 			identities[identity] = true
 			var ex *common.WorkflowExecution
 			var token []byte
@@ -109,6 +133,11 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 				if err != nil || t.GetAttempt() != 1 {
 					return fmt.Errorf("workflow poll %d: %v %v", i, t.GetWorkflowExecution(), err)
 				}
+				id := t.GetWorkflowExecution().GetWorkflowId()
+				if t.GetStartedEventId() <= started[id] {
+					return fmt.Errorf("workflow %s repeated start event %d", id, t.GetStartedEventId())
+				}
+				started[id] = t.GetStartedEventId()
 				ex, token = t.WorkflowExecution, t.TaskToken
 			}
 			if len(token) == 0 || ex.GetRunId() == "" || pending[ex.GetWorkflowId()] != ex.GetRunId() {
@@ -138,7 +167,7 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 	return nil
 }
 
-func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool) error {
+func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool) ([2]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
@@ -146,18 +175,18 @@ func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.Workf
 		for i, api := range apis {
 			s, err := readQueueSnapshot(ctx, api, ns, name, kind)
 			if err != nil {
-				return err
+				return [2]int64{}, err
 			}
 			views[i] = s
 		}
 		a, b := views[0], views[1]
 		if a.matches(n, identities) && b.matches(n, identities) && a.hints == b.hints && maps.Equal(a.local[0], b.local[0]) && maps.Equal(a.local[1], b.local[1]) {
 			fmt.Printf("Multipart matching=%s type=%d expected=%d go=%+v rust=%+v\n", owner, kind, n, a, b)
-			return nil
+			return a.hints, nil
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("type=%d expected=%d identities=%v go=%+v rust=%+v", kind, n, identities, a, b)
+			return a.hints, fmt.Errorf("type=%d expected=%d identities=%v go=%+v rust=%+v", kind, n, identities, a, b)
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
