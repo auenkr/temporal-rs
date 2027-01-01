@@ -470,9 +470,9 @@ func startupRefusals(t *testing.T, ctx context.Context, c restoreCluster, config
 		name, old, new, reason string
 		services               []string
 	}{
-		{"worker", "", "", refused + "services other than", []string{"worker"}},
+		{"worker", "", "", "not implemented in the Rust server: worker", []string{"worker"}},
 		{"combined", "", "", refused + "services other than", []string{"history", "matching"}},
-		{"all", "", "", refused + "services other than", nil},
+		{"all", "", "", "not implemented in the Rust server: worker", nil},
 		{"global", "enableGlobalNamespace: false", "enableGlobalNamespace: true", refused + "global namespaces", []string{"history"}},
 		{"quorum", "consistency: local_quorum", "consistency: quorum", refused + "a consistency", []string{"frontend"}},
 		{"translator", `translator: ""`, "translator: private", "address translation", []string{"history"}},

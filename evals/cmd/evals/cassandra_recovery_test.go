@@ -75,8 +75,9 @@ func TestCassandraStoreRecovery(t *testing.T) {
 		require.EqualValues(t, cqlResult, withheld[0], "the lost response was an error")
 	}
 
+	// Asserting the ownership updates the range alone.
 	updateShard := func(op byte, statements string, _ []byte) bool {
-		return op == cqlExecute && strings.Contains(statements, "UPDATE executions") && strings.Contains(statements, "range_id")
+		return op == cqlExecute && strings.Contains(statements, "UPDATE executions SET shard = ?")
 	}
 	proxy.arm(updateShard)
 	rust("shard", proxy.port)
