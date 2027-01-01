@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The only input after bind is one release byte. Reports go out on fd 3,
+// Inputs after bind are release bytes only. Reports go out on fd 3,
 // separate from ordinary logs. Neither a task nor a cursor crosses back in.
 type rawReport struct {
 	High    int64
@@ -67,8 +67,9 @@ func runRawRelay(args []string) error {
 	p := &rawTerminal{pending: make(chan rawRetry), report: report}
 	relay := &gapRelay{source: conn, terminal: p}
 	releaseEvent := make(chan struct{})
+	rootRelease := make(chan struct{})
 	if args[1] == "reverse" {
-		relay = &gapRelay{source: conn, release: releaseEvent, reverseReport: report}
+		relay = &gapRelay{source: conn, release: releaseEvent, rootRelease: rootRelease, reverseReport: report}
 	}
 	server := grpc.NewServer(grpc.UnknownServiceHandler(relay.forward))
 	go func() {
@@ -77,6 +78,11 @@ func runRawRelay(args []string) error {
 			return
 		}
 		close(releaseEvent)
+		if os.Getenv("RAW_TAIL_FIRST") == "true" && args[1] == "reverse" {
+			if _, err := io.ReadFull(os.Stdin, release[:]); err == nil && release[0] == 2 {
+				close(rootRelease)
+			}
+		}
 	}()
 	if args[1] == "reverse" {
 		report(rawReport{Kind: "ready", Address: listener.Addr().String()})

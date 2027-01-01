@@ -278,3 +278,23 @@ func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryService
 	}
 	return nil
 }
+
+func (b *rawBootstrap) verifyFirst(ctx context.Context) error {
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	return awaitRestore(local, "successor before predecessor", func(call context.Context) error {
+		rows, err := b.next.rows(call)
+		if err != nil || rows != "1|1|1" {
+			return fmt.Errorf("waiting for current successor rows=%s: %v", rows, err)
+		}
+		got, err := fullLocalHistory(call, b.receiver.workflow, b.name, &common.WorkflowExecution{WorkflowId: b.run.WorkflowId})
+		if err != nil || !proto.Equal(got, b.next.want) {
+			return fmt.Errorf("successor-first current mismatch: %v", err)
+		}
+		rows, err = b.rows(call)
+		if err != nil || rows != "0|0|0" {
+			return fmt.Errorf("predecessor already present rows=%s: %v", rows, err)
+		}
+		fmt.Printf("bootstrap successor-first current=%s events=%d predecessor=%s rows=%s\n", b.next.run.RunId, len(got.Events), b.run.RunId, rows)
+		return nil
+	})
+}

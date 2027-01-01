@@ -1303,13 +1303,13 @@ fn valid_successor(
 
 // When the terminal snapshot arrives first, prove the missing middle link
 // without installing another run or publishing any of its update pointers.
-async fn verify_update_middle(
+async fn predecessor_events(
     remote: &dyn temporal_client::AdminClient,
     info: &WorkflowExecutionInfo,
     previous: &str,
     version: i64,
-) -> Result<()> {
-    let invalid = || Error::invalid_argument("invalid remote update predecessor");
+) -> Result<Vec<Vec<Stored<HistoryEvent>>>> {
+    let invalid = || Error::invalid_argument("invalid remote predecessor");
     let mut request = GetWorkflowExecutionRawHistoryV2Request {
         namespace_id: info.namespace_id.clone(),
         execution: Some(WorkflowExecution {
@@ -1321,7 +1321,8 @@ async fn verify_update_middle(
         ..Default::default()
     };
     let mut history = None;
-    let mut events = Vec::new();
+    let mut batches = Vec::new();
+    let mut count = 0;
     // Up to four accepts, four completions and two tasks, plus a final empty page.
     for page_index in 0..=16 {
         let page = remote
@@ -1330,7 +1331,7 @@ async fn verify_update_middle(
             .map_err(|status| {
                 // The incoming run exists. Its predecessor may not be readable yet.
                 if status.code() == tonic::Code::NotFound {
-                    ServiceError::unavailable("update predecessor history not yet available")
+                    ServiceError::unavailable("predecessor history not yet available")
                 } else {
                     ServiceError::from(status)
                 }
@@ -1356,15 +1357,17 @@ async fn verify_update_middle(
             history = Some(branch);
         }
         for blob in page.history_batches {
-            for event in deserialize_stored_events(&blob.try_into()?)? {
-                if events.len() >= 16
+            let batch = deserialize_stored_events(&blob.try_into()?)?;
+            for event in &batch {
+                if count >= 16
                     || event.version != version
-                    || event.event_id != events.len() as i64 + 1
+                    || event.event_id != count + 1
                 {
                     return Err(invalid());
                 }
-                events.push(event);
+                count += 1;
             }
+            batches.push(batch);
         }
         if page.next_page_token.is_empty() {
             break;
@@ -1374,12 +1377,73 @@ async fn verify_update_middle(
         }
         request.next_page_token = page.next_page_token;
     }
+    if count != history.ok_or_else(invalid)?.items[0].event_id {
+        return Err(invalid());
+    }
+    Ok(batches)
+}
+
+async fn verify_retry_head(
+    remote: &dyn temporal_client::AdminClient,
+    info: &WorkflowExecutionInfo,
+    tail: &WorkflowExecutionStartedEventAttributes,
+    version: i64,
+) -> Result<()> {
+    let invalid = || Error::invalid_argument("invalid remote activity retry predecessor");
+    let previous = &tail.continued_execution_run_id;
+    let batches = predecessor_events(remote, info, previous, version).await?;
+    let (terminal, prior) = batches.split_last().ok_or_else(invalid)?;
+    let first = prior.first().and_then(|b| b.first()).ok_or_else(invalid)?;
+    let last = terminal.last().ok_or_else(invalid)?;
+    let start = WorkflowExecutionStartedEventAttributes::of(first)?;
+    let close = WorkflowExecutionFailedEventAttributes::of(last)?;
+    if start.workflow_id != info.workflow_id
+        || start.original_execution_run_id != *previous
+        || start.first_execution_run_id != *previous
+        || !start.continued_execution_run_id.is_empty()
+        || start.parent_workflow_execution.is_some()
+        || start.attempt != 1
+        || start.initiator() != ContinueAsNewInitiator::Unspecified
+        || start.continued_failure.is_some()
+        || !start.cron_schedule.is_empty()
+        || start.retry_policy != tail.retry_policy
+        || close.failure != tail.continued_failure
+    {
+        return Err(invalid());
+    }
+    // Validate the same single exhausted activity chain as local bootstrap.
+    let mut phase = RootBatch::Start;
+    let mut count = 0;
+    let mut outstanding = std::collections::BTreeMap::new();
+    let mut previous_event = None;
+    for batch in prior {
+        phase = phase.completed_activity(
+            batch, previous_event, last.event_id, &mut count, &mut outstanding,
+        )?;
+        previous_event = batch.last();
+    }
+    if phase != RootBatch::TaskCompletion || count != 1 || !outstanding.is_empty()
+        || RootBatch::propagated_activity(prior, terminal, last.event_id, &info.original_execution_run_id)? != RootBatch::Closed
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn verify_update_middle(
+    remote: &dyn temporal_client::AdminClient,
+    info: &WorkflowExecutionInfo,
+    previous: &str,
+    version: i64,
+) -> Result<()> {
+    let invalid = || Error::invalid_argument("invalid remote update predecessor");
+    let batches = predecessor_events(remote, info, previous, version).await?;
+    let events: Vec<_> = batches.into_iter().flatten().collect();
     let first = events.first().ok_or_else(invalid)?;
     let last = events.last().ok_or_else(invalid)?;
     let start = WorkflowExecutionStartedEventAttributes::get(first).ok_or_else(invalid)?;
     let close = WorkflowExecutionContinuedAsNewEventAttributes::get(last).ok_or_else(invalid)?;
-    if last.event_id != history.ok_or_else(invalid)?.items[0].event_id
-        || first.event_type() != EventType::WorkflowExecutionStarted
+    if first.event_type() != EventType::WorkflowExecutionStarted
         || last.event_type() != EventType::WorkflowExecutionContinuedAsNew
         || start.attempt != 1
         || start.root_workflow_execution.is_some()
@@ -2090,9 +2154,24 @@ impl WorkflowApi {
                 run_id: String::new(),
                 archetype_id: workflow_archetype_id(),
             };
-            match shard.get_current_execution(key).await {
+            match shard.get_current_execution(key.clone()).await {
                 Err(error) if is_not_found(&error) => {}
                 Err(error) => return Err(error),
+                Ok(owner) if retry_head && owner.run_id == info.new_execution_run_id => {
+                    let record = shard.get_workflow_execution(WorkflowKeyRequest {
+                        run_id: owner.run_id,
+                        ..key
+                    }).await?;
+                    let tail = &record.state.execution_info;
+                    if record.state.execution_state.status() != WorkflowExecutionStatus::Completed
+                        || tail.first_execution_run_id != execution.run_id
+                        || tail.attempt != 2
+                        || !tail.new_execution_run_id.is_empty()
+                        || tail.base_execution_info.is_some()
+                    {
+                        return Err(Error::invalid_argument("invalid delayed retry owner"));
+                    }
+                }
                 Ok(_) => return Err(Error::NotPorted("delayed snapshot with current owner")),
             }
         }
@@ -2852,6 +2931,24 @@ impl WorkflowApi {
                     Err(error) => return Err(error),
                 }
             }
+            if delayed_root && retry_head {
+                let key = WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
+                let close = batches.last().and_then(|b| b.last()).ok_or_else(|| Error::invalid_argument("missing retry close"))?;
+                let failed = WorkflowExecutionFailedEventAttributes::of(close)?;
+                if let Some(owner) = backfill::checked_current_successor(
+                    shard.as_ref(), &key, &info.first_execution_run_id, last.version, None,
+                    |next| next.initiator() == ContinueAsNewInitiator::Retry
+                        && next.attempt == 2
+                        && next.parent_workflow_execution.is_none()
+                        && next.retry_policy == start.retry_policy
+                        && next.continued_failure == failed.failure,
+                    |_, _, _, _| false,
+                ).await?
+                    && !matches!(owner, backfill::Late::Continuation(id) if id == info.new_execution_run_id)
+                {
+                    return Err(Error::invalid_argument("delayed retry owner mismatch"));
+                }
+            }
             if linked && (linked_child || successor || (timeout_root && !cron_timeout)) {
                 let key =
                     WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
@@ -2950,7 +3047,7 @@ impl WorkflowApi {
                 None
             };
             if delayed_root && retry_end && prior.is_none() {
-                return Err(Error::unavailable("missing delayed retry predecessor"));
+                verify_retry_head(remote.as_ref(), info, start, last.version).await?;
             }
             if indirect_update && prior.is_none() {
                 verify_update_middle(

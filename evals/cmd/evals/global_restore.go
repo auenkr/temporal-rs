@@ -1195,6 +1195,14 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					if _, err := standby.terminal.reverse.input.Write([]byte{1}); err != nil {
 						return err
 					}
+					if bootstrap != nil && os.Getenv("RAW_TAIL_FIRST") == "true" {
+						if err := bootstrap.verifyFirst(ctx); err != nil {
+							return err
+						}
+						if _, err := standby.terminal.reverse.input.Write([]byte{2}); err != nil {
+							return err
+						}
+					}
 				}
 				close(standby.reverse.release)
 				if os.Getenv("GAP_ORDER") == "restart" {
@@ -1285,6 +1293,23 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 							standby.terminal.reverse.bootstrap = bootstrap
 							snapshotRun = bootstrap.run
 						}
+						if bootstrap != nil && bootstrap.next != nil && os.Getenv("RAW_TAIL_FIRST") == "true" {
+							generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
+								Namespace: name, Execution: bootstrap.next.run, TargetClusters: []string{active.name},
+							})
+							if err != nil || generated.GetHistoryLength() != int64(len(bootstrap.next.want.Events)) {
+								return fmt.Errorf("generate first retry successor LOW: %v %v", generated, err)
+							}
+							// Require separate LOW frames without fabricating a watermark.
+							if err := awaitRestore(ctx, "first retry LOW frame", func(context.Context) error {
+								if standby.terminal.reverse.tailState.Load() == nil {
+									return fmt.Errorf("waiting for successor snapshot")
+								}
+								return nil
+							}); err != nil {
+								return err
+							}
+						}
 						generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
 							Namespace: name, Execution: snapshotRun, TargetClusters: []string{active.name},
 						})
@@ -1295,7 +1320,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						if err != nil || generated.GetHistoryLength() != int64(length) {
 							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
 						}
-						if bootstrap != nil && bootstrap.next != nil {
+						if bootstrap != nil && bootstrap.next != nil && os.Getenv("RAW_TAIL_FIRST") != "true" {
 							generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
 								Namespace: name, Execution: bootstrap.next.run, TargetClusters: []string{active.name},
 							})

@@ -68,6 +68,7 @@ type gapRelay struct {
 	early             atomic.Pointer[replicationspb.ReplicationTask]
 	replayed          atomic.Bool
 	release           chan struct{}
+	rootRelease       chan struct{}
 	committed         chan struct{}
 	disconnect        chan struct{}
 	heldAck           atomic.Int64
@@ -508,6 +509,8 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var suppressed []int64
 	var suppressedTip, snapshotTip int64
 	chain := os.Getenv("RAW_WORKFLOW_RETRY") == "true"
+	tailFirst := chain && os.Getenv("RAW_TAIL_FIRST") == "true"
+	var rootFrame *adminservice.StreamWorkflowReplicationMessagesResponse
 	tips := map[string]int64{}
 	var rootRun, nextRun string
 	var tailTip int64
@@ -757,6 +760,29 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if snapshot != nil && (strings.HasPrefix(raw.GetWorkflowId(), "gap-") || strings.HasPrefix(raw.GetWorkflowId(), bootstrapPrefix)) {
 						if batch.Priority != heldPriority || task.Priority != heldPriority || raw.Priority != heldPriority || !snapshot.GetIsForceReplication() || !raw.IsForceReplication || raw.TaskId != task.SourceTaskId || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId || len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != "active" {
 							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
+						}
+						if tailFirst {
+							data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
+								NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
+								IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
+							})
+							if err != nil {
+								return err
+							}
+							if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
+								rootRun, nextRun = snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId, raw.RunId
+								tailTip = snapshot.WorkflowState.NextEventId - 1
+								r.reverseReport(rawReport{Kind: "tail-state", Page: data})
+							} else {
+								if raw.RunId != rootRun || snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId != nextRun || task.SourceTaskId <= r.firstID.Load() || len(heldFrames) == 0 {
+									return fmt.Errorf("unexpected delayed predecessor LOW %s", raw.RunId)
+								}
+								rootFrame = resp
+								snapshotTip = snapshot.WorkflowState.NextEventId - 1
+								r.reverseReport(rawReport{Kind: "snapshot", Page: data})
+								r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
+							}
+							continue
 						}
 						if chain && r.firstID.Load() != 0 {
 							if raw.RunId != nextRun || task.SourceTaskId <= r.firstID.Load() {
@@ -1143,6 +1169,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				return ctx.Err()
 			}
 			for _, frame := range heldFrames {
+				if frame == rootFrame {
+					select {
+					case <-r.rootRelease:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
 				if err := down.SendMsg(frame); err != nil {
 					return err
 				}
