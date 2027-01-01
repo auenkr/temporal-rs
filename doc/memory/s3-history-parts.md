@@ -333,3 +333,24 @@ seven archived events in pages of 4, 2 and 1. Each resumed the other's
 version 11 cursors at both boundaries, for 12 transfers across the three
 cases. No service fix or default change was needed. This exercises a fully
 stored final object with a lost response, not a truncated object.
+
+## Graceful handoff with final object verification unavailable
+
+[Focused Actions run 53066937544](https://github.com/auenkr/temporal-rs/actions/runs/53066937544)
+passed 16 sequential cases at `cb22a95f8`. In the three `outage` cases,
+part 2 was stored with the PUT response withheld. StopService required a
+clean SIGTERM exit before the replacement started. Both replication peers
+were Go during ownership moves. Only final object reads on fake S3 returned
+503. The pinned Go → Go control saw 10 failed HEADs, Go → Rust saw 33 and
+Rust → Go saw 5. Counts depend on timing. Require repeated failures and
+allow either an SDK retry of HEAD2 or a fresh verification from part 0.
+
+During the outage SkipArchival returned all seven original events, the same
+SQL task joined both execution rows, and the retention trigger recorded no
+attempt. After restoration Go completed HEAD2 and Rust completed HEAD2 GET2.
+With retention still gated, all three objects matched their original bytes
+and live history at versions 1, 2 and 11. No replacement attempted a PUT.
+After deletion both Frontends returned pages of 4, 2 and 1 events and each
+resumed both version 11 cursors from the other reader. No service or default
+change was needed. The outage targets verification of an existing final
+object and does not cover a bucket-wide outage or an isolated GET failure.
