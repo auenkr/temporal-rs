@@ -32,7 +32,10 @@ import (
 type progressRoute struct{ Queue, Name string }
 
 func progressDriver(ctx workflow.Context, route progressRoute, ns string, minimum int64, attempts int32) error {
-	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: route.Queue, HeartbeatTimeout: 8 * time.Second, StartToCloseTimeout: 3 * time.Minute, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts}})
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: route.Queue, WaitForCancellation:true, HeartbeatTimeout: 8 * time.Second, StartToCloseTimeout: 3 * time.Minute, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts}})
+	if route.Name=="WaitCatchup"||route.Name=="ShardedWaitCatchup"{
+		return workflow.ExecuteActivity(ctx,route.Name,map[string]any{"Namespace":ns,"CatchupCluster":"standby","TargetCluster":"replica"}).Get(ctx,nil)
+	}
 	return workflow.ExecuteActivity(ctx, route.Name, map[string]any{"Namespace": ns, "RemoteCluster": "standby", "ShardCount": 4, "WaitForTaskIds": map[string]int64{"1": minimum}, "AllowedLaggingTasks": 1000000000, "AllowedLagging": 0}).Get(ctx, nil)
 }
 
@@ -48,8 +51,19 @@ func TestMigrationWaitProgress(t *testing.T) {
 	defer func() { require.NoError(t, b.close()) }()
 	require.NoError(t, a.startWithPeers(ctx, 0, "wait-progress"))
 	require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+	extended:=os.Getenv("EVALS_WAIT_RUST_HISTORY")!=""
+	target:=&restoreCluster{name:"replica"}
+	pairs:=[][2]*restoreCluster{{a,b},{b,a}}
+	members:=[]*rep.ClusterReplicationConfig{{ClusterName:"active"},{ClusterName:"standby"}}
+	if extended {
+		require.Contains(t,[]string{"active","standby"},os.Getenv("EVALS_WAIT_RUST_HISTORY"))
+		defer func(){require.NoError(t,target.close())}()
+		require.NoError(t,target.startWithPeers(ctx,2000,"wait-progress"))
+		pairs=append(pairs,[2]*restoreCluster{a,target},[2]*restoreCluster{target,a})
+		members=append(members,&rep.ClusterReplicationConfig{ClusterName:"replica"})
+	}
 	db := &workerCluster{restoreCluster: a}
-	for _, pair := range [][2]*restoreCluster{{a, b}, {b, a}} {
+	for _, pair := range pairs {
 		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true})
 		require.NoError(t, err)
 	}
@@ -68,6 +82,7 @@ func TestMigrationWaitProgress(t *testing.T) {
 		require.Nil(t, owner)
 		old := c.env
 		c.env = append(c.env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+scope, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1", "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_WATERMARK_NAMESPACE="+scope, "TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER=standby", "EVALS_SEED_WORKER_NAMESPACE="+scope)
+		if extended{c.env=append(c.env,"TEMPORAL_WORKER_MIGRATION_CATCHUP_TARGET=replica")}
 		binary := map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}[kind]
 		owner, err = c.launch(ctx, binary, label, "worker")
 		c.env = old
@@ -91,11 +106,18 @@ func TestMigrationWaitProgress(t *testing.T) {
 	}
 	launch(b, "go", "namespace-bootstrap", bootstrap)
 	require.NoError(t, awaitRestore(ctx, "registered global wait namespace", func(call context.Context) error {
-		_, e := a.workflow.RegisterNamespace(call, &ws.RegisterNamespaceRequest{Namespace: ns, IsGlobalNamespace: true, ActiveClusterName: "active", Clusters: []*rep.ClusterReplicationConfig{{ClusterName: "active"}, {ClusterName: "standby"}}, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
+		_, e := a.workflow.RegisterNamespace(call, &ws.RegisterNamespaceRequest{Namespace: ns, IsGlobalNamespace: true, ActiveClusterName: "active", Clusters: members, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
 		return e
 	}))
 	require.NoError(t, b.waitState(ctx, ns, enums.NAMESPACE_STATE_REGISTERED, ""))
 	stop(false)
+	if extended{
+		_,err=target.workflow.RegisterNamespace(ctx,&ws.RegisterNamespaceRequest{Namespace:bootstrap,WorkflowExecutionRetentionPeriod:durationpb.New(72*time.Hour)})
+		require.NoError(t,err)
+		launch(target,"go","namespace-bootstrap",bootstrap)
+		require.NoError(t,target.waitState(ctx,ns,enums.NAMESPACE_STATE_REGISTERED,""))
+		stop(false)
+	}
 	desc, err := a.workflow.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
 	require.NoError(t, err)
 	cli, err := client.DialContext(ctx, client.Options{HostPort: a.address, Namespace: ns})
@@ -136,6 +158,15 @@ func TestMigrationWaitProgress(t *testing.T) {
 	}
 	const def = primitives.DefaultWorkerTaskQueue
 	routes := []progressRoute{{def, "WaitReplication"}, {def, "ShardedWaitReplication"}, {primitives.MigrationActivityTQ, "WaitReplication"}, {primitives.MigrationShardedActivityTQ, "ShardedWaitReplication"}}
+	var handovers []progressRoute
+	if extended{
+		for _,r:=range routes{
+			prefix:=""
+			if r.Name=="ShardedWaitReplication"{prefix="Sharded"}
+			routes=append(routes,progressRoute{r.Queue,prefix+"WaitCatchup"})
+			handovers=append(handovers,progressRoute{r.Queue,prefix+"WaitHandover"})
+		}
+	}
 	host, err := os.Hostname()
 	require.NoError(t, err)
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
@@ -160,6 +191,19 @@ func TestMigrationWaitProgress(t *testing.T) {
 			require.Less(t, ack, minimum)
 			require.GreaterOrEqual(t, max, minimum)
 		}
+		if extended {
+			want,e:=fullLocalHistory(local,a.workflow,ns,run);require.NoError(t,e)
+			require.NoError(t,awaitRestore(local,"reference cluster received task",func(call context.Context)error{
+				got,e:=fullLocalHistory(call,target.workflow,ns,run)
+				if e!=nil||!proto.Equal(want,got){return fmt.Errorf("reference history mismatch: %v",e)}
+				s,e:=hc.GetReplicationStatus(call,&hs.GetReplicationStatusRequest{RemoteClusters:[]string{"replica"}})
+				if e!=nil{return e}
+				for _,sh:=range s.Shards{if sh.ShardId==1&&sh.RemoteClusters["replica"].GetAckedTaskId()>=minimum{
+					t.Logf("reference ack=%d minimum=%d",sh.RemoteClusters["replica"].GetAckedTaskId(),minimum);return nil
+				}}
+				return fmt.Errorf("reference cluster below minimum %d",minimum)
+			}))
+		}
 		behind()
 		launch(a, pair[0], fmt.Sprintf("sender-%d", wave), ns)
 		submit := func(route progressRoute, n int32) client.WorkflowRun {
@@ -171,7 +215,11 @@ func TestMigrationWaitProgress(t *testing.T) {
 		for _, route := range routes {
 			runs = append(runs, submit(route, 2))
 		}
-		timeout := submit(routes[2], 1)
+		var pending []client.WorkflowRun
+		for _,route:=range handovers{pending=append(pending,submit(route,2))}
+		timeoutRoute:=routes[2]
+		if extended{timeoutRoute=routes[6]}
+		timeout := submit(timeoutRoute, 1)
 		heartbeat := func(r client.WorkflowRun, attempt int32) {
 			require.Eventually(t, func() bool {
 				d, e := cli.DescribeWorkflowExecution(ctx, r.GetID(), r.GetRunID())
@@ -185,12 +233,31 @@ func TestMigrationWaitProgress(t *testing.T) {
 		for _, r := range runs {
 			heartbeat(r, 1)
 		}
+		for _,r:=range pending{heartbeat(r,1)}
 		heartbeat(timeout, 1)
 		behind()
 		stop(true)
 		launch(a, pair[1], fmt.Sprintf("receiver-%d", wave), ns)
 		for _, r := range runs {
 			heartbeat(r, 2)
+		}
+		for i,r:=range pending{
+			heartbeat(r,2)
+			require.NoError(t,cli.CancelWorkflow(ctx,r.GetID(),r.GetRunID()))
+			require.True(t,temporal.IsCanceledError(r.Get(ctx,nil)))
+			h:=cli.GetWorkflowHistory(ctx,r.GetID(),r.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var started int64
+			var canceled int
+			for h.HasNext(){
+				ev,e:=h.Next();require.NoError(t,e)
+				if x:=ev.GetActivityTaskStartedEventAttributes();x!=nil{
+					started=ev.EventId;require.EqualValues(t,2,x.Attempt)
+					require.Equal(t,enums.TIMEOUT_TYPE_HEARTBEAT,x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+				}
+				if x:=ev.GetActivityTaskCanceledEventAttributes();x!=nil{require.Positive(t,started);require.Equal(t,started,x.StartedEventId);canceled++}
+			}
+			require.Equal(t,1,canceled)
+			t.Logf("handover canceled=%s-to-%s route=%v attempt=2",pair[0],pair[1],handovers[i])
 		}
 		behind()
 		require.Error(t, timeout.Get(ctx, nil))

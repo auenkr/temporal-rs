@@ -48,7 +48,7 @@ impl Catchup {
             .into_inner())
     }
 
-    async fn wait(&self, ctx: &ActivityContext, params: CatchUpParams) -> Result<(), Error> {
+    async fn wait(&self, ctx: &ActivityContext, params: CatchUpParams, allowed_target: Option<&str>) -> Result<(), Error> {
         let caller = CallerInfo::background(&params.namespace, caller_type::API);
         let mut request = Request::new(DescribeNamespaceRequest {
             namespace: params.namespace,
@@ -68,6 +68,9 @@ impl Catchup {
         } else {
             params.target_cluster
         };
+        if allowed_target.is_some_and(|allowed|allowed!=target.as_str()){
+            return Err(Error::application("catchup target mismatch","InvalidArgument",true));
+        }
         let mut required = HashMap::new();
         for shard in self.status(&caller, &target).await?.shards {
             if let Some(progress) = shard.remote_clusters.get(&target) {
@@ -106,6 +109,33 @@ impl Catchup {
     }
 }
 
+pub(in crate::global) struct ScopedCatchup {
+    pub(in crate::global) reader: Catchup,
+    pub(in crate::global) cluster: String,
+    pub(in crate::global) target: String,
+}
+
+#[async_trait]
+impl Activities for ScopedCatchup {
+    async fn execute(&self,name:&str,ctx:ActivityContext,input:Option<Payloads>)->Result<Option<Payloads>,Error>{
+        use temporal_common::primitives::{DEFAULT_WORKER_TASK_QUEUE,MIGRATION_ACTIVITY_TASK_QUEUE,MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE};
+        let invalid=||Error::application("invalid scoped catchup","InvalidArgument",true);
+        let queue=match name{
+            "WaitCatchup"=>MIGRATION_ACTIVITY_TASK_QUEUE,
+            "ShardedWaitCatchup"=>MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
+            _=>return Err(invalid()),
+        };
+        if ctx.info.is_local||ctx.info.activity_type!=name||(ctx.info.task_queue!=DEFAULT_WORKER_TASK_QUEUE&&ctx.info.task_queue!=queue)||input.as_ref().is_none_or(|p|p.payloads.len()!=1){return Err(invalid())}
+        let params:CatchUpParams=value::from_json(value::first(input.as_ref())).map_err(|_|invalid())?;
+        if params.namespace!=ctx.info.namespace||params.catchup_cluster!=self.cluster||(!params.target_cluster.is_empty()&&params.target_cluster!=self.target){return Err(invalid())}
+        tokio::select! {
+            biased;
+            ()=ctx.cancel.cancelled()=>Err(Error::canceled(None)),
+            result=self.reader.wait(&ctx,params,Some(&self.target))=>result.map(|()|None),
+        }
+    }
+}
+
 #[async_trait]
 impl Activities for Catchup {
     async fn execute(
@@ -127,7 +157,7 @@ impl Activities for Catchup {
             biased;
             // Go surfaces the canceled History call through the service error converter.
             () = ctx.cancel.cancelled() => Err(rpc(tonic::Status::cancelled("context canceled"))),
-            result = self.wait(&ctx,params) => result.map(|()| None),
+            result = self.wait(&ctx,params,None) => result.map(|()| None),
         }
     }
 }

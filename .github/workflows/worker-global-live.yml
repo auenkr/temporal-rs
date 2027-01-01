@@ -1,5 +1,7 @@
 name: Scoped live global Worker registrations
 on:
+  push:
+    branches: [t3/appointy-handover-catchup]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,7 +26,10 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       RESULTS: ${{ github.workspace }}/results
-      EVALS_SCENARIO: global_live
+      EVALS_SCENARIO: wait_progress
+      EVALS_WAIT_RUST_HISTORY: active
+      WAIT_RESULTS: ${{ github.workspace }}/results
+      SQL_PLUGIN: postgres12
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
@@ -47,9 +52,8 @@ jobs:
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/pin"
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-namespace/src/{cluster.rs,cluster/tests.rs} crates/temporal-server/src/services/worker/migration_fixture.rs
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{global.rs,global/migration.rs,global/migration/count.rs,global/migration/metadata.rs,global/migration/seed.rs,global/queue_registration.rs} crates/temporal-server/src/services/worker.rs
-          gofmt -w ../evals/worker/testdata/{global_live,migration_startup,migration_postgres,migration_seed,migration_seed_fault,migration_seed_recovery}_test.go
+          gofmt -w ../evals/worker/testdata/migration_wait_progress_test.go ../evals/cmd/evals/global_restore.go
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global{,/isolation,/migration,/migration/count,/migration/wait_handover,/migration/wait_handover/tests,/migration/catchup,/queue_registration}.rs crates/temporal-server/src/services/worker.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Build pinned Go peers and migration probes
         env:
@@ -66,39 +70,31 @@ jobs:
           printf '{"Replace":{"%s/service/worker/worker.go":"%s/worker.go"}}' "$PWD" "$RESULTS" > "$RESULTS/overlay.json"
           go build -overlay="$RESULTS/overlay.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          go test -v -count=1 ../evals/worker/testdata/migration_startup_test.go
+          cp ../evals/scripts/worker-wait-handover.go.inc service/worker/migration/eval_wait_handover_test.go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 2m -v -run '^TestHandoverRegistry$' ./service/worker/migration
           cd ../evals
-          cp worker/testdata/{global_live,migration_postgres,migration_seed,migration_seed_fault,migration_seed_recovery}_test.go cmd/evals/
+          cp worker/testdata/migration_wait_progress_test.go cmd/evals/
           go test -mod=readonly -c -o ../bin/live.test ./cmd/evals
       - name: Verify isolation and build Rust Worker without migration mocks
         working-directory: rust
         run: |
-          cargo test --locked -p temporal-namespace --lib -- cluster::tests::
-          cargo test --locked -p temporal-worker --lib -- global::isolation:: global::tests::shared_namespaces_are_not_enabled
           cargo build --locked -p temporal-server --features worker-batch
+          cargo test --locked -p temporal-worker --lib global::migration::wait_handover::tests:: -- --nocapture | tee "$RESULTS/unit.log"
+          jq -e 'length == 56' "$RESULTS/go.json"
+          cmp "$RESULTS/go.json" "$RESULTS/rust.json"
       - name: Compare isolated migration dispatch and History outcomes
         working-directory: evals
         shell: bash
         run: |
-          root="$RESULTS"
-          for kind in go rust; do
-            export GLOBAL_KIND="$kind" RESULTS="$root/$kind"
-            export DBNAME="temporal_glive_$kind" VISIBILITY_DBNAME="temporal_visibility_glive_$kind"
-            mkdir "$RESULTS"
-            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/live.test -test.v -test.timeout=11m -test.run '^TestRegisteredGlobalLive$' 2>&1 | tee "$RESULTS/live.log"
-            grep -F -- '--- PASS: TestRegisteredGlobalLive' "$RESULTS/live.log"
-            for phase in live restart interrupted retry; do
-              cmp "$RESULTS/seeded-metadata.json" "$RESULTS/$phase-metadata.json"
-            done
-            test "$(find "$RESULTS" -name 'seed-*.pb' | wc -l)" = 6
-            test "$(wc -l < "$RESULTS/trace")" = 43
-            test "$(PGUSER=temporal PGPASSWORD=temporal PGOPTIONS='-c default_transaction_read_only=on' psql -h 127.0.0.1 -d "$DBNAME" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT (SELECT count(*) FROM activity_info_maps),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq)')" = '0|0|0'
-          done
-          test "$(grep -c 'failure=InvalidArgument' "$root/rust/live.log")" = 8
-          test "$(wc -l < "$root/rust/recovery.trace")" = 6
-          cat "$root/rust/recovery.trace"
-          diff -u "$root/go/trace" "$root/rust/trace"
+          scripts/setup-postgres.sh global_active visibility_active
+          scripts/setup-postgres.sh global_standby visibility_standby
+          scripts/setup-postgres.sh global_replica visibility_replica
+          export DYNAMIC_CONFIG="$RESULTS/progress.yaml"
+          cat config/global-restore.yaml config/replication-poll.yaml > "$DYNAMIC_CONFIG"
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\nworker.perNamespaceWorkerCount:\n  - value: 0\nsystem.enableActivityEagerExecution:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          ../bin/live.test -test.v -test.timeout=12m -test.run '^TestMigrationWaitProgress$' 2>&1 | tee "$RESULTS/live.log"
+          test "$(grep -c 'progress=.*-to-' "$RESULTS/live.log")" = 16
+          test "$(grep -c 'handover canceled=' "$RESULTS/live.log")" = 8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

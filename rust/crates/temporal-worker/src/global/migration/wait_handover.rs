@@ -11,14 +11,14 @@ use temporal_workflow::value;
 const CLASSIC: &str = "WaitHandover";
 const SHARDED: &str = "ShardedWaitHandover";
 
-struct Wait(Arc<dyn HistoryService>);
+pub(in crate::global) struct Wait(pub(in crate::global) Arc<dyn HistoryService>,pub(in crate::global) Option<String>);
 
 /// Isolated registries for one activity pair. Never attach to stock pollers.
 pub fn registries(
     namespace: &str,
     history: Arc<dyn HistoryService>,
 ) -> Result<[(&'static str, Registry); 3], String> {
-    watermarks::read_registries(namespace, Arc::new(Wait(history)), CLASSIC, SHARDED)
+    watermarks::read_registries(namespace, Arc::new(Wait(history,None)), CLASSIC, SHARDED)
 }
 
 #[derive(Default, Deserialize)]
@@ -108,21 +108,23 @@ impl Activities for Wait {
             .map_err(|err| Error::application(err.to_string(), "", false))?;
 
         // The isolated reader may only issue API-priority calls for its own namespace.
-        if params.namespace != ctx.info.namespace {
+        if params.namespace != ctx.info.namespace || self.1.as_ref().is_some_and(|remote|remote!=&params.remote_cluster) {
             return Err(Error::application(
                 "handover namespace mismatch",
                 "InvalidArgument",
                 true,
             ));
         }
-        wait_replication::poll_status(
+        let result=wait_replication::poll_status(
             &ctx,
             self.0.as_ref(),
             &params.remote_cluster,
             CallerInfo::new(params.namespace.clone(), caller_type::API, ""),
             |shards| params.ready(shards),
         )
-        .await
+        .await;
+        if self.1.is_some() && ctx.cancel.is_cancelled(){return Err(Error::canceled(None));}
+        result
     }
 }
 #[cfg(test)]
