@@ -77,20 +77,20 @@ type process struct {
 
 type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
-	DropSchedulerReply     bool
-	LoseStartResponse      bool
-	SchedulerGrantDir      string
-	SchedulerGrantPostgres bool
+	DropSchedulerReply      bool
+	LoseStartResponse       bool
+	SchedulerGrantDir       string
+	SchedulerGrantPostgres  bool
 	SchedulerReceiptOnePage bool
-	SchedulerClaimPhase    string
-	BlockSchedulerDispatch bool
-	SchedulerQueueProbe    string
-	UnavailableCompletion  string
-	HoldSchedulerReply     bool
-	cfg                    Config
-	processes              map[string]*process
-	starts                 int
-	secondFrontend         string
+	SchedulerClaimPhase     string
+	BlockSchedulerDispatch  bool
+	SchedulerQueueProbe     string
+	UnavailableCompletion   string
+	HoldSchedulerReply      bool
+	cfg                     Config
+	processes               map[string]*process
+	starts                  int
+	secondFrontend          string
 }
 
 // Start starts every service and waits until all of them serve and have joined membership. On

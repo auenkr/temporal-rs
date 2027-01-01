@@ -1,6 +1,6 @@
 use super::*;
-use temporal_proto::temporal::api::common::v1::RetryPolicy;
 use crate::workflow::retry::{is_retryable, retry_start_to_close};
+use temporal_proto::temporal::api::common::v1::RetryPolicy;
 use temporal_proto::temporal::api::enums::v1::{
     ContinueAsNewInitiator, ParentClosePolicy, RetryState,
     SignalExternalWorkflowExecutionFailedCause as SignalCause, TimeoutType,
@@ -135,11 +135,16 @@ impl RootBatch {
         let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
         if attrs.workflow_task_completed_event_id != task
             || attrs.activity_id.is_empty()
-            || attrs.activity_type.as_ref().is_none_or(|ty| ty.name.is_empty())
+            || attrs
+                .activity_type
+                .as_ref()
+                .is_none_or(|ty| ty.name.is_empty())
             || attrs.session_options.is_some()
             || attrs.use_workflow_build_id
         {
-            return Err(Error::invalid_argument("invalid completed activity schedule"));
+            return Err(Error::invalid_argument(
+                "invalid completed activity schedule",
+            ));
         }
         Ok(())
     }
@@ -153,8 +158,13 @@ impl RootBatch {
             (2, Some(failure), Some(policy))
                 if (policy.maximum_attempts == 0 || policy.maximum_attempts >= attrs.attempt)
                     && application_failure(Some(failure))
-                    && is_retryable(Some(failure), &policy.non_retryable_error_types) => Ok(()),
-            _ => Err(Error::invalid_argument("invalid completed activity attempt")),
+                    && is_retryable(Some(failure), &policy.non_retryable_error_types) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::invalid_argument(
+                "invalid completed activity attempt",
+            )),
         }
     }
 
@@ -172,7 +182,8 @@ impl RootBatch {
         {
             return Err(Error::invalid_argument("invalid parallel activity result"));
         }
-        let policy = outstanding.remove(&picked.scheduled_event_id)
+        let policy = outstanding
+            .remove(&picked.scheduled_event_id)
             .ok_or_else(|| Error::invalid_argument("unknown parallel activity schedule"))?;
         Self::check_attempt(picked, policy.as_ref())
     }
@@ -201,7 +212,9 @@ impl RootBatch {
                     Self::check_activity_schedule(schedule, done.event_id)?;
                     let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
                     if !names.insert(&attrs.activity_id)
-                        || outstanding.insert(schedule.event_id, attrs.retry_policy.clone()).is_some()
+                        || outstanding
+                            .insert(schedule.event_id, attrs.retry_policy.clone())
+                            .is_some()
                     {
                         return Err(invalid());
                     }
@@ -245,9 +258,10 @@ impl RootBatch {
                 WorkflowTaskScheduledEventAttributes::of(next)?;
                 // The history builder moves completions behind starts on flush.
                 // Match by schedule and assigned start ID, independent of order.
-                let split = events.iter().position(|event| {
-                    event.event_type() == EventType::ActivityTaskCompleted
-                }).ok_or_else(invalid)?;
+                let split = events
+                    .iter()
+                    .position(|event| event.event_type() == EventType::ActivityTaskCompleted)
+                    .ok_or_else(invalid)?;
                 let (inputs, results) = events.split_at(split);
                 let mut picked = std::collections::BTreeMap::new();
                 for start in inputs {
@@ -296,8 +310,12 @@ impl RootBatch {
                 if attrs.scheduled_event_id != schedule {
                     return Err(invalid());
                 }
-                let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
-                let policy = ActivityTaskScheduledEventAttributes::of(event)?.retry_policy.as_ref();
+                let event = previous
+                    .filter(|e| e.event_id == schedule)
+                    .ok_or_else(invalid)?;
+                let policy = ActivityTaskScheduledEventAttributes::of(event)?
+                    .retry_policy
+                    .as_ref();
                 Self::check_attempt(attrs, policy)?;
                 let next = Self::ActivityCompletion(schedule, start.event_id);
                 if rest.is_empty() {
@@ -322,7 +340,13 @@ impl RootBatch {
             | (Self::TaskStart | Self::InputReceived(_), [_])
             | (Self::TaskCompletion | Self::InputCompletion(_), [_, _]) => {
                 let next = self.validate(batch, WorkflowExecutionStatus::Completed, last, "")?;
-                if matches!(next, Self::TaskStart | Self::TaskCompletion | Self::InputCompletion(_) | Self::Closed) {
+                if matches!(
+                    next,
+                    Self::TaskStart
+                        | Self::TaskCompletion
+                        | Self::InputCompletion(_)
+                        | Self::Closed
+                ) {
                     Ok(next)
                 } else {
                     Err(invalid())
@@ -1967,10 +1991,12 @@ impl WorkflowApi {
             && !linked
             && !child
             && !successor
-            && (completed_activities || matches!(
-                (status, last.event_id),
-                (WorkflowExecutionStatus::Terminated, 3) | (WorkflowExecutionStatus::Completed, 5)
-            ))
+            && (completed_activities
+                || matches!(
+                    (status, last.event_id),
+                    (WorkflowExecutionStatus::Terminated, 3)
+                        | (WorkflowExecutionStatus::Completed, 5)
+                ))
             && namespace.active_cluster_name() == services.clusters.current_cluster_name()
             && namespace.immediately_follows_version(last.version);
         if !namespace.is_global()
@@ -1981,7 +2007,9 @@ impl WorkflowApi {
                 .cluster_names()
                 .iter()
                 .any(|name| name == services.clusters.current_cluster_name())
-            || (!delayed_root && last.version != namespace.failover_version() && (!linked || successor))
+            || (!delayed_root
+                && last.version != namespace.failover_version()
+                && (!linked || successor))
             || services
                 .clusters
                 .cluster_name_for_failover_version(true, last.version)
@@ -2434,7 +2462,9 @@ impl WorkflowApi {
                 break;
             }
         }
-        if completed_activities && (!outstanding.is_empty() || completed_count != info.activity_count) {
+        if completed_activities
+            && (!outstanding.is_empty() || completed_count != info.activity_count)
+        {
             return Err(Error::invalid_argument("snapshot activity count mismatch"));
         }
         if expected != snapshot.next_event_id {
