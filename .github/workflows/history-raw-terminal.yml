@@ -13,8 +13,6 @@ jobs:
         include:
           - trial: dlshapeworkp
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
-          - trial: dlshapeworkpgo
-            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

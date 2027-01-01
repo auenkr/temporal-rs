@@ -1607,9 +1607,70 @@ struct CancelReplay {
     requested: bool,
     timers: i64,
     activities: i64,
+    pending: usize,
+    results: std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
 }
 
 impl CancelReplay {
+    // The transient start of a retry-enabled activity is not in history.
+    // Accept it only with first-attempt worker and heartbeat evidence. The
+    // rebuilt row must also match the full snapshot before persistence.
+    fn pending_activity(
+        row: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
+        schedule: &HistoryEvent,
+        batch_id: i64,
+        closing: bool,
+        info: &WorkflowExecutionInfo,
+    ) -> Result<()> {
+        let invalid = || Error::invalid_argument("invalid pending cancellation activity");
+        if row.scheduled_event_id != schedule.event_id
+            || row.scheduled_event_batch_id != batch_id
+            || row.version != schedule.version
+            || row.attempt != 1
+            || row.cancel_requested
+            || row.last_update_versioned_transition.is_some()
+            || row.retry_last_failure.is_some()
+            || row.last_attempt_complete_time.is_some()
+            || row.stamp != 0
+        {
+            return Err(invalid());
+        }
+        if row.started_event_id == 0 {
+            if (closing && row.timer_task_status != 0)
+                || row.timer_task_status & !6 != 0
+                || row.started_time.is_some()
+                || row.started_clock.is_some()
+                || !row.request_id.is_empty()
+                || row.last_heartbeat_update_time.is_some()
+                || row.last_heartbeat_details.is_some()
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        let scheduled = row.scheduled_time.ok_or_else(invalid)?;
+        let started = row.started_time.ok_or_else(invalid)?;
+        let heartbeat = row.last_heartbeat_update_time.ok_or_else(invalid)?;
+        let close = info.close_time.ok_or_else(invalid)?;
+        if closing
+            || row.started_event_id != crate::constants::TRANSIENT_EVENT_ID
+            || !row.has_retry_policy
+            || row.start_version != schedule.version
+            || row.first_scheduled_time != Some(scheduled)
+            || schedule.event_time != Some(scheduled)
+            || row.timer_task_status & !7 != 0
+            || row.started_identity.is_empty()
+            || row.retry_last_worker_identity != row.started_identity
+            || !uuid::Uuid::parse_str(&row.request_id).is_ok_and(|id| !id.is_nil())
+            || row.last_heartbeat_details.is_none()
+            || ![scheduled, started, heartbeat, close]
+                .is_sorted_by_key(|time| (time.seconds, time.nanos))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn advance(
         &mut self,
         phase: RootBatch,
@@ -1622,7 +1683,7 @@ impl CancelReplay {
         let status = WorkflowExecutionStatus::Canceled;
         let last = snapshot.next_event_id - 1;
         match (phase, batch) {
-            (TaskStart, [request])
+            (TaskStart | InputReceived(_), [request])
                 if request.event_type() == EventType::WorkflowExecutionCancelRequested =>
             {
                 RootBatch::cancel_request(request)?;
@@ -1630,7 +1691,10 @@ impl CancelReplay {
                     return Err(invalid());
                 }
                 self.requested = true;
-                Ok(InputReceived(request.event_id - 1))
+                Ok(InputReceived(match phase {
+                    InputReceived(id) => id,
+                    _ => request.event_id - 1,
+                }))
             }
             (TaskCompletion | InputCompletion(_), [done, commands @ .., end])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
@@ -1638,7 +1702,9 @@ impl CancelReplay {
                 phase.check_completion(done)?;
                 let closing = end.event_type() == EventType::WorkflowExecutionCanceled;
                 let work = if closing { commands } else { &batch[1..] };
-                if !closing && work.len() > 1 {
+                if !closing && work.first().is_some_and(|e| {
+                    e.event_type() == EventType::WorkflowExecutionCancelRequested
+                }) {
                     // A cancellation buffered behind a running workflow task.
                     let [request, schedule] = work else {
                         return Err(invalid());
@@ -1654,9 +1720,12 @@ impl CancelReplay {
                     self.requested = true;
                     return Ok(TaskStart);
                 }
+                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
+                let mut names = std::collections::HashSet::new();
                 for event in work {
                     match event.event_type() {
-                        EventType::WorkflowTaskScheduled if !closing => {
+                        EventType::WorkflowTaskScheduled
+                            if !closing && event.event_id == end.event_id && self.results.is_empty() => {
                             WorkflowTaskScheduledEventAttributes::of(event)?;
                             return Ok(TaskStart);
                         }
@@ -1672,7 +1741,7 @@ impl CancelReplay {
                                 return Err(invalid());
                             }
                             self.timers += 1;
-                            if !closing {
+                            if !closing && work.len() == 1 && !snapshot.timer_infos.contains_key(&timer.timer_id) {
                                 return Ok(TimerFire);
                             }
                             if snapshot.timer_infos.get(&timer.timer_id).is_none_or(|row| {
@@ -1681,44 +1750,46 @@ impl CancelReplay {
                             }) {
                                 return Err(invalid());
                             }
+                            self.pending += 1;
                         }
                         EventType::ActivityTaskScheduled => {
                             RootBatch::check_activity_schedule(event, done.event_id)?;
                             self.activities += 1;
-                            if !closing {
-                                return Ok(ActivityStart(event.event_id));
-                            }
-                            let row = snapshot
-                                .activity_infos
-                                .get(&event.event_id)
-                                .ok_or_else(invalid)?;
-                            if row.scheduled_event_batch_id != done.event_id
-                                || row.version != event.version
-                                || row.attempt != 1
-                                || row.started_event_id != 0
-                                || row.timer_task_status != 0
-                                || row.cancel_requested
-                                || row.last_update_versioned_transition.is_some()
-                            {
+                            let attrs = ActivityTaskScheduledEventAttributes::of(event)?;
+                            if !names.insert(&attrs.activity_id) {
                                 return Err(invalid());
+                            }
+                            if let Some(row) = snapshot.activity_infos.get(&event.event_id) {
+                                Self::pending_activity(row, event, done.event_id, closing, info)?;
+                                self.pending += 1;
+                            } else if closing {
+                                return Err(invalid());
+                            } else if work.len() == 1 {
+                                return Ok(ActivityStart(event.event_id));
+                            } else {
+                                let heartbeat = attrs.heartbeat_timeout.as_ref()
+                                    .is_some_and(|d| d.seconds > 0 || (d.seconds == 0 && d.nanos > 0));
+                                self.results.insert(event.event_id, (attrs.retry_policy.clone(), heartbeat));
                             }
                         }
                         _ => return Err(invalid()),
                     }
                 }
+                if !closing && !self.results.is_empty() {
+                    return Ok(Parallel(None));
+                }
                 let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
-                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
-                if !closing
+                if !closing || !self.results.is_empty()
                     || end.event_id != last
                     || close.workflow_task_completed_event_id != done.event_id
                     || self.requested != info.cancel_requested
                     || self.activities != info.activity_count
                     || self.timers != info.user_timer_count
-                    || commands.len() != snapshot.activity_infos.len() + snapshot.timer_infos.len()
+                    || self.pending != snapshot.activity_infos.len() + snapshot.timer_infos.len()
                 {
                     return Err(invalid());
                 }
-                Ok(if commands.is_empty() {
+                Ok(if self.pending == 0 {
                     Closed
                 } else {
                     PendingClosed
@@ -1737,14 +1808,16 @@ impl CancelReplay {
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(TaskStart)
             }
-            (ActivityStart(_) | ActivityCompletion(_, _), _) => {
+            (ActivityStart(_) | ActivityCompletion(_, _) | Parallel(_), [first, ..])
+                if !matches!(phase, Parallel(_)) || first.event_type() == EventType::ActivityTaskStarted =>
+            {
                 let mut completed = 0;
                 phase.completed_activity(
                     batch,
                     previous,
                     last,
                     &mut completed,
-                    &mut Default::default(),
+                    &mut self.results,
                 )
             }
             (Start, [_, _]) | (TaskStart | InputReceived(_), [_])
@@ -4310,6 +4383,54 @@ mod tests {
         info.root_run_id = info.parent_run_id.clone();
         nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
         assert!(!valid_child_parent(&info, &nested));
+    }
+
+    #[test]
+    fn delayed_cancel_requires_transient_start_evidence() {
+        use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
+
+        let stamp = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let schedule = HistoryEvent {
+            event_id: 13,
+            event_time: stamp(1),
+            version: 2,
+            ..Default::default()
+        };
+        let info = WorkflowExecutionInfo {
+            close_time: stamp(4),
+            ..Default::default()
+        };
+        let mut row = ActivityInfo {
+            scheduled_event_id: 13,
+            scheduled_event_batch_id: 12,
+            scheduled_time: stamp(1),
+            first_scheduled_time: stamp(1),
+            version: 2,
+            attempt: 1,
+            has_retry_policy: true,
+            started_event_id: crate::constants::TRANSIENT_EVENT_ID,
+            start_version: 2,
+            started_time: stamp(2),
+            started_identity: "worker".into(),
+            retry_last_worker_identity: "worker".into(),
+            request_id: "ef000000-0000-4000-8000-000000000001".into(),
+            last_heartbeat_update_time: stamp(3),
+            last_heartbeat_details: Some(Default::default()),
+            ..Default::default()
+        };
+        let valid = |row: &ActivityInfo, closing| {
+            CancelReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
+        };
+        assert!(valid(&row, false));
+        assert!(!valid(&row, true));
+        row.last_heartbeat_update_time = stamp(5);
+        assert!(!valid(&row, false));
+        row.last_heartbeat_update_time = stamp(3);
+        row.started_event_id = 14;
+        assert!(!valid(&row, false));
+        row.started_event_id = crate::constants::TRANSIENT_EVENT_ID;
+        row.last_heartbeat_details = None;
+        assert!(!valid(&row, false));
     }
 
     #[test]
