@@ -1,5 +1,5 @@
 """Compare isolated History owners using the same pending rows and one ES store each."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import gzip
 import http.client
 import http.server
@@ -312,26 +312,30 @@ def replace_owner(first, second, prefix='handoff'):
 
 
 @contextmanager
-def rust_frontend(index):
-    # The read-only Rust gRPC handler uses the same namespace ID and isolated index.
-    directory = results / index
-    directory.mkdir()
-    env = dict(os.environ, NODE_RESULTS=str(directory), REMOVAL_INDEX=index,
-               HISTORY_FRONTEND='1', RUST_MIN_STACK='16777216')
-    with (directory / 'frontend.log').open('w') as log:
-        proc = subprocess.Popen(['cargo', 'test', '--locked', '-p', 'temporal-frontend', '--lib',
-                                 'workflow_handler::tests::elasticsearch_frontend::serve_visibility',
-                                 '--', '--exact', '--nocapture'], cwd='rust', env=env,
+def rust_frontend(db, index):
+    # Use the production binary, namespace registry, public interceptors and
+    # PostgreSQL cluster metadata. Only the process's own listener ports differ.
+    config = tmp / 'rust-frontend.yaml'
+    template = go_config(db, index, 'remaining').read_text()
+    config.write_text(template.replace('grpcPort: 7233', 'grpcPort: 17233')
+                      .replace('membershipPort: 6933', 'membershipPort: 16933')
+                      .replace('httpPort: 7243', 'httpPort: 17243')
+                      .replace('port: 7936', 'port: 17936')
+                      .replace('127.0.0.1:8000', '127.0.0.1:18000')
+                      .replace('127.0.0.1:19201', '127.0.0.1:19200'))
+    with (results / f'{db}-rust-frontend.log').open('w') as log:
+        proc = subprocess.Popen(['rust/target/debug/temporal-server', '--config-file', config,
+                                 '--allow-no-auth', 'start', '--service', 'frontend'],
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + 90
-            while not (directory / 'frontend.addr').exists():
-                assert proc.poll() is None and time.monotonic() < deadline, log.name
-                time.sleep(.2)
+            subprocess.run([tmp / 'visibility-redrive', 'ready'], check=True, timeout=50)
+            assert proc.poll() is None, log.name
             yield
+            assert proc.poll() is None, log.name
         finally:
-            (directory / 'frontend.stop').touch()
-            assert proc.wait(30) == 0, log.name
+            if proc.poll() is None:
+                proc.terminate()
+            assert proc.wait(60) == 0, log.name
 
 
 @contextmanager
@@ -415,9 +419,10 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    reader = rust_frontend(index) if remove else nullcontext()
-    with reader, active_companions(db, index):
+    with active_companions(db, index), ExitStack() as readers:
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
+            if remove and phase == 'remaining':
+                readers.enter_context(rust_frontend(db, index))
             expected_depth = 2 if before_delete and phase == 'redrive' else depth
             trace.append(run(owner, index, phase, (0, expected_depth), db))
             order = json.loads((results / f'{db}.json').read_text())
