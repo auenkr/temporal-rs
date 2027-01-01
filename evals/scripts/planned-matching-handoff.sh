@@ -12,4 +12,5 @@ export EVALS_PLANNED_HANDOFF=true EVALS_MIXED_HELD_UPDATE=true EVALS_GAP_HISTORY
 export MIGRATION_FRONTEND=true CHASM_BUSINESS_IDS=true CHASM_RUST_HISTORY=false
 export DYNAMIC_CONFIG=config/session-loss.yaml
 ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/planned-handoff.log"
+test "$(grep -c '^Handoff refused .* sends=0$' "$RUNNER_TEMP/planned-handoff.log")" = 1
 test "$(grep -c '^Handoff verified ' "$RUNNER_TEMP/planned-handoff.log")" = 1

@@ -23,10 +23,11 @@ import (
 )
 
 type handoffProbe struct {
-	db    *sql.DB
-	nsID  uuid.UUID
-	api   wf.WorkflowServiceClient
-	queue matching.MatchingServiceClient
+	db        *sql.DB
+	nsID      uuid.UUID
+	api       wf.WorkflowServiceClient
+	queue     matching.MatchingServiceClient
+	inventory handoffInventory
 }
 
 type drainSnapshot struct {
@@ -38,8 +39,8 @@ type drainSnapshot struct {
 // can have no partitions loaded while History still has live bindings.
 func (p handoffProbe) read(ctx context.Context, g *drainGroup, closed bool) (drainSnapshot, error) {
 	var s drainSnapshot
-	if len(g.runs) == 0 {
-		return s, fmt.Errorf("empty handoff manifest")
+	if err := p.inventory.check(g); err != nil {
+		return s, err
 	}
 	n, err := g.persisted(ctx, p.db, p.nsID, closed)
 	if err != nil {
@@ -134,7 +135,9 @@ func plannedMatchingHandoff(ctx context.Context, ns string, api wf.WorkflowServi
 		other, next = 0, cluster.Go
 	}
 	first, peer := apis[side], apis[other]
-	p := handoffProbe{db, uuid.MustParse(desc.GetNamespaceInfo().GetId()), peer, matching.NewMatchingServiceClient(mc)}
+	p := handoffProbe{db, uuid.MustParse(desc.GetNamespaceInfo().GetId()), peer, matching.NewMatchingServiceClient(mc), handoffInventory{
+		complete: true, allocations: make(map[string]int), receipts: make(map[string]map[string]string), requests: make(map[string]*wf.ShutdownWorkerRequest),
+	}}
 	swap := func(to string) error {
 		if err := c.SwapMatching(ctx, to); err != nil {
 			return err
@@ -155,6 +158,9 @@ func plannedMatchingHandoff(ctx context.Context, ns string, api wf.WorkflowServi
 	}
 	prepare := func(g *drainGroup, n int) error {
 		if err := g.prepare(ctx, ns, first, peer, n, 10*time.Minute); err != nil {
+			return err
+		}
+		if err := p.inventory.record(g, n); err != nil {
 			return err
 		}
 		if err := g.heartbeat(ctx, first, peer); err != nil {
@@ -225,29 +231,34 @@ func plannedMatchingHandoff(ctx context.Context, ns string, api wf.WorkflowServi
 	}); err != nil {
 		return err
 	}
-	replay := func(listener wf.WorkflowServiceClient) error {
-		var req wf.ShutdownWorkerRequest
-		if err := proto.Unmarshal(saved, &req); err != nil {
-			return err
-		}
-		return shutdownOK(ctx, listener, &req)
+	if err := p.refuseUnsafe(ctx, old, saved); err != nil {
+		return err
+	}
+	replay := func(listener wf.WorkflowServiceClient, closed bool) error {
+		return p.replay(ctx, old, saved, closed, func(req *wf.ShutdownWorkerRequest) error {
+			return shutdownOK(ctx, listener, req)
+		})
 	}
 	for _, listener := range []wf.WorkflowServiceClient{first, peer} {
-		if err := replay(listener); err != nil {
+		if err := replay(listener, false); err != nil {
 			return err
 		}
 	}
 	if err := finish(old); err != nil {
 		return err
 	}
-	controls := []*drainGroup{{q: old.q}, {}}
+	controls := []*drainGroup{{q: old.q, identity: old.identity}, {}}
 	for _, g := range controls {
 		if err := prepare(g, 2); err != nil {
 			return err
 		}
 	}
+	fresh := controls[0]
+	if fresh.req.Identity != old.req.Identity || fresh.key == old.key || fresh.q.Name != old.q.Name {
+		return fmt.Errorf("expected same worker name and queue with a fresh generation")
+	}
 	for _, listener := range []wf.WorkflowServiceClient{peer, first} {
-		if err := replay(listener); err != nil {
+		if err := replay(listener, true); err != nil {
 			return err
 		}
 	}
