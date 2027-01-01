@@ -184,3 +184,6 @@ if locks:
     }
 
     pub async fn begin(&self, op:''')
+if os.getenv('MIGRATION_SQL_NATIVE') == 'true':
+    from migration_native import instrument
+    instrument(root, overlays, rust)

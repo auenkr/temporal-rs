@@ -1179,7 +1179,10 @@ func lockStart(ctx context.Context, impl, round string, client wf.WorkflowServic
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
 	budget := 5 * time.Second
-	if round == "expire" {
+	native := os.Getenv("MIGRATION_SQL_NATIVE") == "true"
+	if native {
+		budget = 6 * time.Second
+	} else if round == "expire" {
 		budget = 800 * time.Millisecond
 	}
 	result := make(chan error, 1)
@@ -1192,7 +1195,11 @@ func lockStart(ctx context.Context, impl, round string, client wf.WorkflowServic
 		return fmt.Errorf("%s returned before lock wait was observed: %v", round, err)
 	default:
 	}
-	if round == "cancel" {
+	if native {
+		if err := <-result; err != nil {
+			return fmt.Errorf("native lock start: %w", err)
+		}
+	} else if round == "cancel" {
 		cancel()
 		if err := <-result; status.Code(err) != codes.Canceled {
 			return fmt.Errorf("expected canceled RPC: %v", err)
@@ -1207,6 +1214,9 @@ func lockStart(ctx context.Context, impl, round string, client wf.WorkflowServic
 	}
 	if err := holder.Wait(); err != nil {
 		return err
+	}
+	if native {
+		return nil
 	}
 	if round == "resume" {
 		return <-result

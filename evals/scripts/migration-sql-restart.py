@@ -74,6 +74,8 @@ if action in ("lock", "audit-locks"):
                           "ORDER BY id FOR UPDATE NOWAIT;\nROLLBACK;\n")
         if [r[0] for r in rows] != [str(offset+i) for i in (1, 2, 3)]:
             raise RuntimeError(f"missing fixture rows: {rows}")
+        if env.get("MIGRATION_SQL_NATIVE") == "true" and any(r[1] != "0" for r in rows):
+            raise RuntimeError("blocked update persisted")
         print(f"SQL locks reacquired impl={impl} rows={rows}")
         if impl == "rust":
             query_rows("DROP TABLE eval_branch_lock;\n")
@@ -85,6 +87,9 @@ if action in ("lock", "audit-locks"):
                    "INSERT INTO eval_branch_lock VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0);\n")
     directory = Path(env["RESULTS"]) / "namespace-logs" / f"pool-{impl}"
     marker = directory / "lock-row"
+    native = env.get("MIGRATION_SQL_NATIVE") == "true"
+    if native:
+        query_rows(f"INSERT INTO eval_branch_lock VALUES ({row+10},0);\n")
     cmd, client_env = sql_client()
     cmd.insert(2 if mysql else 1, "--unbuffered" if mysql else "-q")
     session = "CONNECTION_ID()" if mysql else "pg_backend_pid()"
@@ -110,6 +115,15 @@ if action in ("lock", "audit-locks"):
                 time.sleep(0.01)
             print(f"SQL lock observed impl={impl} phase={phase} row={row}", flush=True)
             (directory / f"{phase}.waiting").touch()
+            if native:
+                code = "1205" if mysql else "55P03"
+                while not (directory / f"native-{code}-{row}").exists():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("missing native timeout and rollback")
+                    time.sleep(0.005)
+                if query_rows(f"BEGIN;\nSELECT touches FROM eval_branch_lock WHERE id={row+10} FOR UPDATE NOWAIT;\nROLLBACK;\n") != [["0"]]:
+                    raise RuntimeError("sentinel update survived rollback")
+                print(f"SQL native rollback impl={impl} phase={phase} row={row} code={code}", flush=True)
             while not (directory / f"{phase}.release").exists():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("lock release not requested")
