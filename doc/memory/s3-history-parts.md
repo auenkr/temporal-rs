@@ -484,3 +484,47 @@ returned the original seven events in 4/2/1 pages and exchanged both version
 known-good bytes, not automatic reconstruction. Preserve Rust's body check.
 If pinned Go adds verification, revisit the control expectation. This test
 covers a synthetic conflict before direct recovery, not later storage damage.
+
+## Graceful handoff after Rust has detected a conflict
+
+[Focused run 53083764907](https://github.com/auenkr/temporal-rs/actions/runs/53083764907)
+at adacda9be passed 29 sequential cases and the isolated client policy test.
+The two `handoff` cases start with the original Rust writer interrupted after
+final storage, then inject the synthetic termination reason conflict. A new
+Rust History process completed at least two verification passes. Both
+Frontends read all seven original events with SkipArchival. Stop this detector
+with SIGTERM and require clean exit before launching the next History owner.
+The complete category 5 task row (row_to_json) matched its pre-detection
+snapshot, still joined the execution and current execution, and the retention
+attempt sequence remained untouched. Start a new request trace boundary here.
+
+* Rust → Go. Go performed HEAD only and attempted retention before repair.
+  After the fixture allowed cleanup both Frontends returned the altered
+  reason. Graceful exit did not transfer an effective veto to pinned Go.
+* Rust → Rust. A fresh process independently repeated body verification at
+  least twice. Both Frontends still read the original live events and no
+  retention attempt occurred until fixture repair.
+
+Both reached the blocked retention transaction with the original scheduled
+row unchanged. Immediately after execution deletion each database still had
+one matching physical task row. This snapshot says nothing about eventual
+queue acknowledgement or row cleanup. After restoring the saved bytes both
+cases returned seven exact archived events, exchanged both version 11 cursors
+in both directions and recorded zero recovery PUTs.
+
+### Operational handoff guidance
+
+Keep affected archival work on a verifying owner while a mismatch is open.
+Preserve the primary and independent known-good bytes. Avoid moving this work
+to HEAD-only Go until the conflict has been resolved and checked against the
+source. Compare decoded headers, event content, order and part boundaries.
+Use the approved recovery process for repair, then confirm successful writer
+verification and exact paginated reads. If primary cleanup already occurred,
+use an independently trusted source for recovery. Object existence, a pending
+row, clean shutdown and agreement between readers cannot establish integrity.
+
+These results cover sequential direct History replacement with Go replication
+peers, a synthetic final-part conflict and loopback storage. The SQL gate and
+saved-byte swap are test controls only. No durable quarantine was implemented
+or inferred outside the observed task and handoff. Concurrent owners, later
+storage mutations and long-term retry or DLQ behavior remain untested.
