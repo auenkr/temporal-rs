@@ -232,3 +232,5 @@ Run 53080515896 stopped in the earlier Rust→Go control before response-loss co
 ### Newer terminal state before lost-response replay
 
 The second owner receives a real Frontend TerminateWorkflowExecution for the first persisted DLQ workflow and run while the matching AddTasks retry is still blocked. Save the real-time Elasticsearch hit with Terminated status before release. Compare the entire hit, including sequence number and version, after job completion and restart. Decode the transactional audit to distinguish the initial start, legitimate close and replayed start. Pinned Go `visibility_queue_task_executor.go` returns early on a start task when mutable state is no longer running.
+
+Run 53085630036 encountered the same stale bootstrap peer problem in the older single-message Admin control (closed Frontend membership port 6933). Keep companions reachable through restart for every Admin comparison. Only active-job cases select the gated companion build. No membership edits or ownership timeout changes are required.

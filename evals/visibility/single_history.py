@@ -165,8 +165,7 @@ def merge_env(db, phase):
 def go_owner(db, index, phase, log, previous, expected):
     config = go_config(db, index, phase)
     admin = phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_'))
-    names = ['history', 'matching', 'frontend', 'worker'] if admin and not db.startswith('partial_active_') else ['history']
-    with services(config, log, *names) as proc:
+    with services(config, log, 'history') as proc:
         redriven = False
         deadline = time.monotonic() + 125
         while time.monotonic() < deadline:
@@ -216,13 +215,9 @@ def run(language, index, phase, expected, handoff=None):
             if phase.startswith('dlq'):
                 env['MAPPING_DLQ'] = '1'
             test = 'settled' if phase.endswith('settled') else 'recover'
-            companion = nullcontext()
             if phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_')):
                 env.update(merge_env(db, phase))
-                if not db.startswith('partial_active_'):
-                    companion = services(go_config(db, index, phase), log, 'matching', 'frontend', 'worker')
-            with companion:
-                subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
+            subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
                             'elasticsearch_service::' + test, '--', '--exact', '--nocapture'],
                            cwd='rust', env=env, stdout=log, stderr=subprocess.STDOUT, timeout=175, check=True)
     owner, pending, dlq = state(db)
@@ -297,11 +292,12 @@ def replace_owner(first, second, prefix='handoff'):
     trace.append(run(second, index, 'dlq', (0, 1), db))
     trace.append(run(first, index, 'dlq-settled', (0, 1), db))
     es('/' + index + '/_mapping', mapping(True))
-    trace.append(run(first, index, 'redrive', (0, 0), db))
-    repaired = es(f'/{index}/_doc/{bad}')
-    assert repaired['_version'] > int(bad_version)
-    assert repaired['_source']['VisibilityTaskKey'] == f"1~{repaired['_version']}"
-    trace.append(run(second, index, 'settled', (0, 0), db))
+    with active_companions(db, index) if prefix == 'admin' else nullcontext():
+        trace.append(run(first, index, 'redrive', (0, 0), db))
+        repaired = es(f'/{index}/_doc/{bad}')
+        assert repaired['_version'] > int(bad_version)
+        assert repaired['_source']['VisibilityTaskKey'] == f"1~{repaired['_version']}"
+        trace.append(run(second, index, 'settled', (0, 0), db))
     assert es(f'/{index}/_doc/{good}') == peer
     assert es(f'/{index}/_doc/{bad}') == repaired
     return trace
@@ -314,7 +310,8 @@ def active_companions(db, index):
     template = go_config(db, index, 'redrive').read_text()
     config.write_text(template.replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
     with (results / f'{db}-companions.log').open('w') as log:
-        with services(config, log, 'matching', 'frontend', 'worker', gate=results / db) as proc:
+        gate = results / db if db.startswith('partial_active_') else None
+        with services(config, log, 'matching', 'frontend', 'worker', gate=gate) as proc:
             yield
             assert proc.poll() is None
 
@@ -372,7 +369,7 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    with active_companions(db, index) if active else nullcontext():
+    with active_companions(db, index):
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
             expected_depth = 2 if before_delete and phase == 'redrive' else depth
             trace.append(run(owner, index, phase, (0, expected_depth), db))
