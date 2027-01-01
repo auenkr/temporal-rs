@@ -78,6 +78,30 @@ func readCQLFrame(r io.Reader) (header, body []byte, err error) {
 	return header, body, err
 }
 
+// withoutCQLWarnings skips the list of strings before a response with the flag
+// for warnings. Cassandra warns about the first statement that is prepared
+// after USE. It returns nil for other flags, which the fixture does not use.
+func withoutCQLWarnings(header, body []byte) []byte {
+	if header[1] == 0 {
+		return body
+	}
+	if header[1] != 0x08 || len(body) < 2 {
+		return nil
+	}
+	count, body := binary.BigEndian.Uint16(body), body[2:]
+	for ; count > 0; count-- {
+		if len(body) < 2 {
+			return nil
+		}
+		size := 2 + int(binary.BigEndian.Uint16(body))
+		if len(body) < size {
+			return nil
+		}
+		body = body[size:]
+	}
+	return body
+}
+
 func (p *cqlProxy) serve(client, server net.Conn) {
 	// Streams of this connection with a statement that is being prepared, and
 	// those with a response to withhold.
@@ -127,10 +151,11 @@ func (p *cqlProxy) serve(client, server net.Conn) {
 		if statement, ok := preparing[stream]; ok {
 			delete(preparing, stream)
 			// A RESULT of the kind "prepared" starts with the statement ID.
-			if header[4] == cqlResult && header[1] == 0 && len(body) > 6 && body[3] == 4 {
-				size := int(binary.BigEndian.Uint16(body[4:]))
-				if len(body) >= 6+size {
-					p.prepared[string(body[6:6+size])] = statement
+			result := withoutCQLWarnings(header, body)
+			if header[4] == cqlResult && len(result) > 6 && result[3] == 4 {
+				size := int(binary.BigEndian.Uint16(result[4:]))
+				if len(result) >= 6+size {
+					p.prepared[string(result[6:6+size])] = statement
 				}
 			}
 		}
