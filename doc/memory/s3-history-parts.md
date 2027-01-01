@@ -637,3 +637,64 @@ from both task scans, establish queue acknowledgement, or provide atomic
 SQL and storage snapshots. OFFSET pages can race concurrent writes. Quiesce
 owners and storage through handoff, repeat on change, and retain independent
 trusted evidence. Stock Go does not enforce the eval.
+
+## Batch 12 Rust preflight for an isolated planned handoff
+
+Based on batch 11 `52050a59d6000f02494306739e541dd0c78eb695` with the
+task-derived eval from `bfcd965f9` kept under the batch 11 testdata layout.
+[Direct S3 History replacement run 53145679490](https://github.com/auenkr/temporal-rs/actions/runs/53145679490)
+passed at `a8393ca5a96e44c1f8178cd1ecc7c9e2036aa261`. The runner formatted
+the Rust source before building it. The follow-up commit copies that exact
+source from the formatted artifact (Git blob prefix `f24e34ee1`).
+
+### Runner interface
+
+The existing Actions workflow builds the opt-in example with
+`cargo build --locked -p temporal-persistence --example archive_preflight`
+from rust/. It invokes `target/debug/examples/archive_preflight <port>`
+with the fake store's numeric HTTP port, PostgreSQL on 127.0.0.1:5432, user
+temporal, DBNAME beginning with archive_restart_ and SQL_PASSWORD from the
+disposable fixture. S3 uses the loopback fixture bucket and dummy credentials.
+No service registration, production defaults, Go changes or writes are needed.
+
+Supply one trusted JSON object on stdin. The Go example producer is
+runPreflight in evals/s3direct/testdata/restart_test.go. Fields are
+`namespace`, `namespace_id` (UUID) and a nonempty `runs` array. Each entry
+contains integer `shard`, `task` (standard base64 of protobuf ArchivalTaskInfo)
+and `history` (standard base64 of protobuf History concatenating all original
+SkipArchival pages for that exact run). Capture while the primary is available,
+keep the export private and stop the active History owner before checking.
+The tool trusts the supplied event bodies. It checks SQL task identity and
+execution length but does not independently reconstruct live events from SQL.
+
+Only exit zero and a complete verified run/part report qualify for the
+simulated handoff. Treat any error, timeout, missing process or incomplete
+output as refusal. Keep ownership stopped, investigate against the primary,
+repair separately from independently trusted data and repeat the full check.
+The verifier has no repair, retention or service-start action.
+
+### Coverage and limits
+
+Two independent read-only repeatable-read SQL transactions bracket paginated
+S3 LIST and GET. Each scans category 5 and checks exact task, shard, namespace,
+workflow, run, close version and next event ID. The object check requires a
+complete contiguous part sequence, header identity, event order and content,
+last marker and no extras. The tool accepts terminated histories and simple
+ASCII workflow IDs in this isolated layout. It requires one key per page,
+loads the task set and export in memory and is intended for small fixtures.
+
+The runner recorded ten explicit Rust refusals covering altered content,
+404, 503, malformed data, truncated live history, missing continuation,
+premature listing completion, an omitted run, missing task evidence and
+empty live history. The Go oracle separately interrupts the comparison or
+SQL pagination where Rust receives a truncated export. Rust accepted both
+runs and four parts only after fixture repair. Both readers recovered ten
+events, exchanged both multipart cursors, and the newer reused-ID execution
+stayed live. The Go oracle separately rejected the captured stale row after
+retention. Rust was exercised before startup, not as a post-retention scanner.
+
+No SQL transaction spans the entire comparison. Changes between observations,
+after approval, or absent from all evidence can escape detection. Keep all
+owners and object writes quiescent through handoff. An external coordinator
+must discard stale results. Stock Go does not consult this check, and the
+example provides neither fencing nor an atomic handoff.

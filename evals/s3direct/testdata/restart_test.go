@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -754,6 +755,49 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	var originalRow string
 	var captured map[string]pendingArchive
 	trusted := map[string]*historypb.History{}
+	runPreflight := func(fault string, allow bool) {
+		t.Helper()
+		if !inventory {
+			return
+		}
+		type evidence struct {
+			Shard   int    `json:"shard"`
+			Task    []byte `json:"task"`
+			History []byte `json:"history"`
+		}
+		rows := []evidence{}
+		for key, p := range captured {
+			if fault == "task-page" && p.task.RunId == companionRun {
+				continue
+			}
+			data, err := proto.Marshal(p.task)
+			check(err)
+			h := trusted[key]
+			if fault == "partial" && p.task.RunId == run {
+				h = &historypb.History{Events: h.Events[:len(h.Events)-1]}
+			}
+			body, err := proto.Marshal(h)
+			check(err)
+			if fault == "no-live" && p.task.RunId == companionRun {
+				body = []byte{}
+			}
+			rows = append(rows, evidence{p.shard, data, body})
+		}
+		input, err := json.Marshal(map[string]any{"namespace": ns, "namespace_id": namespaceID, "runs": rows})
+		check(err)
+		cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), strings.TrimPrefix(store.URL, "http://127.0.0.1:"))
+		cmd.Stdin = bytes.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		result := strings.TrimSpace(string(out))
+		if allow {
+			if err != nil || result != "verified 2 runs, 4 parts" {
+				t.Fatalf("Rust did not verify complete inventory: %v %s", err, result)
+			}
+		} else if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || !strings.HasPrefix(result, "refused: ") || result == "refused: timeout" {
+			t.Fatalf("expected explicit Rust refusal for %q, got %v %s", fault, err, result)
+		}
+		t.Logf("Rust preflight %q %s", fault, result)
+	}
 	var successor *commonpb.WorkflowExecution
 	if handoff {
 		originalRow = sql(rowQuery)
@@ -912,6 +956,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			readFault = test.fault
 			mu.Unlock()
 			err := inspect(test.limit)
+			fault := test.fault
+			if test.limit == 2 {
+				fault = "partial"
+			}
+			runPreflight(fault, false)
 			mu.Lock()
 			readFault = ""
 			mu.Unlock()
@@ -933,6 +982,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			t.Logf("refused Go handoff: %v, primary and task intact", err)
 		}
 		// Never reuse a partial comparison when granting the handoff.
+		runPreflight("repaired", true)
 		_, before := snapshot(3)
 		check(inspect(3))
 		if inventory && sql(companionQuery) != companionState {

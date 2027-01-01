@@ -30,6 +30,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      ARCHIVE_PREFLIGHT: ${{ github.workspace }}/rust/target/debug/examples/archive_preflight
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/archival/restart.yaml
       RESULTS: ${{ github.workspace }}/logs
     steps:
@@ -55,6 +56,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-persistence/examples/archive_preflight.rs
+          mkdir -p ../logs/formatted
+          cp crates/temporal-persistence/examples/archive_preflight.rs ../logs/formatted/
+          cargo build --locked -p temporal-persistence --example archive_preflight
           cargo build --locked -p temporal-server
           cargo test --locked -p temporal-persistence --lib archival::s3::history_retry_is_operation_scoped -- --exact | tee "$RUNNER_TEMP/retry-test.log"
           grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/retry-test.log"
