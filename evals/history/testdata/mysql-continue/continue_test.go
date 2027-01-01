@@ -111,7 +111,9 @@ func runWorkflowStore(t *testing.T, plugin string) {
 		}
 	}
 	if os.Getenv("SQL_ROLLBACK") == "true" {
-		userDataBoundary(t, db, config.SQL{PluginName: plugin, DatabaseName: "reset_fences", ConnectProtocol: "tcp", ConnectAddr: addr, User: user, Password: "temporal", MaxConns: 4, MaxIdleConns: 2})
+		cfg := config.SQL{PluginName: plugin, DatabaseName: "reset_fences", ConnectProtocol: "tcp", ConnectAddr: addr, User: user, Password: "temporal", MaxConns: 4, MaxIdleConns: 2}
+		userDataBoundary(t, db, cfg)
+		metadataBoundaries(t, db, cfg)
 		conflictRollback(t, db, store, seed)
 		updateBoundary(t, db, store, seed)
 		aborted, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, abortCommit: true}, logger, serializer)

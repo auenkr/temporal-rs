@@ -939,6 +939,7 @@ async fn sql_conflict_rollback() {
     base.tasks = task(41);
     std::fs::write(dir.join("rollback.ready"), []).unwrap();
     user_data_boundary(&store, &dir).await;
+    metadata_boundaries(&store, &dir).await;
     for (step, version) in [i64::MIN, 0, 3, 2, 2, 2].into_iter().enumerate() {
         let gate = dir.join((100 + step).to_string());
         wait_for_gate(&gate.with_extension("start")).await;
@@ -1210,6 +1211,68 @@ async fn user_data_boundary(store: &SqlExecutionStore, dir: &std::path::Path) {
         std::fs::write(dir.join(format!("{}.done", 241 + step)), []).unwrap();
         if step != 3 {
             wait_for_gate(&dir.join(format!("{}.start", 242 + step))).await;
+        }
+    }
+}
+
+async fn metadata_boundaries(store: &SqlExecutionStore, dir: &std::path::Path) {
+    use super::cluster_metadata::SqlClusterMetadataStore;
+    use super::namespace::SqlMetadataStore;
+    use super::nexus::SqlNexusEndpointStore;
+    use crate::store::{ClusterMetadataStore, MetadataStore, NexusEndpointStore};
+
+    let namespaces = SqlMetadataStore::new(store.db.clone());
+    let clusters = SqlClusterMetadataStore::new(store.db.clone());
+    let endpoints = SqlNexusEndpointStore::new(store.db.clone());
+    let id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    for kind in 0..3 {
+        for step in 0..5 {
+            let gate = dir.join((250 + kind * 10 + step).to_string());
+            wait_for_gate(&gate.with_extension("start")).await;
+            let version = match step {
+                0 if kind != 2 => i64::MAX - 1,
+                0 | 1 => i64::MAX,
+                2 | 3 => i64::MIN,
+                _ => i64::MIN + 1,
+            };
+            let blob = DataBlob::proto3([20 + step as u8]);
+            std::fs::write(gate.with_extension("ready"), []).unwrap();
+            let result = match kind {
+                0 => namespaces
+                    .update_namespace(&UpdateNamespaceRequest {
+                        id: id.into(),
+                        name: "boundary".into(),
+                        namespace: blob,
+                        notification_version: version,
+                        is_global: false,
+                    })
+                    .await,
+                1 => clusters
+                    .save_cluster_metadata(&SaveClusterMetadataRequest {
+                        cluster_name: "boundary".into(),
+                        cluster_metadata: blob,
+                        version,
+                    })
+                    .await
+                    .map(|saved| assert!(saved)),
+                _ => endpoints
+                    .create_or_update_nexus_endpoint(
+                        version,
+                        &NexusEndpoint {
+                            id: id.into(),
+                            version: if step == 0 { version - 1 } else { version },
+                            data: blob,
+                        },
+                    )
+                    .await,
+            };
+            let outcome = match result {
+                Ok(()) => "ok",
+                Err(PersistenceError::Unavailable(_)) => "stale",
+                Err(e) => panic!("unexpected metadata error: {e}"),
+            };
+            std::fs::write(gate.with_extension(outcome), []).unwrap();
+            std::fs::write(gate.with_extension("done"), []).unwrap();
         }
     }
 }

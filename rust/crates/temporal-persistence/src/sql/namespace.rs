@@ -101,7 +101,7 @@ async fn update_metadata(tx: &mut Tx<'_>, old_version: i64) -> Result<()> {
         .exec(
             "UPDATE namespace_metadata SET notification_version = ? \
              WHERE notification_version = ? AND partition_id = ?",
-            args![old_version + 1, old_version, PARTITION],
+            args![old_version.wrapping_add(1), old_version, PARTITION],
         )
         .await
         .map_err(|e| {
