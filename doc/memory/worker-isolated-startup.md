@@ -251,3 +251,37 @@ set. The restart tests persisted progress between execution deletion and
 metadata removal. It does not establish mid-page crash recovery, mixed
 language takeover of the same deletion run, pagination, CHASM, collision
 handling, or safe shared queue ownership. Keep external fencing in place.
+
+### Fenced mid-page namespace reclamation across languages
+
+[Actions 53164445682](https://github.com/auenkr/temporal-rs/actions/runs/53164445682)
+passed on 579af0406cdc0613a60280546a7a64ca9ad4fbbc with Go
+6f1263af4e13f70502187053004d4680d582e043. Use worker-batch-swap.yml
+with standard_worker=true. Each direction starts a fresh disposable namespace.
+The Go build overlay selects only the deletion component on the private
+queue and pauses before the second delete. The Go heartbeat ticker remains
+unchanged. Rust now reports the Go result object and carries only SuccessCount
+into the retry. It refuses missing retry details or a count inconsistent with
+the page instead of treating missing rows as successes.
+
+| Page workflow run | Attempt 1 | Attempt 2 | Final successes / errors |
+| --- | --- | --- | --- |
+| 01a2d216-0046-715e-8121-12b9082412e6 | Go 29289 | Rust 29394 | 21 / 0 |
+| 01a2d216-7c18-72a2-b75a-0051a9893397 | Rust 29812 | Go 29850 | 21 / 0 |
+
+In both cases DescribeWorkflowExecution reported one durable success and
+zero errors from the first PID. The harness killed and reaped it and checked
+/proc before replacement. Read-only PostgreSQL visibility observations with
+both Workers down matched 20 distinct original workflow/run pairs after the
+crash and zero after completion. The replacement owned the retried page and
+the first empty-visibility check. Each unrelated sentinel kept its original
+running execution. The separate three-generation recreation control denied
+stale batch pins and reported zero duplicates or skips. Provider-free replay
+checked all twelve histories, including altered and truncated controls.
+
+This establishes mixed takeover on one page after a persisted heartbeat and
+visibility convergence. A crash between a History deletion and the heartbeat
+can still leave mismatched counts. No claim of recovery in that window,
+multi-page support, CHASM deletion, concurrent ownership or stale deletion
+task injection. The SQL observation is confined to the eval harness. No
+production polling changes or scanner cleanup are required.
