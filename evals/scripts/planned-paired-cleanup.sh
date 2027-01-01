@@ -5,7 +5,13 @@ set -euo pipefail
 root=${RESULTS:?}
 export TRANSITION_SCOPE=heartbeat-history-combined PLANNED_PAIRED_CLEANUP=true
 failed=0
-for arm in control rust_go control_repeat go_go; do
+arms=(control rust_go control_repeat go_go)
+timeout=9m
+if [[ ${PLANNED_IDLE_UNLOAD:-} == true ]]; then
+    arms=(control go_go)
+    timeout=21m
+fi
+for arm in "${arms[@]}"; do
     export PLANNED_CONTROL=false PLANNED_REPEAT=false
     export PLANNED_HISTORY=${arm%%_*} GLOBAL_KIND=${arm##*_} RESULTS="$root/$arm"
     if [[ $arm == control* ]]; then
@@ -18,12 +24,16 @@ for arm in control rust_go control_repeat go_go; do
     mkdir "$RESULTS"
     scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
     # Collect every arm even when an earlier deadline assertion failed.
-    ../bin/planned.test -test.v -test.timeout=9m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log" || failed=1
+    ../bin/planned.test -test.v -test.timeout="$timeout" -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log" || failed=1
     [[ $(grep -c 'START run=' "$RESULTS/live.log") == 4 ]] || failed=1
     [[ $(grep -c "cleanup stage=advanced" "$RESULTS/live.log") == 2 ]] || failed=1
+    if [[ ${PLANNED_IDLE_UNLOAD:-} == true ]]; then
+        [[ $(grep -c 'idle unload phase=' "$RESULTS/live.log") == 2 ]] || failed=1
+        [[ $(grep -c 'cleanup stage=reopened' "$RESULTS/live.log") == 2 ]] || failed=1
+    fi
     [[ $(wc -l < "$RESULTS/trace") == 8 ]] || failed=1
 done
-for arm in rust_go control_repeat go_go; do
+for arm in "${arms[@]:1}"; do
     diff -u "$root/control/trace" "$root/$arm/trace" || failed=1
 done
 exit "$failed"
