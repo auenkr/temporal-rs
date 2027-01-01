@@ -658,6 +658,75 @@ impl WorkflowApi {
         Ok((version, bound))
     }
 
+    // An earlier owner may have created this target and lost the response. Its
+    // attempt number cannot rule that out, so only history decides. Without a
+    // match nothing is created or recorded and the start stays pending.
+    #[cfg(feature = "eval-scheduler-chain")]
+    async fn reconcile_scheduler_start(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: &WorkflowKey,
+        queued: &crate::tasks::Chasm,
+        request: &public::StartWorkflowExecutionRequest,
+        attempt: i64,
+    ) -> Result<(BufferedStart, super::scheduler_grant::Proof)> {
+        use super::scheduler_grant::{reconcile, reject_unmatched};
+        if !temporal_chasm::scheduler::isolated_target(request) {
+            return Err(Error::NotPorted("tracked start outside scheduler fixture"));
+        }
+        let (_, bound) = self
+            .persisted_scheduler_start(shard, key, queued, request, attempt)
+            .await?;
+        let mut bound =
+            bound.ok_or_else(|| Error::unavailable("scheduler transfer no longer bound"))?;
+        // Frontend stores the normal queue kind.
+        bound
+            .task_queue
+            .as_mut()
+            .ok_or_else(|| Error::invalid_argument("missing scheduler queue"))?
+            .kind = temporal_proto::temporal::api::enums::v1::TaskQueueKind::Normal as i32;
+        let proof = match reconcile(shard.as_ref(), &key.namespace_id, &bound).await {
+            Ok(proof) => proof,
+            Err(err) => {
+                let reason = match &err {
+                    Error::Persistence(PersistenceError::NotFound(_)) => "missing",
+                    Error::Service(err)
+                        if err.to_string().contains("unmatched scheduler target") =>
+                    {
+                        "unmatched"
+                    }
+                    _ => "unproven",
+                };
+                scheduler_marker!(
+                    "scheduler reconcile refused {} {reason} {attempt}",
+                    request.request_id
+                );
+                return Err(Error::unavailable(format!(
+                    "scheduler target is {reason}: {err}"
+                )));
+            }
+        };
+        let cases = reject_unmatched(shard.as_ref(), &key.namespace_id, &bound, true).await?;
+        scheduler_marker!(
+            "scheduler reconcile proven {} {} {} {cases}",
+            request.request_id,
+            proof.run_id,
+            if proof.completion.is_some() {
+                "closed"
+            } else {
+                "open"
+            }
+        );
+        let started = BufferedStart {
+            request_id: request.request_id.clone(),
+            workflow_id: request.workflow_id.clone(),
+            run_id: proof.run_id.clone(),
+            start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
+            ..Default::default()
+        };
+        Ok((started, proof))
+    }
+
     #[cfg(feature = "eval-scheduler-chain")]
     async fn dispatch_tracked_start(
         &self,
@@ -697,7 +766,18 @@ impl WorkflowApi {
         // The lease is released across the RPC. Check the current owner on
         // each side, retaining the range-conditional write as the final fence.
         shard.assert_ownership().await?;
-        let result = if c.destination.is_empty() {
+        let mut proof = None;
+        let reconciling = retry.filter(|_| {
+            key.workflow_id
+                .starts_with(super::scheduler_grant::RECONCILE_PREFIX)
+        });
+        let result = if let Some(attempt) = reconciling {
+            let (started, proven) = self
+                .reconcile_scheduler_start(shard, key, c, &request, attempt.number)
+                .await?;
+            proof = Some(proven);
+            started
+        } else if c.destination.is_empty() {
             let frontend =
                 frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
             if !isolated_target(&request) {
@@ -724,6 +804,7 @@ impl WorkflowApi {
                             shard.as_ref(),
                             &key.namespace_id,
                             &bound,
+                            false,
                         )
                         .await?;
                         let run = super::scheduler_grant::adopt(
@@ -970,6 +1051,28 @@ impl WorkflowApi {
         };
         if current != request {
             return Err(Error::unavailable("scheduler request changed"));
+        }
+        if let Some(proof) = &proof {
+            // The registration has to come from this generation of the
+            // schedule, and an early callback has to agree with history.
+            if let Some(stored) = &proof.reference.execution_last_update {
+                temporal_chasm::transition_history::check_staleness(
+                    &state.execution_info().transition_history,
+                    stored,
+                )
+                .map_err(|err| Error::unavailable(err.to_string()))?;
+            }
+            let invoker = state.scheduler_invoker_state()?;
+            let agreed = invoker
+                .buffered_starts
+                .iter()
+                .find(|start| start.request_id == request.request_id)
+                .is_some_and(|start| proof.agrees(start.completed.as_ref()));
+            if !agreed {
+                return Err(Error::unavailable(
+                    "scheduler result disagrees with target history",
+                ));
+            }
         }
         state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
         let mut lease = lease

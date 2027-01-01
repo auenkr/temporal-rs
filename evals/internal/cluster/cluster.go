@@ -263,7 +263,7 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
-	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.LoseStartResponse && (scenario == "scheduler_transfer_retry" || scenario == "scheduler_transfer_limit") {
+	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.LoseStartResponse && (scenario == "scheduler_transfer_retry" || scenario == "scheduler_transfer_limit" || scenario == "scheduler_closed_target") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_LOSE_START_RESPONSE=1")
 	}
 	cmd.Env = append(append([]string{}, cmd.Env...), c.cfg.ServiceEnv[service]...)
@@ -755,6 +755,17 @@ func (c *Cluster) SchedulerStartCalls(request, workflow string, terminal bool) (
 		return 0, fmt.Errorf("changed request or workflow identity for %s", workflow)
 	}
 	return count, nil
+}
+
+// SchedulerReconciled counts how often the current History process proved or
+// refused the target of an ambiguous start.
+func (c *Cluster) SchedulerReconciled(request string) (proven, refused int, err error) {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	log := string(data)
+	return strings.Count(log, "scheduler reconcile proven "+request+" "), strings.Count(log, "scheduler reconcile refused "+request+" "), nil
 }
 
 func (c *Cluster) HeldSchedulerTask(run string) (int64, error) {

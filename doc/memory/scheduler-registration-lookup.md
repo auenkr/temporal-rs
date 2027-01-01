@@ -244,6 +244,76 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Rust adoption of a target created by Go
+
+[scheduler_claim_go_target 53198614213](https://github.com/auenkr/temporal-rs/actions/runs/53198614213)
+passed both jobs, Go baseline and Rust candidate, at
+`7e38d2237c06c17e8cfdfef45ba873dbc85ec44c`. One iteration each,
+over the internode mTLS profile below.
+
+Pinned Go commits the target and its callback through StartWorkflowExecution
+and the response is lost. Go writes no fixture SQL grant: the table had zero
+rows before Rust adopted. Rust reads the persisted start and registration,
+compares them with the request rebuilt from the scheduler, and only then
+records the decision with the existing run ID. It never creates a target.
+
+| | Retry success | Retry exhaustion |
+|---|---|---|
+| Later retry authors | Go → Rust | Rust → Go |
+| Target run, unchanged throughout | `01a2d334-1310-7783-85be-1f659cc8ea7a` | `01a2d33a-87e3-7b09-884f-7d9908aa5593` |
+| Source → target shard | 1 → 2 | 2 → 3 |
+| Issuer → recovery process | 43276 → 43989 | 48955 → 49615 |
+
+* Both jobs recorded 1 adopted, 0 created, 3 replays and 1 altered-input
+  rejection. Each of 4 adoption checks refused 8 cases: a missing target and
+  a changed request ID, type, queue, input, retry policy, timeout or callback.
+  Two RPC probes also refused a missing and a replaced target.
+* Rust crashed after adopting. A Go owner advanced the source, and Rust
+  recovered with replacement certificates (versions 8 → 11, ranges 3 → 5).
+  Go committed the final scheduler attempt. There was one callback
+  registration, and one terminal outcome after Rust and Go restarts.
+* The prior observer certificate, a wrong role and a stale digest were denied.
+
+Two differences from Rust-created targets broke earlier runs:
+
+* Go's stored callback reference carries an execution watermark
+  (`execution_last_update`) that Rust's root reference lacks. Recording a lost
+  response with the adopted request failed with `tracked scheduler request
+  changed`. Record the outcome against the original source request.
+* Both receivers drop that watermark on completion, so an exact comparison
+  with the stored reference failed with `missing or stale scheduler history
+  evidence`. Recover the stored reference from the durable decision and accept
+  only the same reference reduced to `ComponentCreation`. Every other
+  difference must still be refused.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53189234289](https://github.com/auenkr/temporal-rs/actions/runs/53189234289) | `5e64cf70d` | Both failed: retry lost after recovery |
+| [Evals 53193748882](https://github.com/auenkr/temporal-rs/actions/runs/53193748882) | `4c7c83ee2` | Both failed: final callback |
+| [Checks 53193775883](https://github.com/auenkr/temporal-rs/actions/runs/53193775883) | `4c7c83ee2` | Default Clippy, default server check, go vet and 530 History tests passed (10 ignored); fixture Clippy failed |
+| [Evals 53198614213](https://github.com/auenkr/temporal-rs/actions/runs/53198614213) | `7e38d2237` | Both passed |
+| [Checks 53201675103](https://github.com/auenkr/temporal-rs/actions/runs/53201675103) | `de4775562` | Format, fixture Clippy and fixture tests passed |
+
+`de4775562` changes one test-only line after the passing Evals. The default
+build checks were not repeated after `4c7c83ee2`; every later code edit is
+compiled only with the `eval-scheduler-chain` feature.
+
+### What still blocks registration
+
+* **Missing or closed targets.** Adoption needs a running first run with one
+  history branch. A missing target is refused, not created, and a closed one
+  is not adopted. Creation is still not atomic with the decision.
+* **Shared protocol.** Go only creates targets and reads decisions. It issues
+  no grant, so Go and Rust owners do not yet share a decision protocol.
+* **Concurrency and trust.** Owners ran one at a time on one host. Concurrent
+  cross-host recovery and independent trust domains are untested. Certificates
+  were replaced across a restart, not rotated live.
+* **Storage.** Production needs restricted database roles, per-generation
+  keys, and retention across deletion and ID reuse. The table holds one row.
+* **Request normalization.** Only the fixture's request shape is compared.
+
+Registration remains disabled by default.
+
 ## Internode service identities and cross-process decision reads
 
 [scheduler_claim_owner_tls 53184995092](https://github.com/auenkr/temporal-rs/actions/runs/53184995092)

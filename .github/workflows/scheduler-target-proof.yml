@@ -12,14 +12,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: format, run: 'cargo fmt -p temporal-history && git diff --exit-code :/ && test -z "$(gofmt -l ../evals/internal)" && bash -n ../evals/scripts/production-matrix.sh'}
-          - {name: fixture tests, run: 'cargo test --locked -p temporal-history --lib --features eval-scheduler-chain -- scheduler'}
-          - {name: fixture clippy, run: 'cargo clippy --locked -p temporal-history --all-targets --features eval-scheduler-chain -- -D warnings'}
+          - name: format
+            run: |
+              cargo fmt -p temporal-history && git diff --exit-code :/ && test -z "$(gofmt -l ../evals/internal ../evals/cmd | tee /dev/stderr)" && bash -n ../evals/scripts/production-matrix.sh
+          - name: go vet
+            run: |
+              cd ../evals && go vet ./internal/... ./cmd/evals
+          - name: fixture tests
+            run: |
+              cargo test --locked -p temporal-history --lib --features eval-scheduler-chain -- scheduler
+          - name: fixture clippy
+            run: |
+              cargo clippy --locked -p temporal-history --all-targets --features eval-scheduler-chain -- -D warnings
+          - name: fixture server
+            run: |
+              cargo check --locked -p temporal-server --features eval-scheduler-chain
+          - name: default clippy
+            run: |
+              cargo clippy --locked -p temporal-history --all-targets -- -D warnings
+          - name: default server
+            run: |
+              cargo check --locked -p temporal-server
+          - name: history tests
+            run: |
+              cargo test --locked -p temporal-history --lib
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: de4775562d043a2d9e9d892b1292f88d1a43a257
+          ref: d79f6d6ae2bbc900d8430c919b323a8015ad0a0d
           persist-credentials: false
           submodules: true
       - working-directory: rust
