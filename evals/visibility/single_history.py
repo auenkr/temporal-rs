@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import threading
 import time
@@ -73,23 +74,45 @@ class Recorder(http.server.BaseHTTPRequestHandler):
 
 def endpoints(template, first):
     # The single URL must be ignored when the list is present.
-    return template.replace('        url:\n', f'''        urls:
-          - scheme: "http"
+    return template.replace('        url:\n', f'''        tls:
+          enabled: true
+          enableHostVerification: true
+          caFile: "{tmp / 'ca.pem'}"
+        urls:
+          - scheme: "https"
             host: "127.0.0.1:{first}"
-          - scheme: "http"
+          - scheme: "https"
             host: "127.0.0.1:{first+1}"
         url:
 ''').replace('127.0.0.1:19201', '127.0.0.1:19299')
 
 
+class TLSRoute(http.server.ThreadingHTTPServer):
+    def get_request(self):
+        sock, addr = super().get_request()
+        route = routes[self.server_port]
+        try:
+            return route['context'].wrap_socket(sock, server_side=True), addr
+        except ssl.SSLError as error:
+            route['rejected'].append(str(error))
+            sock.close()
+            raise
+
+
+def identity(name):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp / f'{name}.pem', tmp / f'{name}.key')
+    return context
+
+
 @contextmanager
 def frontend_routes():
     with ExitStack() as stack:
-        for first in (19210, 19212):
-            route = dict(target=None, down=None, events=[])
+        for first in (19210, 19212, 19214):
+            route = dict(target=None, down=None, events=[], context=identity('trusted'), rejected=[])
             for port in (first, first+1):
                 routes[port] = route
-                server = stack.enter_context(http.server.ThreadingHTTPServer(('127.0.0.1', port), Recorder))
+                server = stack.enter_context(TLSRoute(('127.0.0.1', port), Recorder))
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 stack.callback(server.shutdown)
         yield
@@ -169,7 +192,7 @@ def go_config(db, index, phase):
 
 
 @contextmanager
-def services(config, log, *names, gate=None):
+def services(config, log, *names, gate=None, rust=False):
     args = [arg for name in names for arg in ('--service', name)]
     binary = 'visibility-companions' if gate else 'visibility-go-server'
     env = dict(os.environ, VISIBILITY_GATE=str(gate)) if gate else None
@@ -177,7 +200,8 @@ def services(config, log, *names, gate=None):
         env['BEFORE_DELETE'] = '1'
     if gate and gate.name.startswith('partial_active_delete_lost_'):
         env['LOSE_ADD'] = '1'
-    proc = subprocess.Popen([tmp / binary, '--config-file', config, '--allow-no-auth',
+    executable = Path("rust/target/debug/temporal-server") if rust else tmp / binary
+    proc = subprocess.Popen([executable, '--config-file', config, '--allow-no-auth',
                              'start', *args], env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
         yield proc
@@ -213,14 +237,16 @@ def merge_env(db, phase):
     return env
 
 
-def go_owner(db, index, phase, log, previous, expected):
+def binary_owner(db, index, phase, log, previous, expected, language):
     config = go_config(db, index, phase)
     admin = phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_'))
-    with services(config, log, 'history') as proc:
+    if db.startswith('partial_active_delete_lost_live_remove_') and phase == 'remaining':
+        config.write_text(endpoints(config.read_text(), 19214))
+    with services(config, log, 'history', rust=language == 'rust') as proc:
         redriven = False
         deadline = time.monotonic() + 125
         while time.monotonic() < deadline:
-            assert proc.poll() is None, f'Go History exited, see {log.name}'
+            assert proc.poll() is None, f'{language} History exited, see {log.name}'
             owner, pending, dlq = state(db)
             if phase in ('redrive', 'remaining') and owner > previous and not redriven:
                 initial_depth = 2 if db.startswith('partial_active_delete_') else expected[1] + 1
@@ -253,8 +279,8 @@ def run(language, index, phase, expected, handoff=None):
     items.clear()
     label = f'{handoff}-{language}' if handoff else f'single-{language}'
     with (results / f'{label}-{phase}.log').open('w') as log:
-        if language == 'go':
-            go_owner(db, index, phase, log, before, expected)
+        if language == 'go' or (phase == 'remaining' and db.startswith('partial_active_delete_lost_live_remove_')):
+            binary_owner(db, index, phase, log, before, expected, language)
         else:
             env = dict(os.environ, SINGLE_HISTORY='1', RUST_MIN_STACK='16777216')
             if handoff:
@@ -534,6 +560,12 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
             if remove:
                 control = verify_failover('go', 19210, operation)
                 assert verify_failover('rust', 19212, operation) == control
+                for port in (19210, 19212):
+                    routes[port].update(context=identity('untrusted'), down=None, target=None, events=[], rejected=[])
+                subprocess.run([tmp / 'visibility-redrive', 'untrusted'], check=True, timeout=60)
+                for port in (19210, 19212):
+                    assert routes[port]['rejected'] and not routes[port]['events'], routes[port]
+                    print('TLS rejected', port, routes[port]['rejected'])
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()
