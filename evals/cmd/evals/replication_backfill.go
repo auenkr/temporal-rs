@@ -376,8 +376,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		stream = r.streams.Add(1)
 		fmt.Printf("commit stream opened %d\n", stream)
 	}
+	unacked := trace != nil && !sibling && unackedHSM()
 	go func() {
 		defer cancel()
+		var previous *replicationspb.ReplicationState
 		for {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
@@ -391,8 +393,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					<-ctx.Done()
 					return
 				}
+				if unacked && trace.low.holdAck(state, previous) {
+					continue
+				}
 				if up.Send(req) != nil {
 					return
+				}
+				if unacked {
+					previous = state.GetLowPriorityState()
+					trace.low.forwarded.Store(previous.GetInclusiveLowWatermark())
 				}
 				high := state.GetHighPriorityState().GetInclusiveLowWatermark()
 				if mappedLow() {
@@ -574,6 +583,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			fmt.Printf("cancel sender stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.GetExclusiveHighWatermark(), batch.GetPriority(), len(batch.GetReplicationTasks()))
 			if trace.low.withhold(batch) {
 				continue
+			}
+			if unacked && trace.low.blocked.Load() != 0 && !trace.low.restarted.Load() {
+				for trace.low.forwarded.Load() < trace.low.blocked.Load() {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
 			}
 			if err := down.SendMsg(resp); err != nil {
 				return err

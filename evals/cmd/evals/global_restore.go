@@ -350,6 +350,9 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		goServices = nil
 	}
 	restartStandby := offset == 1000 && (os.Getenv("ROLLBACK_OVERDUE") == "true" || os.Getenv("RUNNING_CANCEL") == "true")
+	if restartStandby && swapLow() && mode == "both" {
+		mode = "matching"
+	}
 	for _, service := range []string{"matching", "history"} {
 		if service == "history" && (isolateHistory && mode == "go" || restartStandby && (mode == "go" || mode == "matching")) {
 			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
@@ -800,6 +803,11 @@ func globalRestore() (err error) {
 		}
 		if err := waitForReplicationAcks(ctx, remote, streamEpoch, time.Time{}); err != nil {
 			return err
+		}
+		if swapLow() && remote == active.name {
+			if err := waitForReplicationAcks(ctx, standby.name, streamEpoch, time.Time{}); err != nil {
+				return fmt.Errorf("forward readers before callback registration: %w", err)
+			}
 		}
 		return activityFailover(ctx, active, standby, name)
 	}

@@ -1120,3 +1120,50 @@ final success required the durable minimum beyond SyncHSM and the same 13
 passive events. Go controls used zero shard update intervals; Rust retained
 normal timing. The LOW History intentionally repeats the latest batch, not
 a second cancellation. This tests source migration, not receiver bootstrap.
+
+## Graceful sender interchange between LOW History and SyncHSM
+
+Focused Actions `53071128938` (`6b137cb10`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap`) passed Go→Rust and Rust→Go on both
+2→4 and 4→2. Matching stayed up. Pinned Go registered and replicated a
+loopback completion callback with `history.enableCHASMCallbacks=false`;
+Rust does not support initial legacy callback registration. For Rust→Go,
+Rust took over at the pending cancellation restart before generating the
+migration. Wait for both directions' ACKs before registration: in run
+`53068227190` the reverse reader was ready before the forward sender opened.
+Zero shard update intervals are fixture-only. No remote bootstrap changes.
+
+The relay delivered natural LOW History 3145736 and withheld SyncHSM
+3145737 and its later LOW watermarks. HIGH advanced independently. After
+SIGTERM and successful Wait, before launching the other binary, durable
+overall/high/low remained `[3145737,3145738,3145737]`. Range 3→4 resumed
+at SyncHSM, not History. All four reached `[4194304,4194304,4194304]` and
+retained aggregate ACK 4194304 on another reconnect, one ordinary HIGH,
+one LOW History replay, one forwarded SyncHSM and exactly 13 matching events.
+
+Go rebuild assigns a local request ID (`53066975064`); compare decoded
+`callbacks.Callback/1-1-0` across databases excluding only that ID. Wire
+children must match the source including request ID with transition count
+sanitized to 1 (`workflow.SanitizeStateMachineNode`). After reconnect the
+passive database tree must match its own original bytes including local ID,
+STANDBY state and zero attempts. This proves nonempty equal-state replay,
+not application of a newer callback transition or callback dispatch.
+
+## Replacement after SyncHSM processing, before sender ACK
+
+Focused Actions `53072558544` (`f57e9954d`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-unacked`) passed all four combinations of
+Go→Rust and Rust→Go on 2→4 and 4→2. Unlike `tiered-swap`, the relay first
+forwarded the LOW History ACK, then delivered SyncHSM 3145737 to pinned Go.
+Go reported LOW 3145738, proving processing before shutdown. The relay
+retained the previous LOW watermark and timestamp on upstream ACKs, capped
+the aggregate at that boundary and left HIGH untouched. All four durable
+overall/high/low positions after graceful stop were `[3145737,3145738,3145737]`.
+
+The replacement replayed the same SyncHSM ID once with protobuf-equal
+attributes. Neither HIGH cancellation nor LOW History was resent. Passive
+SQL before replacement and after reconnect retained the original callback
+tree including its local request ID and zero attempts. All 13 events matched;
+range 3→4 converged to 4194304 on all scopes and another reconnect retained
+that durable minimum. This is at-least-once delivery with idempotent equal-state
+processing, not evidence of exactly-once transport or a new callback transition.

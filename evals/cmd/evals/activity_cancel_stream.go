@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 )
 
 type cancelStreamTrace struct {
@@ -171,6 +173,13 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		}
 		if delivered != 1 || len(h.Events) != 13 || (durable && (readerErr != nil || next <= cutoff)) {
 			return fmt.Errorf("cancel recovery incomplete task=%d durable=%d readerErr=%v delivered=%d passive=%d", task, next, readerErr, delivered, len(h.Events))
+		}
+		if swapLow() {
+			after, err := f.callbackTree(call, passive)
+			if err != nil || !proto.Equal(after, t.low.passive) {
+				return fmt.Errorf("passive callback HSM changed after replay: %v %v", after, err)
+			}
+			fmt.Println("passive callback HSM and local request ID unchanged after reconnect")
 		}
 		return f.checkCanceledHistory(call, passive)
 	})
