@@ -15,8 +15,8 @@ import (
 	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
- "go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	m "go.temporal.io/server/api/matchingservice/v1"
@@ -60,19 +60,25 @@ func TestPlannedTransition(t *testing.T) {
 	matching := m.NewMatchingServiceClient(conn)
 	// Force subsequent tasks through the normal queue, including after a swap.
 	worker.SetStickyWorkflowCacheSize(0)
- rollback:=os.Getenv("TRANSITION_SCOPE")=="rollback"
+	rollback := os.Getenv("TRANSITION_SCOPE") == "rollback"
 	for _, build := range []string{"blue", "green"} {
 		identity := "private-" + build
-		w := worker.New(cli, q, worker.Options{Identity: identity, LocalActivityWorkerOnly: !rollback, DisableEagerActivities:true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: fleet, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
-		if rollback {w.RegisterActivityWithOptions(func(context.Context)(string,error){return identity,nil},activity.RegisterOptions{Name:"RouteActivity"})}
- complete:=func(ctx workflow.Context)(string,error){
- if !rollback{return identity,nil}
- ctx=workflow.WithActivityOptions(ctx,workflow.ActivityOptions{TaskQueue:q,StartToCloseTimeout:10*time.Second,ScheduleToCloseTimeout:25*time.Second})
- var actual string
- if err:=workflow.ExecuteActivity(ctx,"RouteActivity").Get(ctx,&actual);err!=nil{return "",err}
- return actual,nil
- }
- w.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+		w := worker.New(cli, q, worker.Options{Identity: identity, LocalActivityWorkerOnly: !rollback, DisableEagerActivities: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: fleet, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
+		if rollback {
+			w.RegisterActivityWithOptions(func(context.Context) (string, error) { return identity, nil }, activity.RegisterOptions{Name: "RouteActivity"})
+		}
+		complete := func(ctx workflow.Context) (string, error) {
+			if !rollback {
+				return identity, nil
+			}
+			ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: q, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 25 * time.Second})
+			var actual string
+			if err := workflow.ExecuteActivity(ctx, "RouteActivity").Get(ctx, &actual); err != nil {
+				return "", err
+			}
+			return actual, nil
+		}
+		w.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
 			var release bool
 			workflow.GetSignalChannel(ctx, "release").Receive(ctx, &release)
 			return complete(ctx)
@@ -82,11 +88,22 @@ func TestPlannedTransition(t *testing.T) {
 		defer w.Stop()
 		require.Eventually(t, func() bool {
 			r, e := svc.DescribeWorkerDeploymentVersion(ctx, &ws.DescribeWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: fleet, BuildId: build}})
-			if e!=nil{return false}
- if !rollback{return len(r.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos())>0}
- data,err:=matching.GetTaskQueueUserData(ctx,&m.GetTaskQueueUserDataRequest{NamespaceId:desc.NamespaceInfo.Id,TaskQueue:q,TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW});if err!=nil{return false}
- for _,typ:=range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW,enums.TASK_QUEUE_TYPE_ACTIVITY}{if data.GetUserData().GetData().GetPerType()[int32(typ)].GetDeploymentData().GetDeploymentsData()[fleet].GetVersions()[build]==nil{return false}}
- return true
+			if e != nil {
+				return false
+			}
+			if !rollback {
+				return len(r.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos()) > 0
+			}
+			data, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: desc.NamespaceInfo.Id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+			if err != nil {
+				return false
+			}
+			for _, typ := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+				if data.GetUserData().GetData().GetPerType()[int32(typ)].GetDeploymentData().GetDeploymentsData()[fleet].GetVersions()[build] == nil {
+					return false
+				}
+			}
+			return true
 		}, 75*time.Second, 400*time.Millisecond, "register %s", build)
 	}
 	current := func(build string) {
@@ -135,17 +152,29 @@ func TestPlannedTransition(t *testing.T) {
 		h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
 		require.NoError(t, e)
 		require.Empty(t, h.NextPageToken)
-		count,started,completed := 0,0,0
+		count, started, completed := 0, 0, 0
 		for _, event := range h.History.Events {
-			if a:=event.GetActivityTaskStartedEventAttributes();a!=nil{started++;require.Equal(t,result,a.GetIdentity());require.EqualValues(t,1,a.GetAttempt())}
- if a:=event.GetActivityTaskCompletedEventAttributes();a!=nil{completed++;require.Equal(t,result,a.GetIdentity())}
- if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
+			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+				started++
+				require.Equal(t, result, a.GetIdentity())
+				require.EqualValues(t, 1, a.GetAttempt())
+			}
+			if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+				completed++
+				require.Equal(t, result, a.GetIdentity())
+			}
+			if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
 				require.Equal(t, result, task.GetIdentity())
 				count++
 			}
 		}
-		if rollback {require.Equal(t,1,started);require.Equal(t,1,completed);minTasks++;t.Logf("activity run=%s identity=%s",run.GetRunID(),result)}
- require.GreaterOrEqual(t, count, minTasks)
+		if rollback {
+			require.Equal(t, 1, started)
+			require.Equal(t, 1, completed)
+			minTasks++
+			t.Logf("activity run=%s identity=%s", run.GetRunID(), result)
+		}
+		require.GreaterOrEqual(t, count, minTasks)
 		t.Logf("run=%s build=%s completed_tasks=%d", run.GetRunID(), build, count)
 		return result
 	}
@@ -167,22 +196,44 @@ func TestPlannedTransition(t *testing.T) {
 			t.Fatal("no ID in requested interval")
 			return ""
 		}
-		verifyRoute:=func(target string,pct float32){
- require.Eventually(t,func()bool{
- d,e:=svc.DescribeWorkerDeployment(ctx,&ws.DescribeWorkerDeploymentRequest{Namespace:ns,DeploymentName:fleet});if e!=nil{return false}
- matches:=func(cfg *deployment.RoutingConfig)bool{return cfg.GetCurrentDeploymentVersion().GetBuildId()=="blue" && cfg.GetRampingDeploymentVersion().GetBuildId()==target && cfg.GetRampingVersionPercentage()==pct && (target!="" || (cfg.GetRampingDeploymentVersion()==nil && cfg.GetRampingVersion()==""))}
- if !matches(d.GetWorkerDeploymentInfo().GetRoutingConfig()){return false}
- r,e:=matching.GetTaskQueueUserData(ctx,&m.GetTaskQueueUserDataRequest{NamespaceId:desc.NamespaceInfo.Id,TaskQueue:q,TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW});if e!=nil{return false}
- types:=[]enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW};if rollback{types=append(types,enums.TASK_QUEUE_TYPE_ACTIVITY)}
- for _,typ:=range types{data:=r.GetUserData().GetData().GetPerType()[int32(typ)].GetDeploymentData().GetDeploymentsData()[fleet]
- if !matches(data.GetRoutingConfig()) || data.GetVersions()["blue"].GetStatus()!=enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || (data.GetVersions()["green"].GetStatus()==enums.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING)!=(target=="green"){return false}}
- return true
- },45*time.Second,250*time.Millisecond,"ramp target=%q pct=%v",target,pct)
- }
- setRoute:=func(target string,pct float32){before,e:=svc.DescribeWorkerDeployment(ctx,&ws.DescribeWorkerDeploymentRequest{Namespace:ns,DeploymentName:fleet});require.NoError(t,e)
- _,e=svc.SetWorkerDeploymentRampingVersion(ctx,&ws.SetWorkerDeploymentRampingVersionRequest{Namespace:ns,DeploymentName:fleet,BuildId:target,Percentage:pct,Identity:"private-ramp",ConflictToken:before.ConflictToken});require.NoError(t,e);verifyRoute(target,pct)}
- ramp:=func(pct float32){setRoute("green",pct)}
- seen := map[string]bool{}
+		verifyRoute := func(target string, pct float32) {
+			require.Eventually(t, func() bool {
+				d, e := svc.DescribeWorkerDeployment(ctx, &ws.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: fleet})
+				if e != nil {
+					return false
+				}
+				matches := func(cfg *deployment.RoutingConfig) bool {
+					return cfg.GetCurrentDeploymentVersion().GetBuildId() == "blue" && cfg.GetRampingDeploymentVersion().GetBuildId() == target && cfg.GetRampingVersionPercentage() == pct && (target != "" || (cfg.GetRampingDeploymentVersion() == nil && cfg.GetRampingVersion() == ""))
+				}
+				if !matches(d.GetWorkerDeploymentInfo().GetRoutingConfig()) {
+					return false
+				}
+				r, e := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: desc.NamespaceInfo.Id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+				if e != nil {
+					return false
+				}
+				types := []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW}
+				if rollback {
+					types = append(types, enums.TASK_QUEUE_TYPE_ACTIVITY)
+				}
+				for _, typ := range types {
+					data := r.GetUserData().GetData().GetPerType()[int32(typ)].GetDeploymentData().GetDeploymentsData()[fleet]
+					if !matches(data.GetRoutingConfig()) || data.GetVersions()["blue"].GetStatus() != enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || (data.GetVersions()["green"].GetStatus() == enums.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING) != (target == "green") {
+						return false
+					}
+				}
+				return true
+			}, 45*time.Second, 250*time.Millisecond, "ramp target=%q pct=%v", target, pct)
+		}
+		setRoute := func(target string, pct float32) {
+			before, e := svc.DescribeWorkerDeployment(ctx, &ws.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: fleet})
+			require.NoError(t, e)
+			_, e = svc.SetWorkerDeploymentRampingVersion(ctx, &ws.SetWorkerDeploymentRampingVersionRequest{Namespace: ns, DeploymentName: fleet, BuildId: target, Percentage: pct, Identity: "private-ramp", ConflictToken: before.ConflictToken})
+			require.NoError(t, e)
+			verifyRoute(target, pct)
+		}
+		ramp := func(pct float32) { setRoute("green", pct) }
+		seen := map[string]bool{}
 		record := func(stage int, pct float32, run client.WorkflowRun, build string, pinned bool) {
 			require.False(t, seen[run.GetRunID()])
 			seen[run.GetRunID()] = true
@@ -209,24 +260,34 @@ func TestPlannedTransition(t *testing.T) {
 			}
 		}
 		if rollback {
- ramp(75)
- var held [6]client.WorkflowRun
- for i:=range held {held[i]=start("ExistingPinned",selectID(fmt.Sprintf("rollback-%d",i),0,75));check(held[i],"green",enums.VERSIONING_BEHAVIOR_PINNED,enums.WORKFLOW_EXECUTION_STATUS_RUNNING)}
- probes(0,75)
- other:=map[string]string{"go":"rust","rust":"go"}[kind]
- for phase,target:=range []string{"green",""}{
- setRoute(target,0)
- owners:=[]string{kind,kind,other};if phase==1{owners=[]string{other,other,kind}}
- for i,owner:=range owners{
- if i>0 {require.NoError(t,c.SwapMatching(ctx,owner));verifyRoute(target,0)}
- stage:=phase*3+i+1
- t.Logf("rollback stage=%d owner=%s target=%q percentage=0",stage,owner,target)
- record(stage,0,held[stage-1],"green",true);probes(stage,0)
- }
- }
- return
- }
- var blue, green [3]client.WorkflowRun
+			ramp(75)
+			var held [6]client.WorkflowRun
+			for i := range held {
+				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("rollback-%d", i), 0, 75))
+				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+			}
+			probes(0, 75)
+			other := map[string]string{"go": "rust", "rust": "go"}[kind]
+			for phase, target := range []string{"green", ""} {
+				setRoute(target, 0)
+				owners := []string{kind, kind, other}
+				if phase == 1 {
+					owners = []string{other, other, kind}
+				}
+				for i, owner := range owners {
+					if i > 0 {
+						require.NoError(t, c.SwapMatching(ctx, owner))
+						verifyRoute(target, 0)
+					}
+					stage := phase*3 + i + 1
+					t.Logf("rollback stage=%d owner=%s target=%q percentage=0", stage, owner, target)
+					record(stage, 0, held[stage-1], "green", true)
+					probes(stage, 0)
+				}
+			}
+			return
+		}
+		var blue, green [3]client.WorkflowRun
 		pin := func(build string, runs *[3]client.WorkflowRun, low, high float64) {
 			for i := range runs {
 				id := selectID(fmt.Sprintf("held-%s-%d", build, i), low, high)
@@ -241,7 +302,7 @@ func TestPlannedTransition(t *testing.T) {
 		for stage, owner := range []string{kind, kind, map[string]string{"go": "rust", "rust": "go"}[kind]} {
 			if stage > 0 {
 				require.NoError(t, c.SwapMatching(ctx, owner))
-				verifyRoute("green",37.5)
+				verifyRoute("green", 37.5)
 			}
 			record(stage, 37.5, blue[stage], "blue", true)
 			record(stage, 37.5, green[stage], "green", true)
