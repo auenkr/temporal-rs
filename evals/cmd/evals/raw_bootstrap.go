@@ -30,6 +30,9 @@ func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name
 	if err != nil {
 		return nil, err
 	}
+	if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
+		return rawActivityRoot(ctx, source, receiver, name, desc.NamespaceInfo.Id)
+	}
 	if os.Getenv("RAW_COMPLETED") == "true" {
 		run, want, err := closedSnapshotRoot(ctx, source, name, desc.NamespaceInfo.Id, 1, false, false, nil)
 		if err != nil {
@@ -90,6 +93,9 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 		return fmt.Errorf("missing captured LOW bootstrap snapshot")
 	}
 	last := b.want.Events[len(b.want.Events)-1]
+	if os.Getenv("RAW_ACTIVITY_ROOT") == "true" && (request.WorkflowState.GetExecutionInfo().GetActivityCount() != 1 || len(request.WorkflowState.ActivityInfos) != 0) {
+		return fmt.Errorf("snapshot has inconsistent completed activity state")
+	}
 	wantStatus := api.WORKFLOW_EXECUTION_STATUS_TERMINATED
 	if last.GetWorkflowExecutionCompletedEventAttributes() != nil {
 		wantStatus = api.WORKFLOW_EXECUTION_STATUS_COMPLETED
@@ -138,6 +144,13 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 			return fmt.Errorf("bootstrap receiver rows %q: %v", rows, err)
 		}
 		got, err := fullLocalHistory(ctx, b.receiver.workflow, b.name, b.run)
+		if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
+			id := uuid.MustParse(b.run.RunId)
+			pending, readErr := (&workerCluster{restoreCluster: b.receiver}).sql(ctx, fmt.Sprintf("SELECT count(*) FROM activity_info_maps WHERE run_id=decode('%x','hex')", id[:]))
+			if readErr != nil || pending != "0" {
+				return fmt.Errorf("bootstrap pending activity rows=%s: %v", pending, readErr)
+			}
+		}
 		if err != nil || !proto.Equal(got, b.want) {
 			return fmt.Errorf("bootstrap history mismatch after %d duplicates: %v", replay, err)
 		}
