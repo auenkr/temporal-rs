@@ -6,9 +6,18 @@ use crate::workflow::event_loader::EventLoader;
 use temporal_persistence::manager::execution::is_workflow_execution_not_found;
 use temporal_proto::temporal::api::enums::v1::{ParentClosePolicy, WorkflowIdConflictPolicy};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
+use temporal_proto::temporal::api::workflow::v1::{VersioningOverride, versioning_override::Override};
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use temporal_proto::temporal::server::api::workflow::v1::{ParentExecutionInfo, RootExecutionInfo};
+
+pub(super) fn child_override(value: &VersioningOverride) -> Result<VersioningOverride> {
+    let normalized = temporal_worker_versioning::overrides::to_v32(value);
+    match normalized {
+        Some(value) if matches!(value.r#override, Some(Override::AutoUpgrade(true))) => Ok(value),
+        _ => Err(Error::NotPorted("versioned child start")),
+    }
+}
 
 pub(super) fn require_active(state: &MutableState, shard: &dyn ShardContext) -> Result<()> {
     if !state
@@ -259,6 +268,11 @@ impl WorkflowApi {
                 workflow_id: target_workflow_id.clone(),
                 workflow_type: a.workflow_type.clone(),
                 task_queue: a.task_queue.clone(),
+                versioning_override: a
+                    .versioning_override
+                    .as_ref()
+                    .map(child_override)
+                    .transpose()?,
                 input: a.input.clone(),
                 header: a.header.clone(),
                 workflow_execution_timeout: a.workflow_execution_timeout,

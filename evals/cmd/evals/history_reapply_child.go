@@ -14,6 +14,7 @@ import (
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	workflow "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	server "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -52,6 +53,9 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		Namespace: name, WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue,
 		ParentClosePolicy: enums.PARENT_CLOSE_POLICY_TERMINATE, WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout,
 	}
+	if os.Getenv("REAPPLY_CHILD_AUTO") == "true" {
+		attrs.VersioningOverride = &workflow.VersioningOverride{Override: &workflow.VersioningOverride_AutoUpgrade{AutoUpgrade: true}}
+	}
 	spawn := &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
 		Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: attrs}}
 	if err := task(parent, base, 3, spawn); err != nil {
@@ -65,6 +69,9 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		return fmt.Errorf("parent checkpoint %v: %v", h, err)
 	}
 	execution := h.Events[5].GetChildWorkflowExecutionStartedEventAttributes().GetWorkflowExecution()
+	if !proto.Equal(h.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes().GetVersioningOverride(), attrs.VersioningOverride) {
+		return fmt.Errorf("child initiation override mismatch")
+	}
 	if execution.GetWorkflowId() != child.WorkflowId || execution.GetRunId() == "" {
 		return fmt.Errorf("started child %v", execution)
 	}
@@ -168,6 +175,9 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 	closed, err := fullLocalHistory(ctx, c, name, execution)
 	if err != nil || len(closed.GetEvents()) != 5 || !proto.Equal(closed.Events[0].GetWorkflowExecutionStartedEventAttributes().GetParentWorkflowExecution(), base) {
 		return fmt.Errorf("child history %v: %v", closed, err)
+	}
+	if !proto.Equal(closed.Events[0].GetWorkflowExecutionStartedEventAttributes().GetVersioningOverride(), attrs.VersioningOverride) {
+		return fmt.Errorf("child start override mismatch")
 	}
 	if hold != "" || relay != nil {
 		if !proto.Equal(closed.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
@@ -305,6 +315,9 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_ev
 		data, err = hex.DecodeString(childHex)
 		if err != nil || proto.Unmarshal(data, &info) != nil || info.ParentWorkflowId != base.WorkflowId || info.ParentRunId != base.RunId || info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != pending.Version || (remaining == 0) != deleted {
 			return "", 0, fmt.Errorf("child link parent=%s initiated=%d version=%d pending=%d remaining=%d", info.ParentRunId, info.ParentInitiatedId, info.ParentInitiatedVersion, pending.Version, remaining)
+		}
+		if os.Getenv("REAPPLY_CHILD_AUTO") == "true" && !info.GetVersioningInfo().GetVersioningOverride().GetAutoUpgrade() {
+			return "", 0, fmt.Errorf("missing durable child auto-upgrade override")
 		}
 		return row, version, nil
 	}

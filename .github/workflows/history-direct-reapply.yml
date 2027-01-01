@@ -37,6 +37,10 @@ on:
         type: boolean
         description: Kill History after durable child completion before the parent RPC
         default: false
+      child_auto:
+        type: boolean
+        description: Check explicit auto-upgrade overrides during child_swap
+        default: false
       child_swap:
         type: boolean
         description: Replace History before child completion with retained and deleted parents
@@ -132,6 +136,7 @@ jobs:
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
+      REAPPLY_CHILD_AUTO: ${{ inputs.child_auto && inputs.child_swap && 'true' || 'false' }}
       REAPPLY_CHILD_NETWORK: ${{ inputs.child_network && 'true' || 'false' }}
       REAPPLY_CHILD_RESPONSE: ${{ inputs.child_response && 'true' || 'false' }}
       REAPPLY_CHILD_ACK: ${{ (inputs.child_response || inputs.child_ack) && 'true' || 'false' }}
@@ -180,6 +185,9 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$REAPPLY_CHILD_AUTO" == true ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/command_attributes.rs
+          fi
           cargo build --locked -p temporal-server --bin temporal-server
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
             git restore crates/temporal-server/src/services/history/transfer.rs crates/temporal-client/src/history.rs
