@@ -816,3 +816,37 @@ Every receiver matched all 11 events and returned Failed with next ID 12.
 No pending work remained. Two duplicate deliveries preserved row versions,
 the failed history and the newer current run after workflow ID reuse. All
 eight cases regained readiness on reconnect.
+
+## Delayed workflow retry after exhausted activity attempts
+
+[Focused Actions run 53080226636](https://github.com/auenkr/temporal-rs/actions/runs/53080226636)
+passed all eight isolated cases at `f841c3a2f` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-propagate-chain-{2to4,4to2}`.
+
+The activity exhausted two attempts. Workflow failure 11 wrapped the exact
+activity failure and binary upstream cause, reported InProgress and named
+the successor. The next run started on attempt two with Retry initiator,
+one-second backoff, matching policy, first and previous run IDs and exact
+continued failure. Its task completed with a distinct binary result at event 5.
+
+The relay withheld ten HIGH history tasks per case, tracking each run's tip
+separately including the new-run batch. Both forced LOW snapshots were held
+until promotion with neither run in receiver SQL. Use the second LOW task
+as the readiness target. Install the linked failed predecessor with
+BypassCurrent. The completed retry requires the stored predecessor, matching
+forward link, version, failure and policy before BrandNew creation. Both
+require no competing current owner and immediate prior namespace ownership
+for delayed delivery. Successor-first recovery is outside this evidence.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145888 / 3145919 | 3145837 / 3145850 |
+| Rust → Go | 3145867 / 3145894 | 3145817 / 3145826 |
+| Go → Rust | 4194381 / 4194398 | 4194381 / 4194394 |
+| Rust → Rust | 3145853 / 3145880 | 3145817 / 3145826 |
+
+All receivers matched both histories and database statuses with no pending
+activities, buffered events or workflow tasks. Current-only reads returned
+the completed successor. Replaying each captured snapshot before and after
+workflow ID reuse preserved row versions, both histories and the newer owner.
+Every reconnect regained readiness. Longer chains remain unverified.
