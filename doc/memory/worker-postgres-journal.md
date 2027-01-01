@@ -132,3 +132,42 @@ The barriers deliberately order RPC completion, so this does not measure
 two in-flight writes inside History or overlapping Worker pollers. The
 manual workflow retains the three earlier cases alongside these two. Only
 the new orders ran in this follow-up. Stock controls remain separate.
+
+## Overlap inside one History owner
+
+[Four focused jobs at d1d785860](https://github.com/auenkr/temporal-rs/actions/runs/53059390045)
+passed. `worker-history-overlap.yml` runs the same restarted Rust Worker
+with Go Frontend and Matching against one History service per disposable
+cluster. The `gggr` jobs use pinned Go 6f1263af4e13f70502187053004d4680d582e043
+with a build overlay in requestcancelworkflow.Invoke. The `grgr` jobs add
+a probe around the Rust cancellation engine's request_lease. Both probes
+are confined to Actions and arm only for the fourth run selected by the
+journal. A launcher file names that run. It carries no recovery state.
+
+The Worker and public client both send before either records success.
+Separately, the History log must contain exactly six steps for the same
+process, shard and target with both independently computed request IDs.
+The designated first handler holds the workflow lease with an empty winner.
+It cannot proceed until the second handler has entered that same process
+and reached the point immediately before lease acquisition. The second
+handler acquires the lease with the first request ID already present.
+The checker then compares the forced database reload, journal decision,
+public counts, history event identity and cause. The rendezvous orders
+lease acquisition only. Neither probe writes a winner or alters the result.
+
+| History | First lease | PID / shard | Batch successes | Failures |
+| --- | --- | --- | ---: | ---: |
+| Go | Client | 6493 / 2 | 10 | 1 |
+| Go | Worker | 7066 / 2 | 11 | 0 |
+| Rust | Client | 6570 / 1 | 10 | 1 |
+| Rust | Worker | 6509 / 2 | 11 | 0 |
+
+Both RPCs succeeded in every job. In both client-first cases the Worker
+entered History first but lost the lease order and received no credit for
+the contested target. Each run verified one cancellation event on each of
+11 targets, two untouched exclusions and 14 records per SQL category.
+These observations prove concurrent handler lifetimes and serialized
+workflow mutations. They do not show simultaneous writes or measure how
+long the second request spent waiting inside the lock implementation.
+No Go/Rust attribution discrepancy was observed. Production sources and
+the earlier stock and ordered controls remain unchanged.
