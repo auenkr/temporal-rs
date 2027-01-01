@@ -14,8 +14,11 @@ run, namespace, selector, page number, both cursors and ordered workflow/run
 pairs. The activity fails with retryable `BatchJournalUnavailable` before it
 submits any target from that page. The Worker flushes held heartbeat details
 on failure. Restrict access to History and the journal because these details
-include the selected IDs and query. The Worker rejects a checkpoint whose JSON
-data exceeds 1 MiB. A deployment can impose a lower heartbeat limit.
+include the selected IDs and query. The Worker rejects a checkpoint whose serialized protobuf `Payloads`
+exceeds 1 MiB (1,048,576 bytes). This includes metadata and framing within
+the heartbeat details, excluding the outer RPC. Pinned Go checks
+`request.GetDetails().Size()` in `go/service/frontend/workflow_handler.go`.
+A deployment can impose a lower heartbeat limit.
 
 On resume the Worker checks the checkpoint identity and cursor against the
 activity. A matching committed row must agree on members and outgoing cursor.
@@ -74,3 +77,39 @@ The live run's quality job flagged an unnecessary reference in the cursor
 comparison. After removing it, the [quality-only recheck](https://github.com/auenkr/temporal-rs/actions/runs/53082663588)
 passed Worker formatting and locked all-target Clippy with warnings denied
 at `f1632e174`. The retained workflow is manual-only.
+
+## Failed-save heartbeat boundary
+
+[Run 53083343922](https://github.com/auenkr/temporal-rs/actions/runs/53083343922)
+passed all six isolated cases and the quality job at
+`3bdf61b99384c4ecc154c8786f0fca258794e140`. Each row below ran with both
+rollback and lost acknowledgement against Go `6f1263af4e13f70502187053004d4680d582e043`.
+
+| JSON bytes | Serialized details bytes | Result for each cut |
+| ---: | ---: | --- |
+| 1,048,543 | 1,048,575 | Recovered, 11/11 |
+| 1,048,544 | 1,048,576 | Recovered, 11/11 |
+| 1,048,545 | 1,048,577 | Non-retryable failure on attempt one |
+
+The old JSON-only guard would have accepted all three. The uninstrumented
+Rust test serialized 1,000-member selections. The disposable live build
+added trailing JSON whitespace to reach each exact size with two members
+and logged visibility page indices. The probe leaves the guard, membership
+and cursors intact. The workflow archives the patch and restores source.
+Worker formatting and locked all-target Clippy passed. The batcher filter
+passed 20 tests with one ignored.
+
+For accepted sizes the Go client reserialized the stored heartbeat on
+attempts two and three and measured the exact requested length both times.
+Progress stayed at 4/11 with zero failures until recovery. Each page was
+listed once, with eleven dispatches, eleven effects and two exclusions.
+
+Above the limit, History recorded non-retryable `BatchJournalError` with
+`batch page save checkpoint is 1048577 bytes, limit is 1048576 bytes`.
+The Worker listed only pages zero through two, once each, and dispatched
+only the four confirmed prefix cancellations. This held even when the
+third selection had committed. Go Describe reported FAILED with 0/0 and
+zero failures. These terminal counters do not undo earlier effects. History
+and journal checks found four singly canceled runs and nine open runs
+including both controls. Keep the external fence in place when reconciling
+partial effects. The manual matrix retains all earlier scenarios.

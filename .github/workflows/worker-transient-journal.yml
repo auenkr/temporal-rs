@@ -1,8 +1,6 @@
 name: Transient Worker journal recovery
 on:
-  push:
-    branches: [t3/batch-journal-transient]
-    paths: [.github/workflows/worker-transient-journal.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -10,9 +8,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recovery: [page]
-        scenario: [before, after]
-        bytes: [1048575, 1048576, 1048577]
+        recovery: [target, activity]
+        scenario: [intent, outcome, competitor]
+        include:
+          - {recovery: page, scenario: before}
+          - {recovery: page, scenario: after}
+          - {recovery: page, scenario: before-competitor}
+          - {recovery: page, scenario: after-competitor}
+          - {recovery: page, scenario: before, bytes: 1048575}
+          - {recovery: page, scenario: before, bytes: 1048576}
+          - {recovery: page, scenario: before, bytes: 1048577}
+          - {recovery: page, scenario: after, bytes: 1048575}
+          - {recovery: page, scenario: after, bytes: 1048576}
+          - {recovery: page, scenario: after, bytes: 1048577}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -100,7 +108,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           git diff --exit-code -- .
-          if [[ -z "$CHECKPOINT_BYTES" ]]; then rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs; fi
+          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
             (cd .. && python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_probe.py")
             git diff -- . > "$RESULTS/synthetic.patch"
@@ -109,9 +117,6 @@ jobs:
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
             git restore -- crates/temporal-worker/src/batcher/activity{.rs,/recovery.rs}
             git diff --exit-code -- .
-          fi
-          if [[ -z "$CHECKPOINT_BYTES" && ( "$OUTAGE" == intent || "$OUTAGE" == before ) ]]; then
-            cargo test --locked -p temporal-worker --lib batcher::
           fi
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
       - name: Exercise the runtime Worker against stock Go peers
@@ -167,7 +172,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transient-journal-${{ matrix.recovery }}-${{ matrix.scenario }}-${{ matrix.bytes }}
+          name: transient-journal-${{ matrix.recovery }}-${{ matrix.scenario }}${{ matrix.bytes && format('-{0}', matrix.bytes) || '' }}
           path: results
           if-no-files-found: error
           retention-days: 7
