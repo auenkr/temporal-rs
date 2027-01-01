@@ -23,7 +23,8 @@ import (
 
 // The isolated runner routes writes and the first public poll to child 1.
 // Subsequent polls go to the root to receive the forwarded head of the FIFO.
-func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string, goAPI, rustAPI wf.WorkflowServiceClient, swapHistory func() error) error {
+func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string, goAPI, rustAPI wf.WorkflowServiceClient, swapHistory func(func() error) error) error {
+	both := swapHistory != nil && os.Getenv("EVALS_GAP_BOTH") == "true"
 	db, err := workflowEvalDB(ctx)
 	if err != nil {
 		return err
@@ -100,7 +101,11 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 			return err
 		}
 		fmt.Printf("Gap durable %s to %s stage=%s ids=%v lease=%d ack=%d count=%d rows=%d\n", owner, next, stage, ids, current, info.AckLevel, info.ApproximateBacklogCount, rows)
-		if swapHistory != nil && lease != 0 && current != lease {
+		if both && stage == "history" {
+			if current <= lease {
+				return fmt.Errorf("replacement did not advance Matching lease %d", lease)
+			}
+		} else if swapHistory != nil && lease != 0 && current != lease {
 			return fmt.Errorf("fixed Matching lease changed from %d to %d", lease, current)
 		}
 		if info.TaskType != kind || len(info.Subqueues) == 0 || info.Subqueues[0].AckLevel != info.AckLevel || info.AckLevel < ack || current < lease || stage == "reloaded" && current <= lease || gap && (info.AckLevel >= ids[0] || rows != gapRows) {
@@ -196,10 +201,17 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 				}
 			}
 			if swapHistory != nil {
-				if err := swapHistory(); err != nil {
+				if err := swapHistory(func() error {
+					if err := heartbeat(true); err != nil {
+						return err
+					}
+					return gapCancelHistory(ctx, ns, runs[1], apis, 10)
+				}); err != nil {
 					return err
 				}
-				identities["local"] = true
+				if !both {
+					identities["local"] = true
+				}
 				stage = "history"
 			} else if expiry {
 				pid := c.PIDs()["matching"]
@@ -296,7 +308,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 	}
 	rootPollers := map[string]bool{"root": true}
-	if swapHistory != nil {
+	if swapHistory != nil && !both {
 		rootPollers["local"] = true
 	}
 	var head []byte
@@ -463,7 +475,11 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err := emptyPoll(17 * time.Second); err != nil {
 		return err
 	}
-	if err := enqueue(2, owner, 1, rootPollers); err != nil {
+	freshOwner := owner
+	if both {
+		freshOwner = next
+	}
+	if err := enqueue(2, freshOwner, 1, rootPollers); err != nil {
 		return err
 	}
 	if swapHistory != nil {
@@ -485,7 +501,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err := emptyPoll(8 * time.Second); err != nil {
 		return err
 	}
-	if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, rootPollers, false); err != nil {
+	if _, err := awaitMultipart(ctx, ns, freshOwner, q.Name, apis, kind, 0, rootPollers, false); err != nil {
 		return err
 	}
 	for i := range runs {

@@ -124,28 +124,66 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			if history == cluster.Rust {
 				peer = cluster.Go
 			}
-			for _, next := range []string{history, peer, peer, history} {
+			both := os.Getenv("EVALS_GAP_BOTH") == "true"
+			for step, next := range []string{history, peer, peer, history} {
 				previous := history
-				swap := func() error {
-					if err := c.SwapHistory(ctx, next); err != nil {
+				nextMatching := matching
+				if both && previous != next {
+					nextMatching = cluster.Rust
+					if matching == cluster.Rust {
+						nextMatching = cluster.Go
+					}
+				}
+				first, second := "history", "matching"
+				if both && (step == 1 || step == 2) {
+					first, second = second, first
+				}
+				replace := func(service string) error {
+					var err error
+					if service == "history" {
+						err = c.SwapHistory(ctx, next)
+					} else {
+						err = c.SwapMatching(ctx, nextMatching)
+					}
+					if err != nil {
 						return err
 					}
 					after := c.PIDs()
 					for role, pid := range pids {
-						if after[role] == 0 || (role == "history") != (after[role] != pid) {
+						if after[role] == 0 || (role == service) != (after[role] != pid) {
 							return fmt.Errorf("unexpected process change: %v -> %v", pids, after)
 						}
 					}
-					pids["history"], history = after["history"], next
+					pids[service] = after[service]
+					if service == "history" {
+						history = next
+					}
 					return verify()
 				}
-				if err := gapRestart(ctx, c, ns, matching, matching, api, wf.NewWorkflowServiceClient(rustConn), swap); err != nil {
+				swap := func(midpoint func() error) error {
+					if err := replace(first); err != nil {
+						return err
+					}
+					if !both {
+						return nil
+					}
+					if err := midpoint(); err != nil {
+						return fmt.Errorf("after %s replacement: %w", first, err)
+					}
+					return replace(second)
+				}
+				if err := gapRestart(ctx, c, ns, matching, nextMatching, api, wf.NewWorkflowServiceClient(rustConn), swap); err != nil {
 					return fmt.Errorf("History %s to %s: %w", previous, next, err)
 				}
 				if c.PIDs()["matching"] != pids["matching"] {
 					return fmt.Errorf("Matching changed during History handoff")
 				}
-				fmt.Printf("Gap History %s to %s matching=%s pid=%d rustCompletion=%s\n", previous, next, matching, pids["matching"], os.Getenv("CHASM_RUST_HISTORY"))
+				if both {
+					fmt.Printf("Gap both first=%s history=%s->%s matching=%s->%s rustCompletion=%s\n", first, previous, next, matching, nextMatching, os.Getenv("CHASM_RUST_HISTORY"))
+					matching = nextMatching
+				} else {
+					fmt.Printf("Gap History %s to %s matching=%s pid=%d rustCompletion=%s\n", previous, next, matching, pids["matching"], os.Getenv("CHASM_RUST_HISTORY"))
+				}
 			}
 			return verify()
 		}
