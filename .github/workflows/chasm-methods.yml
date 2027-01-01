@@ -52,16 +52,21 @@ jobs:
           mkdir -p bin results
           gofmt evals/core-parity/chasm.go.inc > results/chasm_methods.go
           gofmt evals/core-parity/chasm_cross.go.inc > results/chasm_cross.go
+          gofmt evals/core-parity/chasm_manual.go.inc > results/chasm_manual.go
+          gofmt evals/core-parity/chasm_tracked.go.inc > results/chasm_tracked.go
+          gofmt evals/core-parity/chasm_interval.go.inc > results/chasm_interval.go
           cp results/chasm_*.go evals/internal/scenarios/
           sed -i '/selected := scenarios.All/a\ if os.Getenv("EVALS_SCENARIO")=="chasm_methods" {selected=[]scenarios.Scenario{scenarios.CHASMMethods(impl["history"])}}' evals/cmd/evals/main.go
           grep -F 'scenarios.CHASMMethods' evals/cmd/evals/main.go
           go -C evals build -o ../bin/evals ./cmd/evals
-      - name: Build pinned Go and default Rust
+      - name: Build pinned Go and isolate the automatic start sender
         run: |
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd rust
           rustup toolchain install --no-self-update
+          sed -i '/^    ) -> Result<BufferedStart, ServiceError> {$/r crates/temporal-history/src/engine/scheduler_interval_fixture.rs.inc' crates/temporal-history/src/engine/scheduler.rs
+          test "$(grep -c 17239 crates/temporal-history/src/engine/scheduler.rs)" = 1
           cargo build --locked -p temporal-server
       - name: Compare isolated History owners
         working-directory: evals
@@ -78,7 +83,15 @@ jobs:
           done
           python3 core-parity/check_chasm.py ../results || failed=1
           python3 core-parity/check_cross.py ../results || failed=1
+          python3 core-parity/check_manual.py ../results || failed=1
+          python3 core-parity/check_tracked.py ../results || failed=1
+          python3 core-parity/check_interval.py ../results || failed=1
           exit "$failed"
+      - name: Compile the unmodified default History implementation
+        working-directory: rust
+        run: |
+          git restore --source=HEAD -- crates/temporal-history/src/engine/scheduler.rs
+          cargo build --locked -p temporal-server
       - name: Check standalone retry timers
         working-directory: rust
         run: "cargo test --locked -p temporal-history --lib standalone_retry::"

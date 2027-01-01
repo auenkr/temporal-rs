@@ -29,6 +29,11 @@ type crossCase func(context.Context, string) error
 
 func (p *methodProbe) crossOwners(ctx context.Context) error {
 	original := p.owner
+	stop, err := p.dispatchRelay()
+	if err != nil {
+		return err
+	}
+	defer stop()
 	other := map[string]string{"go": "rust", "rust": "go"}[original]
 	file, err := os.Create(filepath.Join(os.Getenv("RESULTS"), original+"-cross.jsonl"))
 	if err != nil {
@@ -40,7 +45,11 @@ func (p *methodProbe) crossOwners(ctx context.Context) error {
 		name  string
 		check crossCase
 	}{
+		{"interval", p.intervalCase(original)},
+		{"tracked", p.trackedCase(original)},
+		{"manual", p.manualCase(original)},
 		{"schedule", p.crossSchedule()}, {"deleted", p.crossDeleted()}, {"paused", p.crossActivity("paused")}, {"delayed", p.crossActivity("delayed")}, {"running", p.crossActivity("running")},
+		{"oversized", p.oversizedCase(original)},
 	}
 	var failures []error
 	for i, phase := range []string{"seed", "takeover", "return"} {

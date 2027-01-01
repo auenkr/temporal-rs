@@ -137,7 +137,7 @@ pub fn record_successes(
     // The others of an active schedule are waiting for an attempt.
     #[cfg(feature = "eval-scheduler-chain")]
     let active = active || buffer::automatic(scheduler, &state);
-    if !active && !settled(&state) {
+    if !active && !settled(&state) && active::pending(&ctx.as_context(), root).is_err() {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }
     let generator = ctx

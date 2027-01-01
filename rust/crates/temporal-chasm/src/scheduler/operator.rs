@@ -105,7 +105,8 @@ impl<'a> Change<'a> {
                     }
                     completion::log(ctx, root, format!("{verb} via API: {notes}"))?;
                 }
-                finish_change(ctx, root)
+                finish_change(ctx, root)?;
+                manual::enqueue(ctx, root, patch)
             }
         }
     }
