@@ -93,6 +93,8 @@ func TestS3DirectRestart(t *testing.T) {
 	var requests []string
 	var groupSizes []int
 	var attemptsInGroup int
+	var lastHead time.Time
+	var retryGaps []time.Duration
 	started := make(chan time.Time, 1)
 	held := make(chan struct{})
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +131,10 @@ func TestS3DirectRestart(t *testing.T) {
 					attemptsInGroup = 0
 				}
 				if index == "2" && r.Method == "HEAD" {
+					if attemptsInGroup > 0 {
+						retryGaps = append(retryGaps, now.Sub(lastHead).Round(time.Millisecond))
+					}
+					lastHead = now
 					attemptsInGroup++
 					if elapsed >= outageDuration {
 						measuring = false
@@ -539,10 +545,22 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		groups := append(groupSizes, attemptsInGroup)
 		t.Logf("%s to %s outage %s failures %d HEAD2 attempts per pass %v", first, second, outageDuration, failures, groups)
 		t.Logf("verification timeline %s", strings.Join(requests, " | "))
+		t.Logf("within-pass HEAD2 retry gaps %v", retryGaps)
 		incomplete := measuring || failures < 2
 		mu.Unlock()
 		if incomplete {
 			t.Fatal("retention before successful final HEAD retry")
+		}
+		// Full jitter permits individual immediate retries. Detect sustained
+		// 50/100ms windows across passes without requiring equal random draws.
+		var paced int
+		for _, gap := range retryGaps {
+			if gap > 250*time.Millisecond {
+				paced++
+			}
+		}
+		if len(retryGaps) < 6 || paced < 2 {
+			t.Fatalf("insufficient evidence of Go-scale retry pacing: %v", retryGaps)
 		}
 		for _, count := range groups {
 			if count < 1 || count > 3 {
