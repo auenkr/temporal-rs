@@ -39,6 +39,7 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 		b.fair.restore = os.Getenv("MATCHING_COUNTER_RESTORE") == "true"
 		if os.Getenv("MATCHING_COUNTER_EVICTION") == "true" {
 			b.fair.eviction = &counterEviction{load: os.Getenv("MATCHING_SKETCH_LOAD") == "true"}
+			b.fair.eviction.cold = os.Getenv("MATCHING_COLD_KEYS") == "true"
 		}
 	}
 	if err := b.appendRuns(ctx, b.initialCount()); err != nil {
@@ -152,6 +153,7 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 	for _, run := range b.runs {
 		pending[run.GetID()] = run
 	}
+	var positions coldPositions
 	// Reserve one slot per expected receipt. An empty OK retries the same
 	// slot, so a fast worker cannot leave a slower one polling past drain.
 	for wave := 0; len(pending) > 0; wave++ {
@@ -190,6 +192,9 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 				return fmt.Errorf("%s unexpected or duplicate receipt %v attempt=%d start=%d", pair, exec, task.GetAttempt(), task.GetStartedEventId())
 			}
 			delete(pending, run.GetID())
+			if b.fair != nil && b.fair.eviction != nil && b.fair.eviction.cold {
+				positions.record(b, run.GetID(), len(pending))
+			}
 			_, err := b.env.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
 				Namespace: b.env.Namespace, TaskToken: task.TaskToken, Identity: r.worker,
 				Commands: []*command.Command{{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
@@ -212,6 +217,11 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 	}
 	if len(b.runs) != want {
 		return fmt.Errorf("unexpected batch size %d", len(b.runs))
+	}
+	if b.fair != nil && b.fair.eviction != nil && b.fair.eviction.cold {
+		if err := positions.compare(pair); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("batch drain pair=%s trial=%s receipts=%d since_join_ms=%d\n", pair, os.Getenv("MATCHING_RECONNECT_TRIAL"), len(b.runs), time.Since(joined).Milliseconds())
 	return nil

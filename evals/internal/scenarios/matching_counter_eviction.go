@@ -15,6 +15,7 @@ const counterLimit = 100
 
 type counterEviction struct {
 	load     bool
+	cold     bool
 	departed map[string]int64
 	retained string
 	evicted  string
@@ -29,6 +30,9 @@ func (b *reconnectBatch) initialCount() int {
 
 func (b *reconnectBatch) refillCount() int {
 	if b.fair != nil && b.fair.eviction != nil {
+		if b.fair.eviction.cold {
+			return 4 + hotExtra
+		}
 		return 4 // leave a single last receipt after concurrent waves
 	}
 	return refillTasks
@@ -40,6 +44,12 @@ func (e *counterEviction) key(index int) string {
 	}
 	if e.load {
 		return []string{"promoted", "amber", "blue", "cyan", "amber"}[index-counterLimit]
+	}
+	if e.cold && index >= counterLimit+3 {
+		if index < counterLimit+3+hotExtra {
+			return "promoted"
+		}
+		index -= hotExtra
 	}
 	return []string{"promoted", e.retained, "promoted", e.evicted, "fresh"}[index-counterLimit]
 }
@@ -116,6 +126,9 @@ func (f *fairCleanup) checkEvictionPasses(order []client.WorkflowRun, pending ma
 	}
 	// Twenty completed tied rows give a pass floor of 1000. The retained
 	// keys advance by their stride. The evicted key starts at the floor.
+	if f.eviction.cold {
+		return f.checkColdPasses(order[counterLimit+1:], pending)
+	}
 	var passes [4]int64
 	for i, run := range order[counterLimit+1:] {
 		id := run.GetID()
