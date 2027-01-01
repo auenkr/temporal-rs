@@ -388,7 +388,10 @@ async fn repeats_within_the_time_of_the_caller() {
         .add_workflow_task(request(Duration::from_millis(500)))
         .await
         .unwrap_err();
-    assert_eq!((error.code(), error.message()), (Code::Unavailable, "try again"));
+    assert_eq!(
+        (error.code(), error.message()),
+        (Code::Unavailable, "try again")
+    );
     assert!(begin.elapsed() < Duration::from_millis(450));
     assert_eq!(server.take().len(), 1);
 
