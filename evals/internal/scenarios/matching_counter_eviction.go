@@ -16,6 +16,7 @@ const counterLimit = 100
 type counterEviction struct {
 	load     bool
 	cold     bool
+	victim   string
 	departed map[string]int64
 	retained string
 	evicted  string
@@ -40,7 +41,13 @@ func (b *reconnectBatch) refillCount() int {
 
 func (e *counterEviction) key(index int) string {
 	if index < counterLimit {
+		if e.victim == "tie-036" {
+			index = (index + 37) % counterLimit
+		}
 		return fmt.Sprintf("tie-%03d", index)
+	}
+	if e.victim != "" && index >= probeEnd {
+		return "promoted"
 	}
 	if e.load {
 		return []string{"promoted", "amber", "blue", "cyan", "amber"}[index-counterLimit]
@@ -110,14 +117,20 @@ func (e *counterEviction) verify(phase string, entries int, got, allocated map[s
 	} else if !maps.Equal(got, e.departed) {
 		return fmt.Errorf("%s changed the persisted counter set", phase)
 	}
-	fmt.Printf("eviction phase=%s retained=%s evicted=%s tied=99 promoted=%d\n", phase, e.retained, e.evicted, got["promoted"])
+	if e.victim != "" && e.evicted != e.victim {
+		return fmt.Errorf("%s evicted %s instead of unique minimum %s", phase, e.evicted, e.victim)
+	}
+	fmt.Printf("eviction phase=%s retained=%s evicted=%s promoted=%d\n", phase, e.retained, e.evicted, got["promoted"])
 	return nil
 }
 
 func (f *fairCleanup) checkEvictionPasses(order []client.WorkflowRun, pending map[string]client.WorkflowRun) error {
 	for i, run := range order[:counterLimit+1] {
 		key, level := f.keys[run.GetID()], f.levels[run.GetID()]
-		if i < counterLimit && (key == "promoted" || level.pass != 1000) || i == counterLimit && (key != "promoted" || level.pass != 2000) {
+		if e := f.eviction; e.victim != "" && i < counterLimit && (key == e.victim) != (e.key(i) == e.victim) {
+			return fmt.Errorf("unexpected victim allocation at %d: %s", i, key)
+		}
+		if i < counterLimit && (key == "promoted" || level.pass != int64(1000/f.weight(key))) || i == counterLimit && (key != "promoted" || level.pass != 2000) {
 			return fmt.Errorf("unexpected initial counter %s level=%v index=%d", key, level, i)
 		}
 	}

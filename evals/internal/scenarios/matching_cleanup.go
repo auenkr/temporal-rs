@@ -124,6 +124,13 @@ func (b *reconnectBatch) snapshot(ctx context.Context, pending map[string]client
 
 func (b *reconnectBatch) afterWave(ctx context.Context, wave int, pending map[string]client.WorkflowRun) error {
 	const refillWave = refillAfter/batchPollers - 1
+	if b.streaming() && wave > refillWave && wave <= refillWave+streamWaves {
+		if err := b.appendRuns(ctx, 1); err != nil {
+			return err
+		}
+		run := b.runs[len(b.runs)-1]
+		pending[run.GetID()] = run
+	}
 	if wave == refillWave {
 		if err := waitForGCInterval(ctx); err != nil {
 			return err
@@ -162,6 +169,11 @@ func (b *reconnectBatch) afterWave(ctx context.Context, wave int, pending map[st
 			return err
 		}
 		if err == nil && (wave != refillWave+1 || old < b.cleanup.oldCount) {
+			if b.streaming() && wave > refillWave && wave <= refillWave+streamWaves {
+				if err := b.checkStreamWrite(wave - refillWave); err != nil {
+					return err
+				}
+			}
 			fmt.Printf("cleanup wave=%d original_rows=%d pending=%d first_pending=%d last_id=%d\n", wave, old, len(pending), first, b.cleanup.lastID)
 			if wave == refillWave {
 				b.cleanup.oldCount = old

@@ -41,6 +41,12 @@ type fairCleanup struct {
 }
 
 func (f *fairCleanup) weight(key string) float32 {
+	if f.eviction != nil && f.eviction.victim != "" && key == f.eviction.victim {
+		if key == "tie-036" {
+			return 4
+		}
+		return 2
+	}
 	if f.eviction != nil && key == "promoted" {
 		return 0.5
 	}
@@ -73,7 +79,12 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 	}
 	b.fair.keys[id] = key
 	b.runs = append(b.runs, b.env.Client.GetWorkflow(ctx, id, res.RunId))
-	if b.fair.eviction != nil && len(b.runs) >= counterLimit {
+	if b.streaming() && len(b.runs) > probeEnd {
+		// Completed rows may already be deleted. The next snapshot waits for
+		// this specific pending workflow and checks its stored bytes.
+		return nil
+	}
+	if b.fair.eviction != nil && (len(b.runs) >= counterLimit || b.streaming() && (len(b.runs) == 1 || len(b.runs) == counterLimit-1)) {
 		return b.waitForEvictionWrite(ctx, id)
 	}
 	return nil

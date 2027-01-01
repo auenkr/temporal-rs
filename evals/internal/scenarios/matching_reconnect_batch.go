@@ -40,6 +40,12 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 		if os.Getenv("MATCHING_COUNTER_EVICTION") == "true" {
 			b.fair.eviction = &counterEviction{load: os.Getenv("MATCHING_SKETCH_LOAD") == "true"}
 			b.fair.eviction.cold = os.Getenv("MATCHING_COLD_KEYS") == "true"
+			if os.Getenv("MATCHING_COLD_STREAM") == "true" {
+				b.fair.eviction.victim = "tie-000"
+				if os.Getenv("MATCHING_RECONNECT_TRIAL") == "2" {
+					b.fair.eviction.victim = "tie-036"
+				}
+			}
 		}
 	}
 	if err := b.appendRuns(ctx, b.initialCount()); err != nil {
@@ -214,12 +220,15 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 	want := b.initialCount()
 	if b.cleanup != nil {
 		want += b.refillCount()
+		if b.streaming() {
+			want += streamWaves
+		}
 	}
 	if len(b.runs) != want {
 		return fmt.Errorf("unexpected batch size %d", len(b.runs))
 	}
 	if b.fair != nil && b.fair.eviction != nil && b.fair.eviction.cold {
-		if err := positions.compare(pair); err != nil {
+		if err := positions.compare(pair, want-probeEnd); err != nil {
 			return err
 		}
 	}
