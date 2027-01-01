@@ -1324,3 +1324,32 @@ SyncHSM and both fresh LOW tasks replayed; original HIGH did not replay
 again. Passive history and callback checks passed and the durable minimum
 and ACK reached 5242880 on reconnect. Processing did not imply durability
 with the fixture's 20s throttle. No server instrumentation was needed.
+
+## Planned sender cutover after natural persistence
+
+Actions 53093732140 (`f9512e381`, `tiered-swap-partial-planned`) passed
+Go→Go→Go, Go→Rust→Go and Rust→Go→Rust on 2→4 and 4→2. It reuses the
+processing barrier and 20s intermediate throttle of immediate control
+53091361486, but delays SIGTERM until the following read-only checks pass:
+
+1. Keep the owner and normal ACK traffic running. For the selected source
+   shard and mapped reader, read the persisted shard range ID and three
+   canonical queue scopes together. Require unchanged ownership, monotonic
+   lanes, overall = min(HIGH, LOW), LOW at the held inclusive boundary and
+   HIGH beyond it. Live status alone cannot prove this. No forced writes.
+2. Poll 500ms apart with a deadline. The 1s negative control blocked all
+   six at `[3145737,4194304,3145737]`. A separate 45s budget with the same
+   owner observed `[4194305,4194306,4194305]` after 16.9–18.0s. On a stall,
+   abort the planned replacement; never treat elapsed time as readiness.
+   A read error, malformed state, regression or epoch change also fails closed.
+3. Check passive history and callback state, stop and reap the sender, then
+   re-read SQL before launching its replacement. All six checkpoints held.
+   Only fresh SyncHSM replayed, versus three LOW tasks on immediate exit.
+   Fresh History arrived once total. Passive history stayed at 13 events,
+   the callback tree and local request ID were unchanged, and ACK and
+   durable minimum converged to 5242880 after reconnect.
+
+The short budget exercises delayed persistence, not a database outage.
+These timings are not a flush guarantee. The exact LOW equality relies on
+this fixture's deliberate hold; the selected reader is not evidence that
+all other readers are ready, nor does this check fence concurrent owners.
