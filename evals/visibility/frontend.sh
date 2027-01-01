@@ -5,6 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 cp evals/visibility/frontend.go.inc go/service/frontend/es_visibility_eval_test.go
 printf '\nvar NewEvalManager = newVisibilityManagerImpl\n' >> go/common/persistence/visibility/visibility_manager_impl.go
 cd rust
+cargo build --locked -p temporal-server --bin temporal-server
 frontend=crates/temporal-frontend
 cp evals/elasticsearch_frontend.rs "$frontend/src/workflow_handler/tests/elasticsearch_frontend.rs"
 printf '\nmod elasticsearch_frontend;\n' >> "$frontend/src/workflow_handler/tests.rs"
