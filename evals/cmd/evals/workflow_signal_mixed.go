@@ -101,6 +101,45 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		if err := pairedFrontendMembers(ctx, conn); err != nil {
 			return err
 		}
+		if os.Getenv("EVALS_MEMBER_PAGES") == "true" {
+			restart := func() error {
+				old := cmd.Process.Pid
+				if err := stopRestoreServer(cmd); err != nil {
+					return err
+				}
+				replacement, err := second.launch(ctx, os.Getenv("NAMESPACE_FRONTEND"), "rust-restart", "frontend")
+				cmd = replacement
+				if err != nil {
+					return err
+				}
+				if old == cmd.Process.Pid {
+					return fmt.Errorf("Rust Frontend did not restart")
+				}
+				if err := c.WaitForFrontendPair(ctx); err != nil {
+					return err
+				}
+				if err := verify(); err != nil {
+					return err
+				}
+				if err := c.StopService("frontend"); err != nil {
+					return err
+				}
+				if err := c.StartService(ctx, "frontend"); err != nil {
+					return err
+				}
+				if pids["frontend"] == c.PIDs()["frontend"] {
+					return fmt.Errorf("Go Frontend did not restart")
+				}
+				pids["frontend"] = c.PIDs()["frontend"]
+				return verify()
+			}
+			if err := frontendMemberPages(ctx, ns, restart); err != nil {
+				return err
+			}
+			if err := pairedFrontendMembers(ctx, conn); err != nil {
+				return err
+			}
+		}
 		return verify()
 	}
 	if held && os.Getenv("EVALS_DESCRIBE_QUEUE") == "true" {
