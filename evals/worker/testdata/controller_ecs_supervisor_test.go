@@ -28,7 +28,11 @@ func newSupervisor(t *testing.T, ctx context.Context, addr string, env ...string
 	return supervisorVersion(t, ctx, addr, "supervise_cutover", env...)
 }
 func supervisorVersion(t *testing.T, ctx context.Context, addr, version string, env ...string) *supervisor {
-	cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::"+version, "--nocapture")
+	s:=beginSupervisor(t,ctx,addr,version,env...)
+ require.Equal(t,"online",s.read());return s
+}
+func beginSupervisor(t *testing.T,ctx context.Context,addr,version string,env ...string)*supervisor{
+ cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::"+version, "--nocapture")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Dir = t.TempDir()
 	lock := cmd.Dir + "/dispatch.lock"
@@ -47,7 +51,6 @@ func supervisorVersion(t *testing.T, ctx context.Context, addr, version string, 
 			cmd.Wait()
 		}
 	})
-	require.Equal(t, "online", s.read())
 	return s
 }
 func (s *supervisor) read() string {

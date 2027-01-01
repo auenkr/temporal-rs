@@ -31,7 +31,7 @@ func EvalECS(ctx workflow.Context, service string, size int) error {
 }
 
 func TestPlannedCutover(t *testing.T) {
-	for _, mode := range []string{"clean", "unresolved", "supervisors", "children", "ambiguous-child", "startup", "shutdown", "upgrade-active", "upgrade-released", "upgrade-ambiguous"} {
+	for _, mode := range []string{"clean", "unresolved", "supervisors", "children", "ambiguous-child", "startup", "shutdown", "upgrade-active", "upgrade-released", "upgrade-ambiguous", "upgrade-journal"} {
 		t.Run(mode, func(t *testing.T) { privateECS(t, "ecs", "ecs", false, mode) })
 	}
 }
@@ -154,7 +154,7 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 			}
 			check(run, 1, false)
 		}
-		if strings.HasPrefix(mode, "upgrade-") {
+		if mode=="upgrade-journal"{journalUpgrade(t,ctx,addr,env,query,work)}else if strings.HasPrefix(mode, "upgrade-") {
 			upgradeSupervisor(t, ctx, addr, env, query, mode, work)
 		} else if mode == "shutdown" {
 			shutdownBoundaries(t, ctx, root, addr, env, query, cluster, work)

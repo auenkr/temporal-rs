@@ -9,10 +9,14 @@ async fn supervise_cutover() {
     local.try_lock().unwrap();
     let owner = uuid::Uuid::new_v4().to_string();
     let mut db = connect(addr).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), initialize_receipts(&mut db))
-        .await
-        .expect("receipt initialization timed out")
-        .expect("incompatible supervisor layout");
+    match tokio::time::timeout(Duration::from_secs(3),initialize_receipts(&mut db)).await {
+        Ok(Ok(())) => (),
+        Ok(Err(sqlx::Error::Protocol(reason))) if reason=="unexpected receipt table" => {
+            println!("supervisor=incompatible");
+            return;
+        }
+        failure => panic!("receipt initialization failed: {failure:?}"),
+    }
     let mut epoch = 0_i64;
     let report = |status: &str| {
         println!("supervisor={status}");
@@ -218,14 +222,20 @@ async fn initialize_receipts(db: &mut PgConnection) -> Result<(), sqlx::Error> {
     .execute(&mut *tx)
     .await?;
     let compatible=sqlx::query_scalar::<_,bool>(r#"
-        SELECT count(*)=2 AND bool_and(a.attnotnull AND (
+        SELECT count(*)=2 AND bool_and(r.relkind='r' AND r.relpersistence='p'
+            AND NOT r.relrowsecurity AND NOT r.relispartition
+            AND a.attnotnull AND a.attgenerated='' AND a.attidentity='' AND (
             (a.attname='epoch' AND a.atttypid='bigint'::regtype AND EXISTS (
-                SELECT FROM pg_constraint c WHERE c.conrelid=a.attrelid AND c.contype='p' AND c.conkey=ARRAY[a.attnum]))
+                SELECT FROM pg_constraint c WHERE c.conrelid=a.attrelid AND c.contype='p' AND NOT c.condeferrable AND c.conkey=ARRAY[a.attnum]))
             OR (a.attname='owner' AND a.atttypid='text'::regtype)))
-        FROM pg_attribute a WHERE a.attrelid='eval_releases'::regclass AND a.attnum>0 AND NOT a.attisdropped
+        FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid WHERE a.attrelid='eval_releases'::regclass AND a.attnum>0 AND NOT a.attisdropped
     "#).fetch_one(&mut *tx).await?;
     if !compatible {
         return Err(sqlx::Error::Protocol("unexpected receipt table".into()));
+    }
+    // Test barrier after transactional DDL and validation, before commit.
+    if std::env::var_os("INIT_BARRIER").is_some(){
+        sqlx::query("SELECT pg_advisory_xact_lock(127129, 2)").execute(&mut *tx).await?;
     }
     tx.commit().await
 }
