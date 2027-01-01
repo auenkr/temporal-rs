@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	pb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/log"
@@ -26,7 +27,7 @@ import (
 
 func TestCassandraQueues(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	cfg := config.Cassandra{Hosts: "127.0.0.1", Port: 9042, Keyspace: "matching_test"}
 	logger := log.NewNoopLogger()
@@ -143,6 +144,62 @@ func TestCassandraQueues(t *testing.T) {
 	raw, err := cluster.CreateSession()
 	require.NoError(t, err)
 	defer raw.Close()
+	if os.Getenv("HISTORY_RF3") == "true" {
+		ring := func(action string) {
+			cmd := exec.CommandContext(ctx, "bash", filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "evals/matching/testdata/cassandra/ring.sh"), action)
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			require.NoError(t, cmd.Run())
+		}
+		wait := func(file string, timeout time.Duration) {
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(filepath.Join(dir, file))
+				return err == nil
+			}, timeout, 50*time.Millisecond, file)
+		}
+		release := func(file string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, file), nil, 0600))
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("RUST_QUEUES"), "interrupt", dir)
+		cmd.Env = append(os.Environ(), "QUEUE_CAS_GATE="+dir)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		require.NoError(t, cmd.Start())
+		defer func() {
+			if cmd.ProcessState == nil {
+				cancel()
+				_ = cmd.Wait()
+			}
+		}()
+		wait("deleted", 20*time.Second)
+		verify(5, order[5:])
+		var version int64
+		readVersion := func() error {
+			return raw.Query("SELECT version FROM queues WHERE queue_type=3 AND queue_name='race'").Consistency(gocql.LocalQuorum).WithContext(ctx).Scan(&version)
+		}
+		require.NoError(t, readVersion())
+		require.Zero(t, version)
+		ring("outage")
+		release("resume")
+		req := &p.InternalEnqueueMessageRequest{QueueType: 3, QueueName: "race", Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{8, 9}}}
+		started := time.Now()
+		_, err = q.EnqueueMessage(ctx, req)
+		t.Logf("Go enqueue failed in %v with %T %v", time.Since(started), err, err)
+		require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+		require.Less(t, time.Since(started), 15*time.Second)
+		wait("failed", 20*time.Second)
+		ring("restore")
+		require.Eventually(t, func() bool { return readVersion() == nil }, 45*time.Second, time.Second)
+		require.Zero(t, version)
+		verify(5, order[5:])
+		release("restored")
+		require.NoError(t, cmd.Wait())
+		require.NoError(t, readVersion())
+		require.EqualValues(t, 1, version)
+		next, err := q.EnqueueMessage(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 9, next.Metadata.ID)
+		verify(5, append(order[5:], 8, 9))
+		return
+	}
 	require.NoError(t, raw.Query("DELETE FROM queue_messages WHERE queue_type=3 AND queue_name='race' AND queue_partition=0 AND message_id>=0 AND message_id<=4").WithContext(ctx).Exec())
 	verify(5, order[5:])
 	deleted, err = q.RangeDeleteMessages(ctx, &p.InternalRangeDeleteMessagesRequest{QueueType: 3, QueueName: "race", InclusiveMaxMessageMetadata: p.MessageMetadata{ID: 1}})

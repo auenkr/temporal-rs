@@ -49,6 +49,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..east.clone()
     };
     match std::env::args().nth(1).unwrap().as_str() {
+        "interrupt" => {
+            let started = std::time::Instant::now();
+            let err = q.range_delete_messages(3, "race", 4).await.unwrap_err();
+            println!("CAS returned {err:?} in {:?}", started.elapsed());
+            assert!(matches!(err, E::Unavailable(_)));
+            let started = std::time::Instant::now();
+            let err = q.enqueue_message(3, "race", &blob(8)).await.unwrap_err();
+            println!("enqueue returned {err:?} in {:?}", started.elapsed());
+            assert!(matches!(err, E::Unavailable(_)));
+            assert!(started.elapsed().as_secs() < 15);
+            fs::write(dir.join("failed"), [])?;
+            let started = std::time::Instant::now();
+            while !dir.join("restored").exists() {
+                assert!(started.elapsed().as_secs() < 180);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert_eq!(q.range_delete_messages(3, "race", 4).await?, Some(5));
+            assert_eq!(q.range_delete_messages(3, "race", 4).await?, Some(0));
+            assert_eq!(q.enqueue_message(3, "race", &blob(8)).await?, 8);
+        }
         "contend" => {
             let mut writers = tokio::task::JoinSet::new();
             let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));

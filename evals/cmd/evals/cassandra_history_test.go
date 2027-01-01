@@ -112,6 +112,15 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	t.Log("Rust History and Matching issued first task")
 	check(stopRestoreServer(c.peers[1]))
 	c.peers[1] = nil
+	if os.Getenv("HISTORY_RF3") == "true" {
+		// Keep the original task token and history across a real loss of two
+		// replicas. The old History has exited and no replacement is polling.
+		for _, phase := range []string{"outage", "restore"} {
+			ring := exec.CommandContext(ctx, "bash", "matching/testdata/cassandra/ring.sh", phase)
+			ring.Stdout, ring.Stderr = os.Stdout, os.Stderr
+			check(ring.Run())
+		}
+	}
 	c.peers[1] = launch(goBin, "history-go", "history")
 	check(c.swap(ctx, rust, "frontend-rust"))
 	if !proto.Equal(before, history(3)) {
