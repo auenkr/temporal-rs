@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	enums "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -20,7 +21,35 @@ func mappedLow() bool {
 	return os.Getenv("CANCEL_TIERED") != "" && os.Getenv("CANCEL_MAPPING") != ""
 }
 
+func swapLow() bool {
+	return mappedLow() && os.Getenv("CANCEL_SWAP") == "true"
+}
+
+func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restoreCluster) (*pb.StateMachineNode, error) {
+	id := uuid.MustParse(fixture.inflight.execution.RunId)
+	db := &workerCluster{restoreCluster: cell}
+	raw, err := db.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex')", id[:]))
+	data, decode := hex.DecodeString(raw)
+	var info pb.WorkflowExecutionInfo
+	if err != nil || decode != nil || proto.Unmarshal(data, &info) != nil || len(info.SubStateMachinesByType) != 1 {
+		return nil, fmt.Errorf("%s missing callback HSM: %v", cell.name, err)
+	}
+	for _, group := range info.SubStateMachinesByType {
+		if len(group.MachinesById) != 1 {
+			return nil, fmt.Errorf("unexpected callback count on %s", cell.name)
+		}
+		for _, node := range group.MachinesById {
+			if !strings.Contains(string(node.Data), optionCallbacks(31)[0].GetNexus().Url) {
+				return nil, fmt.Errorf("wrong callback data on %s", cell.name)
+			}
+		}
+	}
+	return &pb.StateMachineNode{Children: info.SubStateMachinesByType}, nil
+}
+
 type cancelLow struct {
+	tree      atomic.Pointer[pb.StateMachineNode]
+	blocked   atomic.Int64
 	high      atomic.Int64
 	hsm       atomic.Int64
 	hsmCount  atomic.Int32
@@ -39,6 +68,17 @@ func (low *cancelLow) generate(ctx context.Context, owner, passive *restoreClust
 		return err
 	}
 	run := fixture.inflight.execution
+	if swapLow() {
+		tree, err := fixture.callbackTree(ctx, owner)
+		if err != nil {
+			return err
+		}
+		before, err := fixture.callbackTree(ctx, passive)
+		if err != nil || !proto.Equal(tree, before) {
+			return fmt.Errorf("pre-migration HSM mismatch: %v %v %v", tree, before, err)
+		}
+		low.tree.Store(tree)
+	}
 	low.started.Store(true)
 	resp, err := admin.NewAdminServiceClient(owner.conn).GenerateLastHistoryReplicationTasks(ctx, &admin.GenerateLastHistoryReplicationTasksRequest{
 		Namespace: fixture.name, Execution: run, TargetClusters: []string{passive.name},
@@ -89,7 +129,7 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 	if low.high.Load() == 0 {
 		return false
 	}
-	for _, task := range batch.GetReplicationTasks() {
+	for index, task := range batch.GetReplicationTasks() {
 		if task.SourceTaskId == low.high.Load() {
 			if batch.Priority != enums.TASK_PRIORITY_HIGH || task.Priority != enums.TASK_PRIORITY_HIGH || low.restarted.Load() {
 				low.invalid.Store(true)
@@ -103,6 +143,18 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 			low.invalid.Store(true)
 		}
 		if task.GetSyncHsmAttributes() != nil {
+			if swapLow() {
+				root := task.GetSyncHsmAttributes().GetStateMachineNode()
+				if !proto.Equal(low.tree.Load(), &pb.StateMachineNode{Children: root.GetChildren()}) {
+					low.invalid.Store(true)
+				}
+				if !low.restarted.Load() {
+					low.blocked.Store(task.SourceTaskId)
+					batch.ReplicationTasks = batch.ReplicationTasks[:index]
+					batch.ExclusiveHighWatermark = task.SourceTaskId
+					return index == 0
+				}
+			}
 			if low.restarted.Load() && task.SourceTaskId == low.hsm.Load() {
 				low.hsmCount.Add(1)
 			}
@@ -112,12 +164,22 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 			low.invalid.Store(true)
 		}
 		if low.restarted.Load() {
+			if swapLow() {
+				low.invalid.Store(true)
+			}
 			low.resumed.Store(true)
 		} else {
 			low.held.Store(true)
 		}
 	}
-	return low.started.Load() && !low.restarted.Load() && batch.GetPriority() == enums.TASK_PRIORITY_LOW && batch.GetExclusiveHighWatermark() > low.high.Load()+1
+	limit := low.high.Load() + 1
+	if swapLow() {
+		limit = low.blocked.Load()
+		if limit == 0 {
+			return false
+		}
+	}
+	return low.started.Load() && !low.restarted.Load() && batch.GetPriority() == enums.TASK_PRIORITY_LOW && batch.GetExclusiveHighWatermark() > limit
 }
 
 func reverseLanes(ctx context.Context) (int64, [3]int64, error) {
@@ -144,7 +206,11 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 	if err := awaitRestoreFor(ctx, 45*time.Second, "high advanced while low payload withheld", func(call context.Context) error {
 		var err error
 		epoch, split, err = reverseLanes(call)
-		if err != nil || !low.held.Load() || low.invalid.Load() || split[1] <= low.hsm.Load() || split[2] > id {
+		ready := split[2] <= id
+		if swapLow() {
+			ready = split[2] == low.hsm.Load() && low.blocked.Load() == split[2]
+		}
+		if err != nil || !low.held.Load() || low.invalid.Load() || split[1] <= low.hsm.Load() || !ready {
 			return fmt.Errorf("waiting for split %v task=%d held=%t invalid=%t: %v", split, id, low.held.Load(), low.invalid.Load(), err)
 		}
 		h, err := fullLocalHistory(call, passive.workflow, fixture.name, fixture.inflight.execution)
@@ -159,19 +225,38 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 	if prior == nil {
 		return fmt.Errorf("missing isolated low sender")
 	}
-	if err := killUpdateReceiver(prior); err != nil {
+	binary := prior.Path
+	if swapLow() {
+		binary = os.Getenv("RUST_SERVER")
+		if prior.Path == binary {
+			binary = os.Getenv("GO_SERVER")
+		}
+		if err := stopRestoreServer(prior); err != nil {
+			return err
+		}
+		current, ids, err := reverseLanes(ctx)
+		if err != nil || current != epoch || ids[1] < split[1] || ids[2] != split[2] {
+			return fmt.Errorf("checkpoint changed at shutdown %d:%v -> %d:%v: %v", epoch, split, current, ids, err)
+		}
+		split = ids
+		fmt.Printf("graceful sender %s -> %s split=%v\n", prior.Path, binary, split)
+	} else if err := killUpdateReceiver(prior); err != nil {
 		return err
 	}
 	owner.peers[index] = nil
 	low.restarted.Store(true)
-	peer, err := owner.launch(ctx, prior.Path, "low-resume", "history")
+	peer, err := owner.launch(ctx, binary, "low-resume", "history")
 	if err != nil {
 		return err
 	}
 	owner.peers[index] = peer
 	return awaitRestoreFor(ctx, 30*time.Second, "low payload resumed from durable split", func(call context.Context) error {
 		current, ids, err := reverseLanes(call)
-		if err != nil || current <= epoch || ids[1] < split[1] || ids[2] < split[2] || !low.resumed.Load() || low.invalid.Load() {
+		resumed := low.resumed.Load()
+		if swapLow() {
+			resumed = low.hsmCount.Load() == 1 && ids[2] > low.hsm.Load()
+		}
+		if err != nil || current <= epoch || ids[1] < split[1] || ids[2] < split[2] || !resumed || low.invalid.Load() {
 			return fmt.Errorf("resume %d:%v expected after %d:%v resumed=%t invalid=%t: %v", current, ids, epoch, split, low.resumed.Load(), low.invalid.Load(), err)
 		}
 		fmt.Printf("low task=%d restart=%d->%d positions=%v\n", id, epoch, current, ids)

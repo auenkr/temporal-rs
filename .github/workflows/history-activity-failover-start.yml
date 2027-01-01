@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -104,7 +104,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && (inputs.cancellation_stream == 'tiered-mapped' || inputs.cancellation_stream == 'tiered-2-4' || inputs.cancellation_stream == 'tiered-4-2') && '["matching_matching","matching_both"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && (inputs.cancellation_stream == 'tiered-swap' || inputs.cancellation_stream == 'tiered-mapped' || inputs.cancellation_stream == 'tiered-2-4' || inputs.cancellation_stream == 'tiered-4-2') && '["matching_matching","matching_both"]'
             || inputs.probe == 'rollback' && (inputs.cancellation_stream == 'runtime-rust' || startsWith(inputs.cancellation_stream, 'mapped') || startsWith(inputs.cancellation_stream, 'tiered')) && '["matching_both"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
@@ -113,7 +113,7 @@ jobs:
         recovery: >-
           ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'mapped' && '["mapped-2-4","mapped-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered' && '["tiered-missing","tiered-inconsistent"]'
-            || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-mapped' && '["tiered-2-4","tiered-4-2"]'
+            || inputs.probe == 'rollback' && (inputs.cancellation_stream == 'tiered-mapped' || inputs.cancellation_stream == 'tiered-swap') && '["tiered-2-4","tiered-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'prevention' && '["immediate","durable"]'
             || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
@@ -141,6 +141,7 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
+      CANCEL_SWAP: ${{ inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-swap' }}
       CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}
       CANCEL_TIERED: ${{ (matrix.recovery == 'tiered-2-4' || matrix.recovery == 'tiered-4-2') && 'tiered-missing' || startsWith(matrix.recovery, 'tiered-') && matrix.recovery || '' }}
       CANCEL_MAPPING: ${{ matrix.recovery == 'tiered-2-4' && 'mapped-2-4' || matrix.recovery == 'tiered-4-2' && 'mapped-4-2' || startsWith(matrix.recovery, 'mapped-') && matrix.recovery || '' }}
@@ -175,7 +176,10 @@ jobs:
           if [[ -n "$CANCEL_TIERED" ]]; then
             printf 'history.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           fi
-          if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap || ( "$CANCEL_STREAM" == runtime && "$RESTORE_RUST_PEERS" != matching_both ) ]]; then
+          if [[ "$CANCEL_SWAP" == true ]]; then
+            printf '\nhistory.enableCHASMCallbacks:\n  - value: false\ncallback.allowedAddresses:\n  - value:\n      - Pattern: "127.0.0.1:18988"\n        AllowInsecure: true\n' >> "$DYNAMIC_CONFIG"
+          fi
+          if [[ "$CANCEL_SWAP" == true || "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap || ( "$CANCEL_STREAM" == runtime && "$RESTORE_RUST_PEERS" != matching_both ) ]]; then
             printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
           fi
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then

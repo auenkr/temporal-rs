@@ -21,6 +21,9 @@ func (f *continuityFixture) beginHandoff(ctx context.Context, active, standby *r
 	fmt.Println("begin activity handoff")
 	req := smokeStartRequest(f.name)
 	req.WorkflowId = shardOnePrefixed(f.ns, "inflight-")
+	if swapLow() {
+		req.CompletionCallbacks = optionCallbacks(31)[:1]
+	}
 	a, err := startFailoverActivity(ctx, active, f.name, req)
 	if err != nil {
 		return err
