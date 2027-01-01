@@ -1,8 +1,8 @@
 //! Opt-in admission for cooperating loopback supervisors. The caller owns
 //! child lifecycle and quiescence. Never release on disconnect or timeout.
 use super::connect;
-use sqlx::{Connection,PgConnection};
-use std::{net::SocketAddr,time::Duration};
+use sqlx::{Connection, PgConnection};
+use std::{net::SocketAddr, time::Duration};
 
 pub enum Action {
     Acquire,
@@ -13,42 +13,80 @@ pub enum Action {
     Stopped,
     Release,
     /// Explicit intervention after joining the prior supervisor and its child.
-    Recover {owner:String,epoch:i64},
+    Recover {
+        owner: String,
+        epoch: i64,
+    },
 }
 
 /// One owner and connection. Discard the session on any uncertain outcome.
-pub struct Session {db:PgConnection, owner:String,epoch:i64}
+pub struct Session {
+    db: PgConnection,
+    owner: String,
+    epoch: i64,
+}
 
 impl Session {
-    pub async fn open(addr:SocketAddr)->Result<Self,sqlx::Error>{
-        if !addr.ip().is_loopback(){return Err(sqlx::Error::Protocol("expected loopback".into()));}
-        tokio::time::timeout(Duration::from_secs(3),async {
-            let mut db=connect(addr).await?;
+    pub async fn open(addr: SocketAddr) -> Result<Self, sqlx::Error> {
+        if !addr.ip().is_loopback() {
+            return Err(sqlx::Error::Protocol("expected loopback".into()));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut db = connect(addr).await?;
             initialize_receipts(&mut db).await?;
-            Ok(Self{db,owner:uuid::Uuid::new_v4().to_string(),epoch:0})
-        }).await.map_err(|_|sqlx::Error::PoolTimedOut)?
+            Ok(Self {
+                db,
+                owner: uuid::Uuid::new_v4().to_string(),
+                epoch: 0,
+            })
+        })
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
-    pub async fn apply(&mut self,action:Action)->Result<&'static str,sqlx::Error>{
-        tokio::time::timeout(Duration::from_secs(3),self.transition(action)).await.map_err(|_|sqlx::Error::PoolTimedOut)?
+    pub async fn apply(&mut self, action: Action) -> Result<&'static str, sqlx::Error> {
+        tokio::time::timeout(Duration::from_secs(3), self.transition(action))
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
-    async fn transition(&mut self,action:Action)->Result<&'static str,sqlx::Error>{
-        let sql=match action {
-            Action::Acquire=>"UPDATE eval_admission SET owner=$1, epoch=epoch+1, backend=pg_backend_pid() WHERE singleton AND NOT child_pending AND owner IS NULL AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch",
-            Action::Reserve=>"UPDATE eval_admission SET child_pending=true WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND NOT child_pending AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch",
-            Action::Register(_)=>"UPDATE eval_admission SET child_pid=$3 WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND child_pending AND child_pid IS NULL RETURNING epoch",
-            Action::Stopped=>"UPDATE eval_admission SET child_pending=false,child_pid=NULL WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND child_pending RETURNING epoch",
-            Action::Check=>"SELECT epoch FROM eval_admission WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND NOT EXISTS (SELECT FROM eval_ecs_claims)",
-            Action::Release=>return release_epoch(&mut self.db,&self.owner,self.epoch,false).await,
-            Action::Recover{owner,epoch}=>return release_epoch(&mut self.db,&owner,epoch,true).await,
+    async fn transition(&mut self, action: Action) -> Result<&'static str, sqlx::Error> {
+        let sql = match action {
+            Action::Acquire => {
+                "UPDATE eval_admission SET owner=$1, epoch=epoch+1, backend=pg_backend_pid() WHERE singleton AND NOT child_pending AND owner IS NULL AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch"
+            }
+            Action::Reserve => {
+                "UPDATE eval_admission SET child_pending=true WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND NOT child_pending AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch"
+            }
+            Action::Register(_) => {
+                "UPDATE eval_admission SET child_pid=$3 WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND child_pending AND child_pid IS NULL RETURNING epoch"
+            }
+            Action::Stopped => {
+                "UPDATE eval_admission SET child_pending=false,child_pid=NULL WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND child_pending RETURNING epoch"
+            }
+            Action::Check => {
+                "SELECT epoch FROM eval_admission WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND NOT EXISTS (SELECT FROM eval_ecs_claims)"
+            }
+            Action::Release => {
+                return release_epoch(&mut self.db, &self.owner, self.epoch, false).await;
+            }
+            Action::Recover { owner, epoch } => {
+                return release_epoch(&mut self.db, &owner, epoch, true).await;
+            }
         };
-        let mut statement=sqlx::query_scalar::<_,i64>(sql).bind(&self.owner);
-        if !matches!(action,Action::Acquire){statement=statement.bind(self.epoch);}
-        if let Action::Register(pid)=action {statement=statement.bind(i64::from(pid));}
-        match statement.fetch_optional(&mut self.db).await?{
-            Some(epoch)=>{self.epoch=epoch;Ok("ok")},
-            None=>Ok("denied"),
+        let mut statement = sqlx::query_scalar::<_, i64>(sql).bind(&self.owner);
+        if !matches!(action, Action::Acquire) {
+            statement = statement.bind(self.epoch);
+        }
+        if let Action::Register(pid) = action {
+            statement = statement.bind(i64::from(pid));
+        }
+        match statement.fetch_optional(&mut self.db).await? {
+            Some(epoch) => {
+                self.epoch = epoch;
+                Ok("ok")
+            }
+            None => Ok("denied"),
         }
     }
 }

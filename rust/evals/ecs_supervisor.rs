@@ -7,11 +7,14 @@ async fn supervise_cutover() {
     assert!(addr.ip().is_loopback());
     let local = dispatch_lock();
     local.try_lock().unwrap();
-    use supervisor::{Action,Session};
+    use supervisor::{Action, Session};
     let mut session = match Session::open(addr).await {
-        Ok(session)=>session,
-        Err(sqlx::Error::Protocol(reason)) if reason=="unexpected receipt table"=>{println!("supervisor=incompatible");return;}
-        Err(error)=>panic!("receipt initialization failed: {error}"),
+        Ok(session) => session,
+        Err(sqlx::Error::Protocol(reason)) if reason == "unexpected receipt table" => {
+            println!("supervisor=incompatible");
+            return;
+        }
+        Err(error) => panic!("receipt initialization failed: {error}"),
     };
     let report = |status: &str| {
         println!("supervisor={status}");
@@ -36,17 +39,20 @@ async fn supervise_cutover() {
                 std::process::exit(85);
             }
         }
-        let action=match command.as_str(){
-            "acquire"=>Action::Acquire,
-            "go"|"rust"=>Action::Reserve,
-            "stop"=>Action::Stopped,
-            "check"=>Action::Check,
-            "release"=>Action::Release,
-            "recover"=>Action::Recover{owner:std::env::var("RECOVER_OWNER").unwrap(),epoch:std::env::var("RECOVER_EPOCH").unwrap().parse().unwrap()},
-            _=>panic!("unexpected command"),
+        let action = match command.as_str() {
+            "acquire" => Action::Acquire,
+            "go" | "rust" => Action::Reserve,
+            "stop" => Action::Stopped,
+            "check" => Action::Check,
+            "release" => Action::Release,
+            "recover" => Action::Recover {
+                owner: std::env::var("RECOVER_OWNER").unwrap(),
+                epoch: std::env::var("RECOVER_EPOCH").unwrap().parse().unwrap(),
+            },
+            _ => panic!("unexpected command"),
         };
         match session.apply(action).await {
-            Ok("ok")=>{
+            Ok("ok") => {
                 if matches!(command.as_str(), "go" | "rust") {
                     let fault = std::env::var("STARTUP_FAULT").unwrap_or_default();
                     if fault == "pending" {
@@ -88,7 +94,7 @@ async fn supervise_cutover() {
                     if fault == "spawned" {
                         std::process::exit(83);
                     }
-                    if !matches!(session.apply(Action::Register(worker.id())).await,Ok("ok")) {
+                    if !matches!(session.apply(Action::Register(worker.id())).await, Ok("ok")) {
                         // Registration can be ambiguous. A live process may still exist.
                         report("registration-unknown");
                         return;

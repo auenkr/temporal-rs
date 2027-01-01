@@ -71,10 +71,22 @@ impl Backend {
                 let owner = uuid::Uuid::new_v4().to_string();
                 // A completed autocommit must precede HTTP. A lost commit response leaves
                 // the row in place and never authorizes an external write.
-                let rows=tokio::time::timeout(Duration::from_secs(3),async {
- let mut db=connect(*addr).await?;
- sqlx::query("INSERT INTO eval_ecs_claims(target,owner,operation) VALUES ($1,$2,$3) ON CONFLICT(target) DO NOTHING").bind(&target).bind(&owner).bind(operation.to_string()).execute(&mut db).await
- }).await.map_err(|_|unavailable())?.map_err(|_|unavailable())?.rows_affected();
+                let rows = tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut db = connect(*addr).await?;
+                    sqlx::query(
+                        "INSERT INTO eval_ecs_claims(target,owner,operation) VALUES ($1,$2,$3)
+                         ON CONFLICT(target) DO NOTHING",
+                    )
+                    .bind(&target)
+                    .bind(&owner)
+                    .bind(operation.to_string())
+                    .execute(&mut db)
+                    .await
+                })
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?
+                .rows_affected();
                 if rows != 1 {
                     return Err(failed("dispatch blocked"));
                 }
@@ -205,7 +217,9 @@ fn register_backend(
                 .await
                 .map_err(|_| {
                     #[cfg(test)]
-                    if std::env::var("IDENTITY").as_deref()==Ok("ecs-first"){std::process::exit(86);}
+                    if std::env::var("IDENTITY").as_deref() == Ok("ecs-first") {
+                        std::process::exit(86);
+                    }
                     unknown()
                 })?;
             if response.status() != reqwest::StatusCode::OK {
@@ -289,11 +303,20 @@ async fn deliver() {
 }
 
 #[cfg(test)]
-include!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../evals/ecs_private.rs"));
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../evals/ecs_private.rs"
+));
 #[cfg(test)]
-include!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../evals/ecs_supervisor.rs"));
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../evals/ecs_supervisor.rs"
+));
 #[cfg(test)]
 mod legacy {
     use super::*;
-    include!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../evals/ecs_supervisor_878bd5ea9.rs"));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../evals/ecs_supervisor_878bd5ea9.rs"
+    ));
 }

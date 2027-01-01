@@ -91,8 +91,10 @@ jobs:
           cargo fmt -p temporal-worker
           rustfmt --edition 2024 evals/ecs_private.rs evals/ecs_supervisor.rs crates/temporal-worker/src/deployment/ecs_loopback.rs
           git diff -- crates/temporal-worker evals/ecs_private.rs evals/ecs_supervisor.rs >> ../contract/format.patch
+          test ! -s ../contract/format.patch
           cargo fmt -p temporal-worker --check
           rustfmt --check --edition 2024 evals/ecs_private.rs evals/ecs_supervisor.rs
+          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
           cargo clippy --locked -p temporal-worker --all-targets --features ecs-loopback-eval -- -D warnings
           cargo test --locked -p temporal-worker --features ecs-loopback-eval --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/rust-test-path"
           cp "$(cat "$RUNNER_TEMP/rust-test-path")" "$RUNNER_TEMP/ecs-rust"
