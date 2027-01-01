@@ -1495,3 +1495,53 @@ This run did not exercise longer canceled histories, arbitrary retries,
 competing owners or pending work in the new shapes. Handover publication
 was untouched. Its separate [marker comparison](https://github.com/auenkr/temporal-rs/actions/runs/53161392086)
 is recorded in history-namespace-handover.md.
+
+## Delayed cancellation after workflow tasks, timers and activities
+
+Select either n64wavedlshapework case in History early terminal resend.
+The 2→4 sequential sender-first replacements, Go pin
+`6f1263af4e13f70502187053004d4680d582e043`, and deadline gates are the same
+as the preceding comparison. The new cases use a private UUID task queue
+per execution and suppress ordinary HIGH history and activity sync for
+the synthetic probes so only forced LOW can install the missing run.
+
+[First run](https://github.com/auenkr/temporal-rs/actions/runs/53164533599)
+at `25f43a64b589a4885a580b17c1afec101dfa4c0c` caught a stale activity
+transfer for schedule 13 when the final snapshot had no pending rows.
+Go lost its setup stream before the comparison. Use closed-snapshot rebuild
+even when the pending maps are empty. Ordinary event replay can dispatch
+activity work before it sees the completion. Also withhold probe activity
+sync on the isolated relay. [Both cases passed](https://github.com/auenkr/temporal-rs/actions/runs/53165734886)
+at `7a16f4ded901f781a4c6eeb18a7e3da4edf3bc95`.
+
+[Extended verification](https://github.com/auenkr/temporal-rs/actions/runs/53166551617)
+at `86ea0d482512e7e26ed9e3f9b539fe0a0e96c753` passed both cases plus
+the Rust timer identity, start-link and count rejection test. The Go
+control and Rust receiver both saw the following behind gates and in
+healthy traffic before and after reconnect.
+
+- A forced intervening workflow task, fired timer, completed activity,
+  cancellation request and canceled close yielded 20 events. The variant
+  starting one more timer and scheduling a queued activity in the closing
+  batch yielded 22. Validation follows task/batch links, request state and
+  work counts across pages. These observed lengths are not admission rules.
+- Exact current histories, execution identity, canceled status, next event,
+  request flag, work counts, no buffered events or scheduled workflow task,
+  and protobuf-equal pending activity and timer maps matched. SQL insert
+  triggers recorded no activity transfer, activity timeout, retry timer or
+  user timer for those runs. Duplicate RPCs on both sides of reconnect
+  left execution, current, history tree and history node row versions intact.
+- Both saw 6/6, 12/12 and 18/18 through the wave holds. At partial recovery
+  the ceiling was 4194336. Rust wire/durable LOW was 4194329/4194313 and
+  Go 4194336/4194316. Maximum failed reads per extra gate were 8 and 12.
+  Both covered all 87 same-pair histories through 4194390 with durable next
+  4194391 before reconnect and 4194395 afterward. The separate 11/5/5
+  retry chain passed duplicate, reuse and drain checks.
+
+The new path is limited to forced, unlinked, first-attempt canceled roots
+from the immediately preceding owner. It handles sequential work cycles
+and final-batch pending timers and unstarted activities. It does not cover
+arbitrary parallel completions, already running pending activities, earlier
+unresolved work, child or cron chains, competing owners, or all task types.
+The SQL checks target stale activity and user-timer work, not every internal
+queue insertion. No shared Worker or receiver retry behavior changed.
