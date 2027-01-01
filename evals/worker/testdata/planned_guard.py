@@ -31,6 +31,8 @@ rows = [[*pair.split('/'),status] for pair,status in snapshot['entries'].items()
 assert all(status=='Running' for status in active['entries'].values())
 scan = read('scan')
 for page in scan:
+    if page["next"] is None and not page["outgoing"]:
+        page["next"] = []
     page['outgoing'] = page['outgoing'] or ''
 plan = dict(snapshot=rows,layout=[list(page.items()) for page in pre['selected']],scan=scan,incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'] or '')
 if later:

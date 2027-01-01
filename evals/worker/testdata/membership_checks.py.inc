@@ -10,7 +10,7 @@ host = (root/'hostname.txt').read_text().strip() if impl=='go' else 'rust-worker
 require(worker['impl']==impl and worker['path']==os.environ[impl.upper()+'_SERVER'] and worker['pid']==data['reaped.json']>0,'source process')
 require('replacement.json' not in data and not (directory/'second'/'partial.json').exists(),'unexpected replacement')
 p = data['stopped.json']
-require(p['Owner']==f'temporal-system@{host}@{ns}' and (p['Attempt'],p['CurrentPage'],p['SuccessCount'],p['Visible'],p['ErrorCount'],p['TotalEstimate'])==(1,2,4,4,0),'checkpoint')
+require(p['Owner']==f'temporal-system@{host}@{ns}' and (p['Attempt'],p['CurrentPage'],p['SuccessCount'],p['Visible'],p['ErrorCount'],p['TotalEstimate'])==(1,2,4,4,0,11),'checkpoint')
 require(all(data['partial.json'][k]==v for k,v in p.items() if k!='At') and p['PageToken'],'checkpoint changed')
 ids=data['runs.json']
 require(set(ids)==set(targets+controls) and len(set(ids.values()))==13,'initial runs')
