@@ -41,6 +41,8 @@ func main() {
 		err = historyContinuity(os.Stdin, os.Stdout)
 	case "reader-readiness":
 		err = readerReadinessCommand(args, os.Stdin, os.Stdout, os.Stderr)
+	case "session-loss-worker":
+		err = sessionLossWorker(args)
 	case "timer-effect-worker":
 		err = runTimerEffectWorker(args)
 	case "global-restore":

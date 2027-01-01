@@ -141,6 +141,19 @@ func shutdownSessionPair(ctx context.Context, ns string, api wf.WorkflowServiceC
 		if control {
 			peer = side
 		}
+		if os.Getenv("EVALS_SESSION_LOSS") == "true" {
+			return sessionLossPair(ctx, ns, address[side], address[peer], apis[side], apis[peer], func() error { return restart(nil) }, func() error {
+				if err := c.SwapMatching(ctx, next); err != nil {
+					return err
+				}
+				for _, listener := range apis {
+					if err := waitForQueuePeer(ctx, ns, listener); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
 		return openSessionPair(ctx, ns, address[side], apis[side], apis[peer], func() error {
 			if err := restart(nil); err != nil {
 				return err
