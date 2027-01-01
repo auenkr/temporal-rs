@@ -1,7 +1,5 @@
 name: Planned Matching deployment transition
 on:
-  push:
-    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
