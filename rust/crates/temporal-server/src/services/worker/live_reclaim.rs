@@ -280,8 +280,7 @@ impl Target {
                 .map_err(transient)?;
             }
             NEXT_PAGE | DELETE_PAGE
-                if a[0]["NamespaceID"] == self.id
-                    && a[0]["Namespace"] == self.tombstone =>
+                if a[0]["NamespaceID"] == self.id && a[0]["Namespace"] == self.tombstone =>
             {
                 self.check(&self.tombstone, NamespaceState::Deleted).await?;
                 if kind == DELETE_PAGE {

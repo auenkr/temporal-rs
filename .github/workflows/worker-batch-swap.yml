@@ -1,8 +1,11 @@
 name: Live System Worker batch checkpoint takeover
 on:
-  push:
-    branches: [wip/jan01-pages-5edcd5869]
-    paths: [.github/workflows/worker-batch-swap.yml]
+  workflow_dispatch:
+    inputs:
+      standard_worker:
+        description: Exercise the isolated Worker without the worker-batch feature
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -24,7 +27,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      STANDARD_WORKER_TEST: "1"
+      STANDARD_WORKER_TEST: ${{ inputs.standard_worker && '1' || '0' }}
       RECLAIM_SERVER: ${{ github.workspace }}/bin/temporal-reclaim
       SQL_HOST: 127.0.0.1
       SQL_PORT: "5432"
@@ -52,8 +55,6 @@ jobs:
           cargo build -p temporal-worker --locked --features sdk --example drainage
           if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
             mkdir -p "$GITHUB_WORKSPACE/bin"
-            rustfmt --edition 2024 crates/temporal-server/src/services/worker/live_reclaim.rs crates/temporal-worker/tests/reclaim_public.rs
-            git diff
             rustfmt --edition 2024 --check crates/temporal-server/src/services/worker/live_reclaim.rs
             cargo build --locked -p temporal-server --features eval-live-reclaim
             cp target/debug/temporal-server "$RECLAIM_SERVER"

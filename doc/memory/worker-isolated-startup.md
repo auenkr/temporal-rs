@@ -285,3 +285,44 @@ can still leave mismatched counts. No claim of recovery in that window,
 multi-page support, CHASM deletion, concurrent ownership or stale deletion
 task injection. The SQL observation is confined to the eval harness. No
 production polling changes or scanner cleanup are required.
+
+### Multi-page deletion before a durable heartbeat
+
+[Actions 53166875376](https://github.com/auenkr/temporal-rs/actions/runs/53166875376)
+passed on 2e8591dfa00365fd70af70113ad624225c59eed0 with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. The runner joined one Rust
+match guard during formatting. This evidence commit includes that change.
+Use worker-batch-swap.yml with standard_worker=true.
+
+Each isolated test used 21 original workflow/run pairs, six rows per page,
+one concurrent page activity and the private queue. The first owner finished
+page one and blocked after History accepted the first removal on page two.
+The harness observed the successful call marker and no heartbeat details
+for attempt one. It killed and reaped the Worker and verified PID absence
+before replacement. The independent read-only visibility check matched 14
+original rows with both Workers down. Seven distinct requests had been made.
+
+| Owners | Same deletion page workflow run through retry |
+| --- | --- |
+| Go to Go | 01a2d229-f2da-7afa-aa31-a48a76c429ec |
+| Go to Rust | 01a2d22a-5f80-725e-957f-e568f7aadbc3 |
+| Rust to Go | 01a2d22a-caf1-712a-b6d9-283d35275b84 |
+
+All three histories showed four page schedules with distinct cursors
+(initial empty and three SQL RunID boundaries). Only page two retried,
+on attempt two under the replacement. Completed pages reported 6, 6, 6
+and 2 successes. The final result was 20 successes and zero errors despite
+21 distinct original delete requests, zero duplicates, empty visibility
+and absent metadata. The retry cannot credit the seventh removal from a
+missing heartbeat. This matches Go. Never infer success from missing rows.
+The existing post-heartbeat controls each credited 21. Unrelated sentinel
+runs survived, the separate stale batch pin control passed and all 21
+histories passed provider-free replay and negative controls.
+
+Rust now reads the requested visibility cursor for both local and remote
+activities and returns the binary next token. Registration remains eval-only,
+with a synthetic target allowlist, isolated PostgreSQL, private routing and
+external fencing. This test does not cover concurrent pages, continue-as-new,
+CHASM, stale visibility cleanup, unrestricted page sizes, or production
+shared-queue registration. Request counts measure Worker calls, not transport
+retries or physical storage erasure.
