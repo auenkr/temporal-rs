@@ -244,6 +244,40 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Internode service identities and cross-process decision reads
+
+[scheduler_claim_owner_tls 53184995092](https://github.com/auenkr/temporal-rs/actions/runs/53184995092)
+passed at `4fbb45adf7ba4aca3689ce73f2ce43f9d249e4cd`. The earlier
+[run 53180213450](https://github.com/auenkr/temporal-rs/actions/runs/53180213450)
+stopped at the unrelated negative database guard. Keep its TLS flag empty;
+only the isolated Go baseline and Rust History candidate use this profile.
+
+The harness issues a short-lived CA and separate service, observer and probe
+certificates in a private runner temporary directory. The CA key stays in
+memory. The standard internode TLS configuration supplies the server and
+routed History client credentials. Public Frontend settings are unchanged.
+In this mode the instrumented owner checks the verified RPC peer leaf pin,
+not a caller-provided role. History can request a rearmed decision; a
+separate Go observer can read only a resumed decision. No process HMAC key
+is shared. TLS authenticates the response; the returned digest correlates
+the challenge, decision, shard and current range, not a portable signature.
+
+* Go → Rust retry success: issuer 43270, recovery 44047, observer verified
+  shard 3 range 8. Rust → Go exhaustion: issuer 44777, recovery 45475,
+  observer verified shard 1 range 8. Both rejected a CA-valid probe with
+  the wrong role and a stale digest from the approved observer.
+* The target version and lease confirmation survived replacement. Both
+  mixed chains matched pinned Go, retained dormant intermediate callbacks,
+  rejected changed input/policy and broken links, and closed exactly once.
+
+The separate Go process is a read-only test client, not a Go grant issuer.
+The two shards still share one active History process at a time. This does
+not prove concurrent cross-host recovery, credential rotation, or independent
+trust domains. Production also needs a shared decision protocol, restricted
+database roles and per-generation keys, atomic creation or missing/closed
+target reconciliation, retention across deletion and ID reuse, and complete
+request normalization. Registration remains disabled by default.
+
 ## Routed owner attestation and durable target reconciliation
 
 [scheduler_claim_mixed_retry 53175122718](https://github.com/auenkr/temporal-rs/actions/runs/53175122718)
