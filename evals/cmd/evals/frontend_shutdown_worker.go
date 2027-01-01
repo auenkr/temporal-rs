@@ -49,7 +49,7 @@ func shutdownWorkerPair(ctx context.Context, ns string, goAPI wf.WorkflowService
 		}
 		for side, api := range apis {
 			peer := apis[1-side]
-			if err := shutdownPolls(ctx, ns, api, peer, round == 1); err != nil {
+			if err := shutdownPolls(ctx, ns, api, peer, round == 1, 1); err != nil {
 				return fmt.Errorf("shutdown round=%d side=%d: %w", round, side, err)
 			}
 			name := "sdk-stop-" + uuid.NewString()
@@ -151,7 +151,7 @@ func sdkStopWorker(ctx context.Context, ns, name, addr string) (*wf.ShutdownWork
 	}
 }
 
-func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceClient, session bool) error {
+func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceClient, session bool, partitions int) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	key, name := uuid.NewString(), "shutdown-"+uuid.NewString()
@@ -186,14 +186,35 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 		return nil
 	}
 	kinds := []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY}
-	done := make(chan error, len(kinds))
+	polls := kinds
+	if partitions == 2 {
+		// Let the public clients balance concurrent polls. Require actual
+		// registration on both physical partitions before issuing shutdown.
+		polls = nil
+		for range 16 {
+			polls = append(polls, kinds...)
+		}
+	}
+	done := make(chan error, len(polls))
 	startPolls := func() {
-		for _, kind := range kinds {
+		for _, kind := range polls {
 			go func() { done <- poll(kind) }()
 		}
 	}
 	registered := func(call context.Context, present bool) error {
 		for _, kind := range kinds {
+			if partitions == 2 {
+				view, err := readQueueSnapshot(call, api, ns, name, kind)
+				if err != nil {
+					return err
+				}
+				for i, local := range view.local {
+					if local[key] != present || view.pollers[key] != present {
+						return fmt.Errorf("%v partition=%d local=%v aggregate=%v expected=%t", kind, i, local, view.pollers, present)
+					}
+				}
+				continue
+			}
 			desc, err := api.DescribeTaskQueue(call, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: q, TaskQueueType: kind})
 			if err != nil {
 				return err
@@ -255,7 +276,7 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 			startPolls()
 		}
 		deadline := time.After(10 * time.Second)
-		for range kinds {
+		for range polls {
 			select {
 			case err := <-done:
 				if err != nil {
