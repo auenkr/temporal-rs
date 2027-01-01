@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -359,8 +361,17 @@ type retryObservation struct {
 }
 
 func completedMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) {
+	return runMigrationSeed(ctx, input, 15*time.Second, 0)
+}
+
+func heartbeatMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) {
+	return runMigrationSeed(ctx, input, 110*time.Second, 100*time.Second)
+}
+
+func runMigrationSeed(ctx workflow.Context, input []byte, timeout, heartbeat time.Duration) ([]byte, error) {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 15 * time.Second,
+		StartToCloseTimeout: timeout,
+		HeartbeatTimeout: heartbeat,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
 	})
 	var result []byte
@@ -386,9 +397,10 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	}
 	queue := ns + "-completed-" + writer
 	stage := os.Getenv("SEED_STAGE")
+	heartbeat := os.Getenv("MIGRATION_HEARTBEAT") == "true"
 	pause, finish := false, false
 	if inflight {
-		require.Contains(t, []string{"control", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
+		require.Contains(t, []string{"control", "go-rust", "rust-go", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
 		pause, finish = strings.HasPrefix(stage, "pause-"), strings.HasPrefix(stage, "finish-")
 		direction := strings.TrimPrefix(strings.TrimPrefix(stage, "pause-"), "finish-")
 		queue = ns + "-" + direction
@@ -396,9 +408,18 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		worker.SetStickyWorkflowCacheSize(0)
 	}
 	prefix := filepath.Join(dir, queue)
-	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	limit := 75*time.Second
+	if heartbeat {
+		limit = 115*time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
 	var mu sync.Mutex
+	var originalToken []byte
+	var completions int
+	begun := make(chan activity.Info, 1)
+	release := make(chan struct{})
+	progress := []byte("progress\x00\xff" + queue)
 	deliveries := map[string]int{}
 	record := func(key string) {
 		mu.Lock()
@@ -412,6 +433,14 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			if err := invoke(ctx, method, req, reply, cc, options...); err != nil {
 				return err
 			}
+			if completed, ok := req.(*wf.RespondActivityTaskCompletedRequest); ok && heartbeat {
+				mu.Lock()
+				defer mu.Unlock()
+				if len(originalToken) == 0 || !bytes.Equal(originalToken, completed.TaskToken) {
+					return fmt.Errorf("completion token changed")
+				}
+				completions++
+			}
 			switch task := reply.(type) {
 			case *wf.PollWorkflowTaskQueueResponse:
 				if len(task.TaskToken) > 0 {
@@ -419,6 +448,13 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				}
 			case *wf.PollActivityTaskQueueResponse:
 				if len(task.TaskToken) > 0 {
+					if heartbeat {
+						mu.Lock()
+						if originalToken == nil {
+							originalToken = bytes.Clone(task.TaskToken)
+						}
+						mu.Unlock()
+					}
 					record("activity/" + task.GetWorkflowExecution().GetRunId() + "/" + task.ActivityId)
 				}
 			}
@@ -430,11 +466,24 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true, LocalActivityWorkerOnly: pause})
-	w.RegisterWorkflowWithOptions(completedMigrationSeed, workflow.RegisterOptions{Name: kind})
+	seed := completedMigrationSeed
+	if heartbeat {
+		seed = heartbeatMigrationSeed
+	}
+	w.RegisterWorkflowWithOptions(seed, workflow.RegisterOptions{Name: kind})
 	w.RegisterActivityWithOptions(func(ctx context.Context, input []byte) ([]byte, error) {
 		if matching {
 			info := activity.GetInfo(ctx)
 			record("execute/" + info.WorkflowExecution.RunID + "/" + info.ActivityID)
+		}
+		if heartbeat {
+			activity.RecordHeartbeat(ctx, progress)
+			begun <- activity.GetInfo(ctx)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		return append([]byte("result:"), input...), nil
 	}, activity.RegisterOptions{Name: "TransformSeed"})
@@ -455,6 +504,65 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		} else {
 			run, err = cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 2 * time.Minute}, kind, input)
 			require.NoError(t, err)
+		}
+		var prefixEvents []*historypb.HistoryEvent
+		if heartbeat {
+			var info activity.Info
+			select {
+			case info = <-begun:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Equal(t, id, info.WorkflowExecution.ID)
+			require.Equal(t, run.GetRunID(), info.WorkflowExecution.RunID)
+			require.EqualValues(t, 1, info.Attempt)
+			mu.Lock()
+			validToken := len(originalToken) > 0 && bytes.Equal(originalToken, info.TaskToken)
+			mu.Unlock()
+			require.True(t, validToken)
+			want, err := converter.GetDefaultDataConverter().ToPayloads(progress)
+			require.NoError(t, err)
+			pending := func() *workflowpb.PendingActivityInfo {
+				d, err := cli.DescribeWorkflowExecution(ctx, id, run.GetRunID())
+				require.NoError(t, err)
+				require.Equal(t, run.GetRunID(), d.GetWorkflowExecutionInfo().GetExecution().GetRunId())
+				require.Len(t, d.PendingActivities, 1)
+				p := d.PendingActivities[0]
+				require.Equal(t, enums.PENDING_ACTIVITY_STATE_STARTED, p.GetState())
+				require.Equal(t, info.ActivityID, p.GetActivityId())
+				require.EqualValues(t, 1, p.GetAttempt())
+				require.Equal(t, queue, p.GetLastWorkerIdentity())
+				return p
+			}
+			before := pending()
+			for deadline := time.Now().Add(10*time.Second); before.GetLastHeartbeatTime() == nil && time.Now().Before(deadline); {
+				time.Sleep(100*time.Millisecond)
+				before = pending()
+			}
+			require.NotNil(t, before.GetLastHeartbeatTime())
+			require.True(t, proto.Equal(want, before.GetHeartbeatDetails()))
+			it := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for it.HasNext() {
+				e, err := it.Next()
+				require.NoError(t, err)
+				prefixEvents = append(prefixEvents, e)
+			}
+			require.Contains(t, []int{5, 6}, len(prefixEvents))
+			if stage != "control" {
+				require.NoError(t, os.WriteFile(prefix+".ready", nil, 0600))
+				for {
+					if _, err := os.Stat(prefix+".release"); err == nil {
+						break
+					}
+					require.NoError(t, ctx.Err())
+					time.Sleep(100*time.Millisecond)
+				}
+			}
+			after := pending()
+			require.True(t, proto.Equal(before.GetLastHeartbeatTime(), after.GetLastHeartbeatTime()), "heartbeat time: %v -> %v", before.GetLastHeartbeatTime(), after.GetLastHeartbeatTime())
+			require.True(t, proto.Equal(before.GetLastStartedTime(), after.GetLastStartedTime()))
+			require.True(t, proto.Equal(want, after.GetHeartbeatDetails()))
+			close(release)
 		}
 		if pause {
 			it := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -516,6 +624,16 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		require.Equal(t, e[4].EventId, done.GetScheduledEventId())
 		require.Equal(t, e[5].EventId, done.GetStartedEventId())
 		completed := e[10].GetWorkflowExecutionCompletedEventAttributes()
+		if heartbeat {
+			require.Equal(t, queue, started.GetIdentity())
+			require.Equal(t, queue, done.GetIdentity())
+			for i, event := range prefixEvents {
+				require.True(t, proto.Equal(event, e[i]), "event %d changed", i+1)
+			}
+			data, err := proto.Marshal(&h)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(prefix+".history.pb", data, 0600))
+		}
 		for _, index := range []int{2, 8} {
 			require.NotNil(t, e[index].GetWorkflowTaskStartedEventAttributes())
 			if !finish || index == 8 {
@@ -535,7 +653,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		data, err := json.Marshal(semantic)
 		require.NoError(t, err)
 		path := filepath.Join(dir, "go-completed-control.json")
-		if writer == "go" && !finish {
+		if writer == "go" && !finish && (!heartbeat || stage == "control") {
 			require.NoError(t, os.WriteFile(path, data, 0600))
 		} else {
 			control, err := os.ReadFile(path)
@@ -544,7 +662,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&h)
 			require.NoError(t, err)
 			file := filepath.Join(dir, "rust-writer-"+run.GetRunID()+".pb")
-			if finish {
+			if finish || heartbeat {
 				file = prefix + ".after.pb"
 			}
 			require.NoError(t, os.WriteFile(file, raw, 0600))
@@ -556,6 +674,10 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		require.Equal(t, wantDeliveries, deliveries)
+		if heartbeat {
+			require.Equal(t, 1, completions)
+			t.Logf("Migration heartbeat verified stage=%s runs=%v attempt=1 original_token=true completions=%d", stage, runs, completions)
+		}
 		t.Logf("Migration deliveries verified writer=%s stage=%s workflow_tasks=%d activity_tasks=%d executions=%d", writer, stage, len(deliveries)-2*len(ids), len(ids), len(ids))
 	}
 	if writer == "rust" && !inflight {

@@ -40,6 +40,8 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	}
 	inflight := os.Getenv("MIGRATION_INFLIGHT") == "true"
 	ties := os.Getenv("MIGRATION_TIES") == "true"
+	var held heldMigration
+	defer held.cancel()
 	var first page
 	var baseline []migrationTarget
 	expected := map[string]string{}
@@ -123,7 +125,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := conn.Close(); err != nil {
 				return err
 			}
-			if err := inflightMigrationPhase(ctx, c, ns, impl, phase); err != nil {
+			if err := inflightMigrationPhase(ctx, c, ns, impl, phase, &held); err != nil {
 				return err
 			}
 			continue
@@ -590,8 +592,8 @@ func completedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string,
 	return json.Unmarshal(data, &expected)
 }
 
-// Each process exits before the next owner is allowed to poll its private queue.
-func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl string, phase int) error {
+// Verify all three owners before polling or releasing a held activity.
+func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl string, phase int, held *heldMigration) error {
 	dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -612,6 +614,9 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 		}
 	}
 	fmt.Printf("Inflight owner=%s frontend=%d history=%d matching=%d\n", impl, pids["frontend"], pids["history"], pids["matching"])
+	if os.Getenv("MIGRATION_HEARTBEAT") == "true" {
+		return held.phase(ctx, dir, ns, impl, phase)
+	}
 	stages := [][]string{{"control", "pause-go-rust"}, {"finish-go-rust", "pause-rust-go"}, {"finish-rust-go"}}
 	for _, stage := range stages[phase] {
 		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
@@ -620,6 +625,66 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 		fmt.Print(string(out))
 		if err != nil {
 			return fmt.Errorf("inflight %s: %w", stage, err)
+		}
+	}
+	return nil
+}
+
+// The SDK process owns its token throughout. Only readiness and release markers
+// cross the process boundary, after the pending heartbeat has been observed.
+type heldMigration struct {
+	cmd *exec.Cmd
+	done chan error
+	gate string
+}
+
+func (h *heldMigration) cancel() {
+	if h.cmd != nil {
+		_ = h.cmd.Process.Kill()
+		<-h.done
+	}
+}
+
+func (h *heldMigration) phase(ctx context.Context, dir, ns, impl string, phase int) error {
+	if phase > 0 {
+		if err := os.WriteFile(h.gate+".release", nil, 0600); err != nil {
+			return err
+		}
+		err := <-h.done
+		h.cmd = nil
+		if err != nil || phase == 2 {
+			return err
+		}
+	}
+	for _, stage := range [][]string{{"control", "go-rust"}, {"rust-go"}}[phase] {
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=150s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stdout
+		if stage == "control" {
+			if err := cmd.Run(); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		h.cmd, h.done, h.gate = cmd, make(chan error, 1), filepath.Join(dir, ns+"-"+stage)
+		go func() { h.done <- cmd.Wait() }()
+		for {
+			select {
+			case err := <-h.done:
+				h.cmd = nil
+				return fmt.Errorf("%s exited before heartbeat: %v", stage, err)
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				if _, err := os.Stat(h.gate+".ready"); err == nil {
+					return nil
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
 		}
 	}
 	return nil
