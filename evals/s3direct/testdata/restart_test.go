@@ -1059,6 +1059,15 @@ DELETE FROM history_node h USING saved_tail s WHERE h.tree_id=s.tree_id AND h.br
 				t.Fatal("live evidence tests changed primary history or allowed retention")
 			}
 			runLive("stable", "")
+			compareForks(ctx, t, sql, run, live, altered, runLive, func(other bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				if other {
+					objects[finalKey] = damaged
+				} else {
+					objects[finalKey] = committed[2]
+				}
+			})
 		}
 		runPreflight("repaired", true)
 		_, before := snapshot(3)
