@@ -19,21 +19,39 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	historypb "go.temporal.io/api/history/v1"
+	op "go.temporal.io/api/operatorservice/v1"
+	rep "go.temporal.io/api/replication/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	archiverpb "go.temporal.io/server/api/archiver/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/codec"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func TestS3DirectRestart(t *testing.T) {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "archive_restart_"+os.Getenv("FIRST")+"_"+os.Getenv("SECOND") || os.Getenv("SQL_HOST") != "127.0.0.1" {
+	final := os.Getenv("ARCHIVE_MODE") == "final"
+	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
+	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
+	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
+	heldIndex := 1
+	if final {
+		heldIndex = 2
+		db += "_final"
+	} else if failback {
+		db += "_failback"
+	} else if global {
+		db += "_global"
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != db || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
@@ -106,7 +124,7 @@ func TestS3DirectRestart(t *testing.T) {
 			}
 			objects[key] = data
 			mu.Unlock()
-			if index == "1" {
+			if index == fmt.Sprint(heldIndex) {
 				close(held)
 				<-r.Context().Done()
 			}
@@ -128,8 +146,11 @@ func TestS3DirectRestart(t *testing.T) {
 		defer mu.Unlock()
 		t.Logf("%s to %s requests %v", first, second, trace)
 	}()
-	template, err := os.ReadFile("../../../go/common/config/config_template_embedded.yaml")
+	template, err := os.ReadFile(filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "go/common/config/config_template_embedded.yaml"))
 	check(err)
+	if global {
+		template = bytes.Replace(template, []byte("enableGlobalNamespace: false"), []byte("enableGlobalNamespace: true"), 1)
+	}
 	config := filepath.Join(t.TempDir(), "s3.yaml")
 	provider := fmt.Sprintf("      s3store:\n        endpoint: %q\n        region: us-east-1\n        s3ForcePathStyle: true\n", store.URL)
 	check(os.WriteFile(config, []byte(strings.Replace(string(template), "      filestore:", provider+"      filestore:", 1)), 0600))
@@ -137,7 +158,12 @@ func TestS3DirectRestart(t *testing.T) {
 	check(err)
 	environment = append(environment, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture")
 	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": first}
+	if failback {
+		// Both replication peers run Go until ownership returns to active.
+		impl["history"] = cluster.Go
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	streamEpoch := time.Now()
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: impl, Env: environment, LogDir: os.Getenv("RESULTS")})
 	check(err)
 	defer servers.Kill()
@@ -148,12 +174,52 @@ func TestS3DirectRestart(t *testing.T) {
 	ns := "archive-" + uuid.NewString()
 	register := &wf.RegisterNamespaceRequest{
 		Namespace:                        ns,
+		IsGlobalNamespace:                global,
 		WorkflowExecutionRetentionPeriod: durationpb.New(12 * time.Second),
 		HistoryArchivalState:             enumspb.ARCHIVAL_STATE_ENABLED,
 		HistoryArchivalUri:               "s3://fixture/archive",
 	}
-	_, err = service.RegisterNamespace(ctx, register)
+	standby := &restoreCluster{name: "standby"}
+	if failback {
+		check(os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0755))
+		defer standby.close()
+		check(standby.startWithPeers(ctx, 1000, "go"))
+		for client, address := range map[op.OperatorServiceClient]string{
+			op.NewOperatorServiceClient(conn): standby.address,
+			standby.operator:                  cluster.FrontendAddress,
+		} {
+			_, err := client.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{
+				FrontendAddress: address, EnableRemoteClusterConnection: true, EnableReplication: true,
+			})
+			check(err)
+		}
+		register.ActiveClusterName = "active"
+		register.Clusters = []*rep.ClusterReplicationConfig{{ClusterName: "active"}, {ClusterName: "standby"}}
+	}
+	wait("namespace registration", func() bool {
+		_, err := service.RegisterNamespace(ctx, register)
+		if err != nil && failback && strings.Contains(err.Error(), "Invalid cluster name") {
+			return false
+		}
+		check(err)
+		return true
+	})
+	if failback {
+		check(standby.waitState(ctx, ns, enumspb.NAMESPACE_STATE_REGISTERED, ""))
+		check(waitForReplicationAcks(ctx, "standby", streamEpoch, time.Time{}))
+		check(waitForReplicationAcks(ctx, "active", streamEpoch, time.Time{}))
+	}
+	var version int64
+	desc, err := service.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
 	check(err)
+	namespaceID := desc.GetNamespaceInfo().GetId()
+	if global {
+		version = desc.FailoverVersion
+		if !desc.IsGlobalNamespace || version != 1 || desc.GetReplicationConfig().GetActiveClusterName() != "active" {
+			t.Fatalf("unexpected global namespace %v", desc)
+		}
+		t.Logf("registered global namespace %s version %d", ns, version)
+	}
 	id := uuid.NewString()
 	execution := &commonpb.WorkflowExecution{WorkflowId: id}
 	wait("start", func() bool {
@@ -171,12 +237,91 @@ func TestS3DirectRestart(t *testing.T) {
 		return true
 	})
 	run := uuid.MustParse(execution.RunId).String()
-	for i := range 4 {
-		_, err = service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{
-			Namespace: ns, WorkflowExecution: execution, SignalName: fmt.Sprint("part", i), RequestId: uuid.NewString(),
-			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(strings.Repeat("x", 830000))}}},
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	move := func(address, owner string, next, count int64) {
+		t.Helper()
+		peer, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		defer peer.Close()
+		client := hs.NewHistoryServiceClient(peer)
+		var last string
+		wait("replicated history on "+owner, func() bool {
+			s, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: namespaceID, Execution: execution})
+			msg := fmt.Sprintf("%s next=%d err=%v", owner, s.GetNextEventId(), err)
+			if msg != last {
+				t.Log(msg)
+				last = msg
+			}
+			if err != nil || s.NextEventId != count+1 {
+				return false
+			}
+			v := s.GetVersionHistories()
+			items := v.Histories[v.CurrentVersionHistoryIndex].Items
+			if len(items) == 0 || items[len(items)-1].EventId != count || items[len(items)-1].Version != version {
+				t.Fatalf("%s expected event %d at version %d, got %v", owner, count, version, items)
+			}
+			return true
+		})
+		_, err = service.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
+			Namespace: ns, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: owner},
 		})
 		check(err)
+		for _, client := range []wf.WorkflowServiceClient{service, standby.workflow} {
+			wait("namespace ownership "+owner, func() bool {
+				d, err := client.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+				return err == nil && d.FailoverVersion == next && d.GetReplicationConfig().GetActiveClusterName() == owner
+			})
+		}
+		// DescribeNamespace can precede the local History ownership change.
+		// Use a missing run on the same workflow shard and forbid forwarding.
+		previous, current := service, standby.workflow
+		if owner == "active" {
+			previous, current = current, previous
+		}
+		probe := &wf.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: uuid.NewString()},
+			SignalName: "probe", RequestId: uuid.NewString(),
+		}
+		wait("local ownership on "+owner, func() bool {
+			_, err := previous.SignalWorkflowExecution(local, probe)
+			for _, detail := range status.Convert(err).Details() {
+				if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == ns && d.ActiveCluster == owner {
+					_, err = current.SignalWorkflowExecution(local, probe)
+					return status.Code(err) == codes.NotFound
+				}
+			}
+			return false
+		})
+		version = next
+		t.Logf("owner %s version %d after %d events", owner, next, count)
+	}
+	writer := service
+	for i := range 4 {
+		if failback && i == 2 {
+			writer = standby.workflow
+			move("127.0.0.1:8234", "standby", 2, 4)
+		}
+		signal := &wf.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, SignalName: fmt.Sprint("part", i), RequestId: uuid.NewString(),
+			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(strings.Repeat("x", 830000))}}},
+		}
+		wait("active signal", func() bool {
+			_, err := writer.SignalWorkflowExecution(local, signal)
+			return err == nil
+		})
+	}
+	if failback {
+		move("127.0.0.1:7234", "active", 11, 6)
+		peerPID := servers.PIDs()["history"]
+		if first == cluster.Rust {
+			check(servers.StopService("history"))
+			impl["history"] = first
+			check(servers.StartService(ctx, "history"))
+			if servers.PIDs()["history"] == peerPID {
+				t.Fatal("replication peer was not replaced")
+			}
+		}
+		t.Logf("Go replication peers, active PID %d, first archival writer %s PID %d", peerPID, first, servers.PIDs()["history"])
 	}
 	sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
 CREATE TABLE gate (blocked boolean);
@@ -190,8 +335,10 @@ BEGIN
  RETURN NEW;
 END $$;
 CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION reject_retention();`, run))
-	_, err = service.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "restart"})
-	check(err)
+	wait("active termination", func() bool {
+		_, err := service.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "restart"})
+		return err == nil
+	})
 	read := func(skip bool) (*historypb.History, bool, error) {
 		req := &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution, MaximumPageSize: 1, SkipArchival: skip}
 		history := &historypb.History{}
@@ -213,6 +360,25 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	if archived || len(live.Events) < 3 || live.Events[len(live.Events)-1].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 		t.Fatal("missing closed live history")
 	}
+	partVersions := [3]int64{version, version, version}
+	if failback {
+		partVersions = [3]int64{1, 2, 11}
+	}
+	if len(live.Events) != 7 {
+		t.Fatalf("expected 7 live events, got %d", len(live.Events))
+	}
+	for i, event := range live.Events {
+		want := partVersions[0]
+		if i >= 4 {
+			want = partVersions[1]
+		}
+		if i == 6 {
+			want = partVersions[2]
+		}
+		if event.Version != want {
+			t.Fatalf("live event %d version %d, expected %d", event.EventId, event.Version, want)
+		}
+	}
 	pending := fmt.Sprintf(`SELECT t.task_id FROM executions e JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)
 JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
 WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.data)>0`, run, run)
@@ -223,66 +389,95 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	select {
 	case <-held:
 	case <-time.After(100 * time.Second):
-		t.Fatal("second object never committed")
+		t.Fatalf("object %d never committed", heldIndex)
 	}
+	firstPID := servers.PIDs()["history"]
 	check(servers.CrashService("history"))
 	if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
 		t.Fatal("lost execution, changed task or scheduled retention before publication")
 	}
-	mu.Lock()
-	boundary := strings.Join(trace, " ")
-	mu.Unlock()
-	if boundary != "HEAD0 PUT0 HEAD1 PUT1" {
+	prefix := fmt.Sprintf("archive/%s/history/%s/%s/", namespaceID, id, run)
+	snapshot := func(count int) ([][]byte, string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(objects) != count {
+			t.Fatalf("expected %d committed objects, got %d", count, len(objects))
+		}
+		parts := make([][]byte, count)
+		for i := range parts {
+			parts[i] = bytes.Clone(objects[fmt.Sprintf("%s%d/%d", prefix, version, i)])
+		}
+		return parts, strings.Join(trace, " ")
+	}
+	verify := func(parts [][]byte) []*historypb.History {
+		t.Helper()
+		var pages []*historypb.History
+		bounds := [...]int{0, 4, 6, 7}
+		for i, data := range parts {
+			blob := &archiverpb.HistoryBlob{}
+			check(codec.NewJSONPBEncoder().Decode(data, blob))
+			start, end := bounds[i], bounds[i+1]
+			want := &archiverpb.HistoryBlobHeader{
+				Namespace: ns, NamespaceId: namespaceID, WorkflowId: id, RunId: run,
+				FirstFailoverVersion: partVersions[i], LastFailoverVersion: partVersions[i],
+				FirstEventId: int64(start + 1), LastEventId: int64(end), EventCount: int64(end - start), IsLast: i == 2,
+			}
+			if !proto.Equal(blob.Header, want) {
+				t.Fatalf("part %d header %v, expected %v", i, blob.Header, want)
+			}
+			page := &historypb.History{}
+			for _, batch := range blob.Body {
+				page.Events = append(page.Events, batch.Events...)
+			}
+			if !proto.Equal(page, &historypb.History{Events: live.Events[start:end]}) {
+				t.Fatalf("part %d differs from live events %d through %d", i, start+1, end)
+			}
+			pages = append(pages, page)
+		}
+		return pages
+	}
+	committed, boundary := snapshot(heldIndex + 1)
+	verify(committed)
+	wantBoundary := "HEAD0 PUT0 HEAD1 PUT1"
+	if final {
+		wantBoundary += " HEAD2 PUT2"
+	}
+	if boundary != wantBoundary {
 		t.Fatalf("unexpected crash boundary %s", boundary)
 	}
 	t.Logf("task %s survived %s crash with execution and no retention attempt", task, first)
 	impl["history"] = second
 	check(servers.StartService(ctx, "history"))
+	if servers.PIDs()["history"] == firstPID {
+		t.Fatal("archival writer was not replaced")
+	}
+	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
 	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
 	if sql(pending) != task {
 		t.Fatal("execution or task lost before retention transaction could commit")
 	}
-	mu.Lock()
-	parts := make([][]byte, 3)
-	var prefix string
-	for name, data := range objects {
-		for i := range parts {
-			if strings.Contains(name, "/history/"+id+"/"+run+"/") && filepath.Base(name) == fmt.Sprint(i) {
-				parts[i] = data
-				prefix = strings.TrimSuffix(name, "0/"+fmt.Sprint(i))
-			}
+	parts, retry := snapshot(3)
+	for i, original := range committed {
+		if !bytes.Equal(original, parts[i]) {
+			t.Fatalf("recovery changed part %d", i)
 		}
 	}
-	retry := strings.Join(trace, " ")
-	mu.Unlock()
-	want := "HEAD0 HEAD1 HEAD2 PUT2"
+	want := "HEAD0 HEAD1 HEAD2"
 	if second == cluster.Rust {
-		want = "HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2"
+		want = "HEAD0 GET0 HEAD1 GET1 HEAD2"
+		if final {
+			want += " GET2"
+		}
+	}
+	if !final {
+		want += " PUT2"
 	}
 	if !strings.HasPrefix(retry, boundary+" "+want) {
 		t.Fatalf("unexpected direct retry %s", retry)
 	}
-	actual := &historypb.History{}
-	var pages []*historypb.History
-	for i, data := range parts {
-		blob := &archiverpb.HistoryBlob{}
-		check(codec.NewJSONPBEncoder().Decode(data, blob))
-		h := blob.GetHeader()
-		if h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
-			t.Fatalf("wrong part %d header %v", i, h)
-		}
-		start := len(actual.Events)
-		for _, batch := range blob.Body {
-			actual.Events = append(actual.Events, batch.Events...)
-		}
-		pages = append(pages, &historypb.History{Events: actual.Events[start:]})
-		if h.LastEventId != int64(len(actual.Events)) || h.EventCount != h.LastEventId-h.FirstEventId+1 {
-			t.Fatalf("wrong part %d extent %v", i, h)
-		}
-	}
-	if !proto.Equal(live, actual) {
-		t.Fatal("stored events differ from live history")
-	}
+	pages := verify(parts)
+	t.Logf("verified object close version %d and part versions %v before retention", version, partVersions)
 	sql("UPDATE gate SET blocked=false")
 	wait("live retention", func() bool {
 		_, _, err := read(true)
@@ -314,7 +509,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	// Add separate immutable generations only after deletion. Expected pages
 	// come from the verified live events, independently of the S3 encoding.
-	versions := map[int64][]*historypb.History{0: pages}
+	versions := map[int64][]*historypb.History{version: pages}
 	seed := func(version int64, eventVersions [3]int64) {
 		t.Helper()
 		if !strings.HasSuffix(prefix, "/"+run+"/") || eventVersions[2] != version {
@@ -382,34 +577,36 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		t.Logf("%s to %s resumed both archived cursors at version %d", from, impl["frontend"], version)
 	}
-	goZero := traverse(0)
+	goOriginal := traverse(version)
 	replace(cluster.Rust)
-	resume(cluster.Go, 0, goZero)
-	rustZero := traverse(0)
+	resume(cluster.Go, version, goOriginal)
+	rustOriginal := traverse(version)
 	replace(cluster.Go)
-	resume(cluster.Rust, 0, rustZero)
-	seed(9, [3]int64{9, 9, 9})
-	goNine := traverse(9)
-	seed(10, [3]int64{7, 10, 10})
-	goTen := traverse(10)
-	replace(cluster.Rust)
-	resume(cluster.Go, 0, goZero)
-	resume(cluster.Go, 9, goNine)
-	resume(cluster.Go, 10, goTen)
-	rustTen := traverse(10)
-	if !bytes.Equal(goTen[1], rustTen[1]) || !bytes.Equal(goTen[2], rustTen[2]) {
-		t.Fatal("independent frontend cursor bytes differ")
+	resume(cluster.Rust, version, rustOriginal)
+	if !global {
+		seed(9, [3]int64{9, 9, 9})
+		goNine := traverse(9)
+		seed(10, [3]int64{7, 10, 10})
+		goTen := traverse(10)
+		replace(cluster.Rust)
+		resume(cluster.Go, 0, goOriginal)
+		resume(cluster.Go, 9, goNine)
+		resume(cluster.Go, 10, goTen)
+		rustTen := traverse(10)
+		if !bytes.Equal(goTen[1], rustTen[1]) || !bytes.Equal(goTen[2], rustTen[2]) {
+			t.Fatal("independent frontend cursor bytes differ")
+		}
+		seed(101, [3]int64{7, 10, 101})
+		rustLatest := traverse(101)
+		replace(cluster.Go)
+		resume(cluster.Rust, 10, rustTen)
+		resume(cluster.Rust, 101, rustLatest)
+		traverse(101)
 	}
-	seed(101, [3]int64{7, 10, 101})
-	rustLatest := traverse(101)
-	replace(cluster.Go)
-	resume(cluster.Rust, 10, rustTen)
-	resume(cluster.Rust, 101, rustLatest)
-	traverse(101)
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(puts, " ") != "0 1 2" {
 		t.Fatalf("duplicate or missing PUTs %v", puts)
 	}
-	t.Logf("read %d archived events after deletion, PUTs %v", len(live.Events), puts)
+	t.Logf("read %d archived events after deletion, PUTs %v, recovery PUTs %d", len(live.Events), puts, len(puts)-len(committed))
 }

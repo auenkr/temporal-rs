@@ -216,3 +216,120 @@ nonzero cursor transfers passed (four handoffs times two boundaries times
 three pairs). Each original archive still had exactly three PUT attempts.
 No Rust reader change was needed. Prefix discovery used a single listing
 page and all generations were complete before reads began.
+
+## Direct publication with a global namespace
+
+[Run 53057563929](https://github.com/auenkr/temporal-rs/actions/runs/53057563929)
+passed at b4dc02183. The disposable config enables global namespaces with
+one active cluster (initial version 1, increment 10) and a one-second minimum
+global retention. The test registers a global namespace through Go Frontend,
+checks DescribeNamespace and uses 12-second workflow retention. All seven
+live events, all three object key versions, both failover fields on every
+header, and both Frontend cursors carried version 1. The global branch never
+seeds or encodes archive objects. All objects came from History PUTs.
+
+| First History | Replacement | Task ID in isolated database | Case time |
+| --- | --- | ---: | ---: |
+| Go | Go | 1048594 | 21.70 s |
+| Go | Rust | 1048603 | 21.27 s |
+| Rust | Go | 1048594 | 20.82 s |
+| Rust | Rust | 1048594 | 22.45 s |
+
+All four retained the original task and execution across lost acknowledgement
+of part 1, with no retention attempt at that point. The transaction barrier
+held deletion until exact stored content was verified. Each observed PUTs
+0, 1, 2 once each. After deletion Go and Rust both read the complete history
+and resumed both cursor boundaries in both directions, 16 transfers total.
+The three original local namespace controls passed too. No production change
+was needed. This matrix alone does not move namespace ownership.
+
+## Real failover and failback before publication
+
+[Focused failback run 53060890476](https://github.com/auenkr/temporal-rs/actions/runs/53060890476)
+passed at 661485f86. [Combined run 53061579372](https://github.com/auenkr/temporal-rs/actions/runs/53061579372)
+passed at 63a549465 with exact namespace ID key lookup and namespace header
+checks in all eight cases. These include four single-cluster global cases,
+three local controls and one two-cluster Go to Rust History replacement.
+
+The second cluster runs loopback Go services on separate ports, membership
+and PostgreSQL databases. The eval registers each peer through Operator
+and waits for replicated namespace registration and fresh replication
+acknowledgements in both directions across all four shards. Registration
+alone proved insufficient. In run 53059947075 the source emitted its two
+signals before the source stream sender started and standby GetMutableState
+still returned NotFound after 100 seconds. Use `waitForReplicationAcks`
+before creating the workflow. Run the existing standby launcher from evals.
+
+The first cluster wrote events 1–4 at version 1. Before changing ownership
+through UpdateNamespace the test verified the peer's next event ID and
+last version-history item. Both clusters reported standby at version 2.
+Standby wrote events 5–6. After verifying replication back, the original
+cluster became active at version 11 and terminated the workflow at event 7.
+All writes were sequential. No archive object was pre-encoded or seeded.
+
+Go History committed parts 0 and 1 and was killed before receiving the
+second response. Rust History recovered the same durable SQL task, validated
+both objects and uploaded part 2. The three keys used close version 11.
+The three parts contained 4, 2 and 1 events at versions 1, 2 and 11, with
+matching first and last header versions. SQL retention was gated until the
+archive matched all live events. Both Frontends read all pages after deletion
+and accepted the other reader's exact cursors at indexes 1 and 2 with close
+version 11. PUT attempts were exactly 0, 1, 2. The combined failback case
+took 31.44 seconds. This tests Go replication and ownership moves before
+Rust takes over archival. It does not test Rust as a replication peer during
+the moves or Rust-first publication of the mixed-version history.
+
+## Rust-first publication after real failback
+
+[Run 53063951168](https://github.com/auenkr/temporal-rs/actions/runs/53063951168)
+passed all ten cases at e3243f7f5. The two new cases use separate disposable
+active and standby database pairs. Both History replication peers run Go
+through the version 1 to 2 to 11 ownership changes. The active Go History
+process stops after failback and before termination. Rust then closes the
+run at version 11, creates the archival task and uploads parts 0 and 1.
+No object is seeded. The fake commits PUT 1 and withholds the response.
+
+| Active Go peer PID | Rust publisher PID | Recovery process | First retry | Case time |
+| ---: | ---: | --- | --- | ---: |
+| 16911 | 17239 | Go 17340 | HEAD0 HEAD1 HEAD2 PUT2 | 37.43 s |
+| 17731 | 18065 | Rust 18166 | HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2 | 36.46 s |
+
+While the publisher was dead, each case checked both full protobuf headers
+and events 1–4 at version 1 and 5–6 at version 2. The same SQL task and
+execution survived with no retention attempt. Recovery left both original
+objects byte-identical. The test verified part 2 with terminal event 7 at
+version 11 and all three headers before releasing the retention transaction.
+Only PUTs 0, 1, 2 occurred. After deletion both Frontends returned the exact
+4, 2, 1 pages and resumed both cursor boundaries in both directions with
+close version 11. No Rust service change was needed. This covers Rust as
+the closer and first archive writer, not as the peer during ownership moves.
+
+Run 53062721025 reached six events but failed the version gate in the last
+case before Rust started. DescribeNamespace alone can precede local History
+ownership convergence. Disable cross-cluster forwarding on fixture writes.
+After each ownership move, signal a nonexistent run on the same workflow
+shard and require NamespaceNotActive on the old owner and NotFound on the
+new one before continuing. Check the replicated version as well as event ID.
+
+## Lost acknowledgement for the final history object
+
+[Focused Actions run 53065212455](https://github.com/auenkr/temporal-rs/actions/runs/53065212455)
+passed all 13 sequential cases at `619fd0793592499865f3711923046519f2040c94`.
+The three `final` cases used pinned Go → Go as the control for Go → Rust
+and Rust → Go. Go peers handled replication and ownership moves through
+versions 1 → 2 → 11. Rust entered as the first writer or recovery process
+only after failback. Each case used disposable databases and fake S3.
+
+The fake stored part 2 and withheld its HTTP response until the writer was
+killed. The original task and live execution survived with no retention
+attempt. All three objects matched the live history before restart. With
+retention timer creation blocked, the fixture checked unchanged bytes,
+part versions [1, 2, 11] and close version 11 before allowing cleanup.
+Go repeated HEAD for each part. Rust paired each HEAD with GET. Each case
+recorded exactly PUTs [0, 1, 2] and zero recovery PUTs, including retries.
+
+After SQL deletion and a SkipArchival miss, both Frontends returned all
+seven archived events in pages of 4, 2 and 1. Each resumed the other's
+version 11 cursors at both boundaries, for 12 transfers across the three
+cases. No service fix or default change was needed. This exercises a fully
+stored final object with a lost response, not a truncated object.
