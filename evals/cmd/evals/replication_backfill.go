@@ -246,6 +246,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if gate := lowProbeGate(i); gate >= 0 && i < len(r.probeHits) && !r.probeOpen[gate].Load() {
 					hits := r.probeHits[i].Add(1)
 					r.reverseReport(rawReport{Kind: "probe-unavailable", Run: req.Execution.RunId, ID: hits})
+					if os.Getenv("RAW_LOW_DEADLINE") == "true" && i%2 == 0 {
+						return status.Error(codes.DeadlineExceeded, "independent LOW read deadline")
+					}
 					return status.Error(codes.Unavailable, "independent LOW source unavailable")
 				}
 			}
@@ -306,6 +309,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if r.reverseReport != nil && os.Getenv("RAW_LOW_WAVES") == "true" && err == nil && len(page.GetNextPageToken()) == 0 && len(page.GetHistoryBatches()) > 0 && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "outage-progress-") {
+			r.reverseReport(rawReport{Kind: "probe-read", Run: req.Execution.RunId, ID: time.Now().UnixMilli()})
+		}
 		if middle && err == nil && len(page.GetHistoryBatches()) > 0 && r.middleOutage.CompareAndSwap(outage, nil) {
 			r.reverseReport(rawReport{Kind: "middle-restored", Run: outage.runID, ID: int64(outage.hits.Load())})
 		}

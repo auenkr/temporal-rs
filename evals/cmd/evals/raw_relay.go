@@ -175,6 +175,9 @@ type rawProcess struct {
 	probes    []*rawBootstrap
 	probeIDs  sync.Map
 	probeHits sync.Map
+	probeRead sync.Map
+	firstWave int64
+	released  [3]int64
 	senderPID int
 	sender    string
 	captured  atomic.Pointer[[]byte]
@@ -316,6 +319,8 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
+			case "probe-read":
+				r.probeRead.Store(event.Run, event.ID)
 			case "probe-delay-end":
 				fmt.Printf("LOW profile delay-end run=%s ms=%d\n", event.Run, event.ID)
 			case "probe-low":

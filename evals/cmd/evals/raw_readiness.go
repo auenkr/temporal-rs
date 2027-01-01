@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	pb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
@@ -160,9 +161,18 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 			if err := r.checkOutageProbes(ctx, standby, false, 0); err != nil {
 				return err
 			}
+			if os.Getenv("RAW_LOW_WAVES") == "true" {
+				if err := r.reportCatchup(); err != nil {
+					return err
+				}
+			}
 		}
 		if err := r.bootstrap.verify(ctx, r.captured.Load(), r.tailState.Load(), r.midState.Load()); err != nil {
 			return err
+		}
+		if os.Getenv("RAW_LOW_WAVES") == "true" {
+			now := time.Now().UnixMilli()
+			fmt.Printf("LOW timing middleReleaseToDrainMs=%d finalReleaseToDrainMs=%d totalMs=%d\n", now-r.released[0], now-r.released[2], now-r.firstWave)
 		}
 	}
 	if err := r.stop(); err != nil {
