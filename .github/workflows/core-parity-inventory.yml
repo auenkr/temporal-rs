@@ -1,7 +1,5 @@
 name: Core parity inventory
 on:
-  push:
-    branches: [t3/chasm-tracked-recovery]
   workflow_dispatch:
 permissions:
   contents: read

@@ -66,3 +66,8 @@ timers or custom retry intervals. Run the manual
 [CHASM workflow](../../.github/workflows/chasm-methods.yml) for live evidence
 and the [inventory workflow](../../.github/workflows/core-parity-inventory.yml)
 to recheck the archived calls.
+
+[Inventory 53163186113](https://github.com/auenkr/temporal-rs/actions/runs/53163186113)
+passed on `1db930c5b131461e4e72631f89b39797b1a81206`, reproducing the
+342 RPC rows and both archives' 44 owner-method status sets. Both workflows
+returned to manual dispatch after verification.
