@@ -87,7 +87,16 @@ func TestS3DirectRestart(t *testing.T) {
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	var trace, puts []string
-	unavailable, failures := false, 0
+	const outageDuration = 30 * time.Second
+	var outageStart time.Time
+	var restorationLag time.Duration
+	measuring, failures := false, 0
+	var requests []string
+	var groupSizes []int
+	var attemptsInGroup int
+	var lastHead time.Time
+	var retryGaps []time.Duration
+	started := make(chan time.Time, 1)
 	held := make(chan struct{})
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/fixture/")
@@ -109,7 +118,33 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		index := filepath.Base(key)
 		mu.Lock()
-		if unavailable && index == "2" && (r.Method == "HEAD" || r.Method == "GET") {
+		if measuring {
+			now := time.Now()
+			if outageStart.IsZero() && index == "2" && r.Method == "HEAD" {
+				outageStart = now
+				started <- now
+			}
+			if !outageStart.IsZero() {
+				elapsed := now.Sub(outageStart)
+				requests = append(requests, fmt.Sprintf("%dms %s%s %s", elapsed.Milliseconds(), r.Method, index, r.Header.Get("Amz-Sdk-Request")))
+				if index == "0" && r.Method == "HEAD" {
+					groupSizes = append(groupSizes, attemptsInGroup)
+					attemptsInGroup = 0
+				}
+				if index == "2" && r.Method == "HEAD" {
+					if attemptsInGroup > 0 {
+						retryGaps = append(retryGaps, now.Sub(lastHead).Round(time.Millisecond))
+					}
+					lastHead = now
+					attemptsInGroup++
+					if elapsed >= outageDuration {
+						restorationLag = elapsed - outageDuration
+						measuring = false
+					}
+				}
+			}
+		}
+		if measuring && index == "2" && (r.Method == "HEAD" || r.Method == "GET") {
 			trace = append(trace, r.Method+index+"-503")
 			failures++
 			mu.Unlock()
@@ -461,7 +496,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	t.Logf("task %s survived %s shutdown with execution and no retention attempt", task, first)
 	mu.Lock()
-	unavailable = outage
+	measuring = outage
 	mu.Unlock()
 	impl["history"] = second
 	check(servers.StartService(ctx, "history"))
@@ -470,20 +505,22 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
 	if outage {
-		wait("repeated final object verification failures", func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return failures >= 2
-		})
+		var start time.Time
+		select {
+		case start = <-started:
+		case <-time.After(100 * time.Second):
+			t.Fatal("no final object verification")
+		}
+		time.Sleep(time.Until(start.Add(outageDuration / 2)))
 		primary, archived, err := read(true)
 		check(err)
 		if archived || !proto.Equal(primary, live) || sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
 			t.Fatal("primary history or task changed, or retention attempted during S3 outage")
 		}
-		mu.Lock()
-		unavailable = false
-		t.Logf("restoring final object after %d failures with task %s and seven live events intact", failures, task)
-		mu.Unlock()
+		time.Sleep(time.Until(start.Add(outageDuration - time.Second)))
+		if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" || time.Since(start) >= outageDuration {
+			t.Fatal("could not confirm intact task and no retention before restoration")
+		}
 	}
 	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
 	if sql(pending) != task {
@@ -506,6 +543,33 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		want += " PUT2"
 	}
 	if outage {
+		mu.Lock()
+		groups := append(groupSizes, attemptsInGroup)
+		t.Logf("%s to %s outage %s failures %d HEAD2 attempts per pass %v", first, second, outageDuration, failures, groups)
+		t.Logf("verification timeline %s", strings.Join(requests, " | "))
+		t.Logf("within-pass HEAD2 retry gaps %v", retryGaps)
+		t.Logf("first successful HEAD2 after restoration %v", restorationLag.Round(time.Millisecond))
+		incomplete := measuring || failures < 2
+		mu.Unlock()
+		if incomplete {
+			t.Fatal("retention before successful final HEAD retry")
+		}
+		// Full jitter permits individual immediate retries. Detect sustained
+		// 50/100ms windows across passes without requiring equal random draws.
+		var paced int
+		for _, gap := range retryGaps {
+			if gap > 250*time.Millisecond {
+				paced++
+			}
+		}
+		if len(retryGaps) < 6 || paced < 2 {
+			t.Fatalf("insufficient evidence of Go-scale retry pacing: %v", retryGaps)
+		}
+		for _, count := range groups {
+			if count < 1 || count > 3 {
+				t.Fatalf("unexpected HEAD2 attempts per verification pass %v", groups)
+			}
+		}
 		// SDK retries can resume at HEAD2 or restart verification from part 0.
 		before, _, _ := strings.Cut(want, "HEAD2")
 		failed := boundary + " " + before + "HEAD2-503 "
