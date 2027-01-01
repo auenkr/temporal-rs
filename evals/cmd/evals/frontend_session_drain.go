@@ -104,7 +104,7 @@ func populatedSessionDrain(ctx context.Context, ns string, api, peer wf.Workflow
 		req := &matching.DescribeTaskQueuePartitionRequest{
 			NamespaceId: desc.GetNamespaceInfo().GetId(), OnlyIfLoaded: true, ReportStats: true,
 			TaskQueuePartition: &serverqueue.TaskQueuePartition{TaskQueue: normal.Name, TaskQueueType: kind, PartitionId: &serverqueue.TaskQueuePartition_StickyName{StickyName: key}},
-			Versions: &tq.TaskQueueVersionSelection{Unversioned: true},
+			Versions:           &tq.TaskQueueVersionSelection{Unversioned: true},
 		}
 		if err := awaitRestoreFor(ctx, 15*time.Second, "Populated sticky "+kind.String(), func(call context.Context) error {
 			r, err := matching.NewMatchingServiceClient(mc).DescribeTaskQueuePartition(call, req)
