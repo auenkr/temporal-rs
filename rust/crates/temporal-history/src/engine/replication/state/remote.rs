@@ -1599,6 +1599,147 @@ async fn newer_snapshot_owner(
     Ok(true)
 }
 
+// Delayed standalone cancellations can span several task cycles. Track
+// links across source batches, including page boundaries, without changing
+// the batches handed to mutable-state replay.
+#[derive(Default)]
+struct CancelReplay {
+    requested: bool,
+    timers: i64,
+    activities: i64,
+}
+
+impl CancelReplay {
+    fn advance(
+        &mut self,
+        phase: RootBatch,
+        batch: &[Stored<HistoryEvent>],
+        previous: Option<&Stored<HistoryEvent>>,
+        snapshot: &WorkflowMutableState,
+    ) -> Result<RootBatch> {
+        use RootBatch::*;
+        let invalid = || Error::invalid_argument("invalid cancellation history");
+        let status = WorkflowExecutionStatus::Canceled;
+        let last = snapshot.next_event_id - 1;
+        match (phase, batch) {
+            (TaskStart, [request])
+                if request.event_type() == EventType::WorkflowExecutionCancelRequested =>
+            {
+                RootBatch::cancel_request(request)?;
+                if self.requested {
+                    return Err(invalid());
+                }
+                self.requested = true;
+                Ok(InputReceived(request.event_id - 1))
+            }
+            (TaskCompletion | InputCompletion(_), [done, commands @ .., end])
+                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            {
+                phase.check_completion(done)?;
+                let closing = end.event_type() == EventType::WorkflowExecutionCanceled;
+                let work = if closing { commands } else { &batch[1..] };
+                if !closing && work.len() > 1 {
+                    // A cancellation buffered behind a running workflow task.
+                    let [request, schedule] = work else { return Err(invalid()) };
+                    if self.requested
+                        || request.event_type() != EventType::WorkflowExecutionCancelRequested
+                        || schedule.event_type() != EventType::WorkflowTaskScheduled
+                    {
+                        return Err(invalid());
+                    }
+                    RootBatch::cancel_request(request)?;
+                    WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                    self.requested = true;
+                    return Ok(TaskStart);
+                }
+                for event in work {
+                    match event.event_type() {
+                        EventType::WorkflowTaskScheduled if !closing => {
+                            WorkflowTaskScheduledEventAttributes::of(event)?;
+                            return Ok(TaskStart);
+                        }
+                        EventType::TimerStarted => {
+                            let timer = TimerStartedEventAttributes::of(event)?;
+                            if timer.workflow_task_completed_event_id != done.event_id
+                                || timer.timer_id.is_empty()
+                                || event.event_time.is_none()
+                                || crate::time::from_proto_duration(timer.start_to_fire_timeout.as_ref())
+                                    <= crate::time::Duration::ZERO
+                            {
+                                return Err(invalid());
+                            }
+                            self.timers += 1;
+                            if !closing {
+                                return Ok(TimerFire);
+                            }
+                            if snapshot.timer_infos.get(&timer.timer_id).is_none_or(|row| {
+                                row.started_event_id != event.event_id || row.version != event.version
+                            }) {
+                                return Err(invalid());
+                            }
+                        }
+                        EventType::ActivityTaskScheduled => {
+                            RootBatch::check_activity_schedule(event, done.event_id)?;
+                            self.activities += 1;
+                            if !closing {
+                                return Ok(ActivityStart(event.event_id));
+                            }
+                            let row = snapshot.activity_infos.get(&event.event_id).ok_or_else(invalid)?;
+                            if row.scheduled_event_batch_id != done.event_id
+                                || row.version != event.version
+                                || row.attempt != 1
+                                || row.started_event_id != 0
+                                || row.timer_task_status != 0
+                                || row.cancel_requested
+                                || row.last_update_versioned_transition.is_some()
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+                let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
+                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
+                if !closing || end.event_id != last
+                    || close.workflow_task_completed_event_id != done.event_id
+                    || self.requested != info.cancel_requested
+                    || self.activities != info.activity_count
+                    || self.timers != info.user_timer_count
+                    || commands.len() != snapshot.activity_infos.len() + snapshot.timer_infos.len()
+                {
+                    return Err(invalid());
+                }
+                Ok(if commands.is_empty() { Closed } else { PendingClosed })
+            }
+            (TimerFire, [fire, schedule])
+                if fire.event_type() == EventType::TimerFired
+                    && schedule.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let prior = previous.ok_or_else(invalid)?;
+                let timer = TimerStartedEventAttributes::of(prior)?;
+                let fired = TimerFiredEventAttributes::of(fire)?;
+                if fired.started_event_id != prior.event_id || fired.timer_id != timer.timer_id {
+                    return Err(invalid());
+                }
+                WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                Ok(TaskStart)
+            }
+            (ActivityStart(_) | ActivityCompletion(_, _), _) => {
+                let mut completed = 0;
+                phase.completed_activity(batch, previous, last, &mut completed, &mut Default::default())
+            }
+            (Start, [_, _]) | (TaskStart | InputReceived(_), [ _ ])
+                if batch.last().is_some_and(|e| matches!(e.event_type(),
+                    EventType::WorkflowTaskScheduled | EventType::WorkflowTaskStarted)) =>
+            {
+                phase.validate(batch, status, last, "")
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
 impl WorkflowApi {
     pub(super) async fn backfill_snapshot(
         &self,
@@ -1807,6 +1948,19 @@ impl WorkflowApi {
             None
         };
         let mixed_work = timers && activity;
+        let shard = self.shard()?;
+        let services = shard.services();
+        let namespace = services.namespaces.by_id(&info.namespace_id).await?;
+        let delayed_cancel = forced
+            && status == WorkflowExecutionStatus::Canceled
+            && !fork && !chain && !child && !pending_child && !scheduled
+            && !info.has_retry_policy && info.attempt == 1
+            && outgoing.is_none() && info.signal_count == 0
+            && snapshot.signal_requested_ids.is_empty()
+            && info.child_execution_count == 0 && info.update_count == 0
+            && info.update_infos.is_empty()
+            && namespace.active_cluster_name() == services.clusters.current_cluster_name()
+            && namespace.immediately_follows_version(last.version);
         if mixed_work && (chain || scheduled || info.has_retry_policy) {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
@@ -1900,7 +2054,7 @@ impl WorkflowApi {
                     && ((linked && status == WorkflowExecutionStatus::Failed && attempts_left)
                         || (!linked && successor && status == WorkflowExecutionStatus::Completed))
             };
-        if timers {
+        if timers && !delayed_cancel {
             let linked_timer = work_chain || work_retry || work_cron;
             if fork
                 || (chain && !linked_timer)
@@ -1939,7 +2093,7 @@ impl WorkflowApi {
         let recurring_task = (work_retry || work_cron) && !timed_out;
         let second_task = cancel_activity || work_chain || recurring_task;
         let require_started = second_task || work_timeout;
-        if activity {
+        if activity && !delayed_cancel {
             if fork
                 || (chain && !work_chain && !work_retry && !work_cron)
                 || (work_timeout && !work_retry && !work_cron)
@@ -2071,13 +2225,13 @@ impl WorkflowApi {
             && last.event_id > info.signal_count
             && last.event_id - info.signal_count >= 5
             && (last.event_id - info.signal_count) % 3 == 2;
-        let cancellation = status == WorkflowExecutionStatus::Canceled
+        let cancellation = delayed_cancel || (status == WorkflowExecutionStatus::Canceled
             && !fork
             && !linked
             && (!scheduled || cron_cancel)
             && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
             && matches!(last.event_id, 5 | 6 | 9)
-            && info.cancel_requested == (last.event_id != 5);
+            && info.cancel_requested == (last.event_id != 5));
         let update = !info.update_infos.is_empty() || info.update_count != 0;
         let continued_update =
             update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
@@ -2182,9 +2336,6 @@ impl WorkflowApi {
                 if !fork && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             _ => return Err(Error::NotPorted("unsupported remote snapshot close")),
         }
-        let shard = self.shard()?;
-        let services = shard.services();
-        let namespace = services.namespaces.by_id(&info.namespace_id).await?;
         let branch = temporal_persistence::manager::history_branch::parse_history_branch(
             &history.branch_token,
         )?;
@@ -2220,7 +2371,7 @@ impl WorkflowApi {
         let linked_child = continued_child || retrying_child || recurring_child;
         // A plain terminal workflow task can also fail or cancel its run.
         // Keep linked runs and outstanding work on their own ancestry paths.
-        let plain_terminal = !successor
+        let plain_terminal = delayed_cancel || (!successor
             && !linked
             && !scheduled
             && !info.has_retry_policy
@@ -2232,10 +2383,9 @@ impl WorkflowApi {
             && info.activity_count == 0
             && info.user_timer_count == 0
             && info.child_execution_count == 0
-            && ((status == WorkflowExecutionStatus::Failed
+            && status == WorkflowExecutionStatus::Failed
                 && !info.cancel_requested
-                && last.event_id == 5)
-                || (cancellation && matches!(last.event_id, 5 | 6)));
+                && last.event_id == 5);
         // A LOW snapshot may be the first delivery of a closed root after
         // promotion. Never use this exception to replace a current owner.
         let delayed_root = forced
@@ -2388,6 +2538,7 @@ impl WorkflowApi {
         };
         let mut batches: Vec<Vec<Stored<HistoryEvent>>> = Vec::new();
         let mut completed_count = 0;
+        let mut cancel_replay = CancelReplay::default();
         let mut outstanding = std::collections::BTreeMap::new();
         let mut expected = 1;
         let mut phase = if child && !successor && !recurring_child {
@@ -2417,7 +2568,14 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if completed_activities
+                phase = if delayed_cancel {
+                    cancel_replay.advance(
+                        phase,
+                        &batch,
+                        batches.last().and_then(|prior| prior.last()),
+                        &snapshot,
+                    )?
+                } else if completed_activities
                     && propagated
                     && phase == RootBatch::TaskCompletion
                     && batch

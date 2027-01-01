@@ -341,6 +341,13 @@ jobs:
         if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
+      - name: Report scoped cancellation formatting
+        if: contains(inputs.fixture, '-n64wavedlshapework-')
+        run: |
+          rustup component add rustfmt
+          rustfmt --edition 2024 rust/crates/temporal-history/src/engine/replication/state/remote.rs
+          gofmt -w evals/cmd/evals/raw_cancel_work.go
+          git diff -- rust/crates/temporal-history/src/engine/replication/state/remote.rs evals/cmd/evals/raw_cancel_work.go
       - name: Verify timed standalone dispatch replay
         if: inputs.fixture == 'delivery-queued-rust'
         working-directory: rust
@@ -502,6 +509,7 @@ jobs:
           RAW_LOW_WAVES: ${{ contains(inputs.fixture, '-progress-m3-n64wave') }}
           RAW_LOW_DEADLINE: ${{ contains(inputs.fixture, '-n64wavedl') }}
           RAW_TERMINAL_SHAPES: ${{ contains(inputs.fixture, '-n64wavedlshape') }}
+          RAW_CANCEL_WORK: ${{ contains(inputs.fixture, '-n64wavedlshapework') }}
           RAW_CROSS_SWAP: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-cross-') }}
           RAW_SENDER_FIRST: ${{ contains(inputs.fixture, '-source-both-sender-first-') }}
           RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}

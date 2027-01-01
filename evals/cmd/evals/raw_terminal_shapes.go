@@ -20,6 +20,14 @@ import (
 
 // Exercise each close both behind a source gate and in the healthy tail.
 func terminalProbe(i int) string {
+	if os.Getenv("RAW_CANCEL_WORK") == "true" {
+		switch i {
+		case 5, 67:
+			return "cycles"
+		case 6, 68:
+			return "pending"
+		}
+	}
 	if os.Getenv("RAW_TERMINAL_SHAPES") == "true" {
 		switch i {
 		case 2, 64:
@@ -34,6 +42,9 @@ func terminalProbe(i int) string {
 }
 
 func closeTerminalProbe(ctx context.Context, source *restoreCluster, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, kind string) (*history.History, error) {
+	if kind == "cycles" || kind == "pending" {
+		return cancelWorkProbe(ctx, source, req, run, kind == "pending")
+	}
 	count := 5
 	if kind == "requested" {
 		count++
@@ -116,6 +127,11 @@ func (r *rawProcess) replayTerminalProbes(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, probe.receiver.workflow, probe.name, &common.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
 		if err != nil || !proto.Equal(got, probe.want) {
 			return fmt.Errorf("wrong %s current history: %v", kind, err)
+		}
+		if kind == "cycles" || kind == "pending" {
+			if err := checkCancelWork(ctx, client, probe, req.WorkflowState, kind == "pending"); err != nil {
+				return err
+			}
 		}
 		fmt.Printf("terminal LOW probe=%d kind=%s events=%d duplicate unchanged current=true\n", i, kind, len(got.Events))
 	}

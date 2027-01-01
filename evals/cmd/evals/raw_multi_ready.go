@@ -268,6 +268,11 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 		count = max(3, lowBlockCount()) + 24
 	}
 	r.probes = make([]*rawBootstrap, count)
+	if os.Getenv("RAW_CANCEL_WORK") == "true" {
+		if err := observeCancelWork(ctx, b.receiver); err != nil {
+			return err
+		}
+	}
 	for i := range r.probes {
 		req := smokeStartRequest(b.name)
 		for {
