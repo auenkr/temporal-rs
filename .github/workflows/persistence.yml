@@ -211,6 +211,7 @@ jobs:
           flags=()
           if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
             python3 ../evals/scripts/migration-sql-trace.py
+            (cd ../rust && python3 ../evals/scripts/migration-rust-wait.py)
             flags+=("-overlay=$RUNNER_TEMP/sql-trace.json")
           fi
           go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
@@ -248,6 +249,7 @@ jobs:
             cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
             if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
               grep -hF "SQL History invoke" "$RESULTS"/namespace-logs/*frontend*.log > "$RESULTS/sql-history-trace.log"
+              grep -hF "SQL Rust us=" "$RESULTS"/namespace-logs/*history-rust.log > "$RESULTS/sql-rust-wait.log"
               test "$(grep -Fc "phase=down " "$RESULTS/migration-frontend.log")" -eq 4
             fi
             if [[ "$MIGRATION_INFLIGHT" == true ]]; then
@@ -356,6 +358,7 @@ jobs:
             evals/scripts/migration-frontend-replay.go.inc
             results/migration-frontend.log
             results/sql-history-trace.log
+            results/sql-rust-wait.log
             results/migration-capture/
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
