@@ -2,12 +2,12 @@ package ecsprobe
 
 import (
 	"bufio"
- "bytes"
- "io"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -285,23 +285,41 @@ func TestPostgresECSClaims(t *testing.T) {
 	const count = 8
 	var cmds [count]*exec.Cmd
 	var logs [count]bytes.Buffer
- var starts [count]io.WriteCloser
- var readers [count]*bufio.Reader
- for i:=range cmds{
- cmd:=probe("example",fmt.Sprintf("race-%d",i),1,7,"race")
- start,err:=cmd.StdinPipe();require.NoError(t,err);starts[i]=start
- stdout,err:=cmd.StdoutPipe();require.NoError(t,err);readers[i]=bufio.NewReader(stdout)
- cmd.Stderr=&logs[i];cmds[i]=cmd;require.NoError(t,cmd.Start())
- }
- for _,reader:=range readers{
- for {line,err:=reader.ReadString('\n');require.NoError(t,err);if strings.Contains(line,"race ready"){break}}
- }
- t.Logf("all %d independent Rust processes ready",count)
- for _,start:=range starts{_,err:=start.Write([]byte{1});require.NoError(t,err);require.NoError(t,start.Close())}
- winner:=""
- for i,cmd:=range cmds{
- raw,err:=io.ReadAll(readers[i]);require.NoError(t,err)
- err=cmd.Wait();output:=string(raw)+logs[i].String()
+	var starts [count]io.WriteCloser
+	var readers [count]*bufio.Reader
+	for i := range cmds {
+		cmd := probe("example", fmt.Sprintf("race-%d", i), 1, 7, "race")
+		start, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		starts[i] = start
+		stdout, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		readers[i] = bufio.NewReader(stdout)
+		cmd.Stderr = &logs[i]
+		cmds[i] = cmd
+		require.NoError(t, cmd.Start())
+	}
+	for _, reader := range readers {
+		for {
+			line, err := reader.ReadString('\n')
+			require.NoError(t, err)
+			if strings.Contains(line, "race ready") {
+				break
+			}
+		}
+	}
+	t.Logf("all %d independent Rust processes ready", count)
+	for _, start := range starts {
+		_, err := start.Write([]byte{1})
+		require.NoError(t, err)
+		require.NoError(t, start.Close())
+	}
+	winner := ""
+	for i, cmd := range cmds {
+		raw, err := io.ReadAll(readers[i])
+		require.NoError(t, err)
+		err = cmd.Wait()
+		output := string(raw) + logs[i].String()
 		require.NoError(t, err, "%s", output)
 		require.Contains(t, output, "delivery pid=")
 		if strings.Contains(output, "race winner") {
