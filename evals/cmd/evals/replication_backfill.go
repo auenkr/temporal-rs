@@ -289,7 +289,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
 	trace := r.cancelStream
-	if !firstShard {
+	sourceShard := strings.Join(md.Get("temporal-server-shard-id"), "")
+	targetShard := strings.Join(md.Get("temporal-client-shard-id"), "")
+	sibling := trace != nil && os.Getenv("CANCEL_MAPPING") != "" && (!firstShard || targetShard != "1")
+	if sibling {
+		trace = &cancelStreamTrace{mode: "runtime", bootstrap: trace.bootstrap}
+	} else if !firstShard {
 		trace = nil
 	}
 	if trace != nil && trace.hold.Load() {
@@ -354,7 +359,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				state := req.GetSyncReplicationState()
 				fmt.Printf("cancel receiver stream=%d base=%d high=%d\n", stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
 				if bootstrap := trace.bootstrap; bootstrap != nil && !bootstrap.restarted.Load() {
-					bootstrap.firstOnce.Do(func() { close(bootstrap.first) })
+					bootstrap.firstAck(sourceShard, targetShard)
 					<-ctx.Done()
 					return
 				}
@@ -511,6 +516,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			for _, task := range batch.GetReplicationTasks() {
 				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
+					if sibling {
+						trace.bootstrap.wrongShard.Store(true)
+					}
 					trace.deliver(stream, run, task.SourceTaskId)
 				}
 			}

@@ -134,7 +134,7 @@ pub(super) struct State {
 pub(super) type Gate<'a> = tokio::sync::MutexGuard<'a, ()>;
 
 pub struct ShardImpl {
-    reader_policy: std::result::Result<Option<(i64, bool)>, &'static str>,
+    reader_policy: std::result::Result<Option<super::RequiredReaders>, &'static str>,
     pub(super) me: Weak<Self>,
     pub(super) id: i32,
     pub(super) owner: String,
@@ -158,11 +158,11 @@ pub struct ShardImpl {
 fn reader_policy(
     id: i32,
     services: &ShardServices,
-) -> std::result::Result<Option<(i64, bool)>, &'static str> {
+) -> std::result::Result<Option<super::RequiredReaders>, &'static str> {
     let Some(value) = std::env::var_os("TEMPORAL_HISTORY_REQUIRED_READER") else {
         return Ok(None);
     };
-    let invalid = "invalid required reader: expected new|existing:remote_cluster_id:shard_id";
+    let invalid = "invalid required reader: expected new|existing:cluster:shard or new|existing:cluster:all:target_count";
     let mut fields = value.to_str().ok_or(invalid)?.split(':');
     let new = match fields.next() {
         Some("new") => true,
@@ -170,15 +170,37 @@ fn reader_policy(
         _ => return Err(invalid),
     };
     let cluster: i64 = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
-    let shard: i32 = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
-    if fields.next().is_some()
-        || !(1..=i64::from(i32::MAX)).contains(&cluster)
-        || cluster == services.clusters.cluster_id()
-        || !(1..=services.config.shard_count).contains(&shard)
-    {
+    if !(1..=i64::from(i32::MAX)).contains(&cluster) || cluster == services.clusters.cluster_id() {
         return Err(invalid);
     }
-    Ok((shard == id).then_some((super::replication_reader_id(cluster, shard), new)))
+    let source = services.config.shard_count;
+    let target_count = match fields.next().ok_or(invalid)? {
+        "all" => {
+            let target = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+            if !matches!((source, target), (2, 4) | (4, 2)) {
+                return Err(invalid);
+            }
+            target
+        }
+        value => {
+            let shard = value.parse::<i32>().map_err(|_| invalid)?;
+            if !(1..=source).contains(&shard) || fields.next().is_some() {
+                return Err(invalid);
+            }
+            if shard != id {
+                return Ok(None);
+            }
+            source
+        }
+    };
+    if fields.next().is_some() {
+        return Err(invalid);
+    }
+    let ids = temporal_common::shard::map_shard(source, target_count, id)
+        .into_iter()
+        .map(|target| super::replication_reader_id(cluster, target))
+        .collect();
+    Ok(Some(super::RequiredReaders { cluster, target_count, ids, new }))
 }
 
 impl ShardImpl {
@@ -450,12 +472,15 @@ impl ShardImpl {
             .enable_separate_replication_enable_flag
             .get();
         let clusters = self.services.clusters.all_cluster_info();
-        let required = self.required_reader().and_then(|id| {
-            let queue = info.queue_states.get(&Category::REPLICATION.id)?;
-            Some((id, queue.reader_states.get(&id)?.clone()))
-        });
+        let required: Vec<_> = self.required_readers().into_iter()
+            .flat_map(|policy| &policy.ids)
+            .filter_map(|id| {
+                let queue = info.queue_states.get(&Category::REPLICATION.id)?;
+                Some((*id, queue.reader_states.get(id)?.clone()))
+            })
+            .collect();
         trim_shard_info(info, &clusters, separate_flag);
-        if let Some((id, reader)) = required {
+        for (id, reader) in required {
             info.queue_states
                 .entry(Category::REPLICATION.id)
                 .or_default()
@@ -500,14 +525,13 @@ impl ShardImpl {
         if self.state().loaded {
             return Ok(());
         }
-        let policy = self.reader_policy.map_err(Error::invalid_argument)?;
-        let initial = policy.filter(|(_, new)| *new).map(|(reader, _)| {
+        let policy = self.reader_policy.as_ref().map_err(|msg| Error::invalid_argument(*msg))?.as_ref();
+        let initial = policy.filter(|policy| policy.new).map(|policy| {
             let mut info = ShardInfo::default();
-            info.queue_states
-                .entry(Category::REPLICATION.id)
-                .or_default()
-                .reader_states
-                .insert(reader, crate::handler::replication_checkpoint(1));
+            let queue = info.queue_states.entry(Category::REPLICATION.id).or_default();
+            for &reader in &policy.ids {
+                queue.reader_states.insert(reader, crate::handler::replication_checkpoint(1));
+            }
             info
         });
         let load = self
@@ -517,11 +541,13 @@ impl ShardImpl {
         let mut info = self.shard_io(load).await.inspect_err(|error| {
             tracing::error!(shard_id = self.id, %error, "Failed to load shard");
         })?;
-        if let Some((reader, _)) = policy {
+        if let Some(policy) = policy {
             let limit = info.range_id.checked_add(1)
                 .and_then(|range| range.checked_mul(1_i64 << self.services.config.range_size_bits))
                 .ok_or_else(|| Error::unavailable("invalid reader range"))?;
-            super::required_cursor(&info, reader, limit)?;
+            for &reader in &policy.ids {
+                super::required_cursor(&info, reader, limit)?;
+            }
         }
         *ownership_changed = info.owner != self.owner;
         self.trim(&mut info);
@@ -736,8 +762,8 @@ impl ShardContext for ShardImpl {
         self.id
     }
 
-    fn required_reader(&self) -> Option<i64> {
-        self.reader_policy.ok().flatten().map(|(reader, _)| reader)
+    fn required_readers(&self) -> Option<&super::RequiredReaders> {
+        self.reader_policy.as_ref().ok()?.as_ref()
     }
 
     fn owner(&self) -> &str {

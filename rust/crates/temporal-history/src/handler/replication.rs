@@ -154,23 +154,25 @@ impl HistoryHandler {
         shard.engine().await.map_err(|e| self.status(e))?;
         let reader = replication_reader_id(i64::from(client.cluster_id), client.shard_id);
         let tiered = ENABLE_REPLICATION_TASK_TIERED_PROCESSING.get(&self.dynamic_config);
-        if shard.required_reader() == Some(reader)
-            && (tiered.get() || target_count != services.config.shard_count)
+        let required = shard.required_readers()
+            .filter(|policy| policy.cluster == i64::from(client.cluster_id));
+        if let Some(policy) = required
+            && (tiered.get() || target_count != policy.target_count || !policy.ids.contains(&reader))
         {
             return Err(Status::failed_precondition(
-                "required reader needs equal single-lane shards",
+                "required reader needs configured single-lane mapping",
             ));
         }
         let positions = match reader_position(shard.as_ref(), reader).map_err(|e| self.status(e))? {
             Some(positions) => positions,
-            None if shard.required_reader() == Some(reader) => {
+            None if required.is_some() => {
                 return Err(Status::failed_precondition(
                     "missing required replication reader",
                 ));
             }
             None => [end(shard.as_ref()); 3],
         };
-        if shard.required_reader() == Some(reader) {
+        if let Some(policy) = required {
             let durable = services
                 .shard_manager
                 .get_or_create_shard(server.shard_id, None)
@@ -179,10 +181,15 @@ impl HistoryHandler {
             if durable.range_id != shard.range_id() || durable.owner != shard.owner() {
                 return Err(Status::unavailable("required reader ownership changed"));
             }
-            crate::shard::required_cursor(&durable, reader, positions[0]).map_err(|error| {
-                tracing::error!(reader, %error, "Rejected unsafe replication reconnect");
-                Status::failed_precondition("unsafe required replication checkpoint")
-            })?;
+            for &id in &policy.ids {
+                let live = reader_position(shard.as_ref(), id)
+                    .map_err(|e| self.status(e))?
+                    .ok_or_else(|| Status::failed_precondition("missing mapped reader"))?;
+                crate::shard::required_cursor(&durable, id, live[0]).map_err(|error| {
+                    tracing::error!(reader = id, %error, "Rejected unsafe replication reconnect");
+                    Status::failed_precondition("unsafe required replication checkpoint")
+                })?;
+            }
         }
         let lanes = if tiered.get() {
             vec![

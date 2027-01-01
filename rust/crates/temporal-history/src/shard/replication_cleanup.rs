@@ -96,11 +96,12 @@ impl ShardImpl {
             return Ok(completed);
         }
         let clusters = metadata.all_cluster_info();
-        let high = if let Some(reader) = self.required_reader() {
-            high.min(super::required_cursor(&durable, reader, i64::MAX - 1)?)
-        } else {
-            high
-        };
+        let mut high = high;
+        if let Some(policy) = self.required_readers() {
+            for &reader in &policy.ids {
+                high = high.min(super::required_cursor(&durable, reader, i64::MAX - 1)?);
+            }
+        }
         let next = boundary(current, &clusters, self.id, &durable, high);
         let Some(next) = next.filter(|id| *id > completed) else {
             return Ok(completed);

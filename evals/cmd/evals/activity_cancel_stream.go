@@ -146,7 +146,7 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		delivered := t.deliveries[task]
 		unique := len(t.deliveries)
 		t.mu.Unlock()
-		if t.bootstrap != nil && unique > 1 {
+		if t.bootstrap != nil && (unique > 1 || t.bootstrap.wrongShard.Load()) {
 			return fmt.Errorf("unexpected reverse history deliveries: %d distinct tasks", unique)
 		}
 		h, err := fullLocalHistory(call, passive.workflow, f.name, run)

@@ -59,6 +59,13 @@ use temporal_proto::temporal::server::api::persistence::v1::{QueueReaderState, Q
 
 pub use config::{Config, RANGE_SIZE_BITS};
 pub use context::{CloseCallback, ShardImpl};
+
+pub struct RequiredReaders {
+    pub(crate) cluster: i64,
+    pub(crate) target_count: i32,
+    pub(crate) ids: Vec<i64>,
+    new: bool,
+}
 pub use controller::{ControllableShard, Controller, ShardFactory, ShardImplFactory};
 pub use finalizer::{Callback as FinalizerCallback, Finalizer, FinalizerError};
 pub use handover::PENDING_MAX_REPLICATION_TASK_ID;
@@ -209,7 +216,7 @@ pub struct DeleteWorkflowExecution {
 #[async_trait]
 pub trait ShardContext: Shard {
     fn shard_id(&self) -> i32;
-    fn required_reader(&self) -> Option<i64> {
+    fn required_readers(&self) -> Option<&RequiredReaders> {
         None
     }
     /// Identifies this shard object in the database and the caches. Every one has another owner.

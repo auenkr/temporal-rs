@@ -16,11 +16,56 @@ import (
 )
 
 type reverseBootstrap struct {
+	mapped        sync.Map
+	wrongShard    atomic.Bool
 	first, denied chan struct{}
 	firstOnce     sync.Once
 	deniedOnce    sync.Once
 	restarted     atomic.Bool
 	missing       atomic.Bool
+}
+
+func cancelShardCount(cluster string) int {
+	mapping := os.Getenv("CANCEL_MAPPING")
+	if (mapping == "mapped-2-4" && cluster == "standby") || (mapping == "mapped-4-2" && cluster == "active") {
+		return 2
+	}
+	return 4
+}
+
+func (b *reverseBootstrap) firstAck(source, target string) {
+	if os.Getenv("CANCEL_MAPPING") != "" {
+		b.mapped.Store(source+":"+target, true)
+		for index := 0; index < 4; index++ {
+			key := fmt.Sprintf("%d:%d", index%cancelShardCount("standby")+1, index%cancelShardCount("active")+1)
+			if _, ok := b.mapped.Load(key); !ok {
+				return
+			}
+		}
+	}
+	b.firstOnce.Do(func() { close(b.first) })
+}
+
+func checkMappedSeeds(ctx context.Context) error {
+	for index := 0; index < 4; index++ {
+		source, target := index%cancelShardCount("standby")+1, index%cancelShardCount("active")+1
+		raw, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM shards WHERE shard_id=%d", source))
+		if err != nil {
+			return err
+		}
+		data, err := hex.DecodeString(raw)
+		var shard pb.ShardInfo
+		if err != nil || proto.Unmarshal(data, &shard) != nil || shard.ShardId != int32(source) {
+			return fmt.Errorf("invalid mapped shard %d", source)
+		}
+		readers := shard.QueueStates[3].GetReaderStates()
+		next, err := durableNext(readers[1<<32|int64(target)])
+		if err != nil || next != 1 || len(readers) != 4/cancelShardCount("standby") {
+			return fmt.Errorf("mapped seed %d:%d count=%d next=%d: %v", source, target, len(readers), next, err)
+		}
+		fmt.Printf("mapped durable seed source=%d target=%d next=%d\n", source, target, next)
+	}
+	return nil
 }
 
 func withoutReverseReader(ctx context.Context, probe func() error) error {
@@ -34,7 +79,15 @@ func withoutReverseReader(ctx context.Context, probe func() error) error {
 	if err != nil || proto.Unmarshal(data, &shard) != nil || shard.QueueStates[3].GetReaderStates()[1<<32|1] == nil {
 		return fmt.Errorf("missing initial reader to remove")
 	}
-	delete(shard.QueueStates[3].ReaderStates, 1<<32|1)
+	reader := int64(1<<32 | 1)
+	if os.Getenv("CANCEL_MAPPING") == "mapped-2-4" {
+		reader = 1<<32 | 3
+	}
+	if shard.QueueStates[3].ReaderStates[reader] == nil {
+		return fmt.Errorf("no reader %d to remove", reader)
+	}
+	fmt.Printf("remove required reader source=1 reader=%d\n", reader)
+	delete(shard.QueueStates[3].ReaderStates, reader)
 	data, err = proto.Marshal(&shard)
 	if err != nil {
 		return err
@@ -124,6 +177,11 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 	owner.peers[index] = nil
 	runtime := owner.cancelStream.mode == "runtime"
 	if runtime && prior.Path == os.Getenv("RUST_SERVER") {
+		if os.Getenv("CANCEL_MAPPING") != "" {
+			if err := checkMappedSeeds(ctx); err != nil {
+				return err
+			}
+		}
 		if next, err := reverseReaderNext(ctx); err != nil || next != 1 {
 			return fmt.Errorf("expected durable initial reader before first ACK: %d %v", next, err)
 		}
