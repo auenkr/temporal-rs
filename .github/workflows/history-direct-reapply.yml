@@ -37,6 +37,10 @@ on:
         type: boolean
         description: Kill History after durable child completion before the parent RPC
         default: false
+      nexus_rejections:
+        type: boolean
+        description: Compare Nexus command workflow task failures before Go takeover
+        default: false
       child_pre:
         type: boolean
         description: Hold transfer before child start and verify inherited versions with child_swap
@@ -142,6 +146,7 @@ jobs:
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
+      REAPPLY_NEXUS_REJECTIONS: ${{ inputs.nexus_rejections && 'true' || 'false' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
@@ -175,6 +180,9 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           mkdir -p bin results
           go -C evals build -o ../bin/evals ./cmd/evals
+          if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
+            test -z "$(gofmt -d evals/cmd/evals/history_reapply_nexus.go | tee /dev/stderr)"
+          fi
           flags=()
           if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
             [[ "$REAPPLY_CHILD_NETWORK" == false && "$REAPPLY_CHILD_CRASH" == false && "$REAPPLY_CHILD_TARGETED" == false && "$REAPPLY_CHILD_AUTO" == false ]] || exit 1
@@ -202,6 +210,9 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/commands.rs
+          fi
           if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
             git restore crates/temporal-server/src/services/history/transfer.rs
           fi

@@ -117,6 +117,7 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		defer stop()
 	}
 	var lastVersion, lastEpoch int64
+	var verifyNexus func(context.Context) error
 	for phase, binary := range []string{active.peers[0].Path, os.Getenv("GO_SERVER")} {
 		if phase == 1 {
 			if err := stopRestoreServer(active.peers[0]); err != nil {
@@ -145,6 +146,16 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return fmt.Errorf("pid %d executable %s want %s: %v", process.Process.Pid, actual, want, err)
 			}
 			fmt.Printf("phase=%d pid=%d executable=%s args=%v\n", phase, process.Process.Pid, actual, process.Args)
+		}
+		if os.Getenv("REAPPLY_NEXUS_REJECTIONS") == "true" {
+			if phase == 0 {
+				verifyNexus, err = nexusCommandRejections(ctx, active.workflow, name)
+				if err != nil {
+					return err
+				}
+			} else if err := verifyNexus(ctx); err != nil {
+				return err
+			}
 		}
 		if phase == 0 {
 			if err := proof("before"); err != nil {

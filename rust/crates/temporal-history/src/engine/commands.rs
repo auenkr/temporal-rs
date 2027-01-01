@@ -360,6 +360,33 @@ impl Commands<'_> {
                 Type::UpsertWorkflowSearchAttributes,
                 Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(command)),
             ) => self.upsert_search_attributes(command).await.map(Some),
+            (
+                Type::ScheduleNexusOperation,
+                Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)),
+            ) => {
+                if attrs.endpoint == "__temporal_system" && !attrs.nexus_header.is_empty() {
+                    return Err(fail(
+                        Cause::BadScheduleNexusOperationAttributes,
+                        "ScheduleNexusOperationCommandAttributes.NexusHeader must be empty when using __temporal_system endpoint",
+                    ));
+                }
+                Err(Error::NotPorted("schedule Nexus operation").into())
+            }
+            (
+                Type::RequestCancelNexusOperation,
+                Some(Attributes::RequestCancelNexusOperationCommandAttributes(attrs)),
+            ) => {
+                let id = attrs.scheduled_event_id;
+                if !self.buffered && (id <= 1 || id >= self.state.next_event_id()) {
+                    return Err(fail(
+                        Cause::BadRequestCancelNexusOperationAttributes,
+                        format!(
+                            "requested cancelation for a non-existing or already completed operation with scheduled event ID of {id}"
+                        ),
+                    ));
+                }
+                Err(Error::NotPorted("cancel Nexus operation").into())
+            }
             (kind, _) => Err(missing_attributes(kind, self.buffered)),
         }
     }
@@ -1024,9 +1051,19 @@ fn missing_attributes(kind: CommandType, buffered: bool) -> Stop {
         CommandType::UpsertWorkflowSearchAttributes => {
             (Cause::BadSearchAttributes, "UpsertWorkflowSearchAttributes")
         }
-        CommandType::Unspecified
-        | CommandType::ScheduleNexusOperation
-        | CommandType::RequestCancelNexusOperation => {
+        CommandType::ScheduleNexusOperation => {
+            return fail(
+                Cause::BadScheduleNexusOperationAttributes,
+                "empty ScheduleNexusOperationCommandAttributes",
+            );
+        }
+        CommandType::RequestCancelNexusOperation => {
+            return fail(
+                Cause::BadRequestCancelNexusOperationAttributes,
+                "empty CancelNexusOperationCommandAttributes",
+            );
+        }
+        CommandType::Unspecified => {
             return Error::NotPorted("workflow task command").into();
         }
     };
