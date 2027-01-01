@@ -38,7 +38,7 @@ use tonic::Status;
 use super::{
     Batcher, DEFAULT_HEARTBEAT_TIMEOUT, Progress,
     admin::is_delegated,
-    operations::{Caller, Failed},
+    operations::{Caller, Failed, Retry},
     pages::{Page, Pages},
     targets::{Kind, Target, named},
 };
@@ -366,7 +366,16 @@ impl Batcher {
                     }
                 }
                 result = finished.recv() => {
-                    let (page, success) = result.ok_or_else(stopped)?;
+                    let (page, outcome) = result.ok_or_else(stopped)?;
+                    let Outcome::Count(success) = outcome else {
+                        // Leave the interrupted page out of the completed prefix.
+                        context.heartbeat(Some(value::single(value::json(&progress))));
+                        return Err(Error::application(
+                            "batch journal target retries exhausted",
+                            "BatchJournalUnavailable",
+                            false,
+                        ));
+                    };
                     pages.record(page, success, &mut progress);
                 }
                 // Without this the server gives up on an activity that waits for the limiter.
@@ -412,6 +421,12 @@ fn heartbeat(input: &BatchOperationInput) -> tokio::time::Interval {
     interval
 }
 
+#[derive(Clone, Copy)]
+enum Outcome {
+    Count(bool),
+    RetryJournal,
+}
+
 struct Processor {
     journal: Option<recovery::Journal>,
     batcher: Arc<Batcher>,
@@ -420,7 +435,7 @@ struct Processor {
     limiter: Arc<dyn RateLimiter>,
     metrics: Handler,
     tasks: Mutex<mpsc::Receiver<Task>>,
-    results: mpsc::Sender<(usize, bool)>,
+    results: mpsc::Sender<(usize, Outcome)>,
 }
 
 impl Processor {
@@ -428,21 +443,26 @@ impl Processor {
         loop {
             let task = self.tasks.lock().await.recv().await;
             let Some(mut task) = task else { return };
-            let success = self.process(&mut task.target).await;
-            if self.results.send((task.page, success)).await.is_err() {
+            let outcome = self.process(&mut task.target).await;
+            if self.results.send((task.page, outcome)).await.is_err() {
+                return;
+            }
+            if matches!(outcome, Outcome::RetryJournal) {
+                // Stay alive until the coordinator receives the retry signal.
+                self.results.closed().await;
                 return;
             }
         }
     }
 
     /// `processTaskWithRetries`: tries again at once, because the rate limiter slows it down.
-    async fn process(&self, target: &mut Target) -> bool {
+    async fn process(&self, target: &mut Target) -> Outcome {
         let batch_type = self.input.batch_type();
         let mut attempts = 1;
         loop {
             let Err(failed) = self.attempt(target).await else {
                 BATCHER_PROCESSOR_SUCCESS.with(&self.metrics).record(1);
-                return true;
+                return Outcome::Count(true);
             };
             if !failed.is_expected(batch_type) {
                 BATCHER_PROCESSOR_FAILURES.with(&self.metrics).record(1);
@@ -454,10 +474,15 @@ impl Processor {
                     "Failed to process batch operation task"
                 );
             }
-            if attempts > self.input.attempts_on_retryable_error
-                || !failed.is_retryable(batch_type, &self.input.non_retryable_errors)
-            {
-                return false;
+            if !failed.is_retryable(batch_type, &self.input.non_retryable_errors) {
+                return Outcome::Count(false);
+            }
+            if attempts > self.input.attempts_on_retryable_error {
+                return if failed.retry == Retry::Journal {
+                    Outcome::RetryJournal
+                } else {
+                    Outcome::Count(false)
+                };
             }
             attempts += 1;
         }

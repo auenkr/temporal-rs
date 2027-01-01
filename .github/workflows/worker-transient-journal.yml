@@ -1,6 +1,8 @@
 name: Transient Worker journal recovery
 on:
-  workflow_dispatch:
+  push:
+    branches: [t3/batch-journal-transient]
+    paths: [.github/workflows/worker-transient-journal.yml]
 permissions:
   contents: read
 jobs:
@@ -8,6 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        recovery: [activity]
         scenario: [intent, outcome, competitor]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -22,6 +25,7 @@ jobs:
     env:
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: disabled
+      RECOVERY: ${{ matrix.recovery }}
       OUTAGE: ${{ matrix.scenario }}
       CANARY_BATCH_MEMBERSHIP: 'true'
       CANARY_BATCH_ALIGNED: 'true'
@@ -118,6 +122,8 @@ jobs:
             psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d journal_test \
               -c 'SELECT jsonb_agg(i) FROM batch_journal.intent i' \
               -c "SELECT coalesce(jsonb_agg(d),'[]'::jsonb) FROM batch_journal.denied d" > results/outcomes.txt
+            psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d journal_test \
+              -c "SELECT jsonb_agg(jsonb_build_object('job',job_run,'page',page,'attempt',attempt,'replayed',replayed,'members',members::json,'token',encode(incoming,'hex')) ORDER BY page) FROM batch_journal.selection" > results/pages.json
             DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
               bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt" || failed=1
             echo "::endgroup::"
@@ -138,7 +144,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transient-journal-${{ matrix.scenario }}
+          name: transient-journal-${{ matrix.recovery }}-${{ matrix.scenario }}
           path: results
           if-no-files-found: error
           retention-days: 7

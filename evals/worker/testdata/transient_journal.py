@@ -33,5 +33,15 @@ if phase == 'competitor':
     edit(checker, "int(job['completeOperationCount']) == count - 0 and int(job.get('failureOperationCount', 0)) == 0",
          "int(job['completeOperationCount']) == count - 1 and int(job.get('failureOperationCount', 0)) == 1")
     edit(checker, 'foreign = None', "foreign = (root / arm / 'outage-target').read_text()")
+if os.environ.get('RECOVERY') == 'activity':
+    # Wait for History to schedule each retry, without changing the job policy.
+    edit('cmd/sdk-canary/main.go', 'context.WithTimeout(ctx, 40*time.Second)',
+         'context.WithTimeout(ctx, 150*time.Second)')
+    edit('cmd/sdk-canary/batch_cancel.go', '"go.temporal.io/sdk/client"',
+         '"go.temporal.io/sdk/client"\n    "go.temporal.io/sdk/converter"')
+    marker = 'if err := observeCanceled(ctx, c, ns, dir, filter, count, runs); err != nil {'
+    edit('cmd/sdk-canary/batch_cancel.go', marker,
+         Path(__file__).with_name('journal_retry.go.inc').read_text() + marker)
+    edit(checker, "activity['attempt'] == (2 if swap else 1)", "activity['attempt'] == 3")
 edit(checker, "print('disabled journal, single Worker attempt, 11/11 successes, 2 exclusions')",
      Path(__file__).with_name('transient_checks.py.inc').read_text())

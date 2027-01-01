@@ -8,6 +8,7 @@ import subprocess
 assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['SQL_HOST'] == '127.0.0.1'
 root = Path(os.environ['RESULTS'])
 phase = os.environ['OUTAGE']
+extended = os.environ.get('RECOVERY') == 'activity'
 cut = False
 refused = 0
 
@@ -29,6 +30,9 @@ async def interrupt(client):
             path.with_suffix('.tmp').write_text(target)
             path.with_suffix('.tmp').rename(path)
             while not (path.parent / 'outage-winner').exists():
+                await asyncio.sleep(.05)
+        if extended:
+            while not (root / 'gggr' / 'retry-3.json').exists():
                 await asyncio.sleep(.05)
         while not refused:
             await asyncio.sleep(.05)
@@ -66,7 +70,7 @@ async def relay(reader, client):
             # UPDATE the warning arrives while the BEFORE trigger is sleeping.
             if holding:
                 if phase == 'outcome' or kind == b'Z':
-                    await asyncio.wait_for(interrupt(client), timeout=20)
+                    await asyncio.wait_for(interrupt(client), timeout=180 if extended else 20)
                     return
                 continue
             client.write(header + body)

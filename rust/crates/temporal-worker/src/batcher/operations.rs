@@ -29,19 +29,26 @@ use super::targets::Target;
 /// `ErrPinnedVersionNotInTaskQueueSubstring`
 const NOT_IN_TASK_QUEUE: &str = "is not present in task queue";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Retry {
+    Never,
+    Target,
+    Journal,
+}
+
 /// Why an attempt failed.
 #[derive(Clone, Debug)]
 pub(super) struct Failed {
     pub error: ServiceError,
     /// Set by the batcher itself, whatever the error is.
-    pub non_retryable: bool,
+    pub retry: Retry,
 }
 
 impl From<ServiceError> for Failed {
     fn from(error: ServiceError) -> Self {
         Self {
             error,
-            non_retryable: false,
+            retry: Retry::Target,
         }
     }
 }
@@ -75,7 +82,7 @@ impl Failed {
             batch_type,
             Type::UpdateExecutionOptions | Type::UpdateWorkflowExecutionOptions
         ) && message.contains(NOT_IN_TASK_QUEUE);
-        !(self.non_retryable
+        !(self.retry == Retry::Never
             || matches!(self.error.kind(), ErrorKind::InvalidArgument)
             || self.is_expected(batch_type)
             || version_is_missing

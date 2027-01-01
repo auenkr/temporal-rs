@@ -27,10 +27,8 @@ fn unavailable(_: sqlx::Error) -> Error {
     failure("batch journal unavailable before page dispatch")
 }
 
-// A lost reply can mean the transaction committed. Retry the whole target
-// through the processor budget so both the intent and History are read again.
-fn target_error(error: sqlx::Error) -> Failed {
-    let transient = match &error {
+fn transient(error: &sqlx::Error) -> bool {
+    match error {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
         sqlx::Error::Database(db) => db.code().is_some_and(|code| {
             code.starts_with("08")
@@ -40,9 +38,17 @@ fn target_error(error: sqlx::Error) -> Failed {
                 )
         }),
         _ => false,
-    };
-    if transient {
-        ServiceError::unavailable("batch target journal temporarily unavailable").into()
+    }
+}
+
+// A lost reply can mean the transaction committed. Retry the whole target
+// through the processor budget so both the intent and History are read again.
+fn target_error(error: sqlx::Error) -> Failed {
+    if transient(&error) {
+        Failed {
+            error: ServiceError::unavailable("batch target journal temporarily unavailable"),
+            retry: Retry::Journal,
+        }
     } else {
         conflict()
     }
@@ -51,7 +57,7 @@ fn target_error(error: sqlx::Error) -> Failed {
 fn conflict() -> Failed {
     Failed {
         error: ServiceError::unknown("unproven cancellation ownership"),
-        non_retryable: true,
+        retry: Retry::Never,
     }
 }
 
@@ -118,7 +124,17 @@ impl Journal {
         .bind(token.as_ref())
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(|error| {
+            if self.attempt > 1 && transient(&error) {
+                Error::application(
+                    "batch journal unavailable during page recovery",
+                    "BatchJournalUnavailable",
+                    false,
+                )
+            } else {
+                unavailable(error)
+            }
+        })?;
         let Some((json, next)) = row else {
             if self.attempt > 1 && last_progress(context).map_or(0, |p| p.current_page) == number {
                 return Err(failure("missing or mismatched first-dispatch page"));
