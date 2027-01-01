@@ -54,6 +54,53 @@ impl MutableState {
         Ok(())
     }
 
+    // A new options session keeps the run's offset, unlike a new start.
+    pub(super) fn replay_clock_options(
+        &mut self,
+        config: Option<&TimeSkippingConfig>,
+    ) -> Result<()> {
+        if !self.settings.time_skipping_enabled || !self.administrative_rebuild {
+            return Err(Error::NotPorted("time skipping options"));
+        }
+        if config.is_none() && self.execution_info.time_skipping_info.is_none() {
+            return Ok(());
+        }
+        let stamp = self.skip_stamp();
+        let target = match config {
+            Some(c) if !inert_config(c) => {
+                let ff = c
+                    .fast_forward_config
+                    .as_ref()
+                    .ok_or(Error::NotPorted("unbounded time skipping"))?;
+                let duration = from_proto_duration(ff.duration.as_ref());
+                if c.max_session_skip_count <= 0
+                    || ff.id.trim().is_empty()
+                    || duration <= Duration::ZERO
+                    || duration > self.settings.max_skip
+                {
+                    return Err(Error::NotPorted("unsupported time skipping configuration"));
+                }
+                Some(add(self.now(), duration))
+            }
+            _ => None,
+        };
+        let ts = self
+            .execution_info
+            .time_skipping_info
+            .get_or_insert_default();
+        ts.config = config.cloned();
+        ts.session_skip_count = 0;
+        if target.is_some() || ts.fast_forward_info.is_some() {
+            ts.fast_forward_info = target.map(|time| FastForwardInfo {
+                target_time: Some(to_proto_timestamp(time)),
+                has_reached: false,
+            });
+            ts.fast_forward_info_last_update_versioned_transition = Some(stamp);
+        }
+        ts.last_update_versioned_transition = self.transition_history_enabled.then_some(stamp);
+        Ok(())
+    }
+
     pub(crate) fn skipped(&self) -> Duration {
         from_proto_duration(
             self.execution_info

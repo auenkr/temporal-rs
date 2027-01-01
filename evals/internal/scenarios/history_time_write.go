@@ -65,6 +65,12 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 		}
 	}
 	if os.Getenv("TIME_REBUILD") == "true" {
+		if err := w.chains(ctx, e, true); err != nil {
+			return err
+		}
+		if os.Getenv("HISTORY_IMPL") == "go" {
+			return w.writeClockOptions(ctx, e)
+		}
 		return nil
 	}
 	return w.chains(ctx, e, true)

@@ -49,7 +49,12 @@ impl MutableState {
     pub fn apply_workflow_execution_options_updated(&mut self, event: &HistoryEvent) -> Result<()> {
         let attributes = WorkflowExecutionOptionsUpdatedEventAttributes::of(event)?;
         if attributes.time_skipping_config_updated {
-            self.apply_remote_clock(attributes.time_skipping_config.as_ref())?;
+            let config = attributes.time_skipping_config.as_ref();
+            if self.administrative_rebuild && !self.namespace.is_global() {
+                self.replay_clock_options(config)?;
+            } else {
+                self.apply_remote_clock(config)?;
+            }
         }
 
         if !attributes.attached_completion_callbacks.is_empty() {
