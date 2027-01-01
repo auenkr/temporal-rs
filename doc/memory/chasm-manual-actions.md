@@ -75,3 +75,9 @@ on `0970b6d36bcab9b66da0552ae38cb67545203f4f` reproduced the 342-row RPC
 table and 44 original owner-method status sets. It verified all three trace
 sets, including the phase-by-phase action counts, tokens and stable run IDs.
 Both workflows are manual after verification.
+
+## Follow-up
+
+[Tracked recovery](chasm-tracked-recovery.md) supersedes the bounded range
+and ALLOW_ALL-only execution limits above for paused fixed intervals.
+The original manual checkpoints remain mandatory.

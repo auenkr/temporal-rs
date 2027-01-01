@@ -179,3 +179,8 @@ result here. The fixture does not enable that feature.
 on `3be71e348` verified the citations and reproduced the updated 342-row
 RPC table and the 44 owner-method status sets byte for byte from the
 checked-in evidence. Both workflows are manual after verification.
+
+[53161300759](https://github.com/auenkr/temporal-rs/actions/runs/53161300759)
+rechecked all 22 methods with [tracked manual actions and range recovery](chasm-tracked-recovery.md).
+The additional CreateSchedule, PatchSchedule and DescribeSchedule calls
+exercise existing methods and leave the method count unchanged.
