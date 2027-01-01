@@ -69,6 +69,9 @@ func (s queueSnapshot) matches(n int64, identities map[string]bool) bool {
 
 func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.WorkflowServiceClient, c *cluster.Cluster, replacements []string) error {
 	queue := smokeStartRequest(ns).TaskQueue
+	if os.Getenv("EVALS_CHILD_FIRST") == "true" {
+		queue.Name = "held-child-" + queue.Name
+	}
 	runs := map[string]string{}
 	started := map[string]int64{}
 	for range queueBatch {
@@ -90,14 +93,15 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 		}
 		var tokens [][]byte
 		fixed := replacements == nil && os.Getenv("EVALS_FIXED_DRAIN") == "true"
+		childFirst := fixed && os.Getenv("EVALS_CHILD_FIRST") == "true"
 		var order fixedQueueOrder
 		cut, refresh := queueBatch/2, -1
 		for i := 0; i <= queueBatch; i++ {
-			if fixed && i > 0 && i < queueBatch && i%6 == 0 {
+			if fixed && (childFirst && i == 1 || !childFirst && i > 0 && i < queueBatch && i%6 == 0) {
 				if err := order.observe(ctx, ns, owner, queue.Name, apis, kind, pending, identities); err != nil {
 					return fmt.Errorf("phase=%d: %w", phase, err)
 				}
-			} else if i == 0 || i == cut || i == refresh || i == queueBatch {
+			} else if i == 0 || !fixed && (i == cut || i == refresh) || i == queueBatch {
 				canAdvance := replacements != nil && (i == cut && cut < queueBatch/2+3 || i == refresh && refresh < cut+5)
 				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities, canAdvance)
 				if errors.Is(err, errPendingAck) {
