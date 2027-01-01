@@ -28,7 +28,9 @@ import (
 	history "go.temporal.io/server/api/historyservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -43,6 +45,25 @@ func main() {
 		panic("runner only")
 	}
 	// Queue V2 retains the last physical row even when the logical queue is empty.
+	if os.Args[1] == "untrusted" {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+		defer cancel()
+		for _, port := range []string{"7233", "17233"} {
+			conn, err := grpc.NewClient("127.0.0.1:"+port, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			check(err)
+			client := frontend.NewWorkflowServiceClient(conn)
+			_, listErr := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", PageSize: 10})
+			_, countErr := client.CountWorkflowExecutions(ctx, &frontend.CountWorkflowExecutionsRequest{Namespace: "local"})
+			conn.Close()
+			for _, failure := range []error{listErr, countErr} {
+				fmt.Printf("untrusted TLS port=%s error=%v\n", port, failure)
+				if status.Code(failure) != codes.Unavailable && status.Code(failure) != codes.Internal {
+					panic("expected TLS transport rejection")
+				}
+			}
+		}
+		return
+	}
 	if os.Args[1] == "ready" {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()

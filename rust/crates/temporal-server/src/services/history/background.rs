@@ -14,7 +14,7 @@ use temporal_history::queues::{Executable, ExecuteResponse, Executor, QueueOptio
 use temporal_history::shard::ShardContext;
 use temporal_history::tasks::{Category, Task, TaskKind};
 use temporal_persistence_visibility::{
-    ManagerConfig, ManagerParams, new_manager,
+    ManagerConfig, ManagerParams, new_manager_with_dynamic_config,
     query::ChasmMapper,
     store::{ChasmRegistry, SearchAttributeSources},
 };
@@ -58,7 +58,12 @@ pub(super) async fn visibility(
         None,
         shared.namespaces.clone(),
         provider.clone(),
-        "",
+        shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .elasticsearch
+            .map_or_else(String::new, |es| es.visibility_index().to_owned()),
     ));
     let mut params = ManagerParams {
         attributes: SearchAttributeSources {
@@ -89,9 +94,14 @@ pub(super) async fn visibility(
             .is_some()
         {
             Some(
-                new_manager(&shared.config.persistence, &params, &limits)
-                    .await
-                    .map_err(|e| e.to_string())?,
+                new_manager_with_dynamic_config(
+                    &shared.config.persistence,
+                    &params,
+                    &limits,
+                    config,
+                )
+                .await
+                .map_err(|e| e.to_string())?,
             )
         } else {
             None
@@ -117,7 +127,7 @@ pub(super) async fn visibility(
             search
         }
     } else {
-        new_manager(&shared.config.persistence, &params, &limits)
+        new_manager_with_dynamic_config(&shared.config.persistence, &params, &limits, config)
             .await
             .map_err(|e| e.to_string())?
     };

@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use async_trait::async_trait;
 use temporal_common::{go::Duration, metrics::Handler};
 use temporal_config::{CustomDatastore, DataStore, Persistence};
-use temporal_dynamicconfig::{Global, Namespace, Property};
+use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
 use temporal_persistence::{
     PersistenceError, Result,
     sql::{self, DbKind},
@@ -53,8 +53,34 @@ pub async fn new_manager(
     params: &ManagerParams,
     config: &ManagerConfig,
 ) -> Result<Arc<dyn VisibilityManager>> {
-    let Some(primary) = manager_for(&persistence.visibility_store_config(), params, config).await?
-    else {
+    let defaults = Collection::noop();
+    new_manager_with_dynamic_config(persistence, params, config, &defaults).await
+}
+
+/// Use the service's dynamic processor settings for Elasticsearch.
+pub async fn new_manager_with_dynamic_config(
+    persistence: &Persistence,
+    params: &ManagerParams,
+    config: &ManagerConfig,
+    dynamic: &Arc<Collection>,
+) -> Result<Arc<dyn VisibilityManager>> {
+    let primary_store = persistence.visibility_store_config();
+    if let Some(es) = &primary_store.elasticsearch {
+        if !persistence.secondary_visibility_store.is_empty()
+            || !es.secondary_visibility_index().is_empty()
+            || primary_store.sql.is_some()
+            || primary_store.cassandra.is_some()
+            || primary_store.custom_data_store_config.is_some()
+        {
+            return Err(PersistenceError::Unimplemented(
+                "Elasticsearch requires a single visibility store".into(),
+            ));
+        }
+        return elasticsearch_manager(es, dynamic, params, config)
+            .await
+            .map_err(PersistenceError::Internal);
+    }
+    let Some(primary) = manager_for(&primary_store, params, config).await? else {
         return Err(PersistenceError::Internal(
             "invalid config: visibility store must be configured".into(),
         ));
@@ -72,6 +98,115 @@ pub async fn new_manager(
     })
 }
 
+// Reject unsupported transport settings before opening connections.
+async fn elasticsearch_manager(
+    es: &temporal_config::elasticsearch::Config,
+    config: &Arc<temporal_dynamicconfig::Collection>,
+    params: &ManagerParams,
+    limits: &ManagerConfig,
+) -> std::result::Result<Arc<dyn VisibilityManager>, String> {
+    use crate::elasticsearch::{
+        BulkProcessor, HttpBulkTransport, ProcessorConfig, new_workflow_manager,
+    };
+    es.validate().map_err(|e| e.to_string())?;
+    if es.aws_request_signing.enabled || es.enable_sniff || es.enable_healthcheck {
+        return Err("unsupported Elasticsearch transport settings".into());
+    }
+    // The Go client uses url only when urls is empty.
+    let (first, rest) = es.urls.split_first().unwrap_or((&es.url, &[]));
+    let parse =
+        |url: &temporal_config::elasticsearch::Url| -> std::result::Result<reqwest::Url, String> {
+            if !matches!(url.scheme.as_str(), "http" | "https")
+                || url.host.is_empty()
+                || url.host.contains(['/', '@', '?', '#', '\\'])
+                || url.user.is_some()
+                || !url.opaque.is_empty()
+                || !url.raw_path.is_empty()
+                || !url.raw_query.is_empty()
+                || !url.fragment.is_empty()
+                || !url.raw_fragment.is_empty()
+                || url.force_query
+                || url.omit_host
+            {
+                return Err("invalid Elasticsearch endpoint".into());
+            }
+            let mut endpoint = reqwest::Url::parse(&format!("{}://{}", url.scheme, url.host))
+                .map_err(|_| "invalid Elasticsearch host")?;
+            endpoint.set_path(&url.path);
+            Ok(endpoint)
+        };
+    let endpoint = parse(first)?;
+    let others = rest
+        .iter()
+        .map(parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(tls) = es.tls.as_ref().filter(|tls| tls.enabled) {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if std::iter::once(&endpoint).chain(&others).any(|url| {
+            url.scheme() != "https"
+                || (!tls.server_name.is_empty() && url.host_str() != Some(tls.server_name.as_str()))
+        }) {
+            return Err("Elasticsearch TLS requires HTTPS and a matching endpoint hostname".into());
+        }
+        if !tls.cert_file.is_empty()
+            || !tls.key_file.is_empty()
+            || !tls.cert_data.is_empty()
+            || !tls.key_data.is_empty()
+        {
+            return Err("Elasticsearch client certificates are unsupported".into());
+        }
+        let pem = match (tls.ca_file.is_empty(), tls.ca_data.is_empty()) {
+            (true, true) => None,
+            (false, false) => return Err("configure only one Elasticsearch CA source".into()),
+            (false, true) => Some(
+                std::fs::read(&tls.ca_file)
+                    .map_err(|e| format!("reading Elasticsearch CA: {e}"))?,
+            ),
+            (true, false) => Some(
+                STANDARD
+                    .decode(&tls.ca_data)
+                    .map_err(|_| "invalid Elasticsearch CA base64")?,
+            ),
+        };
+        // Keep certificate and hostname checks enabled even when omitted in YAML.
+        if let Some(pem) = pem {
+            let roots = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|_| "invalid Elasticsearch CA bundle")?;
+            if roots.is_empty() {
+                return Err("empty Elasticsearch CA bundle".into());
+            }
+            builder = builder.tls_certs_only(roots);
+        }
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
+    let http = HttpBulkTransport::with_endpoints(client, endpoint, others, !es.disable_gzip)
+        .basic_auth(es.username.clone(), es.password.clone());
+    let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
+    let processor = BulkProcessor::new(
+        ProcessorConfig {
+            workers: positive(keys::WORKER_ES_PROCESSOR_NUM_OF_WORKERS.get(config).get())
+                .ok_or("Elasticsearch worker count must be positive")?,
+            actions: positive(keys::WORKER_ES_PROCESSOR_BULK_ACTIONS.get(config).get()),
+            bytes: positive(keys::WORKER_ES_PROCESSOR_BULK_SIZE.get(config).get()),
+            interval: keys::WORKER_ES_PROCESSOR_FLUSH_INTERVAL
+                .get(config)
+                .get()
+                .to_std(),
+        },
+        Arc::new(http.clone()),
+    );
+    Ok(new_workflow_manager(
+        es.visibility_index().into(),
+        processor,
+        keys::WORKER_ES_PROCESSOR_ACK_TIMEOUT.get(config).get(),
+        http,
+        params,
+        limits,
+    )
+    .await)
+}
+
 async fn manager_for(
     store: &DataStore,
     params: &ManagerParams,
@@ -83,7 +218,7 @@ async fn manager_for(
         Arc::new(SqlStore::new(db, attributes, metrics))
     } else if store.elasticsearch.is_some() {
         return Err(PersistenceError::Unimplemented(
-            "Elasticsearch visibility is not ported yet".into(),
+            "secondary Elasticsearch visibility requires explicit wiring".into(),
         ));
     } else if let Some(custom) = &store.custom_data_store_config {
         let Some(factory) = &params.custom_store else {

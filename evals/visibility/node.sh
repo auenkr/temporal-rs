@@ -139,6 +139,20 @@ for attempt in {1..90}; do
   sleep 2
 done
 curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
+# Disposable CA and loopback TLS identities. No key material in artifacts.
+(
+  cd "$RUNNER_TEMP"
+  umask 077
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=visibility-test-ca -keyout ca.key -out ca.pem
+  for name in trusted untrusted; do
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$name.key" -out "$name.csr"
+    signer=(-CA ca.pem -CAkey ca.key -CAcreateserial)
+    if [[ "$name" == untrusted ]]; then signer=(-signkey "$name.key"); fi
+    openssl x509 -req -in "$name.csr" "${signer[@]}" -days 1 -out "$name.pem" \
+      -extfile <(printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
+  done
+  openssl verify -CAfile ca.pem -verify_ip 127.0.0.1 trusted.pem
+)
 python3 -u evals/visibility/single_history.py | tee results/single-history.log
 # A numeric subfield rejects the unmodified workflow ID wf but accepts 123.
 index=temporal_visibility_v1_eval_history_rust

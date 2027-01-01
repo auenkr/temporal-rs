@@ -1,5 +1,5 @@
 //! Build WorkflowService with routed history and matching clients and configured visibility.
-use std::{num::NonZeroUsize, sync::Arc};
+use std::sync::Arc;
 
 use temporal_client::MatchingClient;
 use temporal_common::{clock::RealTimeSource, error::ServiceError, tqid};
@@ -8,7 +8,7 @@ use temporal_frontend::workflow_handler::{MatchingRoutes, Services, Stores, Work
 use temporal_namespace_store::SearchAttributes;
 use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_persistence_visibility::{
-    ManagerConfig, ManagerParams, new_manager,
+    ManagerConfig, ManagerParams, new_manager_with_dynamic_config,
     store::{ChasmRegistry, SearchAttributeSources},
 };
 use temporal_proto::temporal::server::chasm::lib::worker::proto::v1::worker_service_server::WorkerService;
@@ -76,21 +76,9 @@ pub async fn workflow_handler(
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    let visibility = if let Some(es) = search {
-        if !persistence.secondary_visibility_store.is_empty()
-            || !es.secondary_visibility_index().is_empty()
-            || primary.sql.is_some()
-            || primary.cassandra.is_some()
-            || primary.custom_data_store_config.is_some()
-        {
-            return Err("Frontend Elasticsearch requires a single visibility store".into());
-        }
-        elasticsearch_manager(es, config, &params, &limits).await?
-    } else {
-        new_manager(persistence, &params, &limits)
-            .await
-            .map_err(|e| e.to_string())?
-    };
+    let visibility = new_manager_with_dynamic_config(persistence, &params, &limits, config)
+        .await
+        .map_err(|e| e.to_string())?;
     let translator = Translator {
         provider,
         mappers,
@@ -132,80 +120,6 @@ pub async fn workflow_handler(
     .with_standalone(history.clone(), history.clone())
     .with_scheduler(history, scheduler_fields)
     .with_endpoint_registry(endpoints))
-}
-
-// Frontend only needs the workflow visibility manager. Do not enable an
-// unsupported transport by silently dropping its security or routing settings.
-async fn elasticsearch_manager(
-    es: &temporal_config::elasticsearch::Config,
-    config: &Arc<temporal_dynamicconfig::Collection>,
-    params: &ManagerParams,
-    limits: &ManagerConfig,
-) -> Result<Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>, String> {
-    use temporal_persistence_visibility::elasticsearch::{
-        BulkProcessor, HttpBulkTransport, ProcessorConfig, new_workflow_manager,
-    };
-    es.validate().map_err(|e| e.to_string())?;
-    if es.aws_request_signing.enabled
-        || es.tls.is_some()
-        || es.enable_sniff
-        || es.enable_healthcheck
-    {
-        return Err("unsupported Elasticsearch transport settings for Frontend".into());
-    }
-    // The Go client uses url only when urls is empty.
-    let (first, rest) = es.urls.split_first().unwrap_or((&es.url, &[]));
-    let parse = |url: &temporal_config::elasticsearch::Url| -> Result<reqwest::Url, String> {
-        if !matches!(url.scheme.as_str(), "http" | "https")
-            || url.host.is_empty()
-            || url.host.contains(['/', '@', '?', '#', '\\'])
-            || url.user.is_some()
-            || !url.opaque.is_empty()
-            || !url.raw_path.is_empty()
-            || !url.raw_query.is_empty()
-            || !url.fragment.is_empty()
-            || !url.raw_fragment.is_empty()
-            || url.force_query
-            || url.omit_host
-        {
-            return Err("invalid Frontend Elasticsearch endpoint".into());
-        }
-        let mut endpoint = reqwest::Url::parse(&format!("{}://{}", url.scheme, url.host))
-            .map_err(|_| "invalid Frontend Elasticsearch host")?;
-        endpoint.set_path(&url.path);
-        Ok(endpoint)
-    };
-    let endpoint = parse(first)?;
-    let others = rest.iter().map(parse).collect::<Result<Vec<_>, _>>()?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
-    let http = HttpBulkTransport::with_endpoints(client, endpoint, others, !es.disable_gzip)
-        .basic_auth(es.username.clone(), es.password.clone());
-    let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
-    let processor = BulkProcessor::new(
-        ProcessorConfig {
-            workers: positive(keys::WORKER_ES_PROCESSOR_NUM_OF_WORKERS.get(config).get())
-                .ok_or("Elasticsearch worker count must be positive")?,
-            actions: positive(keys::WORKER_ES_PROCESSOR_BULK_ACTIONS.get(config).get()),
-            bytes: positive(keys::WORKER_ES_PROCESSOR_BULK_SIZE.get(config).get()),
-            interval: keys::WORKER_ES_PROCESSOR_FLUSH_INTERVAL
-                .get(config)
-                .get()
-                .to_std(),
-        },
-        Arc::new(http.clone()),
-    );
-    Ok(new_workflow_manager(
-        es.visibility_index().into(),
-        processor,
-        keys::WORKER_ES_PROCESSOR_ACK_TIMEOUT.get(config).get(),
-        http,
-        params,
-        limits,
-    )
-    .await)
 }
 
 // Resolve public standalone query names to the same preallocated columns
