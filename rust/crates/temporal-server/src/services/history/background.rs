@@ -58,7 +58,12 @@ pub(super) async fn visibility(
         None,
         shared.namespaces.clone(),
         provider.clone(),
-        shared.config.persistence.visibility_store_config().elasticsearch.map_or_else(String::new, |es|es.visibility_index().to_owned()),
+        shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .elasticsearch
+            .map_or_else(String::new, |es| es.visibility_index().to_owned()),
     ));
     let mut params = ManagerParams {
         attributes: SearchAttributeSources {
@@ -89,9 +94,14 @@ pub(super) async fn visibility(
             .is_some()
         {
             Some(
-                new_manager_with_dynamic_config(&shared.config.persistence, &params, &limits, config)
-                    .await
-                    .map_err(|e| e.to_string())?,
+                new_manager_with_dynamic_config(
+                    &shared.config.persistence,
+                    &params,
+                    &limits,
+                    config,
+                )
+                .await
+                .map_err(|e| e.to_string())?,
             )
         } else {
             None

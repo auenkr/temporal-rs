@@ -153,7 +153,12 @@ async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, Tran
         None,
         shared.namespaces.clone(),
         provider.clone(),
-        shared.config.persistence.visibility_store_config().elasticsearch.map_or_else(String::new, |es|es.visibility_index().to_owned()),
+        shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .elasticsearch
+            .map_or_else(String::new, |es| es.visibility_index().to_owned()),
     ));
     let params = ManagerParams {
         attributes: SearchAttributeSources {
