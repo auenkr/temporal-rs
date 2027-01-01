@@ -52,10 +52,16 @@ struct Target {
 #[async_trait]
 impl BulkTransport for Target {
     async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
-        self.versions
-            .lock()
-            .unwrap()
-            .extend(batch.iter().filter(|r| std::env::var_os("ADMIN_MERGE").is_none() || r.id.starts_with("wf~") || r.id.starts_with("123~")).map(|r| r.version));
+        self.versions.lock().unwrap().extend(
+            batch
+                .iter()
+                .filter(|r| {
+                    std::env::var_os("ADMIN_MERGE").is_none()
+                        || r.id.starts_with("wf~")
+                        || r.id.starts_with("123~")
+                })
+                .map(|r| r.version),
+        );
         let response = self.http.submit(batch).await;
         println!("Elasticsearch bulk {response:?}");
         response
@@ -339,12 +345,18 @@ async fn service(settled: bool, outage: bool) {
     if handoff.is_some() {
         history.rpc.grpc_port = 7234;
         history.rpc.membership_port = 6934;
-        for (name, port) in [("frontend",7233),("matching",7235),("worker",7239)] {
+        for (name, port) in [("frontend", 7233), ("matching", 7235), ("worker", 7239)] {
             let rpc = &mut cfg.services.get_mut(name).unwrap().rpc;
             rpc.grpc_port = port;
             rpc.membership_port = port - 300;
         }
-        cfg.cluster_metadata.as_mut().unwrap().cluster_information.get_mut(CLUSTER).unwrap().rpc_address = "127.0.0.1:7233".into();
+        cfg.cluster_metadata
+            .as_mut()
+            .unwrap()
+            .cluster_information
+            .get_mut(CLUSTER)
+            .unwrap()
+            .rpc_address = "127.0.0.1:7233".into();
     }
     cfg.persistence.num_history_shards = 1;
     cfg.persistence.data_stores.get_mut("db").unwrap().sql = Some(Sql {
