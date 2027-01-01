@@ -53,8 +53,10 @@ if [[ ${SCANNER_TREE:-} == 1 ]]; then
     "$SQL_TOOL" --db temporal_scanner_orphans setup-schema -v 0.0
     "$SQL_TOOL" --db temporal_scanner_orphans update-schema -d "$PWD/../go/schema/postgresql/v12/temporal/versioned"
     cases=8
+    if [[ ${SCANNER_LATE_FORK:-} == 1 ]]; then cases=12; fi
 fi
-go test -mod=readonly -v -count=1 -timeout=5m -run '^TestIsolatedScannerOwners$' ./cmd/evals | tee "$RETENTION_DIR/live.log"
+status=0
+go test -mod=readonly -v -count=1 -timeout=5m -run '^TestIsolatedScannerOwners$' ./cmd/evals | tee "$RETENTION_DIR/live.log" || status=$?
 if [[ ${SCANNER_CLEANUP:-} == 1 ]]; then
     for stage in committed receiver fresh; do
         test "$(grep -c "cleanup stage=$stage " "$RETENTION_DIR/live.log")" = "$cases"
@@ -65,3 +67,4 @@ if [[ ${SCANNER_CLEANUP:-} == 1 ]]; then
 else
     test "$(grep -c 'recovered run=' "$RETENTION_DIR/live.log")" = 3
 fi
+exit "$status"

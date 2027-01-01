@@ -48,17 +48,22 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 		_, e = db.Exec(ctx, scannerTreeSchema)
 		require.NoError(t, e)
 	}
-	for _, fork := range []bool{false, true} {
-		if fork && !treeMode {
-			break
+	modes := []string{"none"}
+	if treeMode {
+		modes = append(modes, "early")
+		if os.Getenv("SCANNER_LATE_FORK") == "1" {
+			modes = append(modes, "late")
 		}
+	}
+	for _, mode := range modes {
+		late := mode == "late"
 		for _, pair := range [][2]string{{"go", "go"}, {"go", "rust"}, {"rust", "go"}, {"rust", "rust"}} {
-			if !t.Run(fmt.Sprintf("%s-to-%s-fork-%t", pair[0], pair[1], fork), func(t *testing.T) {
+			if !t.Run(fmt.Sprintf("%s-to-%s-fork-%s", pair[0], pair[1], mode), func(t *testing.T) {
 				var token []byte
 				var prepare func()
 				var checkTree func(string)
 				if treeMode {
-					token, prepare, checkTree = treeFixture(t, ctx, db, fork)
+					token, prepare, checkTree = treeFixture(t, ctx, db, mode != "none", late)
 				}
 				_, e := db.Exec(ctx, "TRUNCATE inventory,frozen,receipts")
 				require.NoError(t, e)
@@ -121,8 +126,13 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 				require.NoError(t, os.WriteFile(gate+".release", nil, 0600))
 				if treeMode {
 					require.Eventually(t, func() bool { _, e := os.Stat(gate + ".deleting"); return e == nil }, 5*time.Second, 25*time.Millisecond)
-					prepare()
+					if !late {
+						prepare()
+					}
 					require.NoError(t, os.WriteFile(gate+".prepared", nil, 0600))
+					if late {
+						prepare()
+					}
 				}
 				require.Eventually(t, func() bool {
 					var n int
@@ -191,7 +201,7 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 				}
 				finish("receiver", run, 102, 2)
 				finish("fresh", nil, 101, 1)
-			}) {
+			}) && !late {
 				t.FailNow()
 			}
 		}

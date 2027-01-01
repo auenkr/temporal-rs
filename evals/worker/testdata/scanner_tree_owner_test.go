@@ -20,6 +20,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"os"
 	"testing"
+	"time"
+	"github.com/stretchr/testify/assert"
 )
 
 const scannerTreeSchema = `
@@ -37,7 +39,7 @@ CREATE TABLE expected_node AS TABLE history_node WITH NO DATA;
 
 // A retired root supplies events 1..4. The live sibling needs 1..3.
 // A child committed before deletion additionally needs root event 4 and target events 5..6.
-func treeFixture(t *testing.T, ctx context.Context, db *pgx.Conn, fork bool) ([]byte, func(), func(string)) {
+func treeFixture(t *testing.T, ctx context.Context, db *pgx.Conn, fork, late bool) ([]byte, func(), func(string)) {
 	t.Helper()
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	exec := func(q string, args ...any) { _, e := db.Exec(ctx, q, args...); require.NoError(t, e) }
@@ -78,7 +80,28 @@ func treeFixture(t *testing.T, ctx context.Context, db *pgx.Conn, fork bool) ([]
 	nodes(tree, sibling, 4, 8, 3)
 	nodes(outside, target, 1, 8, 4)
 	var child []byte
+	var read func(*testing.T, []byte, []int64)
+	childVersions := []int64{1, 1, 1, 1, 2, 2, 5, 5}
+	blocked := func() bool {
+		var waiting bool
+		err := db.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+ AND classid=0 AND objid=731982 AND objsubid=1 AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&waiting)
+		return err == nil && waiting
+	}
+	if late {
+		exec(`CREATE OR REPLACE FUNCTION hold_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN PERFORM pg_advisory_xact_lock(731982); RETURN OLD; END $$;
+ CREATE TRIGGER hold_cleanup BEFORE DELETE ON history_tree FOR EACH ROW EXECUTE FUNCTION hold_cleanup();`)
+		exec("SELECT pg_advisory_lock(731982)")
+		t.Cleanup(func() {
+			exec("SELECT pg_advisory_unlock_all()")
+			exec("DROP TRIGGER hold_cleanup ON history_tree")
+		})
+	}
 	prepare := func() {
+		if late {
+			require.Eventually(t, blocked, 4*time.Second, 10*time.Millisecond)
+		}
 		if fork {
 			resp, e := manager.ForkHistoryBranch(ctx, &persistence.ForkHistoryBranchRequest{ShardID: shard, ForkBranchToken: token, ForkNodeID: 7, NewRunID: uuid.NewString(), Info: "ns:child:run"})
 			require.NoError(t, e)
@@ -87,11 +110,19 @@ func treeFixture(t *testing.T, ctx context.Context, db *pgx.Conn, fork bool) ([]
 			require.NoError(t, e)
 			require.Len(t, info.Ancestors, 2)
 			nodes(tree, uuid.MustParse(info.BranchId), 7, 8, 5)
+			read(t, child, childVersions)
 		}
 		exec("INSERT INTO expected_tree SELECT * FROM history_tree WHERE NOT (tree_id=$1 AND branch_id=$2)", tree[:], target[:])
 		exec("INSERT INTO expected_node SELECT * FROM history_node WHERE NOT (tree_id=$1 AND ((branch_id=$2 AND node_id >= $3) OR (branch_id=$4 AND node_id >= $5)))", tree[:], target[:], map[bool]int64{false: 5, true: 7}[fork], root[:], map[bool]int64{false: 4, true: 5}[fork])
+		if late {
+			require.True(t, blocked())
+			t.Log("metadata DELETE blocked through child commit and complete read")
+			var released bool
+			require.NoError(t, db.QueryRow(ctx, "SELECT pg_advisory_unlock(731982)").Scan(&released))
+			require.True(t, released)
+		}
 	}
-	read := func(tok []byte, versions []int64) {
+	read = func(t *testing.T, tok []byte, versions []int64) {
 		req := &persistence.ReadHistoryBranchRequest{ShardID: shard, BranchToken: tok, MinEventID: 1, MaxEventID: 9, PageSize: 100}
 		var got []int64
 		for page := 0; page < 8; page++ {
@@ -117,14 +148,22 @@ func treeFixture(t *testing.T, ctx context.Context, db *pgx.Conn, fork bool) ([]
  (SELECT count(*) FROM ((TABLE history_node EXCEPT TABLE expected_node) UNION ALL (TABLE expected_node EXCEPT TABLE history_node)) n),
  count(distinct xid),count(*) FILTER(WHERE kind='history_tree'),count(*) FILTER(WHERE kind='history_node') FROM removed`).Scan(&delta, &transactions, &trees, &deleted)
 		require.NoError(t, e)
-		require.Zero(t, delta)
+		if late {
+			var missing []int64
+			require.NoError(t, db.QueryRow(ctx, `SELECT ARRAY(SELECT node_id FROM
+ (TABLE expected_node EXCEPT TABLE history_node) d WHERE tree_id=$1 AND
+ ((branch_id=$2 AND node_id=4) OR (branch_id=$3 AND node_id IN (5,6))) ORDER BY node_id)`, tree[:], root[:], target[:]).Scan(&missing))
+			t.Logf("stage=%s inherited_missing=%v",stage,missing)
+			require.Equal(t, delta, len(missing))
+		}
+		assert.Zero(t, delta)
 		require.Equal(t, 1, transactions)
 		require.Equal(t, 1, trees)
-		require.Equal(t, map[bool]int{true: 2, false: 5}[fork], deleted)
-		read(live, []int64{1, 1, 1, 3, 3, 3, 3, 3})
-		read(sentinel, []int64{4, 4, 4, 4, 4, 4, 4, 4})
+		assert.Equal(t, map[bool]int{true: 2, false: 5}[fork], deleted)
+		read(t, live, []int64{1, 1, 1, 3, 3, 3, 3, 3})
+		read(t, sentinel, []int64{4, 4, 4, 4, 4, 4, 4, 4})
 		if fork {
-			read(child, []int64{1, 1, 1, 1, 2, 2, 5, 5})
+			t.Run(stage+"-child", func(t *testing.T) { read(t, child, childVersions) })
 		}
 		t.Logf("tree stage=%s fork=%t deleted_nodes=%d deleted_branches=%d transactions=%d delta=%d", stage, fork, deleted, trees, transactions, delta)
 	}
