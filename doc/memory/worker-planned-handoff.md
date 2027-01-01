@@ -149,3 +149,42 @@ conflicting visible count and unconfirmed Rust intents. Both later plans
 hit the four-second timeout under lock contention. Keep the original
 process fence and stable selection throughout. This covers two planned
 cutovers and does not authorize an arbitrary crash or a third cut.
+
+## Membership changes after preflight
+
+The guard now requires `snapshot` in every plan, including the retained
+previous plan. The trusted SDK scans the original query from the beginning
+without an open-status filter and supplies workflow ID, run ID and status.
+Rust rejects missing, additional or duplicate pairs and requires exactly
+the requested runs to be canceled and all other selected runs to be running.
+This check precedes journal admission. A scan from the saved cursor alone
+can miss a newer run of an already canceled workflow. A matching count or
+unchanged suffix cannot establish stable membership.
+
+`membership_change.py` runs the changes after the first system Worker has
+been killed and reaped. The SDK application Worker stays active. The same
+Rust operator check gates both sources. Stock Go has no built-in guard.
+The launcher requires the specific refusal reason and exits before starting
+any replacement. The SDK captures histories again after refusal. The batch
+is deliberately left incomplete in the disposable cluster. Operators must
+still prevent changes after the snapshot and resolve in-flight dispatches.
+The two scans and History reads do not constitute an atomic visibility lock.
+
+The [Go stable control](https://github.com/auenkr/temporal-rs/actions/runs/53068761154/job/164331068429)
+and [Rust stable control](https://github.com/auenkr/temporal-rs/actions/runs/53068761154/job/164331068454)
+passed the full two-cut sequence with 4/11 and 8/11 checkpoints, 11/11
+terminal counts and both exclusions. The changed arms initially exposed a
+five-value expectation for six checkpoint fields and a Go nil slice on an
+empty terminal page after independent completion. The adapter now represents
+that empty page as an empty list and the checker includes the total estimate.
+
+[Focused run 53069682854](https://github.com/auenkr/temporal-rs/actions/runs/53069682854)
+passed all four changed cases. Both sources had four saved and four visible
+cancellations at page two. Independently signaling target 1 to finish left
+11 query rows and six pending in the suffix. The guard refused the changed
+status. Starting a fresh run of canceled target 11 left 12 query rows and
+seven pending in the suffix, identical to the stable suffix. The guard
+refused the unexpected run. All four jobs verified zero replacements,
+exactly four original cancellation histories before and after refusal, two
+untouched exclusions and no dispatch to the new run. Go sources left the
+journal empty. Rust sources retained four confirmed intents without replay.
