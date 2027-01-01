@@ -106,3 +106,37 @@ Go verified the new pointer, versions, task IDs and payloads 1 through 7,
 history transaction IDs and bytes on C/D/E, and subsequent cleanup.
 The shard and original execution comparisons also passed. The Rust-only
 reset signal publication extension remains unsupported.
+
+## Replication DLQ and QueueV2 follow-up
+
+[Actions 53155652104](https://github.com/auenkr/temporal-rs/actions/runs/53155652104)
+passed at 556d7aaf81b22a28245ea76cd8060d2e0fb5183d. The branch includes
+the runner-formatted sources. The dispatch remains shards=true. The run
+repeated shard ownership, execution, snapshot and conflict checks before
+TestCassandraQueues on the same isolated Cassandra 4.1 service. Clippy
+with warnings denied and the server library check passed.
+
+This supersedes the queue gaps above. Replication DLQ put, get, point
+delete, range delete and empty probes use executions type 5, reserved
+namespace/run UUIDs and the source cluster as workflow ID. Reads and
+range deletes are half open. Go's existence query checks the lower
+bound alone. Go wrote 10 through 12. Rust consumed a Go paging state,
+wrote 13 twice for two sources and deleted [10,12) for east. Go resumed
+the Rust token and decoded 12 and 13. Deletes in east left west intact.
+Rust verified the upper-bound distinction before deleting west.
+
+QueueV2 uses separate queues and queue_messages tables. All five trait
+methods are wired. Read tokens are prefixed protobufs, including the
+single zero byte for ID zero. Listing uses native CQL paging state and
+the ten-page cap on filtered reads. Each token kind passed Go to Rust
+to Go. The fixture checked create conflicts, type isolation, no-op and
+repeated range deletion, metadata counts and retained high-water IDs.
+After Go deleted through the end, enqueue resumed at 4. Rust logically
+deleted 4, verified an empty read and enqueued 5. Go read only 5.
+
+Queue metadata updates are version conditional and separate from physical
+deletion. Simultaneous enqueues, interruption after the tombstone and a
+lost metadata CAS reply remain untested. Rust refuses destructive updates
+to metadata with unknown fields. This run used one replica and sequential
+writers. No replication runtime, CHASM service or startup change is implied.
+Keep the Matching-only process restriction pending service-level evidence.

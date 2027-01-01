@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       shards:
-        description: Compare Cassandra shards and workflow executions with pinned Go
+        description: Compare Cassandra shards, executions and queues with pinned Go
         type: boolean
         default: false
   push:
@@ -48,19 +48,6 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "${{ inputs.shards }}" != "true" ]]; then cargo fmt -p temporal-matching-cassandra --check; fi
           test -z "$(gofmt -l ../evals/matching/testdata/cassandra/cluster_test.go)"
-      - if: inputs.shards
-        working-directory: rust
-        run: |
-          cargo fmt -p temporal-matching-cassandra
-          gofmt -w ../evals/history/testdata/cassandra/queue_test.go
-      - if: inputs.shards
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: formatted-cassandra
-          path: |
-            evals/history/testdata/cassandra/queue_test.go
-            rust/crates/temporal-matching-cassandra/src
-            rust/crates/temporal-matching-cassandra/examples
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
