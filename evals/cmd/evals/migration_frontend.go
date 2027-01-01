@@ -125,6 +125,9 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := conn.Close(); err != nil {
 				return err
 			}
+			if os.Getenv("MIGRATION_CRASH") == "true" {
+				return inflightMigrationPhase(ctx, c, ns, impl, phase, &held)
+			}
 			if err := inflightMigrationPhase(ctx, c, ns, impl, phase, &held); err != nil {
 				return err
 			}
@@ -622,6 +625,10 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 	if loss {
 		stages[0] = []string{"pause-control", "finish-control", "pause-go-rust"}
 	}
+	crash := os.Getenv("MIGRATION_CRASH") == "true"
+	if crash {
+		stages[0] = append(stages[0], "finish-go-rust", "pause-rust-go", "finish-rust-go")
+	}
 	for _, stage := range stages[phase] {
 		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
 		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
@@ -632,6 +639,16 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 				return fmt.Errorf("expected worker loss at %s: %v", stage, err)
 			}
 			fmt.Printf("Migration worker lost stage=%s pid=%d\n", stage, cmd.Process.Pid)
+			if crash {
+				next := cluster.Go
+				if stage == "pause-go-rust" {
+					next = cluster.Rust
+				}
+				if err := crashMigrationHistory(ctx, c, impl, next, pids); err != nil {
+					return err
+				}
+				impl = next
+			}
 			continue
 		}
 		if err != nil {
@@ -698,5 +715,35 @@ func (h *heldMigration) phase(ctx context.Context, dir, ns, impl string, phase i
 			}
 		}
 	}
+	return nil
+}
+
+// CrashService waits for cmd.Wait before removing the process from the cluster.
+// Check the OS as well before launching a new owner on the same address.
+func crashMigrationHistory(ctx context.Context, c *cluster.Cluster, from, to string, fixed map[string]int) error {
+	old := c.PIDs()["history"]
+	if old <= 0 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("MIGRATION_LOSS") != "true" {
+		return fmt.Errorf("expected disposable History after worker loss")
+	}
+	if err := c.CrashService("history"); err != nil {
+		return err
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", old)); !os.IsNotExist(err) || c.PIDs()["history"] != 0 {
+		return fmt.Errorf("History exit unconfirmed for pid %d: %v", old, err)
+	}
+	fmt.Printf("Migration History reaped impl=%s pid=%d\n", from, old)
+	if err := c.RecoverHistory(ctx, to); err != nil {
+		return err
+	}
+	after := c.PIDs()
+	if after["history"] == old || after["history"] <= 0 {
+		return fmt.Errorf("unexpected History replacement %v", after)
+	}
+	for role, pid := range fixed {
+		if role != "history" && after[role] != pid {
+			return fmt.Errorf("%s changed during isolated History crash: %v -> %v", role, fixed, after)
+		}
+	}
+	fmt.Printf("Migration History crash recovered %s->%s pid=%d->%d fixed=%v\n", from, to, old, after["history"], after)
 	return nil
 }

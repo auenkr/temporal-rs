@@ -488,6 +488,17 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, proto.Equal(want, p.GetHeartbeatDetails()))
 		require.NotNil(t, p.GetLastHeartbeatTime())
+		if os.Getenv("MIGRATION_CRASH") == "true" {
+			data, err := os.ReadFile(prefix + ".pending.pb")
+			require.NoError(t, err)
+			var prior workflowpb.PendingActivityInfo
+			require.NoError(t, proto.Unmarshal(data, &prior))
+			require.Equal(t, prior.GetActivityId(), p.GetActivityId())
+			require.True(t, proto.Equal(prior.GetLastStartedTime(), p.GetLastStartedTime()))
+			require.True(t, proto.Equal(prior.GetLastHeartbeatTime(), p.GetLastHeartbeatTime()))
+			require.True(t, proto.Equal(prior.GetHeartbeatDetails(), p.GetHeartbeatDetails()))
+			t.Logf("Migration recovered heartbeat stage=%s run=%s activity=%s attempt=%d", stage, raw, p.GetActivityId(), p.GetAttempt())
+		}
 	}
 	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true, LocalActivityWorkerOnly: pause && !loss})
 	seed := completedMigrationSeed
@@ -584,6 +595,11 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			}
 			require.Contains(t, []int{5, 6}, len(prefixEvents))
 			if loss {
+				if os.Getenv("MIGRATION_CRASH") == "true" {
+					data, err := proto.Marshal(before)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(prefix+".pending.pb", data, 0600))
+				}
 				require.Len(t, prefixEvents, 5)
 				require.Equal(t, info.ActivityID, prefixEvents[4].GetActivityTaskScheduledEventAttributes().GetActivityId())
 				data, err := proto.Marshal(&historypb.History{Events: prefixEvents})
