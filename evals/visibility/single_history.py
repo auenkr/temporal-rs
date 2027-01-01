@@ -87,10 +87,15 @@ def mapping(repaired):
 
 
 def state(db):
-    return tuple(map(int, sql(db, """SELECT range_id,
+    owner, pending, metadata, last = sql(db, """SELECT range_id,
       (SELECT count(*) FROM visibility_tasks),
-      (SELECT count(*) FROM queue_messages WHERE left(queue_name,2)='4_')
-      FROM shards WHERE shard_id=1""").split('|')))
+      (SELECT encode(metadata_payload,'hex') FROM queues WHERE left(queue_name,2)='4_'),
+      (SELECT max(message_id) FROM queue_messages WHERE left(queue_name,2)='4_')
+      FROM shards WHERE shard_id=1""").split('|')
+    depth = 0
+    if last:
+        depth = int(subprocess.check_output([tmp / 'visibility-redrive', 'depth', metadata, last]))
+    return int(owner), int(pending), depth
 
 
 def go_owner(db, index, phase, log, previous, expected):

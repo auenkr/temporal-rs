@@ -365,7 +365,10 @@ async fn service(settled: bool, outage: bool) {
                 elasticsearch: Some(temporal_config::elasticsearch::Config {
                     indices: [(
                         "visibility".into(),
-                        format!("temporal_visibility_v1_eval_{}",handoff.as_deref().unwrap_or("single_rust")),
+                        format!(
+                            "temporal_visibility_v1_eval_{}",
+                            handoff.as_deref().unwrap_or("single_rust")
+                        ),
                     )]
                     .into(),
                     ..Default::default()
@@ -471,13 +474,24 @@ async fn service(settled: bool, outage: bool) {
     if let Some(id) = redrive {
         assert!(target.versions.lock().unwrap().is_empty());
         let status = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("visibility-redrive"))
-                .arg(id).arg(std::env::var("REDRIVE_RUN").unwrap()).status().unwrap()
-        }).await.unwrap();
+            std::process::Command::new(
+                std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap())
+                    .join("visibility-redrive"),
+            )
+            .arg(id)
+            .arg(std::env::var("REDRIVE_RUN").unwrap())
+            .status()
+            .unwrap()
+        })
+        .await
+        .unwrap();
         assert!(status.success());
-        let version = eventually("redriven visibility submission", async || target.versions.lock().unwrap().first().copied()).await;
-        checkpoint(&db,version).await;
-        assert_eq!(target.versions.lock().unwrap().len(),1);
+        let version = eventually("redriven visibility submission", async || {
+            target.versions.lock().unwrap().first().copied()
+        })
+        .await;
+        checkpoint(&db, version).await;
+        assert_eq!(target.versions.lock().unwrap().len(), 1);
     } else if mapping {
         let bad = starts
             .iter()
