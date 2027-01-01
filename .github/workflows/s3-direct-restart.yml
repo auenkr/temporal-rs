@@ -66,12 +66,14 @@ jobs:
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
-          for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go go_rust_failback rust_go_failback rust_rust_failback; do
+          for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
+                      go_rust_failback rust_go_failback rust_rust_failback go_go_final go_rust_final rust_go_final; do
             cp archival/restart.yaml "$DYNAMIC_CONFIG"
             printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
             writers=${pair%_global}
             writers=${writers%_failback}
-            if [[ "$pair" == *_failback ]]; then
+            writers=${writers%_final}
+            if [[ "$pair" == *_failback || "$pair" == *_final ]]; then
               bash scripts/setup-postgres.sh global_standby visibility_standby > "$RUNNER_TEMP/standby-schema.log"
               printf '\nsystem.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.namespaceCacheRefreshInterval:\n  - value: 1s\nhistory.ReplicationStreamSendEmptyTaskDuration:\n  - value: 5s\n' >> "$DYNAMIC_CONFIG"
             fi
@@ -82,7 +84,7 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
             "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || failed=1
             grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || failed=1
-            if [[ "$pair" == *_failback ]]; then
+            if [[ "$pair" == *_failback || "$pair" == *_final ]]; then
               # The standby launcher expects fixed names. Preserve each stopped
               # cluster's databases and create a fresh pair for the next run.
               for db in global_standby visibility_standby; do

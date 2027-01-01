@@ -38,10 +38,15 @@ import (
 )
 
 func TestS3DirectRestart(t *testing.T) {
-	failback := os.Getenv("ARCHIVE_MODE") == "failback"
+	final := os.Getenv("ARCHIVE_MODE") == "final"
+	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
-	if failback {
+	heldIndex := 1
+	if final {
+		heldIndex = 2
+		db += "_final"
+	} else if failback {
 		db += "_failback"
 	} else if global {
 		db += "_global"
@@ -119,7 +124,7 @@ func TestS3DirectRestart(t *testing.T) {
 			}
 			objects[key] = data
 			mu.Unlock()
-			if index == "1" {
+			if index == fmt.Sprint(heldIndex) {
 				close(held)
 				<-r.Context().Done()
 			}
@@ -384,7 +389,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	select {
 	case <-held:
 	case <-time.After(100 * time.Second):
-		t.Fatal("second object never committed")
+		t.Fatalf("object %d never committed", heldIndex)
 	}
 	firstPID := servers.PIDs()["history"]
 	check(servers.CrashService("history"))
@@ -432,9 +437,13 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		return pages
 	}
-	committed, boundary := snapshot(2)
+	committed, boundary := snapshot(heldIndex + 1)
 	verify(committed)
-	if boundary != "HEAD0 PUT0 HEAD1 PUT1" {
+	wantBoundary := "HEAD0 PUT0 HEAD1 PUT1"
+	if final {
+		wantBoundary += " HEAD2 PUT2"
+	}
+	if boundary != wantBoundary {
 		t.Fatalf("unexpected crash boundary %s", boundary)
 	}
 	t.Logf("task %s survived %s crash with execution and no retention attempt", task, first)
@@ -443,7 +452,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if servers.PIDs()["history"] == firstPID {
 		t.Fatal("archival writer was not replaced")
 	}
-	t.Logf("verified %s parts 0 and 1 before %s recovery PID %d", first, second, servers.PIDs()["history"])
+	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
 	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
 	if sql(pending) != task {
 		t.Fatal("execution or task lost before retention transaction could commit")
@@ -454,9 +463,15 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			t.Fatalf("recovery changed part %d", i)
 		}
 	}
-	want := "HEAD0 HEAD1 HEAD2 PUT2"
+	want := "HEAD0 HEAD1 HEAD2"
 	if second == cluster.Rust {
-		want = "HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2"
+		want = "HEAD0 GET0 HEAD1 GET1 HEAD2"
+		if final {
+			want += " GET2"
+		}
+	}
+	if !final {
+		want += " PUT2"
 	}
 	if !strings.HasPrefix(retry, boundary+" "+want) {
 		t.Fatalf("unexpected direct retry %s", retry)
@@ -593,5 +608,5 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if strings.Join(puts, " ") != "0 1 2" {
 		t.Fatalf("duplicate or missing PUTs %v", puts)
 	}
-	t.Logf("read %d archived events after deletion, PUTs %v", len(live.Events), puts)
+	t.Logf("read %d archived events after deletion, PUTs %v, recovery PUTs %d", len(live.Events), puts, len(puts)-len(committed))
 }
