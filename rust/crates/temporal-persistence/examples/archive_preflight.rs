@@ -249,12 +249,12 @@ async fn check() -> Result<()> {
         live::Database::Mysql(sqlx::MySqlConnection::connect_with(&options).await?)
     } else {
         let options = PgConnectOptions::new()
-        .host("127.0.0.1")
-        .port(5432)
-        .username("temporal")
-        .password(&env::var("SQL_PASSWORD")?)
-        .database(&database)
-        .ssl_mode(PgSslMode::Disable);
+            .host("127.0.0.1")
+            .port(5432)
+            .username("temporal")
+            .password(&env::var("SQL_PASSWORD")?)
+            .database(&database)
+            .ssl_mode(PgSslMode::Disable);
         live::Database::Postgres(PgConnection::connect_with(&options).await?)
     };
     let snapshot = match args.as_slice() {
@@ -287,7 +287,9 @@ async fn check() -> Result<()> {
                 Some(actual)
             }
         }
-    } else { None };
+    } else {
+        None
+    };
     let config = Config::builder()
         .behavior_version_latest()
         .endpoint_url(format!("http://127.0.0.1:{port}"))

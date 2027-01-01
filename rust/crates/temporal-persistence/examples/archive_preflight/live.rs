@@ -76,10 +76,15 @@ async fn reconstruct(
         if end <= begin || !seen.insert(bid) {
             return Err("ambiguous ancestry".into());
         }
-        let (bytes,) = read_one!(db, (Vec<u8>,),
+        let (bytes,) = read_one!(
+            db,
+            (Vec<u8>,),
             "SELECT data FROM history_tree WHERE shard_id=$1 AND tree_id=$2 AND branch_id=$3
              AND lower(data_encoding)='proto3'",
-            shard, tree.as_bytes().as_slice(), bid.as_bytes().as_slice())
+            shard,
+            tree.as_bytes().as_slice(),
+            bid.as_bytes().as_slice()
+        )
         .ok_or("missing branch metadata")?;
         let meta = HistoryTreeInfo::decode(bytes.as_slice())?;
         let stored = meta.branch_info.ok_or("missing branch info")?;
@@ -95,11 +100,18 @@ async fn reconstruct(
         lineage.push(bytes);
         let mut previous = begin - 1;
         loop {
-            let page = read_one!(db, (i64, String, Vec<u8>, i64),
+            let page = read_one!(
+                db,
+                (i64, String, Vec<u8>, i64),
                 "SELECT node_id,data_encoding,data,count(*) OVER (PARTITION BY node_id)
                  FROM history_node WHERE shard_id=$1 AND tree_id=$2 AND branch_id=$3
                  AND node_id>$4 AND node_id<$5 ORDER BY node_id,txn_id LIMIT 1",
-                shard, tree.as_bytes().as_slice(), bid.as_bytes().as_slice(), previous, end);
+                shard,
+                tree.as_bytes().as_slice(),
+                bid.as_bytes().as_slice(),
+                previous,
+                end
+            );
             let Some((node, encoding, data, copies)) = page else {
                 break;
             };
@@ -156,10 +168,13 @@ async fn scan(db: &mut Reader<'_>, name: &str, namespace: Uuid) -> Result<Snapsh
     let mut lineage = Vec::new();
     let mut offset = 0_i64;
     loop {
-        let page = read_one!(db, (i32, i64, String, Vec<u8>),
+        let page = read_one!(
+            db,
+            (i32, i64, String, Vec<u8>),
             "SELECT shard_id,task_id,data_encoding,data FROM history_scheduled_tasks
              WHERE category_id=5 ORDER BY shard_id,visibility_timestamp,task_id LIMIT 1 OFFSET $1",
-            offset);
+            offset
+        );
         let Some((shard, id, encoding, bytes)) = page else {
             break;
         };
@@ -175,12 +190,13 @@ async fn scan(db: &mut Reader<'_>, name: &str, namespace: Uuid) -> Result<Snapsh
             return Err("task identity mismatch".into());
         }
         let run = Uuid::parse_str(&task.run_id)?;
-        let (next, record, version, info, state) = read_one!(db, (i64, i64, i64, Vec<u8>, Vec<u8>),
+        let (next, record, version, info, state) =
+            read_one!(db, (i64, i64, i64, Vec<u8>, Vec<u8>),
             "SELECT next_event_id,db_record_version,last_write_version,data,state FROM executions
              WHERE shard_id=$1 AND namespace_id=$2 AND workflow_id=$3 AND run_id=$4
              AND lower(data_encoding)='proto3' AND lower(state_encoding)='proto3'",
             shard, namespace.as_bytes().as_slice(), &task.workflow_id, run.as_bytes().as_slice())
-        .ok_or("missing exact execution")?;
+            .ok_or("missing exact execution")?;
         let info = WorkflowExecutionInfo::decode(info.as_slice())?;
         let state = WorkflowExecutionState::decode(state.as_slice())?;
         if info.namespace_id != task.namespace_id
