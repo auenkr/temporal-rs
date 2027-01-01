@@ -1,8 +1,6 @@
 name: Core parity inventory
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/chasm-manual-actions]
 permissions:
   contents: read
 jobs:

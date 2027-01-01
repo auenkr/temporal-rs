@@ -69,3 +69,9 @@ RPCs to those owner PIDs and requires the two exact rejection messages.
 | Seed | Create an hourly schedule. Combine pause, immediate trigger and two inclusive backfill times. Replay the patch, then edit ALLOW_ALL to SKIP. | Three actions, conflict token 2 then 3. |
 | Takeover | Replay the patch and edit. Reject a new edit with a stale token. Trigger with explicit ALLOW_ALL and backfill three times across two ranges plus an empty interval. Replay and change SKIP to BUFFER_ONE. | Seven actions, conflict token 4 then 5. |
 | Return | Replay the previous writes and restore ALLOW_ALL. Reject unpause combined with 101 ranges, then backfill two more hours twice with the same request ID. | Still paused. Token 6 survives rejection. Final token 7 and nine actions. |
+
+[Inventory run 53159125155](https://github.com/auenkr/temporal-rs/actions/runs/53159125155)
+on `0970b6d36bcab9b66da0552ae38cb67545203f4f` reproduced the 342-row RPC
+table and 44 original owner-method status sets. It verified all three trace
+sets, including the phase-by-phase action counts, tokens and stable run IDs.
+Both workflows are manual after verification.
