@@ -47,3 +47,34 @@ passed on c7b6963330339bbaf0faea18dc4d0fb4056d900e. MySQL 8.4 and
 PostgreSQL 17.5 each logged conflict, success, conflict, success across
 the four barriers. Both verified all payloads, versions and mappings after
 each step. The pre-fix overflow was identified by source inspection.
+
+## Namespace, cluster metadata and Nexus version boundaries
+
+The follow-up on 45142f316 preserves the task queue fix. At
+661d4d3e7bcc441bb7c55998091ff806b0f9e2f5,
+[Persistence sql_rollback 53146575269](https://github.com/auenkr/temporal-rs/actions/runs/53146575269)
+passed MySQL 8.4 and PostgreSQL 17.5 including the prior user data regression.
+
+Both pinned Go plugins compute the next signed value in the client before
+binding SQL parameters. Rust now uses wrapping_add for namespace metadata,
+cluster metadata, the Nexus table and individual endpoints. The old plain
+increments could panic with overflow checks enabled. Source inspection
+identified that risk. The run exercised the fixed code against live Go.
+
+Go created the synthetic rows. The eval seeded MaxInt64 separately for
+each implementation. Both advanced to MinInt64. The namespace row records
+the notification version consumed by the write, one behind the metadata
+counter. Cluster metadata stores the incremented version directly. A stale
+Nexus endpoint with a valid table fence forced rollback of the preceding
+table increment. Independent reads confirmed unchanged versions and bytes.
+Stale namespace and cluster requests fail before mutation.
+
+For each store the fixture held the serialization row until the disposable
+database reported two waiting sessions, then released both implementations
+at MinInt64. Exactly one write advanced the version. Both stale replays
+returned Unavailable and preserved the winner's bytes. Fresh Rust and Go
+writes advanced the row to MinInt64+3. Rust entered first and won all six
+races. The test accepts either winner. A Go-first lock race was not observed.
+The opaque payloads cover SQL store behavior only. Namespace consumer
+ordering across wrap, manager validation, separate Nexus delete requests
+and commit transport failures were outside this comparison.
