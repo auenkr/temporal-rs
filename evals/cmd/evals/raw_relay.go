@@ -92,6 +92,8 @@ func runRawRelay(args []string) error {
 						close(midRelease)
 					case 4:
 						relay.middleRestored.Store(true)
+					case 6, 7:
+						relay.probeOpen[release[0]-6].Store(true)
 					case 5:
 						relay.replaced.Store(true)
 						report(rawReport{Kind: "swap-ready", Stream: relay.streams.Load()})
@@ -170,8 +172,9 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
-	probes    [2]*rawBootstrap
+	probes    []*rawBootstrap
 	probeIDs  sync.Map
+	probeHits sync.Map
 	senderPID int
 	sender    string
 	captured  atomic.Pointer[[]byte]
@@ -296,6 +299,8 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				}
 			case "middle-unavailable":
 				r.failed.Store(&event)
+			case "probe-unavailable":
+				r.probeHits.Store(event.Run, event.ID)
 			case "middle-restored":
 				r.recovered.Store(&event)
 			case "middle-state":

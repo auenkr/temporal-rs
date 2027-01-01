@@ -105,6 +105,7 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster, hel
 		if err != nil {
 			return samples, false, err
 		}
+		samples[0].low = ids[2]
 		fmt.Printf("live reverse tiered pid=%d overall/high/low=%v target=%d ready=%t\n", r.cmd.Process.Pid, ids, r.targets[0], ready)
 		if held && rawSplitPriority() && samples[0].fresh {
 			wire := streams[0].positions.Load()
@@ -222,15 +223,31 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 	return r.waitAll(ctx, standby, true)
 }
 
+// Interleave the separate-shard control after the first blocked-pair probe.
+func probeLane(index int) int {
+	if index == 1 {
+		return 1
+	}
+	return 0
+}
+
 // Prepare closed workflows while the source is active. Their ordinary HIGH
 // history is withheld, and no LOW import is requested until both swaps finish.
 func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluster) error {
 	b := r.bootstrap
+	count := 2
+	if os.Getenv("RAW_LOW_BACKLOG") == "true" {
+		count = 9
+	}
+	if os.Getenv("RAW_MULTI_BLOCK") == "true" {
+		count = 27
+	}
+	r.probes = make([]*rawBootstrap, count)
 	for i := range r.probes {
 		req := smokeStartRequest(b.name)
 		for {
-			req.WorkflowId = "outage-progress-" + uuid.NewString()
-			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(i) {
+			req.WorkflowId = fmt.Sprintf("outage-progress-%d-%s", i, uuid.NewString())
+			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(probeLane(i)) {
 				break
 			}
 		}
@@ -268,6 +285,9 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			}
 		}
 	}
+	if held && os.Getenv("RAW_MULTI_BLOCK") == "true" {
+		return r.staggerProbes(local, source, blocked)
+	}
 	started := time.Now()
 	return awaitRestore(local, "independent LOW progress", func(call context.Context) error {
 		samples, _, err := r.sampleAll(call, source, false)
@@ -278,14 +298,19 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			source.terminal.unsafe.Store(true)
 			return fmt.Errorf("unsafe independent progress blocked=%d low=%d persisted=%d", blocked, r.maxLow.Load(), samples[0].persisted)
 		}
-		samePending := false
+		sameVisible := 0
+		lastSame := r.task.Load()
 		for i, probe := range r.probes {
+			lane := probeLane(i)
 			var id int64
 			if observed, ok := r.probeIDs.Load(probe.run.RunId); ok {
 				event := observed.(*rawReport)
 				id = event.ID
-				if event.Shard != i+1 || id <= 0 || (i == 0 && id <= r.task.Load()) {
+				if event.Shard != lane+1 || id <= 0 || (lane == 0 && id <= lastSame) {
 					return fmt.Errorf("unexpected independent task pair=%d id=%d", event.Shard, id)
+				}
+				if lane == 0 {
+					lastSame = id
 				}
 			}
 			rows, err := probe.rows(call)
@@ -296,25 +321,117 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			if visible {
 				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
 				if err != nil || !proto.Equal(got, probe.want) || id == 0 {
-					return fmt.Errorf("independent current history pair=%d id=%d: %v", i+1, id, err)
+					return fmt.Errorf("independent current history pair=%d id=%d: %v", lane+1, id, err)
+				}
+				if lane == 0 {
+					sameVisible++
 				}
 			}
-			s := samples[i]
-			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, i+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
-			if held && i == 0 && !visible {
-				// Still sample the healthy pair on this pass.
-				samePending = true
-			}
-			if (!held || i == 1) && (!visible || !s.ready(id)) {
-				return fmt.Errorf("waiting for independent pair %d", i+1)
+			s := samples[lane]
+			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, lane+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
+			if (!held || lane == 1) && (!visible || !s.ready(id)) {
+				return fmt.Errorf("waiting for independent pair %d", lane+1)
 			}
 		}
-		if samePending {
-			return fmt.Errorf("unrelated same-shard workflow still blocked")
+		elapsed := time.Since(started)
+		fmt.Printf("LOW backlog held=%t visible=%d/%d elapsedMs=%d blocked=%d last=%d persisted=%d other=%d\n", held, sameVisible, len(r.probes)-1, elapsed.Milliseconds(), blocked, lastSame, samples[0].persisted, samples[1].persisted)
+		if sameVisible != len(r.probes)-1 {
+			return fmt.Errorf("same-shard progress %d/%d", sameVisible, len(r.probes)-1)
 		}
 		if held && time.Since(started) < 8*time.Second {
 			return fmt.Errorf("observing same-shard progress")
 		}
 		return nil
 	})
+}
+
+// Release in queue order. A successful read alone is insufficient evidence
+// of recovery: require exact local visibility while the next gate stays shut.
+func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, middle int64) error {
+	started := time.Now()
+	for stage, release := range []byte{4, 6, 7} {
+		err := awaitRestoreFor(ctx, 60*time.Second, fmt.Sprintf("LOW restoration stage %d", stage), func(call context.Context) error {
+			samples, _, err := r.sampleAll(call, source, false)
+			if err != nil {
+				return err
+			}
+			blocked, last := middle, middle
+			visible := 0
+			var hits [2]int64
+			for i, probe := range r.probes {
+				value, ok := r.probeIDs.Load(probe.run.RunId)
+				if !ok {
+					return fmt.Errorf("waiting for LOW task %d", i)
+				}
+				event := value.(*rawReport)
+				if event.Shard != probeLane(i)+1 || event.ID <= 0 || (i != 1 && event.ID <= last) {
+					return fmt.Errorf("wrong LOW task %d on pair %d", event.ID, event.Shard)
+				}
+				if i != 1 {
+					last = event.ID
+				}
+				if (stage == 1 && i == 0) || (stage == 2 && i == 14) {
+					blocked = event.ID
+				}
+				if i == 0 || i == 14 {
+					if count, ok := r.probeHits.Load(probe.run.RunId); ok {
+						hits[i/14] = count.(int64)
+					}
+					if (i == 0 && stage < 2) || i == 14 {
+						if err := probe.absent(call); err != nil {
+							source.terminal.unsafe.Store(true)
+							return err
+						}
+						continue
+					}
+				}
+				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
+				if err == nil && proto.Equal(got, probe.want) {
+					if i == 1 && !samples[1].ready(event.ID) {
+						return fmt.Errorf("control pair not covered")
+					}
+					visible++
+				}
+			}
+			low := r.maxLow.Load()
+			fmt.Printf("LOW stagger stage=%d elapsedMs=%d visible=%d hits=%v blocked=%d wireMax=%d durableLOW=%d last=%d other=%d\n", stage, time.Since(started).Milliseconds(), visible, hits, blocked, low, samples[0].low, last, samples[1].persisted)
+			if low > blocked || samples[0].low > blocked || samples[0].low <= 0 || hits[0] > 100 || hits[1] > 100 {
+				source.terminal.unsafe.Store(true)
+			}
+			if source.terminal.unsafe.Load() {
+				return fmt.Errorf("unsafe staggered progress or excess retries")
+			}
+			if visible != 25+stage/2 || hits[0] == 0 || hits[1] == 0 || time.Since(started) < 8*time.Second {
+				return fmt.Errorf("visible=%d hits=%v", visible, hits)
+			}
+			b := r.bootstrap
+			if stage == 0 {
+				if r.recovered.Load() != nil {
+					return fmt.Errorf("middle restored prematurely")
+				}
+				return b.verifyFirst(call, true)
+			}
+			if r.recovered.Load() == nil {
+				return fmt.Errorf("waiting for middle retry")
+			}
+			for _, run := range []*rawBootstrap{b, b.middle, b.next} {
+				execution := run.run
+				if run == b.next {
+					execution = &commonpb.WorkflowExecution{WorkflowId: run.run.WorkflowId}
+				}
+				got, err := fullLocalHistory(call, b.receiver.workflow, b.name, execution)
+				if err != nil || !proto.Equal(got, run.want) {
+					return fmt.Errorf("waiting for recovered chain %s: %v", run.run.RunId, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := r.input.Write([]byte{release}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

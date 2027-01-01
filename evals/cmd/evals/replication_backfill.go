@@ -66,6 +66,8 @@ type gapRelay struct {
 	stateReads        atomic.Int32
 	middleOutage      atomic.Pointer[middleOutage]
 	middleRestored    atomic.Bool
+	probeOpen         [2]atomic.Bool
+	probeHits         [2]atomic.Int64
 	retryReplay       atomic.Pointer[retryReplay]
 	replaced          atomic.Bool
 	updateQueue       *updateQueueProbe
@@ -232,6 +234,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if r.rejectSnapshot.Swap(false) {
 			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
+		}
+		if r.reverseReport != nil && os.Getenv("RAW_MULTI_BLOCK") == "true" {
+			id := req.GetExecution().GetWorkflowId()
+			for gate, prefix := range []string{"outage-progress-0-", "outage-progress-14-"} {
+				if strings.HasPrefix(id, prefix) && !r.probeOpen[gate].Load() {
+					hits := r.probeHits[gate].Add(1)
+					r.reverseReport(rawReport{Kind: "probe-unavailable", Run: req.Execution.RunId, ID: hits})
+					return status.Error(codes.Unavailable, "independent LOW source unavailable")
+				}
+			}
+			// The 24 successful same-shard reads require at least 3s when
+			// serialized, crossing the two-second Rust admission window.
+			if strings.HasPrefix(id, "outage-progress-") && !strings.HasPrefix(id, "outage-progress-1-") && len(req.NextPageToken) == 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(125 * time.Millisecond):
+				}
+			}
 		}
 		// A replacement stream may coalesce LOW tasks. Keep their actual
 		// imports ordered without modifying frames or gating ancestry reads.

@@ -23,6 +23,7 @@ type reverseStream struct {
 type reverseSample struct {
 	fresh          bool
 	ack, persisted int64
+	low            int64
 }
 
 func (s reverseSample) ready(target int64) bool {
@@ -155,7 +156,7 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 		}
 	}
 	if r.bootstrap != nil {
-		if r.probes[0] != nil {
+		if len(r.probes) > 0 {
 			if err := r.checkOutageProbes(ctx, standby, false, 0); err != nil {
 				return err
 			}
@@ -189,7 +190,7 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 	if err != nil || stale.ready(target) || stale.fresh {
 		return fmt.Errorf("old stream accepted after reconnect: %+v %v", stale, err)
 	}
-	if r.probes[0] != nil {
+	if len(r.probes) > 0 {
 		if err := r.checkOutageProbes(ctx, standby, false, 0); err != nil {
 			return err
 		}
@@ -252,10 +253,13 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 			}
 		}
 	}
-	if r.probes[0] != nil {
+	if len(r.probes) > 0 {
 		if err := r.checkOutageProbes(ctx, standby, true, r.task.Load()); err != nil {
 			return err
 		}
+	}
+	if os.Getenv("RAW_MULTI_BLOCK") == "true" {
+		return nil // staggerProbes restored all three sources.
 	}
 	if _, err := r.input.Write([]byte{4}); err != nil {
 		return err
