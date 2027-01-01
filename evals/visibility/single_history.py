@@ -102,6 +102,7 @@ def verify_failover(language, first, operation):
     assert {port for _, port, status in events if status == 200} == {first, first+1}
     cut = events.index((operation, route['down'], 'disconnect'))
     assert events[cut+1] == (operation, 2*first+1-route['down'], 200)
+    return [(op, port-first, status) for op, port, status in events]
 
 
 def sql(db, statement):
@@ -531,8 +532,8 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
                     routes[port]['target'] = operation
             subprocess.run([tmp / 'visibility-redrive', 'query', index, order[0]], check=True)
             if remove:
-                verify_failover('go', 19210, operation)
-                verify_failover('rust', 19212, operation)
+                control = verify_failover('go', 19210, operation)
+                assert verify_failover('rust', 19212, operation) == control
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()
