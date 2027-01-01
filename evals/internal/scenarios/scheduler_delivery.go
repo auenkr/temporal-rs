@@ -29,9 +29,7 @@ import (
 	"go.temporal.io/server/chasm"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -779,7 +777,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				if routed {
-					conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+					conn, err := cluster.SchedulerHistory(false)
 					if err != nil {
 						return err
 					}
@@ -884,7 +882,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				fmt.Printf("scheduler recovered acknowledgment owner=%s run=%s close=%v attempts=%d success=%v\n", owner, finished.RunId, finished.Completed.CloseTime.AsTime(), cb.Attempt, cb.LastAttemptCompleteTime.AsTime())
 			}
 			// A conflicting late result must not replace the real workflow output.
-			conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := cluster.SchedulerHistory(false)
 			if err != nil {
 				return err
 			}

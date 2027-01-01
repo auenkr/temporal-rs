@@ -1,4 +1,4 @@
-//! Process-local authentication for sequential owners in the isolated SQL fixture.
+//! Authenticated recovery in the isolated SQL fixture.
 use super::*;
 use crate::history_builder::EventAttributes as _;
 use ring::{digest, hmac, rand::SystemRandom};
@@ -15,6 +15,27 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 const HEADER: &str = "eval-scheduler-owner-bin";
+fn mutual_tls() -> bool {
+    std::env::var("EVALS_OWNER_MTLS").as_deref() == Ok("1")
+}
+
+fn peer_phase(request: &Request<DescribeScheduleRequest>) -> Option<&'static str> {
+    let peer = request.extensions().get::<temporal_rpc::server::PeerInfo>()?;
+    if !peer.address.ip().is_loopback() {
+        return None;
+    }
+    let leaf = peer.certificates.as_ref()?.first()?;
+    let fingerprint = digest::digest(&digest::SHA256, leaf.as_ref());
+    let pin: String = fingerprint.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    if std::env::var("EVALS_OWNER_HISTORY").ok().as_ref() == Some(&pin) {
+        Some("rearmed")
+    } else if std::env::var("EVALS_OWNER_OBSERVER").ok().as_ref() == Some(&pin) {
+        Some("resumed")
+    } else {
+        None
+    }
+}
+
 static KEY: LazyLock<hmac::Key> = LazyLock::new(|| {
     hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).expect("scheduler fixture key")
 });
@@ -68,12 +89,17 @@ pub(crate) async fn authenticate(request: &Request<DescribeScheduleRequest>) -> 
     let denied = || Status::unauthenticated("invalid scheduler owner proof");
     let bytes = request.metadata().get_bin(HEADER)
         .and_then(|value| value.to_bytes().ok())
-        .filter(|value| value.len() == 80)
+        .filter(|value| value.len() == if mutual_tls() { 48 } else { 80 })
         .ok_or_else(denied)?;
     let (challenge, mac) = bytes.split_at(48);
     let body = request.get_ref();
-    hmac::verify(&KEY, &signed_request(body, challenge), mac).map_err(|_| denied())?;
-    let grant = postgres::load("rearmed").await.map_err(|_| denied())?;
+    let phase = if mutual_tls() {
+        peer_phase(request).ok_or_else(denied)?
+    } else {
+        hmac::verify(&KEY, &signed_request(body, challenge), mac).map_err(|_| denied())?;
+        "rearmed"
+    };
+    let grant = postgres::load(phase).await.map_err(|_| denied())?;
     let key = source(&grant).map_err(|_| denied())?;
     if digest::digest(&digest::SHA256, &grant.encode_to_vec()).as_ref() != &challenge[16..]
         || body.namespace_id != key.namespace_id
@@ -110,7 +136,12 @@ pub(crate) async fn attest(
         return Err(unavailable());
     }
     let mut proof = range.to_be_bytes().to_vec();
-    proof.extend(hmac::sign(&KEY, &reply(&lookup.challenge, shard.shard_id(), range)).as_ref());
+    let data = reply(&lookup.challenge, shard.shard_id(), range);
+    if mutual_tls() {
+        proof.extend(digest::digest(&digest::SHA256, &data).as_ref());
+    } else {
+        proof.extend(hmac::sign(&KEY, &data).as_ref());
+    }
     let mut result = Response::new(DescribeScheduleResponse::default());
     result.metadata_mut().insert_bin(HEADER, MetadataValue::from_bytes(&proof));
     Ok(result)
@@ -138,15 +169,21 @@ pub(super) async fn reconcile(api: &WorkflowApi, grant: &Grant) -> Result<()> {
     };
     let sign = |nonce: &[u8]| {
         let mut envelope = nonce.to_vec();
-        envelope.extend(hmac::sign(&KEY, &signed_request(&body, nonce)).as_ref());
+        if !mutual_tls() {
+            envelope.extend(hmac::sign(&KEY, &signed_request(&body, nonce)).as_ref());
+        }
         envelope
     };
     let envelope = sign(&challenge);
-    let mut invalid_mac = envelope.clone();
-    invalid_mac[79] ^= 1;
+    let mut malformed = envelope.clone();
+    if mutual_tls() {
+        malformed.pop();
+    } else {
+        malformed[79] ^= 1;
+    }
     let mut stale = challenge.clone();
     stale[16] ^= 1;
-    for probe in [invalid_mac, sign(&stale)] {
+    for probe in [malformed, sign(&stale)] {
         if !matches!(send(&probe).await, Err(err) if err.code() == tonic::Code::Unauthenticated) {
             return Err(invalid());
         }
@@ -157,7 +194,14 @@ pub(super) async fn reconcile(api: &WorkflowApi, grant: &Grant) -> Result<()> {
         .filter(|value| value.len() == 40)
         .ok_or_else(invalid)?;
     let range = i64::from_be_bytes(proof[..8].try_into().map_err(|_| invalid())?);
-    hmac::verify(&KEY, &reply(&challenge, source_id, range), &proof[8..]).map_err(|_| invalid())?;
+    let data = reply(&challenge, source_id, range);
+    if mutual_tls() {
+        if digest::digest(&digest::SHA256, &data).as_ref() != &proof[8..] {
+            return Err(invalid());
+        }
+    } else {
+        hmac::verify(&KEY, &data, &proof[8..]).map_err(|_| invalid())?;
+    }
     let decision = grant.decision.as_ref().ok_or_else(invalid)?;
     let start = decision.start_request.as_ref().ok_or_else(invalid)?;
     let target_range = shard.range_id();
