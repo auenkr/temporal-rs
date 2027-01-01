@@ -20,6 +20,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -699,9 +700,15 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 			if !strings.HasPrefix(stage, "fresh-") {
 				continue
 			}
+			if os.Getenv("MIGRATION_SQL_POOL") == "true" {
+				if err := poolRound(ctx, impl, "audit", nil, nil); err != nil {
+					return err
+				}
+				fmt.Printf("SQL pool verified impl=%s capacity=4 rounds=4\n", impl)
+			}
 			fmt.Printf("Migration live History verified impl=%s pid=%d start_ticks=%s services=%v\n", impl, pids["history"], start, pids)
 		}
-		if os.Getenv("MIGRATION_SQL_RESTART") == "true" {
+		if os.Getenv("MIGRATION_SQL_RESTART") == "true" && os.Getenv("MIGRATION_SQL_POOL") != "true" {
 			if err := migrationSQLStep(ctx, "verify"); err != nil {
 				return err
 			}
@@ -856,6 +863,15 @@ func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservati
 			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("\x00" + id)}}}, WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
 		}
 	}
+	if os.Getenv("MIGRATION_SQL_POOL") == "true" {
+		client := wf.NewWorkflowServiceClient(conn)
+		for i, round := range []string{"early", "late", "reuse"} {
+			if err := poolRound(ctx, impl, round, client, &observations[i]); err != nil {
+				return nil, err
+			}
+		}
+		return observations, nil
+	}
 	if err := migrationSQLStep(ctx, "stop"); err != nil {
 		return nil, err
 	}
@@ -961,4 +977,71 @@ func verifySQLStarts(ctx context.Context, ns, impl string, observations []sqlSta
 	cmd := exec.CommandContext(ctx, "python3", "scripts/migration-sql-restart.py", "starts")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+// The History-only overlay holds actual connections. Release is synchronized
+// with the blocked transaction or the client result, independent of SQL speed.
+func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServiceClient, o *sqlStartObservation) error {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	base := filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "pool-"+impl, round)
+	signal := func(s string) error { return os.WriteFile(base+s, nil, 0600) }
+	wait := func(s string) error {
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if _, err := os.Stat(base + s); err == nil {
+				return nil
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("pool marker %s%s: %w", base, s, ctx.Err())
+			case <-tick.C:
+			}
+		}
+	}
+	if err := signal(".hold"); err != nil {
+		return err
+	}
+	defer signal(".release")
+	if err := wait(".held"); err != nil {
+		return err
+	}
+	result := make(chan error, 1)
+	if o != nil {
+		budget := 5 * time.Second
+		if round == "late" {
+			budget = 800 * time.Millisecond
+		}
+		go func() { result <- o.attempt(ctx, client, impl, round, budget) }()
+		if err := wait(".waiting"); err != nil {
+			return err
+		}
+		if round == "late" {
+			if err := <-result; status.Code(err) != codes.DeadlineExceeded {
+				return fmt.Errorf("expected deadline before pool release, got %v", err)
+			}
+		} else {
+			select {
+			case err := <-result:
+				return fmt.Errorf("start returned before pool release: %v", err)
+			default:
+			}
+		}
+	}
+	if err := signal(".release"); err != nil {
+		return err
+	}
+	if err := wait(".done"); err != nil {
+		return err
+	}
+	if o != nil {
+		if round == "late" {
+			return o.attempt(ctx, client, impl, "late-replay", 5*time.Second)
+		}
+		return <-result
+	}
+	return nil
 }

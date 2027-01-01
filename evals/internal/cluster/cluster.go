@@ -159,6 +159,13 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if service == "history" && os.Getenv("MIGRATION_SQL_POOL") == "true" && os.Getenv("GITHUB_ACTIONS") == "true" {
+		dir := filepath.Join(c.cfg.LogDir, "pool-"+impl)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVAL_HISTORY_POOL="+dir)
+	}
 	if ContinuousNexusTLS() {
 		if _, err := NexusClientTLS(); err != nil {
 			return err
