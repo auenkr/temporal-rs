@@ -138,7 +138,8 @@ impl Transfer {
                     {
                         Ok(response) => response,
                         Err(status) => {
-                            api.child_start_failed(task, ServiceError::from(status)).await?;
+                            api.child_start_failed(task, ServiceError::from(status))
+                                .await?;
                             return Ok(());
                         }
                     };

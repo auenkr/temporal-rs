@@ -79,7 +79,7 @@ for role in roles["Services"]:
     entry = locate(server/"services/mod.rs", "ServiceName::"+role+r"\b")
     role_rows.append((slug, role in roles["DefaultServices"], slug in cli_roles,
         go/f"service/{family}/service.go", entry, rust if rust.exists() else "-",
-        "feature + selector" if role == "Worker" else "entry" if entry != "-" else "review"))
+        "isolated batch selector or feature + scope" if role == "Worker" else "entry" if entry != "-" else "review"))
 write("roles", "role go_default rust_cli_default go_service rust_selector rust_service admission", role_rows)
 assert len(role_rows) == 5 and all(Path(r[3]).exists() and r[4]!="-" and r[5]!="-" for r in role_rows)
 assert set(cli_roles) == {r[0] for r in role_rows if r[1]}

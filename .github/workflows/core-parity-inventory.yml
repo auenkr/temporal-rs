@@ -19,6 +19,7 @@ jobs:
       - run: python3 evals/core-parity/audit.py inventory
       - run: |
           cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
+          cmp inventory/roles.tsv doc/memory/core-parity/roles.tsv
           cp doc/memory/core-parity/chasm-fixed/*.jsonl inventory/
           python3 evals/core-parity/check_chasm.py inventory
           cmp inventory/methods.tsv doc/memory/core-parity/chasm-fixed/methods.tsv

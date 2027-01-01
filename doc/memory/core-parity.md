@@ -2,7 +2,7 @@
 
 **No entire Go server role is missing. The default Rust service set still cannot replace Go.**
 All five named roles have Rust entry points. The CLI requests four by default,
-including Worker, but Worker admission requires a feature and explicit scope.
+including Worker. The standard Rust binary admits only [isolated batch scope](worker-isolated-startup.md). Broader Worker modes require a feature and explicit scope.
 A successful build, a registered RPC, or a historical test of one configuration
 cannot establish that an arbitrary mixed deployment is safe.
 
@@ -65,7 +65,7 @@ History-hosted CHASM RPC**, independent of starting the Worker process.
 | Internal Frontend | Separate explicit role, same Rust Frontend builder in `services/mod.rs:31–36`. Neither CLI includes it by default. | [51992588533](m3-internal-frontend.md) cross-route SDK, independent restarts and TLS isolation. No independent 190-method claim. |
 | History | `go/service/history/service.go:87–89` and `services/history.rs:416–440`. HistoryService 79, 41 functions and 38 macro entries. Six additional services below. | [History ledger](history-rpc-inventory.md) records traces, fixtures, forwarded effects and rejections across revisions. [52120001500](history-activity-validity.md) supersedes the old unobserved IsActivityTaskValid row. Three historical rows retain rejection-only labels. |
 | Matching | `go/service/matching/service.go:70`, `services/matching.rs:116`, 44 functions in `temporal-matching/src/handler.rs`. | [51958033352](matching-trace.md) paired all 44 client status sets at the descriptor gate. See [substitution limits](matching-parity.md) for polling, partition and ownership behavior. |
-| System Worker | `go/service/worker/service.go:258–288`, `services/worker.rs:82–87,554–592`. Feature and scope checks precede manager readiness. | [52462119529](sdk-canary-static-sql.md) covers a specific SDK workload on 16 process combinations. It cannot establish availability of every internal Worker provider. |
+| System Worker | `go/service/worker/service.go:258–288`, `services/worker.rs:82–87,554–592`. Scope and applicable feature checks precede manager readiness. | [52462119529](sdk-canary-static-sql.md) covers a specific SDK workload on 16 process combinations. It cannot establish availability of every internal Worker provider. |
 | ActivityService | 10 methods, `temporal-history/src/handler/standalone.rs` | [52278145600](history-seven-routes-212820d07.md) termination with predecessor reuse and replay. |
 | ConcurrencyService | 2 methods, `handler/concurrency.rs` | [Limiter persistence](concurrency.md) 51604515038. No method-level credit inferred from that scenario. |
 | NamespaceReplicationService | 1 method, `handler/namespace_mutation.rs` | [52278145379](history-seven-routes-212820d07.md) pending local recovery with zero peers. |
