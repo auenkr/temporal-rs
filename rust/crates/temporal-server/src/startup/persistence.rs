@@ -74,8 +74,19 @@ pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Resul
     let consistency = consistency.and_then(|store| store.default.as_ref());
     let is = |value: &str, default: &str| value.is_empty() || value.eq_ignore_ascii_case(default);
     let global = config.cluster_metadata.as_ref();
-    let gap = if !matches!(names, [ServiceName::History] | [ServiceName::Frontend]) {
-        "services other than one of Matching, History or Frontend in a process"
+    let has = |name| names.contains(&name);
+    let known = [
+        ServiceName::Frontend,
+        ServiceName::History,
+        ServiceName::Matching,
+    ];
+    // Services in one process share nothing but the process. See `cassandra_combined_test.go`.
+    let verified = !names.is_empty()
+        && names.iter().all(|name| known.contains(name))
+        && (names.len() == 1 || has(ServiceName::History) && has(ServiceName::Matching));
+    let gap = if !verified {
+        "services other than Frontend, History, Matching, or History and Matching with or without \
+         Frontend in a process"
     } else if !visibility
         .sql
         .is_some_and(|sql| matches!(sql.plugin_name.as_str(), "postgres12" | "postgres12_pgx"))
@@ -357,9 +368,21 @@ mod tests {
         set_visibility(&mut good, "postgres12_pgx");
         assert_eq!(reject_unverified(&good, &[History]), Ok(()));
         for names in [
-            &[Worker][..],
-            &[InternalFrontend],
+            &[Matching, History][..],
             &[History, Matching],
+            &[Matching, History, Frontend],
+            &[Frontend, History, Matching],
+        ] {
+            assert_eq!(reject_unverified(&good, names), Ok(()));
+        }
+        for names in [
+            &[][..],
+            &[Worker],
+            &[InternalFrontend],
+            &[Frontend, History],
+            &[Matching, Frontend],
+            &[Matching, History, Worker],
+            &[Matching, History, InternalFrontend, Frontend],
             &[Frontend, History, Matching, Worker],
         ] {
             let error = reject_unverified(&good, names).unwrap_err();
@@ -397,8 +420,13 @@ mod tests {
         for (reason, change) in changes {
             let mut config = config();
             change(&mut config);
-            for names in [[History], [Frontend]] {
-                let error = reject_unverified(&config, &names).unwrap_err();
+            for names in [
+                &[History][..],
+                &[Frontend],
+                &[Matching, History],
+                &[Matching, History, Frontend],
+            ] {
+                let error = reject_unverified(&config, names).unwrap_err();
                 assert!(error.contains(reason), "{error}");
             }
             // Matching was verified apart from the other services.
