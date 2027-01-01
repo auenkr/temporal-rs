@@ -130,6 +130,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 			return err
 		}
 		cutoff, want = t.low.hsm.Load(), 2
+		if fresh := t.low.fresh.Load(); fresh != nil {
+			cutoff, want = fresh.task.Load(), 3
+		}
 	}
 	for round := 1; round <= 2; round++ {
 		err := awaitRestoreFor(ctx, 45*time.Second, "reverse cancellation checkpoint", func(call context.Context) error {
@@ -163,7 +166,21 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		delivered := t.deliveries[task]
 		unique := len(t.deliveries)
 		migration := t.deliveries[t.low.task.Load()]
+		freshCount := t.deliveries[cutoff]
 		t.mu.Unlock()
+		if fresh := t.low.fresh.Load(); fresh != nil {
+			expected := 1
+			if os.Getenv("CANCEL_REMAINING") == "high" {
+				expected++
+			}
+			if freshCount != expected || unique != want {
+				return fmt.Errorf("fresh deliveries=%d expected=%d distinct=%d", freshCount, expected, unique)
+			}
+			if err := fresh.check(call, f.name, owner, passive); err != nil {
+				return err
+			}
+			fmt.Printf("fresh task=%d deliveries=%d stable request IDs and histories\n", cutoff, freshCount)
+		}
 		if mappedLow() && (migration != 1 || t.low.hsmCount.Load() != 1 || t.low.invalid.Load()) {
 			return fmt.Errorf("migration delivery history=%d HSM=%d invalid=%t", migration, t.low.hsmCount.Load(), t.low.invalid.Load())
 		}

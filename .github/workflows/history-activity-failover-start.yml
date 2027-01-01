@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return, tiered-swap-return-fresh]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -110,7 +110,7 @@ jobs:
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
-        remaining: ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-swap-return' && '["high","low"]' || '[""]') }}
+        remaining: ${{ fromJSON(inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap-return') && '["high","low"]' || '[""]') }}
         recovery: >-
           ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'mapped' && '["mapped-2-4","mapped-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered' && '["tiered-missing","tiered-inconsistent"]'
@@ -144,6 +144,7 @@ jobs:
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
       CANCEL_SWAP: ${{ inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap') }}
       CANCEL_REMAINING: ${{ matrix.remaining }}
+      CANCEL_FRESH: ${{ inputs.cancellation_stream == 'tiered-swap-return-fresh' }}
       CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
       CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
       CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}

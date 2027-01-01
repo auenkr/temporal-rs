@@ -53,6 +53,7 @@ func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restor
 }
 
 type cancelLow struct {
+	fresh     atomic.Pointer[freshSenderWork]
 	returned  atomic.Bool
 	priorLow  atomic.Pointer[replication.ReplicationState]
 	middleAck atomic.Bool
@@ -223,6 +224,12 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 		return false
 	}
 	for index, task := range batch.GetReplicationTasks() {
+		if fresh := low.fresh.Load(); fresh != nil && task.GetHistoryTaskAttributes().GetWorkflowId() == fresh.workflow {
+			if !fresh.observe(batch, task, low.returned.Load(), low.resumed.Load()) {
+				low.invalid.Store(true)
+			}
+			continue
+		}
 		if task.SourceTaskId == low.high.Load() {
 			if batch.Priority != enums.TASK_PRIORITY_HIGH || task.Priority != enums.TASK_PRIORITY_HIGH || (low.restarted.Load() && !unackedHigh()) {
 				low.invalid.Store(true)
@@ -427,6 +434,11 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 			return fixture.checkCanceledHistory(call, passive)
 		}); err != nil {
 			return err
+		}
+		if os.Getenv("CANCEL_FRESH") == "true" {
+			if err := low.startFresh(ctx, fixture, owner, passive, held, advanced, generation, &middle); err != nil {
+				return err
+			}
 		}
 		if err := stopRestoreServer(peer); err != nil {
 			return err
