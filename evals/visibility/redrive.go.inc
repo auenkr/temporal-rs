@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-    "encoding/hex"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
@@ -29,16 +29,20 @@ func main() {
 		panic("runner only")
 	}
 	// Queue V2 retains the last physical row even when the logical queue is empty.
-    if os.Args[1] == "depth" {
-        raw,err:=hex.DecodeString(os.Args[2]);check(err)
-        var q persistence.Queue
-        check(proto.Unmarshal(raw,&q))
-        last,err:=strconv.ParseInt(os.Args[3],10,64);check(err)
-        if len(q.Partitions)!=1 || q.Partitions[0]==nil {panic(q.String())}
-        fmt.Println(last+1-q.Partitions[0].MinMessageId)
-        return
-    }
-    expected, err := strconv.ParseInt(os.Args[1], 10, 64)
+	if os.Args[1] == "depth" {
+		raw, err := hex.DecodeString(os.Args[2])
+		check(err)
+		var q persistence.Queue
+		check(proto.Unmarshal(raw, &q))
+		last, err := strconv.ParseInt(os.Args[3], 10, 64)
+		check(err)
+		if len(q.Partitions) != 1 || q.Partitions[0] == nil {
+			panic(q.String())
+		}
+		fmt.Println(last + 1 - q.Partitions[0].MinMessageId)
+		return
+	}
+	expected, err := strconv.ParseInt(os.Args[1], 10, 64)
 	check(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
