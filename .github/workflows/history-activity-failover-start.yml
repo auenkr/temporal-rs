@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -142,8 +142,8 @@ jobs:
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
       CANCEL_SWAP: ${{ inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap') }}
-      CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' }}
-      CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' }}
+      CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' || inputs.cancellation_stream == 'tiered-swap-both' }}
+      CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' || inputs.cancellation_stream == 'tiered-swap-both' }}
       CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}
       CANCEL_TIERED: ${{ (matrix.recovery == 'tiered-2-4' || matrix.recovery == 'tiered-4-2') && 'tiered-missing' || startsWith(matrix.recovery, 'tiered-') && matrix.recovery || '' }}
       CANCEL_MAPPING: ${{ matrix.recovery == 'tiered-2-4' && 'mapped-2-4' || matrix.recovery == 'tiered-4-2' && 'mapped-4-2' || startsWith(matrix.recovery, 'mapped-') && matrix.recovery || '' }}
