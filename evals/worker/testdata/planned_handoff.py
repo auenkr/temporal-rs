@@ -22,17 +22,20 @@ edit(query,'if err := write(dir, "stopped.json", stopped);', '''info,err:=c.Work
             if err!=nil{return err}
             if err:=write(dir,"namespace-id.json",info.NamespaceInfo.Id);err!=nil{return err}
             if err := write(dir, "stopped.json", stopped);''')
-edit(query,'for page := 0; ; page++ {','''resume:=stage=="stopped" && filter.name=="adjusted"
+edit(query,'for page := 0; ; page++ {','''var scan []map[string]any
+        resume:=stage=="stopped" && filter.name=="adjusted"
         if resume {
             point,err:=readCheckpoint(ctx,c,ns,11)
             if err!=nil{return err}
             req.NextPageToken=point.PageToken
         }
         for page := 0; ; page++ {''')
-edit(query,'for _, row := range resp.Executions {','''if resume && page==0 {
+edit(query,'for _, row := range resp.Executions {','''if resume {
                 var pairs [][2]string
                 for _,r:=range resp.Executions {pairs=append(pairs,[2]string{r.Execution.WorkflowId,r.Execution.RunId})}
-                if err:=write(dir,"continuation.json",map[string]any{"incoming":req.NextPageToken,"next":pairs,"outgoing":resp.NextPageToken});err!=nil{return err}
+                scan=append(scan,map[string]any{"incoming":req.NextPageToken,"next":pairs,"outgoing":resp.NextPageToken})
+                if page==0 {if err:=write(dir,"continuation.json",scan[0]);err!=nil{return err}}
+                if len(resp.NextPageToken)==0 {if err:=write(dir,"scan.json",scan);err!=nil{return err}}
             }
             for _, row := range resp.Executions {''')
 edit(checker,'(2, 3) if membership','(2, 2) if membership')
