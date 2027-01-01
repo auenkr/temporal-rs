@@ -47,7 +47,7 @@ func (a *expiryActivity) schedule(ctx context.Context, queue *tq.TaskQueue) erro
 				ActivityId: a.mode, ActivityType: &common.ActivityType{Name: "expiry"}, TaskQueue: queue,
 				ScheduleToStartTimeout: durationpb.New(sst), StartToCloseTimeout: durationpb.New(30 * time.Second),
 				ScheduleToCloseTimeout: durationpb.New(2 * time.Minute),
-				RetryPolicy: &common.RetryPolicy{MaximumAttempts: 2, InitialInterval: durationpb.New(2 * time.Second), BackoffCoefficient: 1},
+				RetryPolicy:            &common.RetryPolicy{MaximumAttempts: 2, InitialInterval: durationpb.New(2 * time.Second), BackoffCoefficient: 1},
 			},
 		},
 	})
