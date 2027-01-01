@@ -343,3 +343,31 @@ were identical. No Rust discrepancy surfaced. Delivery counts cover the
 seed workers' polling lifetime. The listing probe separately expects the
 intentional page-two timeout and retry. No shared polling or replication
 delivery was used.
+
+## In-flight handoff after durable scheduling and before pickup
+
+At `ea75a87c8`, dispatch `migration_mysql_inflight` and
+`migration_postgres_inflight` sequentially. Each disposable cluster first
+runs an uninterrupted pinned Go control. A workflow-only Go SDK worker on a
+private queue then records event 5 (ActivityTaskScheduled) with eager pickup
+disabled. After the worker stops, the probe reads `tasks` and `tasks_v2`
+for that queue and decodes AllocatedTaskInfo. Exactly one row must match
+the workflow ID, run ID and scheduled event ID before any replacement.
+The first process received one workflow task and no activity deliveries.
+
+| Store | Actions | Go → Rust run | Rust → Go run |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53063403693](https://github.com/auenkr/temporal-rs/actions/runs/53063403693) | 01a2ceb2-101c-7323-af48-53089d128b99 | 91c6305c-e382-4244-b278-abbd49301018 |
+| PostgreSQL 17.5 | [53063979785](https://github.com/auenkr/temporal-rs/actions/runs/53063979785) | 01a2ceb6-68a2-7dea-a47b-d16b7020e865 | 6a15bd64-b877-4227-a965-31c0607534c3 |
+
+Matching, History and Frontend switch one at a time toward Rust and in
+reverse order toward Go. The driver checks all three executables before
+starting a fresh worker. It attaches by original run ID without starting
+another workflow. All four runs preserved the first five events and matched
+the Go control's 11-event sequence, activity ID and four binary payloads.
+Each replacement worker received one activity on attempt one, executed it
+once and received one final workflow task. Each history contained one
+activity completion and one workflow completion. The artifact retains
+`.run`, `.before.pb` and `.after.pb` per direction. No lost task, duplicate
+delivery or Rust discrepancy surfaced. This covers graceful replacement
+before pickup, excluding recovery of an already executing activity.
