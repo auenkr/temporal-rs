@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -32,11 +33,26 @@ type sdkLoss struct {
 	err        error
 }
 
-func sdkFrame(data []byte, dst proto.Message) error {
-	if len(data) < 5 || data[0] != 0 || int(binary.BigEndian.Uint32(data[1:5])) != len(data)-5 {
+func sdkFrame(data []byte, encoding string, dst proto.Message) error {
+	if len(data) < 5 || int(binary.BigEndian.Uint32(data[1:5])) != len(data)-5 {
 		return fmt.Errorf("invalid unary frame length %d", len(data))
 	}
-	return proto.Unmarshal(data[5:], dst)
+	payload := data[5:]
+	if data[0] != 0 {
+		if data[0] != 1 || encoding != "gzip" {
+			return fmt.Errorf("unsupported frame compression %d %q", data[0], encoding)
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		payload, err = io.ReadAll(io.LimitReader(reader, 1<<20))
+		if err != nil {
+			return err
+		}
+	}
+	return proto.Unmarshal(payload, dst)
 }
 
 func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, proxy http.Handler) {
@@ -53,7 +69,7 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 	}
 	data, err := io.ReadAll(r.Body)
 	if err == nil {
-		err = sdkFrame(data, req)
+		err = sdkFrame(data, r.Header.Get("Grpc-Encoding"), req)
 	}
 	if err != nil {
 		f.err = err
@@ -76,8 +92,9 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 	res := capture.Result()
 	defer res.Body.Close()
 	frame := capture.Body.Bytes()
-	if res.StatusCode != 200 || res.Trailer.Get("Grpc-Status") != "0" || sdkFrame(frame, reply) != nil {
-		f.err = fmt.Errorf("expected backend success, HTTP %d trailers %v", res.StatusCode, res.Trailer)
+	encoding := res.Header.Get("Grpc-Encoding")
+	if err := sdkFrame(frame, encoding, reply); res.StatusCode != 200 || res.Trailer.Get("Grpc-Status") != "0" || err != nil {
+		f.err = fmt.Errorf("expected backend success, HTTP %d trailers %v: %v", res.StatusCode, res.Trailer, err)
 		http.Error(w, "fixture capture failed", 400)
 		return
 	}
@@ -93,6 +110,9 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 	f.run = run
 	w.Header().Set("Content-Type", "application/grpc")
 	if f.mode == "partial" {
+		if encoding != "" {
+			w.Header().Set("Grpc-Encoding", encoding)
+		}
 		// Deliver the complete frame header but only part of its protobuf,
 		// then reset this HTTP/2 stream without sending final gRPC status.
 		w.Header().Set("Trailer", "Grpc-Status")
