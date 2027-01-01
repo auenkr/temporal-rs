@@ -752,3 +752,35 @@ failure. Other timeout kinds and later attempts remain unverified.
 | Rust → Go | 3145835 / 3145862 | 3145835 / 3145844 |
 | Go → Rust | 4194399 / 4194416 | 4194399 / 4194408 |
 | Rust → Rust | 3145871 / 3145888 | 3145851 / 3145870 |
+
+## Workflow handles exhausted activity retries
+
+[Focused Actions run 53078093410](https://github.com/auenkr/temporal-rs/actions/runs/53078093410)
+passed all eight isolated cases at `19b4ccf02` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-{2to4,4to2}`.
+
+Both attempts returned retryable application failures. Schedule 5 permitted
+two attempts. Start 6 carried the first failure in LastFailure and identified
+the second worker. Failure 7 linked to 5 and 6 with MaximumAttemptsReached.
+The final failure contained distinct binary details and a worker-supplied
+UpstreamFailure cause. The workflow checked that exact failure on its next
+poll and returned the cause's binary details as its recovery result at 11.
+The earlier attempt's failure and the final error's nested cause are separate.
+
+Rust checks the attempt against the original policy, retryability, terminal
+retry state, activity links and following workflow task before accepting the
+handled failure. Ownership and linkage guards are unchanged. This covers a
+single activity exhausting two attempts with application errors. Timeout
+exhaustion and unhandled workflow failures are outside this case.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145814 / 3145831 | 3145838 / 3145861 |
+| Rust → Go | 3145814 / 3145841 | 3145794 / 3145803 |
+| Go → Rust | 4194358 / 4194375 | 4194358 / 4194371 |
+| Rust → Rust | 3145814 / 3145831 | 3145794 / 3145803 |
+
+All receivers matched the full history and payloads, reported Completed and
+next ID 12, and had no pending activities, workflow tasks or buffered events.
+Both duplicate deliveries preserved stored rows and the newer current run
+after ID reuse. Reconnect readiness passed for every pairing.
