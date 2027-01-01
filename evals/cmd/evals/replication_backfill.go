@@ -559,6 +559,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	var freeEnd, marker int64
 	var suppressed []int64
+	var suppressedTip, snapshotTip int64
 	var heldFrames []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
@@ -736,7 +737,29 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
 				if strings.HasPrefix(task.GetHistoryTaskAttributes().GetWorkflowId(), bootstrapPrefix) {
+					if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
+						h := task.GetHistoryTaskAttributes()
+						blobs := h.EventsBatches
+						if h.Events != nil {
+							blobs = []*commonpb.DataBlob{h.Events}
+						}
+						for _, blob := range blobs {
+							var history historypb.History
+							if proto.Unmarshal(blob.Data, &history) != nil || len(history.Events) == 0 {
+								return fmt.Errorf("invalid bootstrap HIGH batch")
+							}
+							for _, event := range history.Events {
+								if event.EventId != suppressedTip+1 {
+									return fmt.Errorf("bootstrap HIGH gap at %d", event.EventId)
+								}
+								suppressedTip = event.EventId
+							}
+						}
+					}
 					suppressed = append(suppressed, task.SourceTaskId)
+					continue
+				}
+				if os.Getenv("RAW_ACTIVITY_ROOT") == "true" && strings.HasPrefix(task.GetSyncActivityTaskAttributes().GetWorkflowId(), bootstrapPrefix) {
 					continue
 				}
 				keep = append(keep, task)
@@ -795,6 +818,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
 						}
 						if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
+							snapshotTip = snapshot.WorkflowState.NextEventId - 1
 							if os.Getenv("RAW_BOOTSTRAP") == "true" {
 								data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
 									NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
@@ -1126,7 +1150,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			if holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" {
 				count := 2
-				if os.Getenv("RAW_COMPLETED") == "true" {
+				if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
+					if suppressedTip != snapshotTip || len(suppressed) == 0 {
+						return fmt.Errorf("withheld HIGH tip %d differs from LOW %d", suppressedTip, snapshotTip)
+					}
+					count = len(suppressed)
+				} else if os.Getenv("RAW_COMPLETED") == "true" {
 					count = 3 // start, workflow task started, completion
 				}
 				fmt.Printf("bootstrap suppressed HIGH payloads=%v\n", suppressed)

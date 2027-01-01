@@ -7,7 +7,8 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
-    ActivityTaskCancelRequestedEventAttributes, ActivityTaskScheduledEventAttributes,
+    ActivityTaskCancelRequestedEventAttributes, ActivityTaskCompletedEventAttributes,
+    ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes,
     ChildWorkflowExecutionStartedEventAttributes, ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
     SignalExternalWorkflowExecutionInitiatedEventAttributes,
@@ -32,6 +33,10 @@ enum RootBatch {
     InputReceived(i64),
     InputCompletion(i64),
     TaskCompletion,
+    ActivityStart(i64),
+    ParallelStarts(i64, i64),
+    ParallelRemaining(i64, i64),
+    ActivityCompletion(i64, i64),
     Termination,
     RunTimeout,
     ForceClose(i64),
@@ -123,6 +128,147 @@ impl RootBatch {
             return Err(Error::unavailable("unexpected snapshot task chain"));
         }
         Ok(())
+    }
+
+    fn check_activity_schedule(schedule: &HistoryEvent, task: i64) -> Result<()> {
+        let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+        if attrs.workflow_task_completed_event_id != task
+            || attrs.activity_id.is_empty()
+            || attrs.activity_type.as_ref().is_none_or(|ty| ty.name.is_empty())
+            || attrs.session_options.is_some()
+            || attrs.use_workflow_build_id
+        {
+            return Err(Error::invalid_argument("invalid completed activity schedule"));
+        }
+        Ok(())
+    }
+
+    fn parallel_result(start: &HistoryEvent, done: &HistoryEvent) -> Result<i64> {
+        let picked = ActivityTaskStartedEventAttributes::of(start)?;
+        let result = ActivityTaskCompletedEventAttributes::of(done)?;
+        if start.event_type() != EventType::ActivityTaskStarted
+            || done.event_type() != EventType::ActivityTaskCompleted
+            || picked.attempt != 1
+            || picked.last_failure.is_some()
+            || result.scheduled_event_id != picked.scheduled_event_id
+            || result.started_event_id != start.event_id
+        {
+            return Err(Error::invalid_argument("invalid parallel activity result"));
+        }
+        Ok(picked.scheduled_event_id)
+    }
+
+    // A retry-enabled activity can persist its start together with its
+    // result. Retain the schedule across batches in either representation.
+    fn completed_activity(
+        self,
+        batch: &[Stored<HistoryEvent>],
+        previous: Option<&Stored<HistoryEvent>>,
+        last: i64,
+        completed: &mut i64,
+    ) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid completed activity chain");
+        match (self, batch) {
+            (Self::TaskCompletion, [done, first, second])
+                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            {
+                self.check_completion(done)?;
+                for schedule in [first, second] {
+                    if schedule.event_type() != EventType::ActivityTaskScheduled {
+                        return Err(invalid());
+                    }
+                    Self::check_activity_schedule(schedule, done.event_id)?;
+                }
+                if ActivityTaskScheduledEventAttributes::of(first)?.activity_id
+                    == ActivityTaskScheduledEventAttributes::of(second)?.activity_id
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::ParallelStarts(first.event_id, second.event_id))
+            }
+            // Retry-enabled starts are persisted with their results. Only the
+            // first result schedules a workflow task, which stays pending.
+            (Self::ParallelStarts(a, b), [start, done, task])
+                if task.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let id = Self::parallel_result(start, done)?;
+                let remaining = if id == a { b } else if id == b { a } else { return Err(invalid()) };
+                WorkflowTaskScheduledEventAttributes::of(task)?;
+                *completed += 1;
+                Ok(Self::ParallelRemaining(remaining, task.event_id))
+            }
+            (Self::ParallelRemaining(id, task), [start, done]) => {
+                if Self::parallel_result(start, done)? != id {
+                    return Err(invalid());
+                }
+                *completed += 1;
+                Ok(Self::InputReceived(task))
+            }
+            (Self::TaskCompletion, [done, schedule])
+                if done.event_type() == EventType::WorkflowTaskCompleted
+                    && schedule.event_type() == EventType::ActivityTaskScheduled =>
+            {
+                self.check_completion(done)?;
+                Self::check_activity_schedule(schedule, done.event_id)?;
+                Ok(Self::ActivityStart(schedule.event_id))
+            }
+            (Self::ActivityStart(schedule), [start, rest @ ..])
+                if start.event_type() == EventType::ActivityTaskStarted =>
+            {
+                let attrs = ActivityTaskStartedEventAttributes::of(start)?;
+                if attrs.scheduled_event_id != schedule {
+                    return Err(invalid());
+                }
+                // Retryable failures are folded into the successful start.
+                // Validate them against this activity's original policy.
+                match (attrs.attempt, attrs.last_failure.as_ref()) {
+                    (1, None) => {}
+                    (2, Some(failure)) => {
+                        let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
+                        let policy = ActivityTaskScheduledEventAttributes::of(event)?
+                            .retry_policy
+                            .as_ref()
+                            .ok_or_else(invalid)?;
+                        if (policy.maximum_attempts != 0 && policy.maximum_attempts < attrs.attempt)
+                            || !application_failure(Some(failure))
+                            || !is_retryable(Some(failure), &policy.non_retryable_error_types)
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    _ => return Err(invalid()),
+                }
+                let next = Self::ActivityCompletion(schedule, start.event_id);
+                if rest.is_empty() {
+                    Ok(next)
+                } else {
+                    next.completed_activity(rest, None, last, completed)
+                }
+            }
+            (Self::ActivityCompletion(schedule, started), [done, next])
+                if done.event_type() == EventType::ActivityTaskCompleted
+                    && next.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let attrs = ActivityTaskCompletedEventAttributes::of(done)?;
+                if attrs.scheduled_event_id != schedule || attrs.started_event_id != started {
+                    return Err(invalid());
+                }
+                WorkflowTaskScheduledEventAttributes::of(next)?;
+                *completed += 1;
+                Ok(Self::TaskStart)
+            }
+            (Self::Start, [_, _])
+            | (Self::TaskStart | Self::InputReceived(_), [_])
+            | (Self::TaskCompletion | Self::InputCompletion(_), [_, _]) => {
+                let next = self.validate(batch, WorkflowExecutionStatus::Completed, last, "")?;
+                if matches!(next, Self::TaskStart | Self::TaskCompletion | Self::InputCompletion(_) | Self::Closed) {
+                    Ok(next)
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ => Err(invalid()),
+        }
     }
 
     fn closed_update(
@@ -1679,8 +1825,24 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("invalid snapshot update evidence"));
             }
         }
+        let completed_activities = status == WorkflowExecutionStatus::Completed
+            && info.activity_count > 0
+            && !pending_work
+            && !fork
+            && !child
+            && !successor
+            && !linked
+            && !scheduled
+            && !update
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && !info.cancel_requested
+            && info.signal_count == 0
+            && info.user_timer_count == 0
+            && info.child_execution_count == 0
+            && outgoing.is_none();
         match execution.status() {
-            _ if update => {}
+            _ if update || completed_activities => {}
             _ if signaled || outgoing.is_some() || pending_work => {}
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
@@ -1744,10 +1906,10 @@ impl WorkflowApi {
             && !linked
             && !child
             && !successor
-            && matches!(
+            && (completed_activities || matches!(
                 (status, last.event_id),
                 (WorkflowExecutionStatus::Terminated, 3) | (WorkflowExecutionStatus::Completed, 5)
-            )
+            ))
             && namespace.active_cluster_name() == services.clusters.current_cluster_name()
             && namespace.immediately_follows_version(last.version);
         if !namespace.is_global()
@@ -1837,6 +1999,7 @@ impl WorkflowApi {
             ..Default::default()
         };
         let mut batches: Vec<Vec<Stored<HistoryEvent>>> = Vec::new();
+        let mut completed_count = 0;
         let mut expected = 1;
         let mut phase = if child && !successor && !recurring_child {
             RootBatch::ChildStart
@@ -1865,7 +2028,14 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if update && phase == RootBatch::TaskCompletion {
+                phase = if completed_activities {
+                    phase.completed_activity(
+                        &batch,
+                        batches.last().and_then(|prior| prior.last()),
+                        last.event_id,
+                        &mut completed_count,
+                    )?
+                } else if update && phase == RootBatch::TaskCompletion {
                     RootBatch::closed_update(&batch, &batches, last.event_id, info)?
                 } else if update_successor
                     && phase == RootBatch::DelayedSchedule
@@ -2202,6 +2372,9 @@ impl WorkflowApi {
             if request.next_page_token.is_empty() {
                 break;
             }
+        }
+        if completed_activities && completed_count != info.activity_count {
+            return Err(Error::invalid_argument("snapshot activity count mismatch"));
         }
         if expected != snapshot.next_event_id {
             return Err(Error::unavailable("incomplete snapshot history"));

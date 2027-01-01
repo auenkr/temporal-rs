@@ -1,0 +1,217 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	command "go.temporal.io/api/command/v1"
+	common "go.temporal.io/api/common/v1"
+	api "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name, ns string) (*rawBootstrap, error) {
+	client := source.workflow
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "closed-snapshot-")
+	started, err := client.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	payload := func(tag byte) *common.Payloads {
+		return &common.Payloads{Payloads: []*common.Payload{{
+			Metadata: map[string][]byte{"encoding": []byte("binary/plain")},
+			Data:     append([]byte{0, tag, 0xff, 0x80}, run.RunId...),
+		}}}
+	}
+	input, result, output := payload(1), payload(2), payload(3)
+	respond := func(cmd ...*command.Command) error {
+		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
+			return fmt.Errorf("bootstrap workflow task: %v", err)
+		}
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: cmd,
+		})
+		return err
+	}
+	a := &command.ScheduleActivityTaskCommandAttributes{
+		ActivityId: "bootstrap", ActivityType: &common.ActivityType{Name: "binary"}, TaskQueue: req.TaskQueue,
+		Input: input, StartToCloseTimeout: durationpb.New(time.Minute),
+	}
+	if os.Getenv("RAW_ACTIVITY_PARALLEL") == "true" {
+		return parallelActivityRoot(ctx, source, receiver, name, ns, run, req, respond, payload)
+	}
+	retry := os.Getenv("RAW_ACTIVITY_RETRY") == "true"
+	if retry {
+		a.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1}
+	}
+	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}); err != nil {
+		return nil, err
+	}
+	activity, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(activity.GetWorkflowExecution(), run) || activity.ActivityId != a.ActivityId || activity.Attempt != 1 || !proto.Equal(activity.Input, input) {
+		return nil, fmt.Errorf("bootstrap activity poll: %v", err)
+	}
+	worker, attempt := req.Identity, int32(1)
+	var prior *failure.Failure
+	if retry {
+		prior = &failure.Failure{Message: "retry " + run.RunId, Source: "bootstrap-worker", FailureInfo: &failure.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TransientBootstrap", Details: payload(4)},
+		}}
+		if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Failure: prior}); err != nil {
+			return nil, fmt.Errorf("fail bootstrap attempt one: %w", err)
+		}
+		worker, attempt = "bootstrap-retry-worker", 2
+		second, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: worker})
+		if err != nil || !proto.Equal(second.GetWorkflowExecution(), run) || second.ActivityId != a.ActivityId || second.Attempt != attempt || len(second.TaskToken) == 0 || bytes.Equal(second.TaskToken, activity.TaskToken) || !proto.Equal(second.Input, input) {
+			return nil, fmt.Errorf("bootstrap retry pickup attempt=%d: %v", second.GetAttempt(), err)
+		}
+		activity = second
+	}
+	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Result: result}); err != nil {
+		return nil, err
+	}
+	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: output}
+	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}); err != nil {
+		return nil, err
+	}
+	want, err := fullLocalHistory(ctx, client, name, run)
+	if err != nil || len(want.GetEvents()) == 0 {
+		return nil, fmt.Errorf("bootstrap activity history: %v", err)
+	}
+	var scheduled, picked, completed int64
+	for _, event := range want.Events {
+		if event.GetActivityTaskFailedEventAttributes() != nil {
+			return nil, fmt.Errorf("intermediate failure persisted as terminal activity event")
+		}
+		if attrs := event.GetActivityTaskScheduledEventAttributes(); attrs != nil {
+			if retry && (attrs.GetRetryPolicy().GetMaximumAttempts() != attempt || attrs.RetryPolicy.InitialInterval.AsDuration() != time.Second) {
+				return nil, fmt.Errorf("wrong activity retry policy %v", attrs.RetryPolicy)
+			}
+			if scheduled != 0 || attrs.ActivityId != a.ActivityId || !proto.Equal(attrs.Input, input) {
+				return nil, fmt.Errorf("invalid bootstrap activity schedule")
+			}
+			scheduled = event.EventId
+		}
+		if attrs := event.GetActivityTaskStartedEventAttributes(); attrs != nil {
+			if attrs.Attempt != attempt || attrs.Identity != worker || !proto.Equal(attrs.LastFailure, prior) {
+				return nil, fmt.Errorf("unexpected activity attempt=%d identity=%s last failure=%v", attrs.Attempt, attrs.Identity, attrs.LastFailure)
+			}
+			fmt.Printf("bootstrap activity attempt=%d worker=%s lastFailure=%s\n", attrs.Attempt, attrs.Identity, attrs.LastFailure.GetApplicationFailureInfo().GetType())
+			if scheduled == 0 || picked != 0 || attrs.ScheduledEventId != scheduled {
+				return nil, fmt.Errorf("invalid bootstrap activity start")
+			}
+			picked = event.EventId
+		}
+		if attrs := event.GetActivityTaskCompletedEventAttributes(); attrs != nil {
+			if picked == 0 || completed != 0 || attrs.ScheduledEventId != scheduled || attrs.StartedEventId != picked || !proto.Equal(attrs.Result, result) {
+				return nil, fmt.Errorf("invalid bootstrap activity completion")
+			}
+			completed = event.EventId
+		}
+	}
+	last := want.Events[len(want.Events)-1]
+	if completed == 0 || !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), output) {
+		return nil, fmt.Errorf("missing binary activity or workflow result")
+	}
+	fmt.Printf("bootstrap binary activity schedule=%d start=%d result=%d workflow=%d\n", scheduled, picked, completed, last.EventId)
+	return &rawBootstrap{name, ns, run, want, receiver}, nil
+}
+
+func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster, name, ns string, run *common.WorkflowExecution, req *wf.StartWorkflowExecutionRequest, respond func(...*command.Command) error, payload func(byte) *common.Payloads) (*rawBootstrap, error) {
+	ids := []string{"first", "second"}
+	var commands []*command.Command
+	for i, id := range ids {
+		a := &command.ScheduleActivityTaskCommandAttributes{
+			ActivityId: id, ActivityType: &common.ActivityType{Name: "binary"}, TaskQueue: req.TaskQueue,
+			Input: payload(byte(i + 1)), StartToCloseTimeout: durationpb.New(time.Minute),
+			RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1},
+		}
+		commands = append(commands, &command.Command{CommandType: api.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}})
+	}
+	if err := respond(commands...); err != nil {
+		return nil, err
+	}
+	client := source.workflow
+	tokens := map[string][]byte{}
+	for range ids {
+		task, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.Attempt != 1 || len(task.TaskToken) == 0 || tokens[task.ActivityId] != nil {
+			return nil, fmt.Errorf("parallel activity pickup: %v", err)
+		}
+		if (task.ActivityId != ids[0] || !proto.Equal(task.Input, payload(1))) && (task.ActivityId != ids[1] || !proto.Equal(task.Input, payload(2))) {
+			return nil, fmt.Errorf("wrong parallel input for %q", task.ActivityId)
+		}
+		tokens[task.ActivityId] = task.TaskToken
+	}
+	for i := 1; i >= 0; i-- {
+		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: payload(byte(i + 3)),
+		}); err != nil {
+			return nil, fmt.Errorf("complete %s: %w", ids[i], err)
+		}
+	}
+	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: payload(5)}
+	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}); err != nil {
+		return nil, err
+	}
+	want, err := fullLocalHistory(ctx, client, name, run)
+	if err != nil || len(want.GetEvents()) == 0 {
+		return nil, fmt.Errorf("parallel history: %v", err)
+	}
+	var scheduled []int64
+	starts := map[int64]int64{}
+	var completed []int64
+	var task, pending, started int64
+	for _, event := range want.Events {
+		if event.GetWorkflowTaskScheduledEventAttributes() != nil {
+			pending = event.EventId
+		}
+		if a := event.GetWorkflowTaskStartedEventAttributes(); a != nil {
+			if pending == 0 || a.ScheduledEventId != pending {
+				return nil, fmt.Errorf("wrong workflow start %d", event.EventId)
+			}
+			started = event.EventId
+		}
+		if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+			if a.ScheduledEventId != pending || a.StartedEventId != started || started == 0 {
+				return nil, fmt.Errorf("wrong workflow completion %d", event.EventId)
+			}
+			task = event.EventId
+		}
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+			i := len(scheduled)
+			if i >= 2 || a.WorkflowTaskCompletedEventId != task || task == 0 || a.ActivityId != ids[i] || !proto.Equal(a.Input, payload(byte(i+1))) {
+				return nil, fmt.Errorf("wrong parallel schedule %d", event.EventId)
+			}
+			scheduled = append(scheduled, event.EventId)
+		}
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+			if len(scheduled) != 2 || (a.ScheduledEventId != scheduled[0] && a.ScheduledEventId != scheduled[1]) || starts[a.ScheduledEventId] != 0 || a.Attempt != 1 || a.LastFailure != nil {
+				return nil, fmt.Errorf("wrong parallel start %d", event.EventId)
+			}
+			starts[a.ScheduledEventId] = event.EventId
+		}
+		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+			i := 1 - len(completed)
+			if len(scheduled) != 2 || i < 0 || a.ScheduledEventId != scheduled[i] || a.StartedEventId == 0 || a.StartedEventId != starts[scheduled[i]] || !proto.Equal(a.Result, payload(byte(i+3))) {
+				return nil, fmt.Errorf("wrong parallel result %d", event.EventId)
+			}
+			completed = append(completed, a.ScheduledEventId)
+		}
+	}
+	last := want.Events[len(want.Events)-1].GetWorkflowExecutionCompletedEventAttributes()
+	if len(completed) != 2 || last.GetWorkflowTaskCompletedEventId() != task || !proto.Equal(last.GetResult(), payload(5)) {
+		return nil, fmt.Errorf("incomplete parallel workflow")
+	}
+	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v workflowTask=%d/%d/%d\n", scheduled, starts, completed, pending, started, task)
+	return &rawBootstrap{name, ns, run, want, receiver}, nil
+}
