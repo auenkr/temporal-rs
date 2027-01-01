@@ -55,7 +55,8 @@ fn registered(
         .header
         .get("temporal-callback-token")
         .ok_or_else(invalid)?;
-    let (raw, action) = temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
+    let (raw, action) =
+        temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
     let stored = ComponentRef::deserialize(&raw)?;
     let resolved = stored
         .clone()
