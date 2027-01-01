@@ -347,12 +347,13 @@ impl Batcher {
         });
         loop {
             let id = pages.last_id();
+            let can_fetch = selection.journal.is_none() || pages.are_done();
             let page = pages.last();
             let all_submitted = page.targets.len() == 0;
             if page.has_next() {
                 // Journal saves checkpoint a complete prefix. Do not race an
                 // uncertain save with dispatches from the preceding page.
-                if all_submitted && (selection.journal.is_none() || pages.are_done()) {
+                if all_submitted && can_fetch {
                     let (number, token) = (page.number + 1, page.next_token.clone());
                     let next = self
                         .fetch(context, &selection, number, token, &progress)
