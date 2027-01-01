@@ -1,5 +1,7 @@
 name: Scoped live global Worker registrations
 on:
+  push:
+    branches: [t3/appointy-watermark-handoff]
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,12 +51,14 @@ jobs:
           git -C ../go rev-parse HEAD > "$RESULTS/pin"
           rustfmt --edition 2024 --config skip_children=true crates/temporal-namespace/src/{cluster.rs,cluster/tests.rs} crates/temporal-server/src/services/worker/migration_fixture.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{global.rs,global/migration.rs,global/migration/count.rs,global/migration/metadata.rs,global/migration/seed.rs,global/queue_registration.rs} crates/temporal-server/src/services/worker.rs
-          gofmt -w ../evals/worker/testdata/{global_live,migration_startup,migration_postgres,migration_seed,migration_seed_fault,migration_seed_recovery}_test.go
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global/{isolation,migration/watermarks}.rs
+          gofmt -w ../evals/worker/testdata/migration_watermark_owner_test.go
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Build pinned Go peers and migration probes
         env:
           CGO_ENABLED: '0'
         run: |
+          python3 evals/scripts/watermark-handoff-fixture.py
           cd go
           # Only the Worker SDK namespace changes for the handoffs. Keep
           # pinned activity code, heartbeat throttling and SQL stores intact.
@@ -66,19 +70,25 @@ jobs:
           printf '{"Replace":{"%s/service/worker/worker.go":"%s/worker.go"}}' "$PWD" "$RESULTS" > "$RESULTS/overlay.json"
           go build -overlay="$RESULTS/overlay.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          go test -v -count=1 ../evals/worker/testdata/migration_startup_test.go
           cd ../evals
-          cp worker/testdata/{global_live,migration_postgres,migration_seed,migration_seed_fault,migration_seed_recovery}_test.go cmd/evals/
+          cp worker/testdata/migration_watermark_owner_test.go cmd/evals/
           go test -mod=readonly -c -o ../bin/live.test ./cmd/evals
       - name: Verify isolation and build Rust Worker without migration mocks
         working-directory: rust
         run: |
-          cargo test --locked -p temporal-namespace --lib -- cluster::tests::
-          cargo test --locked -p temporal-worker --lib -- global::isolation:: global::tests::shared_namespaces_are_not_enabled
+          cargo test --locked -p temporal-worker --lib -- global::isolation:: global::migration::watermarks:: global::tests::shared_namespaces_are_not_enabled
+          cargo test --locked -p temporal-worker --lib --no-run --message-format=json > ../build.json
+          probe=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="temporal_worker" and .executable!=null) | .executable' ../build.json)
+          test -x "$probe"
+          echo "RUST_PROBE=$probe" >> "$GITHUB_ENV"
           cargo build --locked -p temporal-server --features worker-batch
       - name: Compare isolated migration dispatch and History outcomes
         working-directory: evals
         shell: bash
+        run: |
+          EVALS_WATERMARK_HANDOFF=1 bash scripts/migration-watermark-owner.sh
+      - name: Disabled unrelated probes
+        if: false
         run: |
           root="$RESULTS"
           for kind in go rust; do

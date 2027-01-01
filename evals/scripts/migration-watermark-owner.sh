@@ -13,5 +13,10 @@ for kind in go rust; do
     scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
     ../bin/live.test -test.v -test.timeout=7m -test.run '^TestMigrationWatermarkOwners$' 2>&1 | tee "$RESULTS/live.log"
     grep -F -- '--- PASS: TestMigrationWatermarkOwners' "$RESULTS/live.log"
-    test "$(grep -c 'watermark phase=' "$RESULTS/live.log")" = 12
+    if [[ ${EVALS_WATERMARK_HANDOFF:-} == 1 ]]; then
+        test "$(grep -c 'watermark replay=' "$RESULTS/live.log")" = 32
+        test "$(grep -c 'watermark interrupted=' "$RESULTS/live.log")" = 2
+    else
+        test "$(grep -c 'watermark phase=' "$RESULTS/live.log")" = 12
+    fi
 done
