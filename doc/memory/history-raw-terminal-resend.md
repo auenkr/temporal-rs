@@ -383,3 +383,95 @@ on fresh streams at the same minimum. This is a closed snapshot for an
 already replicated run, so it exercises delivery and checkpointing without
 proving missing-run bootstrap. The final mixed reverse sender was Rust and
 the receiver Go. Malformed reader controls still use private copies.
+
+## Missing closed root delivered after failback
+
+Use `low-bootstrap-2to4` or `low-bootstrap-4to2` for Go → Go and Rust → Go.
+The `low-bootstrap-rust-2to4` and `low-bootstrap-rust-4to2` choices run only
+Go → Rust. Directions describe the final reverse snapshot. In the latter
+jobs replace both History owners sequentially after the ancestry checks
+and promotion. Moving that swap earlier ran a Rust-only ancestry assertion
+against Go in [53061758649](https://github.com/auenkr/temporal-rs/actions/runs/53061758649).
+
+The isolated relay removes just the two HIGH history payloads for a new
+terminated root while preserving frame watermarks. It holds the actual
+forced LOW snapshot, passes a later HIGH workflow on the same pair and
+requires the other three readers to cover their tasks. Immediately before
+release after failback, PostgreSQL must show no execution or current row for
+the run. Readiness is false with LOW at or below its task. After durable
+coverage, require one execution on shard 1 with next event 4, one current
+row, exact source history, completed/terminated mutable state, matching run
+and a single version tip at event 3. Replay the captured snapshot twice via
+ReplicateWorkflowState and repeat all checks. The first delivery uses the
+real stream. The duplicate deliveries are direct RPCs. Every lane rejected
+a stopped covering stream and covered the same targets after reconnect.
+
+[53060990350](https://github.com/auenkr/temporal-rs/actions/runs/53060990350)
+at `8e0a18e41` passed all four Go receiver jobs. Both Rust receiver jobs in
+[53062429403](https://github.com/auenkr/temporal-rs/actions/runs/53062429403)
+rejected the previous owner after promotion with `unsupported snapshot
+namespace ownership`. The namespace had advanced while LOW was held.
+[53063471057](https://github.com/auenkr/temporal-rs/actions/runs/53063471057)
+at `0fbe19d42` passed both Rust receiver jobs after the fix.
+
+| Mapping | Sender → receiver | LOW task | Held LOW | Recovered minimum | Reconnected |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2→4 | Go → Go | 3145826 | 3145826 | 3145843 | 3145843 |
+| 4→2 | Go → Go | 3145826 | 3145826 | 3145835 | 3145845 |
+| 2→4 | Rust → Go | 3145810 | 3145809 | 3145837 | 3145837 |
+| 4→2 | Rust → Go | 3145760 | 3145759 | 3145769 | 3145769 |
+| 2→4 | Go → Rust | 4194324 | 4194324 | 4194340 | 4194351 |
+| 4→2 | Go → Rust | 4194324 | 4194324 | 4194333 | 4194333 |
+
+Rust accepts the previous version only when the last two recorded failover
+entries identify that transition, the local cluster is now active and the
+source owns the snapshot version. The delayed missing-run path requires a
+forced, unlinked three-event terminated root with no current owner. Normal
+membership, branch, source and history validation and passive BrandNew
+creation still apply. Older epochs, conflicting current owners and other
+close shapes are outside this delayed bootstrap proof.
+
+## Delayed completed root and reuse of its workflow ID
+
+[Focused run 53065424703](https://github.com/auenkr/temporal-rs/actions/runs/53065424703)
+at `0e2f1a105` passed all eight cases. In History early terminal resend select
+`low-bootstrap-completed-2to4` for Go → Go and Rust → Go,
+`low-bootstrap-rust-completed-2to4` for Go → Rust or
+`low-bootstrap-rust-pair-completed-2to4` for Rust → Rust. Substitute `4to2`
+for contraction. Directions refer to History at reverse delivery. The pair
+keeps the Rust sender when replacing the Go receiver after promotion.
+
+The worker polls a real workflow task and completes it with the run ID as
+binary/plain result data. The five events include schedule, start, task
+completion and workflow completion with links to events 2, 3 and 4.
+[First attempt 53064512544](https://github.com/auenkr/temporal-rs/actions/runs/53064512544)
+used the termination fixture's two-task assertion. Workflow task start
+adds a third HIGH task. Require all three ordered IDs before LOW and remove
+only those payloads. The live HIGH marker still replicates on the same pair.
+The absent receiver stays unready until the forced LOW snapshot is released
+and all four mapped readers cover their targets with fresh streams.
+
+| Mapping | Sender → receiver | LOW target | Durable minimum | Reconnected |
+| --- | --- | ---: | ---: | ---: |
+| 2→4 | Go → Go | 3145832 | 3145849 | 3145849 |
+| 2→4 | Rust → Go | 3145800 | 3145817 | 3145817 |
+| 2→4 | Go → Rust | 4194330 | 4194347 | 4194347 |
+| 2→4 | Rust → Rust | 3145816 | 3145817 | 3145833 |
+| 4→2 | Go → Go | 3145766 | 3145775 | 3145789 |
+| 4→2 | Rust → Go | 3145786 | 3145795 | 3145795 |
+| 4→2 | Go → Rust | 4194330 | 4194339 | 4194339 |
+| 4→2 | Rust → Rust | 3145803 | 3145812 | 3145812 |
+
+Compare full protobuf history including result metadata and bytes, terminal
+state and status, run ID, next event 6 and the event 5 version tip. Replay
+the captured state directly while the restored run is current, then start
+a newer run with the same workflow ID and replay again. PostgreSQL xmin and
+ctid for both executions, current pointer and restored history tree/nodes
+must remain unchanged across each replay. The newer two-event history must
+remain current and the old result must still be readable by run ID.
+
+Only the delayed close shape changed in Rust. A completed five-event root
+uses the existing task-history validation and the same forced delivery,
+previous owner, namespace membership, no-current-owner and passive creation
+guards as the terminated root. Longer histories and linked runs remain
+outside this exception. No shared reader checkpoint code changed.

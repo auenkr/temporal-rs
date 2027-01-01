@@ -549,11 +549,16 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var earlier *replicationspb.ReplicationTask
 	split := reverseShard == 1 && rawSplitPriority()
 	holdLow := split && os.Getenv("RAW_HOLD_LOW") == "true"
+	bootstrapPrefix := "gap-bootstrap-"
+	if os.Getenv("RAW_COMPLETED") == "true" {
+		bootstrapPrefix = "closed-snapshot-"
+	}
 	heldPriority, freePriority := enums.TASK_PRIORITY_HIGH, enums.TASK_PRIORITY_LOW
 	if holdLow {
 		heldPriority, freePriority = freePriority, heldPriority
 	}
 	var freeEnd, marker int64
+	var suppressed []int64
 	var heldFrames []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
@@ -727,6 +732,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 			}
 		}
+		if batch := resp.GetMessages(); batch != nil && holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" && batch.Priority == enums.TASK_PRIORITY_HIGH {
+			keep := batch.ReplicationTasks[:0]
+			for _, task := range batch.ReplicationTasks {
+				if strings.HasPrefix(task.GetHistoryTaskAttributes().GetWorkflowId(), bootstrapPrefix) {
+					suppressed = append(suppressed, task.SourceTaskId)
+					continue
+				}
+				keep = append(keep, task)
+			}
+			batch.ReplicationTasks = keep
+		}
 		if batch := resp.GetMessages(); batch != nil && r.release != nil {
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
@@ -774,11 +790,21 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if holdLow {
 					snapshot := task.GetSyncWorkflowStateTaskAttributes()
 					raw := task.GetRawTaskInfo()
-					if snapshot != nil && strings.HasPrefix(raw.GetWorkflowId(), "gap-") {
+					if snapshot != nil && (strings.HasPrefix(raw.GetWorkflowId(), "gap-") || strings.HasPrefix(raw.GetWorkflowId(), bootstrapPrefix)) {
 						if batch.Priority != heldPriority || task.Priority != heldPriority || raw.Priority != heldPriority || !snapshot.GetIsForceReplication() || !raw.IsForceReplication || raw.TaskId != task.SourceTaskId || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId || len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != "active" {
 							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
 						}
 						if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
+							if os.Getenv("RAW_BOOTSTRAP") == "true" {
+								data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
+									NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
+									IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
+								})
+								if err != nil {
+									return err
+								}
+								r.reverseReport(rawReport{Kind: "snapshot", Page: data})
+							}
 							fmt.Printf("live LOW snapshot held id=%d run=%s\n", task.SourceTaskId, raw.RunId)
 							r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: raw.RunId})
 						}
@@ -1097,6 +1123,21 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			if freeEnd <= r.firstID.Load() || (holdLow && (marker == 0 || freeEnd <= marker)) {
 				continue
+			}
+			if holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" {
+				count := 2
+				if os.Getenv("RAW_COMPLETED") == "true" {
+					count = 3 // start, workflow task started, completion
+				}
+				fmt.Printf("bootstrap suppressed HIGH payloads=%v\n", suppressed)
+				if len(suppressed) != count || suppressed[count-1] >= r.firstID.Load() {
+					return fmt.Errorf("unexpected bootstrap HIGH tasks %v", suppressed)
+				}
+				for i := 1; i < count; i++ {
+					if suppressed[i-1] >= suppressed[i] {
+						return fmt.Errorf("unordered bootstrap HIGH tasks %v", suppressed)
+					}
+				}
 			}
 			select {
 			case <-r.release:

@@ -1169,6 +1169,7 @@ impl WorkflowApi {
         source: String,
         snapshot: WorkflowMutableState,
         fork: bool,
+        forced: bool,
     ) -> Result<api::ReplicateWorkflowStateResponse> {
         let info = snapshot.execution_info.as_ref().expect("validated");
         let execution = snapshot.execution_state.as_ref().expect("validated");
@@ -1736,15 +1737,28 @@ impl WorkflowApi {
             && last.event_id == 5
             && last.version == namespace.failover_version();
         let linked_child = continued_child || retrying_child || recurring_child;
+        // A LOW snapshot may be the first delivery of a closed root after
+        // promotion. Never use this exception to replace a current owner.
+        let delayed_root = forced
+            && !fork
+            && !linked
+            && !child
+            && !successor
+            && matches!(
+                (status, last.event_id),
+                (WorkflowExecutionStatus::Terminated, 3) | (WorkflowExecutionStatus::Completed, 5)
+            )
+            && namespace.active_cluster_name() == services.clusters.current_cluster_name()
+            && namespace.immediately_follows_version(last.version);
         if !namespace.is_global()
-            || namespace.active_cluster_name() != source
+            || (namespace.active_cluster_name() != source && !delayed_root)
             || services.clusters.current_cluster_name() == source
             || !namespace.cluster_names().iter().any(|name| name == &source)
             || !namespace
                 .cluster_names()
                 .iter()
                 .any(|name| name == services.clusters.current_cluster_name())
-            || (last.version != namespace.failover_version() && (!linked || successor))
+            || (!delayed_root && last.version != namespace.failover_version() && (!linked || successor))
             || services
                 .clusters
                 .cluster_name_for_failover_version(true, last.version)
@@ -1764,6 +1778,20 @@ impl WorkflowApi {
             return Err(Error::NotPorted(
                 "unsupported remote snapshot shape or ownership",
             ));
+        }
+        if delayed_root {
+            let key = WorkflowKeyRequest {
+                shard_id: shard.shard_id(),
+                namespace_id: info.namespace_id.clone(),
+                workflow_id: info.workflow_id.clone(),
+                run_id: String::new(),
+                archetype_id: workflow_archetype_id(),
+            };
+            match shard.get_current_execution(key).await {
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(Error::NotPorted("delayed snapshot with current owner")),
+            }
         }
         let local = if fork {
             let old = lease.state().expect("loaded");

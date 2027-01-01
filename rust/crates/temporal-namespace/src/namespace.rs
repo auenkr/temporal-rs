@@ -104,6 +104,16 @@ impl Namespace {
         self.failover_version
     }
 
+    /// Require both ends of the last promotion in the recorded history.
+    pub fn immediately_follows_version(&self, version: i64) -> bool {
+        matches!(
+            self.replication.failover_history.as_slice(),
+            [.., prior, current] if prior.failover_version == version
+                && version < self.failover_version
+                && current.failover_version == self.failover_version
+        )
+    }
+
     /// The registry-wide notification version of the last failover.
     pub fn failover_notification_version(&self) -> i64 {
         self.failover_notification_version

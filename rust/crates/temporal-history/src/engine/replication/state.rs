@@ -93,7 +93,13 @@ impl WorkflowApi {
                         .admin(&input.remote_cluster)?;
                 }
                 return self
-                    .backfill_snapshot(lease, input.remote_cluster, snapshot, false)
+                    .backfill_snapshot(
+                        lease,
+                        input.remote_cluster,
+                        snapshot,
+                        false,
+                        input.is_force_replication,
+                    )
                     .await;
             }
             Err(error) => return Err(error),
@@ -189,7 +195,7 @@ impl WorkflowApi {
         }
         if local.items != incoming.items && state.execution_info().transition_history.is_empty() {
             return self
-                .backfill_snapshot(lease, input.remote_cluster, snapshot, true)
+                .backfill_snapshot(lease, input.remote_cluster, snapshot, true, false)
                 .await;
         }
         if local.items != incoming.items
