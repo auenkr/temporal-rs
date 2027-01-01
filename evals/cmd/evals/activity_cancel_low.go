@@ -239,10 +239,14 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 	}
 	binary := prior.Path
 	if swapLow() {
-		binary = os.Getenv("RUST_SERVER")
-		if prior.Path == binary {
-			binary = os.Getenv("GO_SERVER")
+		from, to := os.Getenv("GO_SERVER"), os.Getenv("RUST_SERVER")
+		if os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
+			from, to = to, from
 		}
+		if prior.Path != from || from == to {
+			return fmt.Errorf("unexpected sender %s for %s -> %s", prior.Path, from, to)
+		}
+		binary = to
 		if err := stopRestoreServer(prior); err != nil {
 			return err
 		}
@@ -262,6 +266,13 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		return err
 	}
 	owner.peers[index] = peer
+	if swapLow() {
+		rust := peer
+		if prior.Path == os.Getenv("RUST_SERVER") {
+			rust = prior
+		}
+		fmt.Printf("%s Rust history pid=%d migration sender\n", owner.name, rust.Process.Pid)
+	}
 	return awaitRestoreFor(ctx, 30*time.Second, "low payload resumed from durable split", func(call context.Context) error {
 		current, ids, err := reverseLanes(call)
 		resumed := low.resumed.Load()

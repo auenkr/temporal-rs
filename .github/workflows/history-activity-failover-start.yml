@@ -230,6 +230,10 @@ jobs:
             *_*) pair=$RESTORE_RUST_PEERS ;;
             *) pair=${RESTORE_RUST_PEERS}_$RESTORE_RUST_PEERS ;;
           esac
+          if [[ "$CANCEL_SWAP" == true ]]; then
+            pair=matching_both
+            grep -F 'passive callback HSM and local request ID unchanged after reconnect' "$RESULTS/control.log"
+          fi
           for service in history matching; do
             for cluster in active:${pair%_*} standby:${pair#*_}; do
               case "${cluster#*:}" in "$service"|both) want=1 ;; *) want=0 ;; esac
