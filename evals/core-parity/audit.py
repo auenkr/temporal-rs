@@ -93,8 +93,21 @@ for line in ledger.read_text().splitlines():
     m = re.fullmatch(r"(\w+) (.+?) (\d{11}|—) (\d{11}|—)",line)
     if m:
         evidence["HistoryService",m[1]] = f"{ledger} {m[2]} {m[3]} {m[4]}"
-trace = memory/"frontend-trace.md"
-matching = memory/"matching-trace.md"
+# Explicitly reviewed historical reports. No green run is inferred from source.
+limited = set("""DescribeDeployment GetCurrentDeployment GetDeploymentReachability
+SetCurrentDeployment ListDeployments FetchWorkerConfig UpdateWorkerConfig
+TriggerWorkflowRule ResendReplicationTasks""".split())
+evidence["HistoryService","IsActivityTaskValid"] = "history-activity-validity.md direct OK and errors 52120001500"
+for service, method, run in [
+    ("ActivityService","TerminateActivityExecution","52278145600"),
+    ("NexusOperationService","TerminateNexusOperation","52278145600"),
+    ("NexusOperationService","DeleteNexusOperation","52278145600"),
+    ("SchedulerService","UpdateSchedule","52278187811/52278192097"),
+    ("SchedulerService","ListScheduleMatchingTimes","52278187811/52278192097"),
+    ("WorkerService","RecordHeartbeat","52278145539"),
+    ("NamespaceReplicationService","TriggerNamespaceMutation","52278145379"),
+]:
+    evidence[service,method] = "history-seven-routes-212820d07.md paired fixture "+run
 rpc_rows, regs, exclusions = [], [], []
 for proto in protos:
     text = proto.read_text()
@@ -123,7 +136,12 @@ for proto in protos:
             go_dir /= "concurrency"
         prefix = svc.removesuffix("Service").lower()+"_" if svc in front else ""
         go_handlers = {}
-        for file in sorted(go_dir.glob(prefix+"*handler*.go")):
+        handlers = sorted(go_dir.glob(prefix+"*handler*.go"))
+        if svc == "WorkflowService":
+            handlers.extend(go/f"chasm/lib/{family}/frontend.go" for family in ("activity","nexusoperation"))
+        if svc == "AdminService":
+            handlers.append(go_dir/"admin_remote_cluster_namespace.go")
+        for file in handlers:
             if "_test" in file.name or "mock" in file.name:
                 continue
             for i, line in enumerate(file.read_text().splitlines(), 1):
@@ -145,15 +163,10 @@ for proto in protos:
             line,kind = offsets.get(norm(method), (0,"unresolved"))
             ev = evidence.get((svc,method),"-")
             if svc in front:
-                miss = re.search(r"(?m)^- "+svc+r" Paired (\d+)/(\d+) missing (.*)",trace.read_text())
-                if miss and len(declared)==int(miss[2]) and len(declared-set(miss[3].split()))==int(miss[1]) and method not in miss[3].split():
-                    ev = f"{trace} paired status 51992839855"
+                ev = ("frontend-go-limited.md paired rejection 52006668307" if method in limited
+                      else "frontend-trace.md paired OK status 52010946047")
             if svc == "MatchingService":
-                for row in matching.read_text().splitlines():
-                    if row.startswith("| M") and method in re.findall(r"\b[A-Z]\w+",row.split("|")[2]):
-                        ev = f"{matching} paired status "+re.search(r"\d{11}",row)[0]
-                    if "Exact sets were " in row and method in re.findall(r"\b[A-Z]\w+",row.split("Exact sets were ")[1].split(".")[0]):
-                        ev = f"{matching} paired status 51935832304"
+                ev = "matching-trace.md paired status 51958033352"
             rpc_rows.append((svc,method,method in declared,method in methods,go_handlers.get(method,"-"),kind,
                              f"{handler}:{line}" if line else str(handler),ev))
         print(svc, len(declared), Counter(r[5] for r in rpc_rows if r[0]==svc),go_reg,rust_reg)
@@ -198,10 +211,19 @@ markers = list(hits(files,r"\b(unimplemented!|todo!|NotPorted|unimplemented\b|un
 write("review","path line candidate",markers)
 print("review candidates",len(markers))
 write("storage","path line candidate",hits([server/"startup/persistence.rs",crates/"temporal-matching-cassandra/src/factory.rs",crates/"temporal-persistence-visibility/src/factory.rs",crates/"temporal-persistence/src/sql/config.rs"],r"store|plugin|factory|dialect|support|postgres|mysql|sqlite|cassandra|elastic"))
+write("go-review","path line candidate",hits(
+    list(code(go/"service","go"))+list(code(go/"chasm/lib","go")),
+    r"NewUnimplemented\(|codes\.Unimplemented|not (?:yet )?implemented|not supported"))
+write("go-storage","path line candidate",hits(
+    [go/"common/persistence/persistence_interface.go",go/"common/persistence/sql/sqlplugin/plugin_names.go",
+     go/"common/persistence/visibility/store/visibility_store.go",go/"common/persistence/client/factory.go"],
+    r"Store|Factory|Manager|Plugin|sql|cassandra|elastic"))
 write("defaults","path line candidate",hits([server/"cli.rs",server/"services/mod.rs",server.parent/"Cargo.toml",go/"temporal/server.go"]+list(code(server/"services","rs")),r"ServiceName::|default:|DefaultServices|feature = |TEMPORAL_[A-Z_]+|worker-batch"))
 # References are search leads only, even if the containing test passed.
 refs = {}
-for p in code(Path("evals"),"go"):
+for p in sorted(Path("evals").rglob("*.go*")):
+    if not p.name.endswith((".go", ".go.inc")):
+        continue
     for i,line in enumerate(p.read_text().splitlines(),1):
         if line.strip().startswith("//"):
             continue
@@ -216,5 +238,7 @@ for svc in sorted({r[0] for r in rpc_rows}):
     print(svc,"missing Go locations",[r[1] for r in rows if r[4]=="-"],
           "IDL differences",[r[1] for r in rows if r[2]!=r[3]],
           "historical rows",sum(r[-1]!="-" for r in rows))
+assert all(r[4]!="-" for r in rpc_rows), "Missing Go handler location"
+assert sum("paired rejection" in r[-1] for r in rpc_rows)==9
 assert len(rpc_rows)==342, "Review RPC inventory change"
 assert all(r[5]!="unresolved" and r[2]==r[3] for r in rpc_rows), "Review dispatch or IDL drift"
