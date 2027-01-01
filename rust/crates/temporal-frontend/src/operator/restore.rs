@@ -2,7 +2,7 @@
 use super::*;
 use chrono::Utc;
 use serde::Deserialize;
-use temporal_common::{payload, primitives::SYSTEM_LOCAL_NAMESPACE, timestamp};
+use temporal_common::{enums::GoEnum, payload, primitives::SYSTEM_LOCAL_NAMESPACE, timestamp};
 use temporal_proto::temporal::api::{
     common::v1::WorkflowExecution,
     enums::v1::{NamespaceRestoreState, WorkflowExecutionStatus},
