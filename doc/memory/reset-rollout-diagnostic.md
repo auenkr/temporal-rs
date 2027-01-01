@@ -281,3 +281,33 @@ a running intervening execution. No automatic reset occurred. The
 [first attempt](https://github.com/auenkr/temporal-rs/actions/runs/53056823459)
 hit namespace visibility throttling. Pace the fixture's repeated list calls
 by 400 ms and require each fault to take effect. Server limits are unchanged.
+
+## Delayed PostgreSQL indexing of a historical fork
+
+Use `EVALS_RESET_INDEX_DELAY=true` with the mixed held-update and reset
+config swap flags and the default enabled setting. This mode keeps the
+History owner fixed per job, with both Frontends live. In the disposable
+Actions visibility database only, `workflow_reset_index.go` installs a
+trigger scoped to a generated workflow ID. The first reset's visibility
+writes receive a retryable PostgreSQL serialization error. A sequence
+proves that a write reached the trigger despite transaction rollback.
+After the first response the gate selects that run alone. Cleanup removes
+the trigger, function, gate table and sequence.
+
+Setup deliberately submits IDs A, B, A, C against the same explicit base
+and event. Both A forks are historical and C remains current. The fixture
+checks the real index before reading through each Frontend, removes the
+gate and waits for the service to index the older A. It never inserts a
+visibility row itself. The diagnostic uses only public reads. Independent
+checks compare all five histories, the four terminated executions, the
+running C fork, its current pointer and persisted event 1 request tag.
+
+[Focused Actions run 53058724403](https://github.com/auenkr/temporal-rs/actions/runs/53058724403)
+passed on `2935a28a8` with driver `a3a819143`. All four Go/Rust Frontend
+and History pairings returned four visible rows and only the newer A while
+the gate was active. The diagnostic reported `observed-only` despite the
+complete page and visible base and current run. After service catch-up all
+four pairings returned five rows, both A forks and `ambiguous`. No recovery
+reset was issued. The C run and all histories were unchanged. This tests a
+controlled retryable indexing failure, not a bound on visibility lag. A
+single observation cannot prove uniqueness or authorize an automatic replay.
