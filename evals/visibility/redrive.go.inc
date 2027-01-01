@@ -6,6 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+    "net/http"
+    "io"
+    "strings"
+    api "go.temporal.io/api/common/v1"
+    frontend "go.temporal.io/api/workflowservice/v1"
 	"os"
 	"strconv"
 	"time"
@@ -31,7 +36,13 @@ func main() {
 		panic("runner only")
 	}
 	// Queue V2 retains the last physical row even when the logical queue is empty.
-	if os.Args[1] == "depth" {
+	if os.Args[1] == "task-type" {
+        raw,err:=hex.DecodeString(os.Args[2]);check(err)
+        var task persistence.VisibilityTaskInfo
+        check(proto.Unmarshal(raw,&task))
+        fmt.Println(int32(task.TaskType));return
+    }
+    if os.Args[1] == "depth" {
 		raw, err := hex.DecodeString(os.Args[2])
 		check(err)
 		var q persistence.Queue
@@ -230,7 +241,10 @@ func activeMerge(ctx context.Context, key *common.HistoryDLQKey, last *common.Hi
 					if start == 0 {
 						return
 					}
-					check(os.WriteFile(path+".release", nil, 0600))
+					if index:=os.Getenv("CLOSE_INDEX");index!="" {
+                        terminateBeforeRetry(ctx,frontend.NewWorkflowServiceClient(conn),path,index)
+                    }
+                    check(os.WriteFile(path+".release", nil, 0600))
 					released = true
 				}
 			case enums.DLQ_OPERATION_STATE_COMPLETED:
@@ -244,4 +258,28 @@ func activeMerge(ctx context.Context, key *common.HistoryDLQKey, last *common.Hi
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// Close the exact first execution through Frontend. Save the real-time hit before
+// allowing the worker to retry the stale visibility start task.
+func terminateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClient, path,index string) {
+    data,err:=os.ReadFile(path+".json");check(err)
+    var order []string;check(json.Unmarshal(data,&order))
+    wid,run,ok:=strings.Cut(order[0],"~");if !ok {panic(order[0])}
+    _,err=client.TerminateWorkflowExecution(ctx,&frontend.TerminateWorkflowExecutionRequest{
+        Namespace:"local",WorkflowExecution:&api.WorkflowExecution{WorkflowId:wid,RunId:run},
+        Reason:"newer visibility state before replay",Identity:"visibility-eval",
+    });check(err)
+    req,err:=http.NewRequestWithContext(ctx,"GET","http://127.0.0.1:19200/"+index+"/_doc/"+order[0],nil);check(err)
+    for {
+        res,err:=http.DefaultClient.Do(req);check(err)
+        raw,err:=io.ReadAll(res.Body);res.Body.Close();check(err)
+        if res.StatusCode!=200 {panic(string(raw))}
+        var hit struct {Source struct {ExecutionStatus string} `json:"_source"`}
+        check(json.Unmarshal(raw,&hit))
+        if hit.Source.ExecutionStatus=="Terminated" {
+            check(os.WriteFile(path+".closed.json",raw,0600));fmt.Printf("before retry %s\n",raw);return
+        }
+        check(ctx.Err());time.Sleep(100*time.Millisecond)
+    }
 }
