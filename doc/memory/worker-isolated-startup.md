@@ -215,3 +215,39 @@ the system queue or execute side effects. Full Rust live ownership still
 requires scoped page deletion, visibility verification and final metadata
 activity providers plus safe routing. Shared polling, automatic failover
 and startup defaults are unchanged.
+
+### Live public deletion with a fenced Rust restart
+
+[Actions 53162257805](https://github.com/auenkr/temporal-rs/actions/runs/53162257805)
+passed on e881339f200532c7a5509f8efc6d4343369ead87 with Go
+6f1263af4e13f70502187053004d4680d582e043. Select standard_worker=true
+in worker-batch-swap.yml. The first attempt (53160841851) refused startup
+because docker.yaml explicitly renders disabled SQL TLS. Check the enabled
+flag while retaining exact loopback PostgreSQL store and namespace checks.
+
+The public Go Frontend overlay routes only the named fixture to a private
+queue while its marker exists. The eval-live-reclaim binary uses a separate
+registry for three system workflows and their providers. The harness waits
+for successful shutdown and PID disappearance before switching owners.
+The default Worker has no new polling. No scanner cleanup runs in this path.
+
+* Rust batch stopped after 2/20 with a 170-byte token. Live Rust PID 27284
+  handled nine workflow tasks and both remote activities. History deleted
+  20 targets and the batch execution. After the page child completed and
+  the 40-second timer started, the harness verified the tombstone by ID,
+  stopped that Worker and launched PID 27365. Its one workflow task finished
+  reclamation with 21 successes and zero errors.
+* The next generation used pinned Go deletion on its normal route with
+  two successes and zero errors. Both generations lost their original ID,
+  name and tombstone. Three distinct IDs reused the same name. Stale pins
+  refused work and fresh Rust and Go batches had no duplicates or skips.
+* Sentinel 4aaaa428-e738-48aa-ae7e-16bccb12a275 kept target-00 running
+  as 01a2d201-6691-78d7-9522-f595ba786a61 during the interruption and
+  after both deletions. A separate provider-free test replayed all six
+  completed histories with terminal-result and incomplete-history controls.
+
+Scope remains one authorized page at 100 RPS and an exact synthetic target
+set. The restart tests persisted progress between execution deletion and
+metadata removal. It does not establish mid-page crash recovery, mixed
+language takeover of the same deletion run, pagination, CHASM, collision
+handling, or safe shared queue ownership. Keep external fencing in place.
