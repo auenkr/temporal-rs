@@ -22,7 +22,12 @@ pub fn registries(
     namespace: &str,
     history: Arc<dyn HistoryService>,
 ) -> Result<[(&'static str, Registry); 3], String> {
-    watermarks::read_registries(namespace, Arc::new(Wait(history, None,None)), CLASSIC, SHARDED)
+    watermarks::read_registries(
+        namespace,
+        Arc::new(Wait(history, None, None)),
+        CLASSIC,
+        SHARDED,
+    )
 }
 
 #[derive(Default, Deserialize)]
@@ -124,8 +129,8 @@ impl Activities for Wait {
                 true,
             ));
         }
-        if let Some(scope)=&self.2{
-            scope.check(&ctx.info.namespace,&params.namespace).await?;
+        if let Some(scope) = &self.2 {
+            scope.check(&ctx.info.namespace, &params.namespace).await?;
         }
         let result = wait_replication::poll_status(
             &ctx,
@@ -138,8 +143,10 @@ impl Activities for Wait {
         if self.1.is_some() && ctx.cancel.is_cancelled() {
             return Err(Error::canceled(None));
         }
-        if result.is_ok(){
-            if let Some(scope)=&self.2{scope.check(&ctx.info.namespace,&params.namespace).await?;}
+        if result.is_ok() {
+            if let Some(scope) = &self.2 {
+                scope.check(&ctx.info.namespace, &params.namespace).await?;
+            }
         }
         result
     }

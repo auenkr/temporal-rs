@@ -364,23 +364,39 @@ async fn build_global(
         Err(e) => return Err(e.to_string()),
     };
     let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_STATE_NAMESPACE") {
-        Ok(target)=>{
-            let stores=&shared.config.persistence;
-            let isolated=stores.data_stores.get(&stores.default_store).and_then(|store|store.sql.as_ref()).is_some_and(|sql|scanner_target::isolated_endpoint(sql)&&matches!(sql.plugin_name.as_str(),"postgres12"|"postgres12_pgx")&&sql.database_name=="global_active");
-            if !isolated||!shared.cluster.is_global_namespace_enabled()||shared.cluster.current_cluster_name()!="active"{
+        Ok(target) => {
+            let stores = &shared.config.persistence;
+            let isolated = stores
+                .data_stores
+                .get(&stores.default_store)
+                .and_then(|store| store.sql.as_ref())
+                .is_some_and(|sql| {
+                    scanner_target::isolated_endpoint(sql)
+                        && matches!(sql.plugin_name.as_str(), "postgres12" | "postgres12_pgx")
+                        && sql.database_name == "global_active"
+                });
+            if !isolated
+                || !shared.cluster.is_global_namespace_enabled()
+                || shared.cluster.current_cluster_name() != "active"
+            {
                 return Err("state updates require the isolated active PostgreSQL cluster".into());
             }
-            let required=|key:&str|std::env::var(key).map_err(|_|format!("state updates require {key}"));
-            global.with_migration_state(temporal_worker::global::migration::State{
-                control_id:required("TEMPORAL_WORKER_MIGRATION_CONTROL_ID")?,
-                target_id:required("TEMPORAL_WORKER_MIGRATION_STATE_ID")?,
-                target, active:shared.cluster.current_cluster_name().into(),
-                remote:required("TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER")?,
-                frontend:shared.clients.frontend(),
-            },shared.clients.history())?
+            let required =
+                |key: &str| std::env::var(key).map_err(|_| format!("state updates require {key}"));
+            global.with_migration_state(
+                temporal_worker::global::migration::State {
+                    control_id: required("TEMPORAL_WORKER_MIGRATION_CONTROL_ID")?,
+                    target_id: required("TEMPORAL_WORKER_MIGRATION_STATE_ID")?,
+                    target,
+                    active: shared.cluster.current_cluster_name().into(),
+                    remote: required("TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER")?,
+                    frontend: shared.clients.frontend(),
+                },
+                shared.clients.history(),
+            )?
         }
-        Err(std::env::VarError::NotPresent)=>global,
-        Err(e)=>return Err(e.to_string()),
+        Err(std::env::VarError::NotPresent) => global,
+        Err(e) => return Err(e.to_string()),
     };
     let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_CATCHUP_TARGET") {
         Ok(target) => global.with_migration_catchup(
