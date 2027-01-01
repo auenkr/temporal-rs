@@ -59,6 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
+          cache-on-failure: true
       - working-directory: rust
         if: ${{ !inputs.shards }}
         run: cargo build --locked -p temporal-matching-cassandra --example cluster_handoff
@@ -138,7 +139,7 @@ jobs:
           bin/sql --db visibility_active setup-schema -v 0.0
           bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
           (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features cassandra-certification)
-          test -z "$(gofmt -l evals/cmd/evals/cassandra_history_test.go)"
+          gofmt -d evals/cmd/evals/cassandra_history_test.go
           cd evals
           go test -count=1 -v -run '^TestCassandraHistoryCertification$' ./cmd/evals
       - if: failure()

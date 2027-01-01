@@ -75,7 +75,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	_, err = c.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 	check(err)
 	q := &queue.TaskQueue{Name: "cert"}
-	start := &wf.StartWorkflowExecutionRequest{Namespace: ns, WorkflowId: "handoff", WorkflowType: &common.WorkflowType{Name: "cert"}, TaskQueue: q, RequestId: "cert-start", WorkflowTaskTimeout: durationpb.New(4 * time.Minute)}
+	start := &wf.StartWorkflowExecutionRequest{Namespace: ns, WorkflowId: "handoff", WorkflowType: &common.WorkflowType{Name: "cert"}, TaskQueue: q, RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af01", WorkflowTaskTimeout: durationpb.New(4 * time.Minute)}
 	var run *wf.StartWorkflowExecutionResponse
 	check(awaitRestore(ctx, "Rust History started workflow", func(ctx context.Context) error {
 		run, err = c.workflow.StartWorkflowExecution(ctx, start)
@@ -119,7 +119,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	}
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
 	check(err)
-	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "resume", RequestId: "cert-signal"})
+	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "resume", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af02"})
 	check(err)
 	token = poll()
 	before = history(7)
@@ -134,7 +134,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	}
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
 	check(err)
-	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "finish", RequestId: "cert-finish"})
+	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "finish", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af03"})
 	check(err)
 	token = poll()
 	t.Log("returned Rust History dispatched through Go Matching")
