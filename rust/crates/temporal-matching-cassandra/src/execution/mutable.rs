@@ -363,7 +363,10 @@ impl Writes {
                 keyspace: keyspace.to_string(),
                 name: "serialized_event_batch".into(),
                 fields: vec![
-                    ("encoding_type".into(), Some(Text(b.encoding_type.as_str().into()))),
+                    (
+                        "encoding_type".into(),
+                        Some(Text(b.encoding_type.as_str().into())),
+                    ),
                     ("version".into(), Some(Int(0))),
                     ("data".into(), Some(Blob(b.data.clone()))),
                 ],
@@ -371,7 +374,9 @@ impl Writes {
             let mut args = vec![CqlValue::List(vec![event])];
             args.extend(k);
             self.push(
-                format!("UPDATE executions SET buffered_events_list=buffered_events_list+? WHERE {KEY}"),
+                format!(
+                    "UPDATE executions SET buffered_events_list=buffered_events_list+? WHERE {KEY}"
+                ),
                 args,
             );
         }

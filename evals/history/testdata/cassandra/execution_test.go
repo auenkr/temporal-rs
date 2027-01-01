@@ -138,7 +138,38 @@ func TestExecutionHandoff(t *testing.T) {
 	require.ErrorAs(t, store.UpdateWorkflowExecution(ctx, update), new(*p.WorkflowConditionFailedError))
 	checkTasks(5)
 	run("cleanup")
-	for _, id := range []string{a, b, "33333333-3333-4333-8333-333333333333"} {
+	const c = "33333333-3333-4333-8333-333333333333"
+	const d = "44444444-4444-4444-8444-444444444444"
+	current, err = store.GetCurrentExecution(ctx, cur)
+	require.NoError(t, err)
+	require.Equal(t, d, current.RunID)
+	continued, err := get(c)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, continued.DBRecordVersion)
+	closed, err := ser.WorkflowExecutionStateFromBlob(continued.State.ExecutionState)
+	require.NoError(t, err)
+	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, closed.Status)
+	successor, err := get(d)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, successor.DBRecordVersion)
+	history(c, 2)
+	history(d, 1)
+	timers := &p.GetHistoryTasksRequest{
+		ShardID: 51, TaskCategory: tasks.CategoryTimer, BatchSize: 10,
+		InclusiveMinTaskKey: tasks.NewKey(time.UnixMilli(1700000000122), 0),
+		ExclusiveMaxTaskKey: tasks.NewKey(time.UnixMilli(1700000000124), 0),
+	}
+	scheduled, err := store.GetHistoryTasks(ctx, timers)
+	require.NoError(t, err)
+	require.Len(t, scheduled.Tasks, 1)
+	require.EqualValues(t, 17, scheduled.Tasks[0].Key.TaskID)
+	require.EqualValues(t, 1700000000123, scheduled.Tasks[0].Key.FireTime.UnixMilli())
+	require.Equal(t, payload(17).Data, scheduled.Tasks[0].Blob.Data)
+	run("finish")
+	scheduled, err = store.GetHistoryTasks(ctx, timers)
+	require.NoError(t, err)
+	require.Empty(t, scheduled.Tasks)
+	for _, id := range []string{a, b, c, d} {
 		_, err = get(id)
 		require.ErrorAs(t, err, new(*serviceerror.NotFound))
 		history(id, 0)

@@ -14,6 +14,7 @@ const NS: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const A: &str = "11111111-1111-4111-8111-111111111111";
 const B: &str = "22222222-2222-4222-8222-222222222222";
 const C: &str = "33333333-3333-4333-8333-333333333333";
+const D: &str = "44444444-4444-4444-8444-444444444444";
 fn key(run: &str) -> WorkflowKeyRequest {
     WorkflowKeyRequest {
         shard_id: 51,
@@ -160,6 +161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         batch_size: 20,
         next_page_token: vec![],
     };
+    let fire = temporal_persistence::time::Time::from_timestamp_millis(1700000000123).unwrap();
+    let timer = Key::new(fire, 17);
+    let timers = GetHistoryTasksRequest {
+        task_category: Category::TIMER,
+        inclusive_min_task_key: Key::MIN,
+        exclusive_max_task_key: Key::MAX,
+        ..queue.clone()
+    };
     match std::env::args().nth(1).unwrap().as_str() {
         "update" => {
             assert_eq!(store.get_current_execution(&key(A)).await?.run_id, A);
@@ -237,6 +246,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(store.get_current_execution(&key(B)).await?.run_id, B);
         }
         "cleanup" => {
+            use temporal_persistence::manager::{Calls, ExecutionManager, ExecutionOptions};
+            let manager =
+                ExecutionManager::new(store.clone(), Calls::default(), ExecutionOptions::default());
+            let response = manager.get_workflow_execution(&key(B)).await?;
+            assert_eq!(response.state.execution_state.run_id, B);
             let b = store.get_workflow_execution(&key(B)).await?;
             assert_eq!(b.db_record_version, 2);
             assert_eq!(b.state.next_event_id, 3);
@@ -289,11 +303,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut fresh = create(C);
             fresh.mode = CreateWorkflowMode::BrandNew;
             fresh.new_workflow_snapshot.tasks.clear();
-            fresh.new_workflow_new_events.clear();
             store.create_workflow_execution(&fresh).await?;
+            let mut continuation = update(2);
+            let m = &mut continuation.update_workflow_mutation;
+            m.run_id = C.into();
+            m.execution_state = encode(&WorkflowExecutionState {
+                run_id: C.into(),
+                state: 3,
+                status: 6,
+                ..Default::default()
+            });
+            m.new_buffered_events = None;
+            m.upsert_activity_infos.clear();
+            m.tasks.clear();
+            m.db_record_version = 3;
+            continuation.update_workflow_new_events = vec![event(C, 2)];
+            let mut successor = create(D);
+            successor.new_workflow_snapshot.tasks = HistoryTasks::from([(
+                Category::TIMER,
+                vec![HistoryTask {
+                    key: timer,
+                    blob: payload(17),
+                }],
+            )]);
+            continuation.new_workflow_snapshot = Some(successor.new_workflow_snapshot);
+            continuation.new_workflow_new_events = successor.new_workflow_new_events;
+            continuation.check_run_already_exists = true;
+            let result = store.update_workflow_execution(&continuation).await;
+            assert!(matches!(result, Err(E::WorkflowConditionFailed { .. })));
             assert_eq!(store.get_current_execution(&key(C)).await?.run_id, C);
+            assert!(matches!(
+                store.get_workflow_execution(&key(D)).await,
+                Err(E::NotFound(_))
+            ));
+            assert!(store.get_history_tasks(&timers).await?.tasks.is_empty());
+            continuation.update_workflow_mutation.db_record_version = 2;
+            store.update_workflow_execution(&continuation).await?;
             store.delete_current_workflow_execution(&key(C)).await?;
-            store.delete_workflow_execution(&key(C)).await?;
+            assert_eq!(store.get_current_execution(&key(C)).await?.run_id, D);
+            let tasks = store.get_history_tasks(&timers).await?.tasks;
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].key, timer);
+            let mut page = read(C);
+            page.page_size = 1;
+            let first = store.read_history_branch(&page).await?;
+            assert_eq!(first.nodes[0].node_id, 1);
+            assert!(!first.next_page_token.is_empty());
+            page.next_page_token = first.next_page_token;
+            assert_eq!(store.read_history_branch(&page).await?.nodes[0].node_id, 2);
+        }
+        "finish" => {
+            store
+                .complete_history_task(&CompleteHistoryTaskRequest {
+                    shard_id: 51,
+                    task_category: Category::TIMER,
+                    task_key: timer,
+                    best_effort: false,
+                })
+                .await?;
+            assert!(store.get_history_tasks(&timers).await?.tasks.is_empty());
+            for run in [C, D] {
+                store.delete_current_workflow_execution(&key(run)).await?;
+                store.delete_workflow_execution(&key(run)).await?;
+                store
+                    .delete_history_branch(&DeleteHistoryBranchRequest {
+                        shard_id: 51,
+                        branch_token: vec![],
+                        branch_info: branch(run),
+                        branch_ranges: vec![DeleteHistoryBranchRange {
+                            branch_id: run.into(),
+                            begin_node_id: 1,
+                        }],
+                    })
+                    .await?;
+            }
         }
         _ => panic!("unexpected phase"),
     }
