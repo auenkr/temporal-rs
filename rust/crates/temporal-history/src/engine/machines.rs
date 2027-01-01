@@ -195,6 +195,47 @@ pub struct NexusRequest {
     pub kind: NexusRequestKind,
 }
 
+impl NexusRequest {
+    #[allow(deprecated)]
+    pub fn into_delivery(self) -> Result<super::nexus_cancel::Delivery> {
+        use temporal_nexus::{CALLBACK_TOKEN_HEADER, callback_token, client::SYSTEM_CALLBACK_URL};
+        use temporal_proto::temporal::api::nexus::v1::{
+            CancelOperationRequest, Link, StartOperationRequest, request::Variant,
+        };
+        let variant = match self.kind {
+            NexusRequestKind::Start { input, completion, link } => {
+                let link = temporal_nexus::link::NexusLink::from_workflow_event(&link)
+                    .ok_or_else(|| Error::internal("invalid Nexus event link"))?;
+                Variant::StartOperation(StartOperationRequest {
+                    service: self.service,
+                    operation: self.operation,
+                    request_id: self.request_id,
+                    payload: input,
+                    callback: SYSTEM_CALLBACK_URL.into(),
+                    callback_header: [(CALLBACK_TOKEN_HEADER.into(), callback_token::encode(&completion))].into(),
+                    links: vec![Link { url: link.url.to_string(), r#type: link.r#type }],
+                })
+            }
+            NexusRequestKind::Cancel { operation_token } => {
+                Variant::CancelOperation(CancelOperationRequest {
+                    service: self.service,
+                    operation: self.operation,
+                    operation_id: operation_token.clone(),
+                    operation_token,
+                })
+            }
+        };
+        Ok(super::nexus_cancel::Delivery {
+            endpoint_id: self.endpoint_id,
+            variant,
+            header: self.header,
+            start_to_close: self.start_to_close,
+            schedule_to_start: self.schedule_to_start,
+            schedule_to_close: self.schedule_to_close,
+        })
+    }
+}
+
 pub enum NexusRequestKind {
     Start {
         input: Option<Payload>,
@@ -658,6 +699,43 @@ impl WorkflowApi {
         };
         lease.release()?;
         Ok(Some(request))
+    }
+
+    pub async fn save_workflow_nexus_delivery(
+        &self,
+        task: &Task,
+        outcome: super::nexus_cancel::Outcome,
+    ) -> Result<()> {
+        use super::nexus_cancel::{CancelResult, InvocationResult, Outcome};
+        match outcome {
+            Outcome::Cancel(result) => {
+                let outcome = match result {
+                    CancelResult::Succeeded => NexusCancelOutcome::Accepted,
+                    CancelResult::AttemptFailed(err) => NexusCancelOutcome::Retry(err),
+                    CancelResult::Failed(err) => NexusCancelOutcome::Rejected(err),
+                };
+                self.save_nexus_cancel(task, outcome).await
+            }
+            Outcome::Start(result) => {
+                let outcome = match result {
+                    InvocationResult::Started { token, links } => NexusStartOutcome::Started {
+                        operation_token: token,
+                        links,
+                    },
+                    InvocationResult::Succeeded { result, links } => NexusStartOutcome::Succeeded { result, links },
+                    InvocationResult::Canceled(cause) => NexusStartOutcome::Unsuccessful(Unsuccessful { is_canceled: true, cause }),
+                    InvocationResult::Failed(cause) => NexusStartOutcome::Rejected(cause),
+                    InvocationResult::AttemptFailed(err) => NexusStartOutcome::Retry(err),
+                    InvocationResult::TimedOut(err) => {
+                        let Some(FailureInfo::TimeoutFailureInfo(info)) = err.failure_info else {
+                            return Err(Error::internal("missing Nexus timeout info"));
+                        };
+                        NexusStartOutcome::TimedOut(info.timeout_type())
+                    }
+                };
+                self.save_nexus_start(task, outcome).await
+            }
+        }
     }
 
     pub async fn save_nexus_start(&self, task: &Task, outcome: NexusStartOutcome) -> Result<()> {

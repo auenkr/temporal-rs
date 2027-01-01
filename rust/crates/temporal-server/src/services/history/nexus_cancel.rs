@@ -114,6 +114,7 @@ fn request_budget(
 }
 
 pub(super) struct DispatchClients<'a> {
+    pub workflow: bool,
     pub matching: &'a dyn MatchingClient,
     pub endpoints: &'a NexusEndpointManager,
     pub http: &'a reqwest::Client,
@@ -130,6 +131,7 @@ pub(super) async fn dispatch(
     mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
     let DispatchClients {
+        workflow,
         matching,
         endpoints,
         http,
@@ -168,6 +170,9 @@ pub(super) async fn dispatch(
         .and_then(|target| target.variant.as_ref());
     if spec.name.is_empty() {
         return failed(CallError::endpoint_not_registered());
+    }
+    if workflow && !matches!(target, Some(Variant::Worker(worker)) if worker.namespace_id == source.id()) {
+        return Err(Error::NotPorted("nonlocal workflow Nexus endpoint").into());
     }
     let minimum = nexus_operation::MIN_OUTBOUND_REQUEST_TIMEOUT
         .get(config)

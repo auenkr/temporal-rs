@@ -250,6 +250,8 @@ pub(super) fn validate_sequence(commands: &[Command]) -> Result<()> {
 }
 
 pub(super) struct Commands<'a> {
+    pub endpoints: Option<&'a temporal_persistence::manager::NexusEndpointManager>,
+    pub dynamic: &'a Arc<Collection>,
     pub versions: Option<&'a super::reset_versions::ResetVersions>,
     pub search: Option<&'a HistorySearchAttributes>,
     pub shard: &'a dyn ShardContext,
@@ -278,6 +280,162 @@ pub(super) struct Commands<'a> {
 }
 
 impl Commands<'_> {
+    async fn schedule_nexus(
+        &mut self,
+        attrs: temporal_proto::temporal::api::command::v1::ScheduleNexusOperationCommandAttributes,
+    ) -> Step<i64> {
+        use temporal_persistence::types::ListNexusEndpointsRequest;
+        use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
+
+        let ns = self.state.namespace();
+        let name = ns.name();
+        if attrs.endpoint == "__temporal_system"
+            || !attrs.nexus_header.is_empty()
+            || keys::nexus_operation::ENABLE_CHASM_WORKFLOW_OPERATIONS
+                .get(self.dynamic)
+                .value(name)
+        {
+            return Err(Error::NotPorted("Nexus workflow endpoint or headers").into());
+        }
+        let cause = Cause::BadScheduleNexusOperationAttributes;
+        let endpoints = self
+            .endpoints
+            .ok_or(Error::NotPorted("missing Nexus endpoint registry"))?;
+        let mut query = ListNexusEndpointsRequest {
+            page_size: 100,
+            ..Default::default()
+        };
+        loop {
+            let page = endpoints
+                .list_nexus_endpoints(&query)
+                .await
+                .map_err(Error::from)?;
+            for entry in page.entries {
+                let Some(spec) = &entry.endpoint.spec else {
+                    continue;
+                };
+                if spec.name != attrs.endpoint {
+                    continue;
+                }
+                let target = spec.target.as_ref().and_then(|target| target.variant.as_ref());
+                if !matches!(target, Some(Variant::Worker(worker)) if worker.namespace_id == ns.id() && !worker.task_queue.is_empty()) {
+                    return Err(Error::NotPorted("nonlocal Nexus workflow target").into());
+                }
+                return self.commit_nexus_schedule(attrs, entry.id);
+            }
+            if page.next_page_token.is_empty() {
+                return Err(fail(cause, format!("endpoint {:?} not found", attrs.endpoint)));
+            }
+            query.next_page_token = page.next_page_token;
+            query.last_known_table_version = page.table_version;
+        }
+    }
+
+    fn commit_nexus_schedule(
+        &mut self,
+        mut attrs: temporal_proto::temporal::api::command::v1::ScheduleNexusOperationCommandAttributes,
+        endpoint_id: String,
+    ) -> Step<i64> {
+        use crate::time::{Duration, from_proto_duration, to_proto_duration};
+        use temporal_chasm::hsm::nexus;
+        use temporal_dynamicconfig::keys::hsm_nexus_operation as config;
+        use temporal_proto::temporal::api::history::v1::NexusOperationScheduledEventAttributes;
+
+        let name = self.state.namespace().name();
+        let cause = Cause::BadScheduleNexusOperationAttributes;
+        for (field, len, limit) in [
+            ("Service", attrs.service.len(), config::MAX_SERVICE_NAME_LENGTH.get(self.dynamic).value(name)),
+            ("Operation", attrs.operation.len(), config::MAX_OPERATION_NAME_LENGTH.get(self.dynamic).value(name)),
+        ] {
+            if len as i64 > limit {
+                return Err(fail(cause, format!("ScheduleNexusOperationCommandAttributes.{field} exceeds length limit of {limit}")));
+            }
+        }
+        for (field, timeout) in [
+            ("ScheduleToCloseTimeout", &mut attrs.schedule_to_close_timeout),
+            ("ScheduleToStartTimeout", &mut attrs.schedule_to_start_timeout),
+            ("StartToCloseTimeout", &mut attrs.start_to_close_timeout),
+        ] {
+            temporal_common::timestamp::validate_and_cap(timeout.as_mut()).map_err(|err| {
+                fail(cause, format!("ScheduleNexusOperationCommandAttributes.{field} is invalid: {err}"))
+            })?;
+        }
+        self.limits.payload(
+            cause,
+            attrs.input.as_ref().map_or(0, size::payload),
+            "ScheduleNexusOperationCommandAttributes.Input exceeds size limit",
+        )?;
+        let limit = config::MAX_CONCURRENT_OPERATIONS.get(self.dynamic).value(name);
+        if nexus::operation_count(self.state.machines()) as i64 >= limit {
+            return Err(fail(
+                Cause::PendingNexusOperationsLimitExceeded,
+                format!("workflow has reached the pending nexus operation limit of {limit} for this namespace"),
+            ));
+        }
+        let run = self.state.execution_info().workflow_run_timeout;
+        let mut close = from_proto_duration(attrs.schedule_to_close_timeout.as_ref());
+        let max = config::MAX_OPERATION_SCHEDULE_TO_CLOSE_TIMEOUT.get(self.dynamic).value(name);
+        let run = from_proto_duration(run.as_ref());
+        if run > Duration::ZERO && (close == Duration::ZERO || close > run) {
+            close = run;
+            attrs.schedule_to_close_timeout = Some(to_proto_duration(close));
+        }
+        if max > Duration::ZERO && close > max {
+            close = max;
+            attrs.schedule_to_close_timeout = Some(to_proto_duration(close));
+        }
+        for timeout in [&mut attrs.schedule_to_start_timeout, &mut attrs.start_to_close_timeout] {
+            if close > Duration::ZERO && from_proto_duration(timeout.as_ref()) > close {
+                *timeout = attrs.schedule_to_close_timeout;
+            }
+        }
+        let (event, batch) = self.state.add_nexus_event(
+            NexusOperationScheduledEventAttributes {
+                endpoint: attrs.endpoint,
+                endpoint_id,
+                service: attrs.service,
+                operation: attrs.operation,
+                input: attrs.input,
+                schedule_to_close_timeout: attrs.schedule_to_close_timeout,
+                schedule_to_start_timeout: attrs.schedule_to_start_timeout,
+                start_to_close_timeout: attrs.start_to_close_timeout,
+                request_id: Uuid::new_v4().to_string(),
+                workflow_task_completed_event_id: self.completed,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        self.state.apply_nexus_event(batch, &event).map_err(Error::from)?;
+        Ok(event.event_id)
+    }
+
+    fn cancel_nexus(&mut self, id: i64) -> Step<i64> {
+        use temporal_chasm::hsm::{self, nexus};
+        use temporal_proto::temporal::api::history::v1::NexusOperationCancelRequestedEventAttributes;
+        let path = nexus::operation_path(id);
+        let cause = Cause::BadRequestCancelNexusOperationAttributes;
+        let buffered = self.state.has_buffered_nexus_terminal(id);
+        if !buffered && hsm::node(self.state.machines(), &path).is_err() {
+            return Err(Error::NotPorted("unresolved Nexus operation").into());
+        }
+        let (event, batch) = self.state.add_nexus_event(
+            NexusOperationCancelRequestedEventAttributes {
+                scheduled_event_id: id,
+                workflow_task_completed_event_id: self.completed,
+            },
+            |_| {},
+        );
+        match self.state.apply_nexus_event(batch, &event) {
+            Ok(()) => {}
+            Err(hsm::Error::NotFound(_)) if buffered => {}
+            Err(hsm::Error::AlreadyExists(_)) => {
+                return Err(fail(cause, format!("cancelation was already requested for an operation with scheduled event ID {id}")));
+            }
+            Err(error) => return Err(Error::from(error).into()),
+        }
+        Ok(event.event_id)
+    }
+
     pub async fn run(&mut self, commands: &[Command]) -> Step {
         validate_sequence(commands)?;
         for command in commands {
@@ -370,7 +528,7 @@ impl Commands<'_> {
                         "ScheduleNexusOperationCommandAttributes.NexusHeader must be empty when using __temporal_system endpoint",
                     ));
                 }
-                Err(Error::NotPorted("schedule Nexus operation").into())
+                self.schedule_nexus(attrs).await.map(Some)
             }
             (
                 Type::RequestCancelNexusOperation,
@@ -385,7 +543,7 @@ impl Commands<'_> {
                         ),
                     ));
                 }
-                Err(Error::NotPorted("cancel Nexus operation").into())
+                self.cancel_nexus(id).map(Some)
             }
             (kind, _) => Err(missing_attributes(kind, self.buffered)),
         }

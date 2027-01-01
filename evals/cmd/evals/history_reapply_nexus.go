@@ -3,17 +3,218 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
+	nexus "go.temporal.io/api/nexus/v1"
+	operator "go.temporal.io/api/operatorservice/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, target string, buffered bool) error {
+	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
+	defer cancel()
+	client := active.workflow
+	start, worker := smokeStartRequest(name), smokeStartRequest(name)
+	endpoint := worker.TaskQueue.Name
+	created, err := operator.NewOperatorServiceClient(active.conn).CreateNexusEndpoint(ctx, &operator.CreateNexusEndpointRequest{
+		Spec: &nexus.EndpointSpec{Name: endpoint, Target: &nexus.EndpointTarget{Variant: &nexus.EndpointTarget_Worker_{
+			Worker: &nexus.EndpointTarget_Worker{Namespace: name, TaskQueue: endpoint},
+		}}},
+	})
+	if err != nil {
+		return err
+	}
+	started, err := client.StartWorkflowExecution(ctx, start)
+	if err != nil {
+		return err
+	}
+	run := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: started.RunId}
+	poll := func() (*wf.PollWorkflowTaskQueueResponse, error) {
+		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: start.TaskQueue, Identity: start.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+			return nil, fmt.Errorf("workflow poll: %v", err)
+		}
+		return task, nil
+	}
+	task, err := poll()
+	if err != nil {
+		return err
+	}
+	payload := &common.Payload{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte("loopback")}
+	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION, Attributes: &command.Command_ScheduleNexusOperationCommandAttributes{
+		ScheduleNexusOperationCommandAttributes: &command.ScheduleNexusOperationCommandAttributes{Endpoint: endpoint, Service: "test", Operation: "echo", Input: payload, ScheduleToCloseTimeout: durationpb.New(time.Minute)},
+	}}
+	complete := func(cmd *command.Command) error {
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: start.Identity, Commands: []*command.Command{cmd}})
+		return err
+	}
+	if err := complete(schedule); err != nil {
+		return fmt.Errorf("schedule: %w", err)
+	}
+	before, err := fullLocalHistory(ctx, client, name, run)
+	if err != nil || len(before.GetEvents()) != 5 {
+		return fmt.Errorf("schedule history %v: %v", before, err)
+	}
+	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
+	if scheduled.GetWorkflowTaskCompletedEventId() != 4 || scheduled.GetEndpointId() != created.Endpoint.Id || scheduled.GetRequestId() == "" || !proto.Equal(scheduled.Input, payload) {
+		return fmt.Errorf("schedule linkage %v", scheduled)
+	}
+	fmt.Printf("Nexus scheduled request=%s\n", scheduled.RequestId)
+	pollNexus := func() (*wf.PollNexusTaskQueueResponse, error) {
+		call, stop := context.WithTimeout(ctx, 20*time.Second)
+		defer stop()
+		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+	}
+	var callback string
+	for attempt := 1; attempt <= 2; attempt++ {
+		job, err := pollNexus()
+		req := job.GetRequest().GetStartOperation()
+		if err != nil || req.GetRequestId() != scheduled.RequestId || !proto.Equal(req.GetPayload(), payload) || req.GetService() != "test" || req.GetOperation() != "echo" {
+			return fmt.Errorf("start attempt=%d request=%v: %v", attempt, req, err)
+		}
+		if attempt == 1 {
+			_, err = client.RespondNexusTaskFailed(ctx, &wf.RespondNexusTaskFailedRequest{
+				Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+				Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
+			})
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		for key, value := range req.CallbackHeader {
+			if strings.EqualFold(key, "Temporal-Callback-Token") {
+				callback = value
+			}
+		}
+		success := &nexus.StartOperationResponse{Variant: &nexus.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexus.StartOperationResponse_Async{OperationToken: "test-token"}}}
+		_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
+			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Response: &nexus.Response{Variant: &nexus.Response_StartOperation{StartOperation: success}},
+		})
+		if err != nil {
+			return err
+		}
+	}
+	token, err := commonnexus.DecodeCallbackToken(callback)
+	if err != nil {
+		return err
+	}
+	ref, err := commonnexus.NewCallbackTokenGenerator().DecodeCompletion(token)
+	if err != nil || ref.GetRequestId() != scheduled.RequestId || ref.GetRunId() != run.RunId {
+		return fmt.Errorf("invalid callback reference: %v", err)
+	}
+	if err := awaitRestoreFor(ctx, 15*time.Second, "Nexus async retry started", func(call context.Context) error {
+		h, err := fullLocalHistory(call, client, name, run)
+		if err != nil || len(h.GetEvents()) != 7 || h.Events[5].GetNexusOperationStartedEventAttributes().GetScheduledEventId() != 5 {
+			return fmt.Errorf("async start history %v: %v", h, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	key := uuid.MustParse(run.RunId)
+	row, err := db.sql(ctx, fmt.Sprintf("SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=8", key[:]))
+	if err != nil {
+		return err
+	}
+	version, err := strconv.ParseInt(row, 10, 64)
+	if err != nil {
+		return err
+	}
+	swap := resetSwap{target: target, nextID: 8}
+	if err := swap.replace(suite, active, db, start, run.RunId, version); err != nil {
+		return err
+	}
+	task, err = poll()
+	if err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	finish := func() error {
+		_, err := hs.NewHistoryServiceClient(conn).CompleteNexusOperation(ctx, &hs.CompleteNexusOperationRequest{
+			Completion: ref, OperationToken: "test-token", State: "succeeded", Outcome: &hs.CompleteNexusOperationRequest_Success{Success: payload},
+		})
+		return err
+	}
+	if buffered {
+		if err := finish(); err != nil {
+			return fmt.Errorf("buffer completion: %w", err)
+		}
+	}
+	if err := complete(&command.Command{CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &command.Command_RequestCancelNexusOperationCommandAttributes{
+		RequestCancelNexusOperationCommandAttributes: &command.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: 5},
+	}}); err != nil {
+		return fmt.Errorf("cancel command: %w", err)
+	}
+	if !buffered {
+		job, err := pollNexus()
+		if err != nil || job.GetRequest().GetCancelOperation().GetOperationToken() != "test-token" {
+			return fmt.Errorf("cancel poll %v: %v", job.GetRequest(), err)
+		}
+		_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
+			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Response: &nexus.Response{Variant: &nexus.Response_CancelOperation{CancelOperation: &nexus.CancelOperationResponse{}}},
+		})
+		if err != nil {
+			return err
+		}
+		if err := awaitRestoreFor(ctx, 15*time.Second, "cancel delivery acknowledged", func(call context.Context) error {
+			h, err := fullLocalHistory(call, client, name, run)
+			if err != nil || len(h.GetEvents()) < 11 || h.Events[10].GetNexusOperationCancelRequestCompletedEventAttributes().GetRequestedEventId() != 10 {
+				return fmt.Errorf("cancel history %v: %v", h, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := finish(); err != nil {
+			return fmt.Errorf("completion: %w", err)
+		}
+	}
+	final, err := fullLocalHistory(ctx, client, name, run)
+	if err != nil || len(final.GetEvents()) < 11 || final.Events[9].GetNexusOperationCancelRequestedEventAttributes().GetScheduledEventId() != 5 {
+		return fmt.Errorf("operation history %v: %v", final, err)
+	}
+	count := 0
+	for _, event := range final.Events {
+		if result := event.GetNexusOperationCompletedEventAttributes(); result != nil {
+			if result.ScheduledEventId != 5 || result.RequestId != scheduled.RequestId || !proto.Equal(result.Result, payload) || (buffered && event.EventId != 11) {
+				return fmt.Errorf("invalid completion: %v", event)
+			}
+			count++
+		}
+	}
+	if err := finish(); count != 1 || status.Code(err) != codes.NotFound {
+		return fmt.Errorf("terminal events=%d duplicate=%v", count, err)
+	}
+	after, err := fullLocalHistory(ctx, client, name, run)
+	if err != nil || !proto.Equal(final, after) {
+		return fmt.Errorf("duplicate changed history: %v", err)
+	}
+	fmt.Printf("Nexus delivery verified target=%s buffered=%t events=%d\n", target, buffered, len(final.Events))
+	return nil
+}
 
 func nexusCommandRejections(ctx context.Context, client wf.WorkflowServiceClient, name string) (func(context.Context) error, error) {
 	schedule := enums.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION

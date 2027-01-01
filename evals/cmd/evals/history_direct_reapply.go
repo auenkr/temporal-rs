@@ -282,6 +282,18 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 		}
 	}
+	if os.Getenv("REAPPLY_NEXUS_DELIVERY") == "true" {
+		if mode != "sender" || active.address != "127.0.0.1:7233" {
+			return fmt.Errorf("Nexus delivery needs isolated History peers")
+		}
+		for _, buffered := range []bool{false, true} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if err := nexusDelivery(ctx, active, db, name, target, buffered); err != nil {
+					return fmt.Errorf("Nexus delivery target=%s buffered=%t: %w", target, buffered, err)
+				}
+			}
+		}
+	}
 	if os.Getenv("REAPPLY_EXTERNAL_RESET") == "true" {
 		if mode != "sender" || active.address != "127.0.0.1:7233" {
 			return fmt.Errorf("external reset requires isolated Rust and Go peers")
