@@ -133,6 +133,15 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	ids := []string{"first", "second"}
 	buffered := os.Getenv("RAW_ACTIVITY_BUFFERED") == "true"
 	mixed := os.Getenv("RAW_ACTIVITY_MIXED") == "true"
+	retryMixed := os.Getenv("RAW_ACTIVITY_MIXED_RETRY") == "true"
+	const retryWorker = "mixed-retry-worker"
+	var prior *failure.Failure
+	validStart := func(i int, a *history.ActivityTaskStartedEventAttributes) bool {
+		if retryMixed && i == 1 {
+			return prior != nil && a.GetAttempt() == 2 && a.GetIdentity() == retryWorker && proto.Equal(a.GetLastFailure(), prior)
+		}
+		return a.GetAttempt() == 1 && a.GetLastFailure() == nil
+	}
 	var signals []*history.WorkflowExecutionSignaledEventAttributes
 	var held *wf.PollWorkflowTaskQueueResponse
 	var err error
@@ -181,8 +190,26 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 				SignalName: s.SignalName, RequestId: s.RequestId, Identity: s.Identity, Input: s.Input,
 			})
 		}
+		worker := req.Identity
+		if retryMixed && i == 1 {
+			if held == nil || len(signals) != 1 {
+				return nil, fmt.Errorf("retry requires a held task and buffered signal")
+			}
+			prior = &failure.Failure{Message: "retry second " + run.RunId, Source: req.Identity, FailureInfo: &failure.Failure_ApplicationFailureInfo{
+				ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TransientMixed", Details: payload(10)},
+			}}
+			if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: tokens[ids[i]], Identity: worker, Failure: prior}); err != nil {
+				return nil, fmt.Errorf("fail mixed activity: %w", err)
+			}
+			worker = retryWorker
+			next, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: worker})
+			if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) || next.ActivityId != ids[i] || next.Attempt != 2 || len(next.TaskToken) == 0 || bytes.Equal(tokens[ids[i]], next.TaskToken) || !proto.Equal(next.Input, payload(2)) {
+				return nil, fmt.Errorf("mixed retry pickup attempt=%d: %v", next.GetAttempt(), err)
+			}
+			tokens[ids[i]] = next.TaskToken
+		}
 		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
-			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: results[i],
+			Namespace: name, TaskToken: tokens[ids[i]], Identity: worker, Result: results[i],
 		}); err != nil {
 			return nil, fmt.Errorf("complete %s: %w", ids[i], err)
 		}
@@ -242,7 +269,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			start, done := events[offset], events[offset+1]
 			a := done.GetActivityTaskCompletedEventAttributes()
 			schedule := schedules[ids[i]]
-			if schedule == 0 || start.EventId >= 0 || done.EventId >= 0 || start.GetActivityTaskStartedEventAttributes().GetScheduledEventId() != schedule || a.GetScheduledEventId() != schedule || !proto.Equal(a.GetResult(), results[i]) {
+			if !validStart(i, start.GetActivityTaskStartedEventAttributes()) || schedule == 0 || start.EventId >= 0 || done.EventId >= 0 || start.GetActivityTaskStartedEventAttributes().GetScheduledEventId() != schedule || a.GetScheduledEventId() != schedule || !proto.Equal(a.GetResult(), results[i]) {
 				return nil, fmt.Errorf("wrong buffered activity %s", ids[i])
 			}
 		}
@@ -272,6 +299,9 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	var task, pending, started int64
 	var intermediate int64
 	for _, event := range want.Events {
+		if event.GetActivityTaskFailedEventAttributes() != nil {
+			return nil, fmt.Errorf("unexpected terminal parallel activity failure")
+		}
 		if event.GetWorkflowTaskScheduledEventAttributes() != nil {
 			pending = event.EventId
 		}
@@ -301,16 +331,22 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			if i >= len(ids) || a.WorkflowTaskCompletedEventId != task || task == 0 || a.ActivityId != ids[i] || !proto.Equal(a.Input, payload(byte(i+1))) {
 				return nil, fmt.Errorf("wrong parallel schedule %d", event.EventId)
 			}
+			if retryMixed && i == 1 && (a.GetRetryPolicy().GetMaximumAttempts() != 2 || a.RetryPolicy.InitialInterval.AsDuration() != time.Second) {
+				return nil, fmt.Errorf("wrong mixed retry policy")
+			}
 			scheduled = append(scheduled, event.EventId)
 		}
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
-			if len(scheduled) != len(ids) || !slices.Contains(scheduled, a.ScheduledEventId) || starts[a.ScheduledEventId] != 0 || a.Attempt != 1 || a.LastFailure != nil {
+			if len(scheduled) != len(ids) || !slices.Contains(scheduled, a.ScheduledEventId) || starts[a.ScheduledEventId] != 0 || !validStart(slices.Index(scheduled, a.ScheduledEventId), a) {
 				return nil, fmt.Errorf("wrong parallel start %d", event.EventId)
 			}
 			if buffered && len(starts) > 0 && (intermediate == 0 || event.EventId <= intermediate) {
 				return nil, fmt.Errorf("activity start escaped buffer %d", event.EventId)
 			}
 			starts[a.ScheduledEventId] = event.EventId
+			if a.Attempt == 2 {
+				fmt.Printf("bootstrap mixed retry schedule=%d start=%d attempt=%d worker=%s failure=%s\n", a.ScheduledEventId, event.EventId, a.Attempt, a.Identity, a.LastFailure.GetApplicationFailureInfo().GetType())
+			}
 		}
 		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
 			i := len(ids) - 1 - len(completed)

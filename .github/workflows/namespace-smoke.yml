@@ -481,6 +481,7 @@ jobs:
           RAW_BOTH_RELAYS: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays') }}
           RAW_READINESS: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready') }}
           RAW_MULTI_READY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi') }}
+          RAW_ACTIVITY_MIXED_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-interleaved-buffered-mixed-retry-') }}
           RAW_ACTIVITY_MIXED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-interleaved-buffered-mixed-') }}
           RAW_ACTIVITY_BUFFERED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-interleaved-buffered-') }}
           RAW_ACTIVITY_INTERLEAVED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-interleaved-') }}
