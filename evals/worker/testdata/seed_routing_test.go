@@ -7,8 +7,8 @@ import (
 	dep "go.temporal.io/server/api/deployment/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"os"
 	"time"
- "os"
 )
 
 // Copied into both the pinned Go source overlay and the destination fixture.
@@ -24,7 +24,7 @@ func seedRoute(green bool) *p.TaskQueueUserData {
 	return &p.TaskQueueUserData{Clock: stamp, PerType: map[int32]*p.TaskQueueTypeUserData{int32(enums.TASK_QUEUE_TYPE_WORKFLOW): {DeploymentData: &p.DeploymentData{DeploymentsData: map[string]*p.WorkerDeploymentData{"seed-fleet": fleet}}}}}
 }
 
-func seedRoutingScope()bool{
- scope:=os.Getenv("SEED_SCOPE")
- return scope=="routing" || scope=="opposed"
+func seedRoutingScope() bool {
+	scope := os.Getenv("SEED_SCOPE")
+	return scope == "routing" || scope == "opposed"
 }

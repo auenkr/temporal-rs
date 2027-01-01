@@ -343,11 +343,14 @@ func TestSeedMatchingReplay(t *testing.T) {
 			}
 			require.True(t, proto.Equal(winner, got.GetUserData().GetData()))
 			if seedRoutingScope() {
-				route:=winner.GetPerType()[int32(enums.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["seed-fleet"].GetRoutingConfig()
- build:=route.GetCurrentDeploymentVersion().GetBuildId()
- t.Logf("%s recovered route=%s revision=%d clock=%d",label,build,route.GetRevisionNumber(),winner.GetClock().GetWallClock())
- verifySeedRoute(t, ctx, cli.WorkflowService(), ns,build)
- if scope=="opposed" {_,err=fmt.Fprintf(trace,"%s delivered=%s revision=%d\n",label,build,route.GetRevisionNumber());require.NoError(t,err)}
+				route := winner.GetPerType()[int32(enums.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["seed-fleet"].GetRoutingConfig()
+				build := route.GetCurrentDeploymentVersion().GetBuildId()
+				t.Logf("%s recovered route=%s revision=%d clock=%d", label, build, route.GetRevisionNumber(), winner.GetClock().GetWallClock())
+				verifySeedRoute(t, ctx, cli.WorkflowService(), ns, build)
+				if scope == "opposed" {
+					_, err = fmt.Fprintf(trace, "%s delivered=%s revision=%d\n", label, build, route.GetRevisionNumber())
+					require.NoError(t, err)
+				}
 			}
 		}
 	}
@@ -427,19 +430,24 @@ func raceSeedD(t *testing.T, parent context.Context, db *pgx.Conn, stale *m.Appl
 	if seedRoutingScope() {
 		winner = seedRoute(true)
 	}
-	incoming:=winner
- firstStored:=stale.UserData
- if os.Getenv("SEED_SCOPE")=="opposed" {
- // Green has a higher deployment revision but an older parent clock.
- // An equal-clock replay of blue replaces the entire merged snapshot.
- incoming=seedRoute(true)
- incoming.Clock.WallClock=100
- merged:=seedRoute(true)
- merged.Clock=seedRoute(false).Clock
- winner=merged
- if freshFirst {firstStored=merged;winner=seedRoute(false)}
- } else if freshFirst {firstStored=incoming}
- fresh := &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: incoming}
+	incoming := winner
+	firstStored := stale.UserData
+	if os.Getenv("SEED_SCOPE") == "opposed" {
+		// Green has a higher deployment revision but an older parent clock.
+		// An equal-clock replay of blue replaces the entire merged snapshot.
+		incoming = seedRoute(true)
+		incoming.Clock.WallClock = 100
+		merged := seedRoute(true)
+		merged.Clock = seedRoute(false).Clock
+		winner = merged
+		if freshFirst {
+			firstStored = merged
+			winner = seedRoute(false)
+		}
+	} else if freshFirst {
+		firstStored = incoming
+	}
+	fresh := &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: incoming}
 	first, second := stale, fresh
 	if freshFirst {
 		first, second = fresh, stale
@@ -499,7 +507,7 @@ func raceSeedD(t *testing.T, parent context.Context, db *pgx.Conn, stale *m.Appl
 	unlock(4)
 	blocked(5)
 	verify(4, firstStored, "firstcommit")
-	t.Logf("overlapping D first committed clock=%d second input clock=%d first input clock=%d", firstStored.Clock.WallClock, second.UserData.Clock.WallClock,first.UserData.Clock.WallClock)
+	t.Logf("overlapping D first committed clock=%d second input clock=%d first input clock=%d", firstStored.Clock.WallClock, second.UserData.Clock.WallClock, first.UserData.Clock.WallClock)
 	unlock(5)
 	ra, rb := <-a, <-b
 	require.NoError(t, ra.err)
@@ -514,7 +522,7 @@ func raceSeedD(t *testing.T, parent context.Context, db *pgx.Conn, stale *m.Appl
 
 // No version override or worker service. Only private pollers can take the
 // first workflow task in this freshly registered namespace.
-func verifySeedRoute(t *testing.T, parent context.Context, svc ws.WorkflowServiceClient, ns,expected string) {
+func verifySeedRoute(t *testing.T, parent context.Context, svc ws.WorkflowServiceClient, ns, expected string) {
 	t.Helper()
 	require.True(t, strings.HasPrefix(ns, "evals-migration-"))
 	ctx, cancel := context.WithTimeout(parent, 35*time.Second)
@@ -532,10 +540,12 @@ func verifySeedRoute(t *testing.T, parent context.Context, svc ws.WorkflowServic
 	polls, stop := context.WithCancel(ctx)
 	defer stop()
 	// A restored blue-only snapshot has no green member. Avoid registering a
- // missing deployment version by polling only existing members.
- builds:=[]string{"blue","green"}
- if expected=="blue" {builds=builds[:1]}
- for _, build := range builds {
+	// missing deployment version by polling only existing members.
+	builds := []string{"blue", "green"}
+	if expected == "blue" {
+		builds = builds[:1]
+	}
+	for _, build := range builds {
 		go func(build string) {
 			task, err := svc.PollWorkflowTaskQueue(polls, &ws.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: q, Kind: enums.TASK_QUEUE_KIND_NORMAL}, Identity: "seed-" + build, DeploymentOptions: &deployment.WorkerDeploymentOptions{DeploymentName: "seed-fleet", BuildId: build, WorkerVersioningMode: enums.WORKER_VERSIONING_MODE_VERSIONED}})
 			results <- result{build, task, err}
@@ -548,10 +558,12 @@ func verifySeedRoute(t *testing.T, parent context.Context, svc ws.WorkflowServic
 	require.Equal(t, id, got.task.GetWorkflowExecution().GetWorkflowId())
 	require.Equal(t, run.GetRunId(), got.task.GetWorkflowExecution().GetRunId())
 	stop()
-	if len(builds)==2 {other := <-results
-	require.Equal(t, "blue", other.build)
-	require.Empty(t, other.task.GetTaskToken())}
+	if len(builds) == 2 {
+		other := <-results
+		require.Equal(t, "blue", other.build)
+		require.Empty(t, other.task.GetTaskToken())
+	}
 	_, err = svc.TerminateWorkflowExecution(ctx, &ws.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: got.task.WorkflowExecution, Reason: "private route verified"})
 	require.NoError(t, err)
-	t.Logf("private workflow delivered to %s after restart namespace=%s run=%s", got.build,ns, run.RunId)
+	t.Logf("private workflow delivered to %s after restart namespace=%s run=%s", got.build, ns, run.RunId)
 }
