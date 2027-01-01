@@ -1387,3 +1387,66 @@ reconnect. These finite synthetic tests leave long outages, filter saturation,
 larger histories, other task mixes, real network variance and concurrent
 ownership changes unverified. Empty updates still require validation and
 actual intervening tasks still break groups.
+
+## Delayed LOW deadline starvation and complete catch-up
+
+The receiver audit found a reproducible availability gap in the supported
+forced LOW path. The stream pinned Unavailable but immediately exited on
+DeadlineExceeded. The same blocked prefix could prevent all later unrelated
+imports. Prioritize this over widening snapshot ownership rules because it
+stalls otherwise supported histories and needs no new persistence semantics.
+
+[Baseline and pinned Go controls](https://github.com/auenkr/temporal-rs/actions/runs/53159290873)
+at `e834a5e2a172ed913f2c625b03860b61b786b866` used the preceding sender-first
+2→4 sequential replacement cases with the same Go pin. Manual n64wavedl
+returns DeadlineExceeded on even gated probe indices, Unavailable on the
+others and the retry middle. The unchanged Rust receiver logged repeated
+independent read deadlines about two seconds apart. It saw 0/6, 0/12 and
+0/18 while wire and durable LOW stayed at 3147111. Both Go controls saw
+6/6, 12/12 and 18/18. Ordinary n64wave passed on both receivers.
+
+[Changed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53160162923)
+at `925eba0ca369c6c83169a540ce04ee4b3f8554c2` passed both deadline trials and
+the ordinary control. Treat a delayed snapshot service deadline as an
+unknown outcome. Block its workflow across run IDs and retain the original
+error for stream replay. Only independent delayed IDs can proceed within
+the existing two-second window, eight-write group and bounded read-ahead.
+No extra RPC attempts or ACKs are issued by the error handler. The change
+also covers service deadlines during apply. The experiment injected read
+deadlines only, with no claim of testing a lost commit response.
+
+Times in ms for the mixed-error cases, in trial order. First healthy is the
+first exact local history observed among six, sampled about every 150 ms.
+It and healthy read start at the first healthy enqueue and the latter
+includes the four-wave schedule. Read means the last successful nonempty
+terminal source page observed per cohort before cover, measured at the
+relay before forwarding. Each restored cohort starts at its own release.
+Cover includes fresh ACK, persisted progress and exact local histories.
+Drain adds retry-chain verification, duplicate replay, ID reuse and pending
+work checks. The subsequent reconnect is outside these timers.
+
+| Interval | Go | Rust |
+| --- | --- | --- |
+| First healthy | 219 / 198 | 1944 / 423 |
+| Last healthy read | 13452 / 13207 | 14147 / 13564 |
+| First restored group read | 3614 / 4986 | 4011 / 4976 |
+| Final restored group read | 4217 / 4931 | 3701 / 4555 |
+| Final release to cover | 6872 / 6705 | 7158 / 7314 |
+| Final release to drain | 7757 / 7455 | 7882 / 8178 |
+| Middle release to drain | 13884 / 16686 | 17491 / 15523 |
+| First healthy enqueue to drain | 36428 / 38753 | 39005 / 37822 |
+
+Rust saw all 6, 12 and 18 at the successive holds. Maximum failed reads
+per extra gate at partial recovery were 9/8 versus Go 12/13, within 100.
+Both Rust trials covered 4194390 durably at 4194391 and verified 87/87
+before and after reconnect with exact 11/5/5 retry histories. Ordinary
+control final-release drain was 8605 ms Go, 7810 ms Rust before and 8626 ms
+Rust after. First visibility remains variable and these samples do not
+establish a throughput or latency guarantee.
+
+Remaining receiver gaps include isolated lanes, non-forced or non-LOW
+workflow snapshots, legacy mapped Verify DLQ and unsupported mapped task
+kinds. Remote snapshot import also rejects some competing owners, forks,
+mixed pending work and successor chains. These require separate fixtures
+and validation. Real network partitions, simultaneous owners and unbounded
+backlogs remain outside this sequential loopback experiment.
