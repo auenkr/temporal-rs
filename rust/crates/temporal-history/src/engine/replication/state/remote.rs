@@ -4313,6 +4313,74 @@ mod tests {
     }
 
     #[test]
+    fn delayed_cancel_checks_timer_links_and_work_counts() {
+        let timer = event(
+            8,
+            TimerStartedEventAttributes {
+                timer_id: "fire".into(),
+                ..Default::default()
+            },
+        );
+        let check = |id: &str, started, count| {
+            let mut replay = CancelReplay {
+                timers: 1,
+                ..Default::default()
+            };
+            let snapshot = WorkflowMutableState {
+                execution_info: Some(WorkflowExecutionInfo {
+                    user_timer_count: count,
+                    ..Default::default()
+                }),
+                next_event_id: 14,
+                ..Default::default()
+            };
+            let fire = event(
+                9,
+                TimerFiredEventAttributes {
+                    timer_id: id.into(),
+                    started_event_id: started,
+                    ..Default::default()
+                },
+            );
+            let schedule = event(10, WorkflowTaskScheduledEventAttributes::default());
+            let phase = replay.advance(
+                RootBatch::TimerFire,
+                &[fire, schedule],
+                Some(&timer),
+                &snapshot,
+            )?;
+            let start = event(
+                11,
+                WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: 10,
+                    ..Default::default()
+                },
+            );
+            let phase = replay.advance(phase, &[start], None, &snapshot)?;
+            let done = event(
+                12,
+                WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 10,
+                    started_event_id: 11,
+                    ..Default::default()
+                },
+            );
+            let close = event(
+                13,
+                WorkflowExecutionCanceledEventAttributes {
+                    workflow_task_completed_event_id: 12,
+                    ..Default::default()
+                },
+            );
+            replay.advance(phase, &[done, close], None, &snapshot)
+        };
+        assert_eq!(check("fire", 8, 1).unwrap(), RootBatch::Closed);
+        assert!(check("other", 8, 1).is_err());
+        assert!(check("fire", 7, 1).is_err());
+        assert!(check("fire", 8, 2).is_err());
+    }
+
+    #[test]
     fn client_cancel_rejects_partial_requests_and_wrong_schedule() {
         let status = WorkflowExecutionStatus::Canceled;
         let check = |external, scheduled| {

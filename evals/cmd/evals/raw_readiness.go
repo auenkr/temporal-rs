@@ -210,6 +210,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 			return err
 		}
 	}
+	if os.Getenv("RAW_CANCEL_WORK") == "true" {
+		if err := r.replayTerminalProbes(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.checkSender(standby, "reconnect"); err != nil {
 		return err
 	}
