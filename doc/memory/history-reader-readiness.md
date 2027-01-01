@@ -1033,3 +1033,37 @@ past the task. After exact CAS restoration, both reached 13 events and
 ACK 3145736, one delivery on 1→1 and no sibling history. The final check
 waited for durable progression after a further reconnect. Only 1→1 carried
 workflow history; the other mappings were checked for seeds and isolation.
+
+## Tiered required reader scopes
+
+This supersedes the single-lane restriction above. With an explicit required
+reader policy and `history.EnableReplicationTaskTieredProcessing` enabled,
+Rust seeds three canonical immediate scopes in the new shard row. Pinned
+Go `stream_sender.go` and `replication_reader_group.go:priorityScopeIndex`
+order them as `[min(high, low), high, low]`. Required readers reject missing
+lanes rather than treating a single scope as proof of both. This is not an
+in-place mode migration. Unprotected readers retain the normal fallback.
+
+Acquisition validates the configured scope count, canonical ranges and
+predicates, aggregate minimum and range limits. Reconnect bounds each
+durable lane by its own live position, not by the slower lane. Cleanup uses
+the aggregate minimum. Changing tier mode under a required reader does not
+authorize a different layout on reconnect.
+
+[53062600614](https://github.com/auenkr/temporal-rs/actions/runs/53062600614)
+at `a9c32d601` passed both `probe=rollback`, `cancellation_stream=tiered`
+jobs with Rust History sending to pinned Go after promotion, stable Rust
+Matching, no fixture admission gate and normal shard persistence timing.
+After killing History before the first reverse ACK, both rows held `[1,1,1]`.
+The eval removed the low scope or raised the aggregate above the minimum.
+Rust refused cold acquisition and warm reconnect in each case. Between
+faults the eval installed valid unequal positions `[1,2,1]` or `[1,1,2]`
+below the first allocated task. Acquisition preserved them through the
+next restart; these were controlled inputs, not naturally induced lag.
+
+During the warm fault the immediate cancellation was already durable but
+passive history stayed at 10 with no delivery or ACK past the task. Restoring
+the valid row delivered high task 3145735 once, with 13 events and ACK
+3145736 across another reconnect. Final success required the durable minimum
+past the task. These equal-shard jobs did not exercise a low-priority payload
+or a combined unequal-shard/tiered topology.
