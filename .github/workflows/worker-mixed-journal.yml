@@ -1,8 +1,5 @@
 name: Mixed stock Go and journal Rust Worker handoffs
 on:
-  push:
-    branches: [t3/appointy-batch-progress-reporting]
-    paths: [.github/workflows/worker-mixed-journal.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [go-source]
+        scenario: [go-source, rust-source, rust-boundary]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
