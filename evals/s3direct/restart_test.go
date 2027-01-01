@@ -39,7 +39,8 @@ import (
 
 func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
-	final := os.Getenv("ARCHIVE_MODE") == "final" || outage
+	transient := os.Getenv("ARCHIVE_MODE") == "transient"
+	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
@@ -96,6 +97,9 @@ func TestS3DirectRestart(t *testing.T) {
 	var attemptsInGroup int
 	var lastHead time.Time
 	var retryGaps []time.Duration
+	var probeReads bool
+	probeTimes := map[string][]time.Time{}
+	payloads := map[string][]byte{}
 	started := make(chan time.Time, 1)
 	held := make(chan struct{})
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +122,33 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		index := filepath.Base(key)
 		mu.Lock()
+		var upload []byte
+		if r.Method == "PUT" {
+			var err error
+			upload, err = io.ReadAll(r.Body)
+			if err != nil {
+				mu.Unlock()
+				w.WriteHeader(400)
+				return
+			}
+		}
+		if transient && (r.Method == "PUT" || (probeReads && r.Method == "GET")) {
+			op := r.Method + index
+			probeTimes[op] = append(probeTimes[op], time.Now())
+			if r.Method == "PUT" {
+				if previous, ok := payloads[key]; ok && !bytes.Equal(previous, upload) {
+					t.Errorf("%s changed payload on retry", op)
+				}
+				payloads[key] = upload
+			}
+			if len(probeTimes[op]) <= 2 {
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+				return
+			}
+		}
 		if measuring {
 			now := time.Now()
 			if outageStart.IsZero() && index == "2" && r.Method == "HEAD" {
@@ -160,13 +191,7 @@ func TestS3DirectRestart(t *testing.T) {
 				w.WriteHeader(409)
 				return
 			}
-			data, err := io.ReadAll(r.Body)
-			if err != nil {
-				mu.Unlock()
-				w.WriteHeader(400)
-				return
-			}
-			objects[key] = data
+			objects[key] = upload
 			mu.Unlock()
 			if index == fmt.Sprint(heldIndex) {
 				close(held)
@@ -661,10 +686,16 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	traverse := func(version int64) [][]byte {
 		t.Helper()
+		mu.Lock()
+		probeReads = transient && impl["frontend"] == first
+		mu.Unlock()
 		tokens := [][]byte{nil}
 		for i := range pages {
 			tokens = append(tokens, page(version, i, tokens[i]))
 		}
+		mu.Lock()
+		probeReads = false
+		mu.Unlock()
 		t.Logf("%s frontend PID %d page lengths %d %d %d cursors %q", impl["frontend"], servers.PIDs()["frontend"], len(pages[0].Events), len(pages[1].Events), len(pages[2].Events), tokens[1:3])
 		return tokens
 	}
@@ -711,6 +742,22 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	defer mu.Unlock()
 	if strings.Join(puts, " ") != "0 1 2" {
 		t.Fatalf("duplicate or missing PUTs %v", puts)
+	}
+	if transient {
+		for _, method := range []string{"PUT", "GET"} {
+			var gaps []time.Duration
+			for i := range parts {
+				op := method + fmt.Sprint(i)
+				times := probeTimes[op]
+				if len(times) != 3 {
+					t.Fatalf("%s expected two 503s then success, got %d attempts", op, len(times))
+				}
+				for j := 1; j < len(times); j++ {
+					gaps = append(gaps, times[j].Sub(times[j-1]).Round(time.Millisecond))
+				}
+			}
+			t.Logf("%s transient %s gaps %v", first, method, gaps)
+		}
 	}
 	t.Logf("read %d archived events after deletion, PUTs %v, recovery PUTs %d", len(live.Events), puts, len(puts)-len(committed))
 }
