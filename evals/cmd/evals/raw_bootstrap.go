@@ -93,7 +93,11 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 		return fmt.Errorf("missing captured LOW bootstrap snapshot")
 	}
 	last := b.want.Events[len(b.want.Events)-1]
-	if os.Getenv("RAW_ACTIVITY_ROOT") == "true" && (request.WorkflowState.GetExecutionInfo().GetActivityCount() != 1 || len(request.WorkflowState.ActivityInfos) != 0) {
+	wantActivities := int64(1)
+	if os.Getenv("RAW_ACTIVITY_PARALLEL") == "true" {
+		wantActivities = 2
+	}
+	if os.Getenv("RAW_ACTIVITY_ROOT") == "true" && (request.WorkflowState.GetExecutionInfo().GetActivityCount() != wantActivities || len(request.WorkflowState.ActivityInfos) != 0) {
 		return fmt.Errorf("snapshot has inconsistent completed activity state")
 	}
 	wantStatus := api.WORKFLOW_EXECUTION_STATUS_TERMINATED

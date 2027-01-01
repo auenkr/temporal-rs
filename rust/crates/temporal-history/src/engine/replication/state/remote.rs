@@ -34,6 +34,8 @@ enum RootBatch {
     InputCompletion(i64),
     TaskCompletion,
     ActivityStart(i64),
+    ParallelStarts(i64, i64),
+    ParallelRemaining(i64, i64),
     ActivityCompletion(i64, i64),
     Termination,
     RunTimeout,
@@ -128,6 +130,34 @@ impl RootBatch {
         Ok(())
     }
 
+    fn check_activity_schedule(schedule: &HistoryEvent, task: i64) -> Result<()> {
+        let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+        if attrs.workflow_task_completed_event_id != task
+            || attrs.activity_id.is_empty()
+            || attrs.activity_type.as_ref().is_none_or(|ty| ty.name.is_empty())
+            || attrs.session_options.is_some()
+            || attrs.use_workflow_build_id
+        {
+            return Err(Error::invalid_argument("invalid completed activity schedule"));
+        }
+        Ok(())
+    }
+
+    fn parallel_result(start: &HistoryEvent, done: &HistoryEvent) -> Result<i64> {
+        let picked = ActivityTaskStartedEventAttributes::of(start)?;
+        let result = ActivityTaskCompletedEventAttributes::of(done)?;
+        if start.event_type() != EventType::ActivityTaskStarted
+            || done.event_type() != EventType::ActivityTaskCompleted
+            || picked.attempt != 1
+            || picked.last_failure.is_some()
+            || result.scheduled_event_id != picked.scheduled_event_id
+            || result.started_event_id != start.event_id
+        {
+            return Err(Error::invalid_argument("invalid parallel activity result"));
+        }
+        Ok(picked.scheduled_event_id)
+    }
+
     // A retry-enabled activity can persist its start together with its
     // result. Retain the schedule across batches in either representation.
     fn completed_activity(
@@ -139,20 +169,47 @@ impl RootBatch {
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid completed activity chain");
         match (self, batch) {
+            (Self::TaskCompletion, [done, first, second])
+                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            {
+                self.check_completion(done)?;
+                for schedule in [first, second] {
+                    if schedule.event_type() != EventType::ActivityTaskScheduled {
+                        return Err(invalid());
+                    }
+                    Self::check_activity_schedule(schedule, done.event_id)?;
+                }
+                if ActivityTaskScheduledEventAttributes::of(first)?.activity_id
+                    == ActivityTaskScheduledEventAttributes::of(second)?.activity_id
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::ParallelStarts(first.event_id, second.event_id))
+            }
+            // Retry-enabled starts are persisted with their results. Only the
+            // first result schedules a workflow task, which stays pending.
+            (Self::ParallelStarts(a, b), [start, done, task])
+                if task.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let id = Self::parallel_result(start, done)?;
+                let remaining = if id == a { b } else if id == b { a } else { return Err(invalid()) };
+                WorkflowTaskScheduledEventAttributes::of(task)?;
+                *completed += 1;
+                Ok(Self::ParallelRemaining(remaining, task.event_id))
+            }
+            (Self::ParallelRemaining(id, task), [start, done]) => {
+                if Self::parallel_result(start, done)? != id {
+                    return Err(invalid());
+                }
+                *completed += 1;
+                Ok(Self::InputReceived(task))
+            }
             (Self::TaskCompletion, [done, schedule])
                 if done.event_type() == EventType::WorkflowTaskCompleted
                     && schedule.event_type() == EventType::ActivityTaskScheduled =>
             {
                 self.check_completion(done)?;
-                let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
-                if attrs.workflow_task_completed_event_id != done.event_id
-                    || attrs.activity_id.is_empty()
-                    || attrs.activity_type.as_ref().is_none_or(|ty| ty.name.is_empty())
-                    || attrs.session_options.is_some()
-                    || attrs.use_workflow_build_id
-                {
-                    return Err(invalid());
-                }
+                Self::check_activity_schedule(schedule, done.event_id)?;
                 Ok(Self::ActivityStart(schedule.event_id))
             }
             (Self::ActivityStart(schedule), [start, rest @ ..])
@@ -200,9 +257,11 @@ impl RootBatch {
                 *completed += 1;
                 Ok(Self::TaskStart)
             }
-            (Self::Start, [_, _]) | (Self::TaskStart, [_]) | (Self::TaskCompletion, [_, _]) => {
+            (Self::Start, [_, _])
+            | (Self::TaskStart | Self::InputReceived(_), [_])
+            | (Self::TaskCompletion | Self::InputCompletion(_), [_, _]) => {
                 let next = self.validate(batch, WorkflowExecutionStatus::Completed, last, "")?;
-                if matches!(next, Self::TaskStart | Self::TaskCompletion | Self::Closed) {
+                if matches!(next, Self::TaskStart | Self::TaskCompletion | Self::InputCompletion(_) | Self::Closed) {
                     Ok(next)
                 } else {
                     Err(invalid())
