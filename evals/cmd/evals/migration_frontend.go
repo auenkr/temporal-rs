@@ -633,7 +633,7 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 // The SDK process owns its token throughout. Only readiness and release markers
 // cross the process boundary, after the pending heartbeat has been observed.
 type heldMigration struct {
-	cmd *exec.Cmd
+	cmd  *exec.Cmd
 	done chan error
 	gate string
 }
@@ -679,7 +679,7 @@ func (h *heldMigration) phase(ctx context.Context, dir, ns, impl string, phase i
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(100 * time.Millisecond):
-				if _, err := os.Stat(h.gate+".ready"); err == nil {
+				if _, err := os.Stat(h.gate + ".ready"); err == nil {
 					return nil
 				} else if !os.IsNotExist(err) {
 					return err

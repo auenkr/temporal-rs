@@ -371,7 +371,7 @@ func heartbeatMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) 
 func runMigrationSeed(ctx workflow.Context, input []byte, timeout, heartbeat time.Duration) ([]byte, error) {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: timeout,
-		HeartbeatTimeout: heartbeat,
+		HeartbeatTimeout:    heartbeat,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
 	})
 	var result []byte
@@ -408,9 +408,9 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		worker.SetStickyWorkflowCacheSize(0)
 	}
 	prefix := filepath.Join(dir, queue)
-	limit := 75*time.Second
+	limit := 75 * time.Second
 	if heartbeat {
-		limit = 115*time.Second
+		limit = 115 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
@@ -535,8 +535,8 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				return p
 			}
 			before := pending()
-			for deadline := time.Now().Add(10*time.Second); before.GetLastHeartbeatTime() == nil && time.Now().Before(deadline); {
-				time.Sleep(100*time.Millisecond)
+			for deadline := time.Now().Add(10 * time.Second); before.GetLastHeartbeatTime() == nil && time.Now().Before(deadline); {
+				time.Sleep(100 * time.Millisecond)
 				before = pending()
 			}
 			require.NotNil(t, before.GetLastHeartbeatTime())
@@ -551,11 +551,11 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			if stage != "control" {
 				require.NoError(t, os.WriteFile(prefix+".ready", nil, 0600))
 				for {
-					if _, err := os.Stat(prefix+".release"); err == nil {
+					if _, err := os.Stat(prefix + ".release"); err == nil {
 						break
 					}
 					require.NoError(t, ctx.Err())
-					time.Sleep(100*time.Millisecond)
+					time.Sleep(100 * time.Millisecond)
 				}
 			}
 			after := pending()

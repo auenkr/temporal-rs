@@ -371,3 +371,32 @@ activity completion and one workflow completion. The artifact retains
 `.run`, `.before.pb` and `.after.pb` per direction. No lost task, duplicate
 delivery or Rust discrepancy surfaced. This covers graceful replacement
 before pickup, excluding recovery of an already executing activity.
+
+## Live activity heartbeat across three-service handoffs
+
+At `90b1751b4`, dispatch `migration_mysql_heartbeat_inflight` and
+`migration_postgres_heartbeat_inflight` sequentially. The original `_inflight`
+selectors still test an unpolled activity. Each new job runs a pinned Go
+control on its own queue, then keeps one SDK process and activity invocation
+alive per direction. The activity records binary progress and blocks. A
+ready marker follows observation of the started activity and its heartbeat
+in DescribeWorkflowExecution. The driver replaces the three services one
+at a time, verifies the replacement executables and releases the SDK probe.
+Before allowing completion, the probe reads the same run through the new
+owner and checks the heartbeat bytes, heartbeat and start timestamps,
+worker identity, activity ID, started state and attempt one. No heartbeat
+is reissued to populate the replacement. The token stays in memory.
+
+| Backend | Actions | Go → Rust run | Rust → Go run |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53064926859](https://github.com/auenkr/temporal-rs/actions/runs/53064926859) | 01a2cec0-dfaa-7c7c-a06f-8dceb7d6b8e8 | 935abc89-bf98-4d04-8a57-b87238723a3c |
+| PostgreSQL 17.5 | [53065849601](https://github.com/auenkr/temporal-rs/actions/runs/53065849601) | 01a2cec5-ff1c-7eb8-a92c-3e5e775cd954 | e6f90dfd-062c-4006-b6ff-7c18e313e309 |
+
+All four swaps retained the poll token through the SDK handler and successful
+completion RPC. Each run had two workflow task deliveries, one activity
+delivery, one invocation and one successful completion. Every event visible
+before replacement was protobuf-equal in the final history. All 11 event
+types in order, the activity ID and four encoded payloads matched Go. The
+artifact retains complete histories. Independent runs have their own IDs
+and times. No Rust discrepancy surfaced. This covers graceful handoff with
+a live worker inside the heartbeat timeout, excluding worker loss or expiry.
