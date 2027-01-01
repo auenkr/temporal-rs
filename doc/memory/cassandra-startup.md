@@ -41,6 +41,18 @@ Runs with combined processes and History's client retries, all on
 | [53197177754](https://github.com/auenkr/temporal-rs/actions/runs/53197177754), [53197177827](https://github.com/auenkr/temporal-rs/actions/runs/53197177827), [53197177809](https://github.com/auenkr/temporal-rs/actions/runs/53197177809) | `cassandra-startup.yml`, `cassandra-restart.yml`, `cassandra-prepared.yml` |
 | [53197219072](https://github.com/auenkr/temporal-rs/actions/runs/53197219072), [53197231208](https://github.com/auenkr/temporal-rs/actions/runs/53197231208), [53197242127](https://github.com/auenkr/temporal-rs/actions/runs/53197242127) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight |
 
+Runs with the three-node exchange, lost replies of Matching and the scoped
+Worker: see "Combined processes on a ring", "Lost replies of Matching" and
+"Worker". The first two rows are on bcda6bfcb993c16b9595683796359c8d5c5e43ef;
+the last one is on a39b7cc2d9956f35295c9bfd83e29bffd4dd2268,
+which differs only in `evals/config/cassandra-worker.yaml`.
+
+| Run | What |
+| --- | --- |
+| [53213555122](https://github.com/auenkr/temporal-rs/actions/runs/53213555122) | `cassandra-worker-ring.yml`: format, clippy with `worker-batch`, guard tests with and without it, 12 comparisons |
+| [53213555210](https://github.com/auenkr/temporal-rs/actions/runs/53213555210), [53213555194](https://github.com/auenkr/temporal-rs/actions/runs/53213555194), [53213555354](https://github.com/auenkr/temporal-rs/actions/runs/53213555354), [53213555080](https://github.com/auenkr/temporal-rs/actions/runs/53213555080) | `cassandra-combined.yml`, `cassandra-startup.yml`, `cassandra-restart.yml`, `cassandra-prepared.yml` |
+| [53208950534](https://github.com/auenkr/temporal-rs/actions/runs/53208950534), [53208953640](https://github.com/auenkr/temporal-rs/actions/runs/53208953640), [53208957369](https://github.com/auenkr/temporal-rs/actions/runs/53208957369), [53208960508](https://github.com/auenkr/temporal-rs/actions/runs/53208960508) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight; `history-archival.yml` |
+
 ## What starts
 
 `reject_unverified` in `rust/crates/temporal-server/src/startup/persistence.rs`
@@ -48,7 +60,7 @@ decides, before any connection is made.
 
 | Setting | With History or Frontend | Matching alone |
 | --- | --- | --- |
-| Services in the process | History; Frontend; History and Matching; all three | Matching |
+| Services in the process | History; Frontend; History and Matching; all three; a scoped Worker alone, see "Worker" | Matching |
 | Visibility | postgres12, postgres12_pgx | not restricted here |
 | Secondary visibility | refused | not restricted here |
 | `enableGlobalNamespace` | refused | not restricted here |
@@ -60,8 +72,8 @@ decides, before any connection is made.
 | TLS without host verification, named address translator | refused | refused |
 
 The guard's message starts with `not verified in the Rust server: Cassandra
-with`. Frontend with only one of History and Matching is refused. Worker is
-refused earlier, as `not implemented in the Rust server: worker`; internal
+with`. Frontend with only one of History and Matching is refused. Ordinary
+builds refuse Worker earlier, as `not implemented in the Rust server: worker`; internal
 frontend is refused by the guard. Run these services with Go.
 
 To widen the table, extend `cassandra_startup_test.go` first, then the guard,
@@ -220,6 +232,93 @@ Until 9f2545075 `startupScenario` read the last run of the parent twice, so
 earlier runs did not compare its first run. The SDK's `GetRunID` changes after
 `Get`.
 
+## Combined processes on a ring
+
+`TestCassandraCombinedRing` runs Frontend, History and Matching in one process
+on three nodes with replication factor 3.
+
+1. The old process exits. The test waits for the exit and sees all six ports
+   refuse connections. Then two nodes are killed and come back, and the
+   replacement starts.
+2. Two nodes are killed again while the replacement runs. Starts fail with
+   `shard status unknown` from Go and Rust. The same request is repeated after
+   the quorum is back. It starts one run, and the process never restarts.
+3. The replacement exits, and the old version takes over again.
+
+An activity, a timer, a standalone activity and a continued workflow stay open
+across this. All runs leave the same sorted events, without those of workflow
+tasks, as Go in one process without an outage.
+
+| Old | Replacement | Replacement completes a workflow after | After the quorum returns to it | Old version again |
+| --- | --- | --- | --- | --- |
+| Go | Go | 2.3 s | 1.2 s | 1.2 s |
+| Go | Rust | 2.5 s | 4.1 s | 1.3 s |
+| Rust | Go | 2.3 s | 2.8 s | 1.2 s |
+| Rust | Rust | 3.4 s | 6.5 s | 1.3 s |
+
+One sample each. An earlier run had 1.1 to 1.2 s in the fourth column for all
+four, so the differences say nothing about the versions.
+
+## Lost replies of Matching
+
+`TestCassandraLostMatchingReply` puts a gRPC relay between History and
+Matching. Members advertise their own port, so changing `MATCHING_GRPC_PORT`
+of History does not redirect it. Instead Matching binds 127.0.0.1 and
+advertises `broadcastAddress` 127.0.0.2, where the relay listens. The relay
+lets Matching answer, then cuts the connection of History.
+
+| Lost reply for | Requests of Go's History | Of Rust's | Worker sees |
+| --- | --- | --- | --- |
+| first workflow task, nobody polls yet | 2 | 2 | one task |
+| activity task, nobody polls yet | 2 | 2 | one task |
+| task of an update, worker polls | 2 | 2 | one task; the update returns after 0.8 to 1.0 s |
+| activity that is running already | 2 | 1 | one task |
+
+All four combinations of History and Matching leave exactly the same ordered
+events. The last row is a difference: `prepare_activity_transfer` drops the
+transfer task of an activity that has started. Go sends it again, and Matching
+drops it when History says that it has started. Kept, because the task was
+delivered. If a workflow task was finished already, Go does not repeat it
+either.
+
+## Worker
+
+Two things keep a Rust Worker from running on Cassandra. Most of the Worker is
+missing, so ordinary builds refuse it with every store. And the guard refused
+the parts that exist. Now it lets a Worker start if
+
+- it is alone in its process,
+- the build has the feature `worker-batch`,
+- `TEMPORAL_WORKER_BATCH_NAMESPACE` is set, and no other `TEMPORAL_WORKER_*`
+  variable except `TEMPORAL_WORKER_BATCH_PAGE_SIZE`, and
+- the other settings are those that History needs.
+
+This runs the batcher and the workflow-based scheduler of one namespace. Both
+use the other services, and only the check of the system namespace reads
+Cassandra. The global and replication parts use stores directly and stay
+refused (`is_batch_only` in `services/worker.rs`).
+
+`TestCassandraWorker` lets three Workers follow one another: Go, Rust, Go and
+Go alone with the other services in Go; Rust, Go, Rust and Rust alone with them
+in Rust. Before each one starts, a signal and a termination batch are started
+without a Worker. The next one finishes both in about 1 s, and every task of
+them carries its identity. A schedule of every 5 s runs throughout, with actions
+due while there is no Worker. In the end there are 15 actions, exactly 5 s apart.
+
+The next step is the system Worker: the namespace `temporal-system` and the
+parts behind `TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE`. Without them, deleting a
+namespace and the scanners need Go's Worker.
+
+Two settings in `evals/config/cassandra-worker.yaml` matter elsewhere:
+
+- New schedules are CHASM by default and need no Worker, so the test turns
+  `history.enableCHASMSchedulerCreation` off.
+- It also turns `history.enableCHASMSchedulerRouting` off. With it, Frontend
+  asks CHASM first and falls back to the workflow on NotFound. On this branch an
+  ordinary Rust History answers `Not yet implemented` to `PatchSchedule`
+  instead, so pausing a workflow-based schedule fails. This does not depend on
+  the store. `main` has changed that handler since; not tested here.
+
 ## Statement reuse
 
 `Prepared` in `temporal-matching-cassandra/src/prepared.rs` wraps the driver's
@@ -270,8 +369,9 @@ runner; p50 / p95 / p99 in ms. "Before" is 6ecdf529b. "2ms" adds 1 ms each way.
   that up until the response timeout. Later uses do not depend on it. Not tested.
 - Rolling upgrades of Cassandra. The changed ID is simulated by the proxy.
 - Restarts that replace Frontend or Matching, or several servers, before fresh heartbeats.
-- Combined processes on a three-node ring, after an outage, or killed instead of stopped.
+- Combined processes that are killed instead of stopped.
+- A Worker on three nodes, during an outage, killed, or beside another Worker.
 - Two hosts with the same role at once, so no shard moves between live servers.
 - Elasticsearch, MySQL and SQLite visibility, dual visibility, global namespaces
-  and replication, other consistency levels, Worker in Rust, internal
+  and replication, other consistency levels, the rest of the Worker in Rust, internal
   frontend, Frontend in a process with only one of the other two.
