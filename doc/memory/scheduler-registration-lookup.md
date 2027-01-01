@@ -244,6 +244,23 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Mixed-author workflow retries
+
+Focused `scheduler_claim_mixed_retry` [Actions run 53088667106](https://github.com/auenkr/temporal-rs/actions/runs/53088667106)
+passed all four cases at `e56d32bbf`: Go then Rust and Rust then Go authoring
+attempts 2 and 3, each with eventual success and exhausted failure against
+pinned Go controls. `SwapHistory` stops the prior owner before starting the
+next. The order names identify who issued each successor, not who fired its
+backoff timer. Across eight mixed successors, persisted task scheduling was
+1.909087–3.581095 ms after the one-second backoff deadline; task starts linked
+to their scheduled events and were never earlier. This is not a latency bound.
+
+Both intermediate callbacks stayed on standby with zero attempts. The original
+action remained pending through the 65- and 5-event histories. Each candidate
+rejected missing and stale links on restart, then retained one final outcome
+and one action across lease recovery and replay. No runtime change was needed;
+the lookup limits and disabled production registration remain unchanged.
+
 ## Rust-authored workflow retries
 
 Focused `scheduler_claim_retry` [Actions run 53084443987](https://github.com/auenkr/temporal-rs/actions/runs/53084443987)
