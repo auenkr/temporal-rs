@@ -39,7 +39,11 @@ func waitForGCInterval(ctx context.Context) error {
 
 func (b *reconnectBatch) checkAck(ctx context.Context, phase string, floor, ceiling int64) error {
 	key := strings.ReplaceAll(b.ns, "-", "") + hex.EncodeToString([]byte(b.queue)) + "01"
-	encoded, err := chainSQL(ctx, key, `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`)
+	query := `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`
+	if b.fair != nil {
+		query = `SELECT encode(data,'hex') FROM task_queues_v2 WHERE task_queue_id=decode(:'wid','hex');`
+	}
+	encoded, err := chainSQL(ctx, key, query)
 	if err != nil {
 		return err
 	}
@@ -47,6 +51,9 @@ func (b *reconnectBatch) checkAck(ctx context.Context, phase string, floor, ceil
 	var info persistence.TaskQueueInfo
 	if err != nil || proto.Unmarshal(data, &info) != nil || info.NamespaceId != b.ns || info.Name != b.queue || info.TaskType != enums.TASK_QUEUE_TYPE_WORKFLOW {
 		return fmt.Errorf("%s missing or invalid root queue checkpoint", phase)
+	}
+	if b.fair != nil {
+		return b.fair.checkAck(phase, &info)
 	}
 	ack := info.AckLevel
 	fmt.Printf("cleanup phase=%s ack=%d estimate=%d\n", phase, ack, info.ApproximateBacklogCount)
@@ -61,6 +68,9 @@ func (b *reconnectBatch) checkAck(ctx context.Context, phase string, floor, ceil
 // Completed rows can linger until the next range deletion. Only missing new
 // dispatches and an unfinished asynchronous deletion may be retried.
 func (b *reconnectBatch) snapshot(ctx context.Context, pending map[string]client.WorkflowRun) (int, int64, error) {
+	if b.fair != nil {
+		return b.fairSnapshot(ctx, pending)
+	}
 	rows, err := matchingTaskRows(ctx, b.queue)
 	if err != nil {
 		return 0, 0, err
@@ -124,7 +134,7 @@ func (b *reconnectBatch) afterWave(ctx context.Context, wave int, pending map[st
 			pending[run.GetID()] = run
 		}
 	}
-	if wave == refillWave+1 {
+	if wave == refillWave+1 && b.fair == nil {
 		for _, run := range b.runs[batchTasks:] {
 			if pending[run.GetID()] == nil {
 				return errors.New("refill delivered before original FIFO backlog")

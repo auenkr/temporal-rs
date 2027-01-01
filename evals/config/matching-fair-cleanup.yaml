@@ -1,0 +1,9 @@
+# Isolated poll metrics layout, with the fair store selected explicitly.
+worker.perNamespaceWorkerCount:
+  - value: 0
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1
+matching.enableFairness:
+  - value: true

@@ -28,10 +28,14 @@ type reconnectBatch struct {
 	runs    []client.WorkflowRun
 	rows    string
 	cleanup *cleanupProbe
+	fair    *fairCleanup
 }
 
 func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error) {
 	b := &reconnectBatch{reconnectProbe: p}
+	if os.Getenv("MATCHING_FAIR_CLEANUP") == "true" {
+		b.fair = &fairCleanup{keys: make(map[string]string), levels: make(map[string]cleanupLevel)}
+	}
 	if err := b.appendRuns(ctx, batchTasks); err != nil {
 		return nil, err
 	}
@@ -44,6 +48,15 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 			b.rows = rows
 			if os.Getenv("MATCHING_RECONNECT_CLEANUP") == "true" {
 				b.cleanup = &cleanupProbe{known: seen}
+				if b.fair != nil {
+					pending := make(map[string]client.WorkflowRun)
+					for _, run := range b.runs {
+						pending[run.GetID()] = run
+					}
+					if _, _, err := b.fairSnapshot(ctx, pending); err != nil {
+						return nil, err
+					}
+				}
 				if err := b.checkAck(ctx, "preload", 0, 1); err != nil {
 					return nil, err
 				}
@@ -64,6 +77,12 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 func (b *reconnectBatch) appendRuns(ctx context.Context, count int) error {
 	for range count {
 		id := uuid.NewString()
+		if b.fair != nil {
+			if err := b.startFair(ctx, id); err != nil {
+				return err
+			}
+			continue
+		}
 		run, err := b.env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 			ID: id, TaskQueue: b.queue, WorkflowTaskTimeout: lostTaskTimeout, WorkflowExecutionTimeout: 5 * time.Minute,
 		}, completeWorkflow, id)
