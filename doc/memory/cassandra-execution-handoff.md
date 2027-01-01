@@ -140,3 +140,48 @@ lost metadata CAS reply remain untested. Rust refuses destructive updates
 to metadata with unknown fields. This run used one replica and sequential
 writers. No replication runtime, CHASM service or startup change is implied.
 Keep the Matching-only process restriction pending service-level evidence.
+
+## Isolated History runtime certification, 2027-01-01
+
+Branch `t3/appointy-cassandra-history-cert` includes reset ca1f5795a and queues
+0ff4b1fe1. [Actions 53159702378](https://github.com/auenkr/temporal-rs/actions/runs/53159702378)
+passed on caaf74f66d3c948f5c0526258d5d6badd9d31b63 against pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Dispatch
+`matching-cassandra-cluster.yml` with `shards=true` on this branch. The job
+installs the pinned Cassandra 4.1 schema in independent RF1 keyspaces for
+store comparisons and runtime, plus PostgreSQL 16 visibility. No production data.
+
+The default server still permits only Matching on Cassandra. The isolated
+server binary needs the `cassandra-certification` feature and
+`TEMPORAL_CASSANDRA_CERT=isolated` to launch a standalone Frontend or History.
+The startup check restricts these roles to loopback Cassandra global_active,
+four shards, and one loopback postgres12 visibility_active store. Worker and
+combined roles remain guarded. Existing shard serialization and manager
+wiring sufficed for this path. No schema, CHASM service or replication runtime
+changes were needed.
+
+`evals/cmd/evals/cassandra_history_test.go` launches actual server processes.
+Go Frontend starts a workflow on Rust History and Matching. History exits
+before Go takes over. Rust Frontend completes the original token on Go History,
+signals and polls the second task. Go History and Rust Matching exit before
+Rust History and Go Matching take over. The second token completes, a second
+signal produces a third task via Go Matching, and Rust History closes the run.
+The test compares complete history protobufs at events 3 and 7 across owners,
+checks all 13 contiguous IDs and event types plus the result payload, and
+compares the closed history again through Go Frontend. One poller, no overlap.
+[First attempt](https://github.com/auenkr/temporal-rs/actions/runs/53157708246)
+on 58f57b785 exposed a fixture error. Signal request IDs must be UUIDs for
+Cassandra signal_requested. Go rejected the arbitrary string cert-signal.
+
+TestShardHandoff, TestExecutionHandoff and TestCassandraQueues also passed.
+Eight simultaneous Rust QueueV2 writers committed IDs 0 through 7. Seven
+writers retried conditional conflicts, one twice. Go checked each payload.
+The fixture recreates the durable interruption with a raw range tombstone
+through 4, advances the metadata via Go through 1, and verifies a stale
+version-0 CAS fails. Rust retries through 4 and repeats with zero further
+deletions. Go verifies survivors and fresh Rust/Go IDs 8 and 9. This injects
+the stored intermediate state, without killing a live driver mid-request.
+
+Coverage is single-node and sequential for service replacement. Multi-node
+quorum loss, partitions, ambiguous transport outcomes, unclean owner death,
+production lifecycle breadth and other visibility backends remain unverified.
