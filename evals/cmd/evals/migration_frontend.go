@@ -614,15 +614,26 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 		}
 	}
 	fmt.Printf("Inflight owner=%s frontend=%d history=%d matching=%d\n", impl, pids["frontend"], pids["history"], pids["matching"])
-	if os.Getenv("MIGRATION_HEARTBEAT") == "true" {
+	loss := os.Getenv("MIGRATION_LOSS") == "true"
+	if !loss && os.Getenv("MIGRATION_HEARTBEAT") == "true" {
 		return held.phase(ctx, dir, ns, impl, phase)
 	}
 	stages := [][]string{{"control", "pause-go-rust"}, {"finish-go-rust", "pause-rust-go"}, {"finish-rust-go"}}
+	if loss {
+		stages[0] = []string{"pause-control", "finish-control", "pause-go-rust"}
+	}
 	for _, stage := range stages[phase] {
 		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
 		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
 		out, err := cmd.CombinedOutput()
 		fmt.Print(string(out))
+		if loss && strings.HasPrefix(stage, "pause-") {
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 74 {
+				return fmt.Errorf("expected worker loss at %s: %v", stage, err)
+			}
+			fmt.Printf("Migration worker lost stage=%s pid=%d\n", stage, cmd.Process.Pid)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("inflight %s: %w", stage, err)
 		}
