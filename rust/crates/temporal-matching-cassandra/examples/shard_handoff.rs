@@ -16,7 +16,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hosts: "127.0.0.1".into(),
         port: 9042,
         keyspace: "matching_test".into(),
-        disable_initial_host_lookup: true,
         max_conns: 2,
         timeout: Duration::from_secs(10).into(),
         ..Default::default()

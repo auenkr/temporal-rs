@@ -81,12 +81,15 @@ jobs:
         env:
           RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/shard_handoff
         run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/shard_test.go
-      - if: inputs.shards
+      - if: ${{ !cancelled() && inputs.shards }}
         working-directory: rust
         run: |
           cargo clippy --locked -p temporal-matching-cassandra --example shard_handoff -- -D warnings
           cargo fmt -p temporal-matching-cassandra --check
           test -z "$(gofmt -l ../evals/history/testdata/cassandra/shard_test.go)"
-      - if: inputs.shards
+      - if: ${{ !cancelled() && inputs.shards }}
         working-directory: rust
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: cargo check --locked -p temporal-server --lib
