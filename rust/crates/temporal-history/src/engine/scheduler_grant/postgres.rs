@@ -566,7 +566,6 @@ mod tests {
         stored.execution_last_update = Some(VersionedTransition {
             namespace_failover_version: 1,
             transition_count: 7,
-            ..Default::default()
         });
         let mut start = StartWorkflowExecutionRequest {
             request_id: "action".into(),
