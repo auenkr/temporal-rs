@@ -28,6 +28,7 @@ struct Point {
 }
 #[derive(Deserialize)]
 struct Plan {
+    previous: Option<Box<Plan>>,
     namespace_id: String,
     job: String,
     selector: String,
@@ -74,16 +75,38 @@ async fn check(plan: Plan) -> Result<()> {
     let done = unique(&plan.requested)?;
     let remaining = unique(&plan.remaining)?;
     let next = unique(&plan.next)?;
+    // One full page per fenced attempt. Bind the second cut to the first
+    // supervisor receipt and its independently listed continuation.
+    let previous=plan.previous.as_deref();
+    let first=unique(&plan.first)?;
+    let mut prefix=first.clone();
+    let attempt=if let Some(old)=previous {
+        require(old.previous.is_none() && old.partial==old.stopped && old.stopped.run==p.run
+            && old.stopped.current_page==1 && old.stopped.attempt==1 && old.stopped.error_count==0
+            && old.stopped.success_count==first.len() && old.stopped.visible==first.len()
+            && old.stopped.total_estimate==selected.len() && old.owner==old.stopped.owner
+            && old.source_pid>0 && old.source_pid==old.reaped_pid && old.source_pid!=plan.source_pid
+            && old.namespace_id==plan.namespace_id && old.job==plan.job && old.selector==plan.selector
+            && matches!((old.source.as_str(),plan.source.as_str()),("rust","go")|("go","rust"))
+            && unique(&old.selected)?==selected && unique(&old.requested)?==first && unique(&old.first)?==first
+            && unique(&old.remaining)?==selected.difference(&first).cloned().collect()
+            && !old.incoming.is_empty() && old.incoming==old.stopped.page_token
+            && old.incoming!=p.page_token && old.outgoing==p.page_token,"stale handoff receipt")?;
+        let advanced=unique(&old.next)?;
+        require(!advanced.is_empty() && first.is_disjoint(&advanced),"ambiguous completed page")?;
+        prefix.extend(advanced);
+        2
+    } else {1};
     require(
         plan.partial == *p
             && !p.run.is_empty()
             && p.owner == plan.owner
             && !p.owner.is_empty()
-            && p.attempt == 1
-            && p.current_page == 1
+            && p.attempt == attempt
+            && p.current_page == i64::from(attempt)
             && !p.page_token.is_empty()
             && p.page_token == plan.incoming
-            && done == unique(&plan.first)?
+            && done == prefix && !first.is_empty()
             && p.error_count == 0
             && p.success_count == done.len()
             && p.visible == done.len()
@@ -126,38 +149,35 @@ async fn check(plan: Plan) -> Result<()> {
         .fetch_all(&mut *tx)
         .await?;
     require(denied == 0, "denied intent")?;
-    if plan.source == "rust" {
-        require(
-            pages.len() >= 2 && intents.len() == done.len(),
-            "incomplete journal",
-        )?;
-        for (i, row) in pages.iter().take(2).enumerate() {
-            let members: Vec<Pair> = serde_json::from_str(row.try_get("members")?)?;
-            require(
-                row.try_get::<i64, _>("page")? == i as i64
-                    && row.try_get::<&str, _>("namespace_id")? == plan.namespace_id
-                    && row.try_get::<&str, _>("job_id")? == plan.job
-                    && row.try_get::<&str, _>("selector")? == plan.selector
-                    && row.try_get::<i32, _>("attempt")? == 1
-                    && !row.try_get::<bool, _>("replayed")?,
-                "journal identity",
-            )?;
-            let incoming: Vec<u8> = row.try_get("incoming")?;
-            let end: Vec<u8> = row.try_get("outgoing")?;
-            require(
-                if i == 0 {
-                    incoming.is_empty() && end == token && unique(&members)? == done
-                } else {
-                    incoming == token && unique(&members)? == next
-                },
-                "journal cursor or members",
-            )?;
+    // Only Rust creates intents. A returning Rust Worker may already have
+    // prefetched the Go-owned page and its successor on attempt one.
+    let rust_attempt=if plan.source=="rust" {attempt} else if previous.is_some(){1}else{0};
+    let owned=match rust_attempt {
+        1=>first.clone(),
+        2=>done.difference(&first).cloned().collect(),
+        _=>BTreeSet::new(),
+    };
+    require(intents.len()==owned.len(),"incomplete journal")?;
+    let start=if rust_attempt==2 {1} else {0};
+    let boundary=p.current_page as usize;
+    let have_next=pages.len()+start>boundary;
+    if rust_attempt==0 {require(pages.is_empty(),"preexisting journal")?;}else{
+        require(pages.len()+start>=boundary && (plan.source!="rust" || have_next),"missing journal page")?;
+        let mut cursor=if start==1 {STANDARD.decode(&previous.ok_or("missing receipt")?.incoming)?} else {Vec::new()};
+        for (offset,row) in pages.iter().enumerate() {
+            let i=start+offset;
+            let members:Vec<Pair>=serde_json::from_str(row.try_get("members")?)?;
+            require(row.try_get::<i64,_>("page")?==i as i64 && row.try_get::<&str,_>("namespace_id")?==plan.namespace_id && row.try_get::<&str,_>("job_id")?==plan.job && row.try_get::<&str,_>("selector")?==plan.selector && row.try_get::<i32,_>("attempt")?==rust_attempt && row.try_get::<bool,_>("replayed")?==(rust_attempt==2 && i==1),"journal identity")?;
+            let incoming:Vec<u8>=row.try_get("incoming")?;
+            let end:Vec<u8>=row.try_get("outgoing")?;
+            require(incoming==cursor,"journal cursor chain")?;
+            let set=unique(&members)?;
+            if i==boundary {require(incoming==token && set==next && end==outgoing,"journal continuation")?;}
+            else if i==0 {require(set==first && end==STANDARD.decode(&previous.unwrap_or(&plan).incoming)?,"journal first page")?;}
+            else if i<boundary {require(set==done.difference(&first).cloned().collect() && end==token,"journal completed page")?;}
+            else {require(set.is_subset(&remaining) && set.is_disjoint(&next),"unexpected speculative page")?;}
+            cursor=end;
         }
-    } else {
-        require(
-            pages.is_empty() && intents.is_empty(),
-            "preexisting journal",
-        )?;
     }
     let mut history = HistoryServiceClient::connect(std::env::var("HISTORY_ADDRESS")?).await?;
     for (workflow, run) in selected
@@ -198,7 +218,7 @@ async fn check(plan: Plan) -> Result<()> {
                 .ok_or("missing heartbeat")?
                 .payloads;
             require(
-                a.attempt == 1
+                a.attempt == attempt
                     && a.started_identity == p.owner
                     && details.len() == 1
                     && !info.cancel_requested,
@@ -206,7 +226,7 @@ async fn check(plan: Plan) -> Result<()> {
             )?;
             let h: serde_json::Value = serde_json::from_slice(&details[0].data)?;
             for (key, want) in [
-                ("CurrentPage", 1),
+                ("CurrentPage", boundary),
                 ("SuccessCount", done.len()),
                 ("ErrorCount", 0),
                 ("TotalEstimate", selected.len()),
@@ -224,7 +244,7 @@ async fn check(plan: Plan) -> Result<()> {
                 info.cancel_requested && info.cancel_request_id == id,
                 "unconfirmed cancellation",
             )?;
-            if plan.source == "rust" {
+            if owned.contains(&(workflow.clone(),run.clone())) {
                 let row = intents
                     .iter()
                     .find(|r| r.get::<&str, _>("target") == run)
@@ -233,7 +253,7 @@ async fn check(plan: Plan) -> Result<()> {
                     row.try_get::<bool, _>("confirmed")?
                         && row.try_get::<&str, _>("request")? == id
                         && row.try_get::<&str, _>("winner")? == id
-                        && row.try_get::<i32, _>("attempt")? == 1,
+                        && row.try_get::<i32, _>("attempt")? == rust_attempt,
                     "unconfirmed intent",
                 )?;
             }
@@ -244,13 +264,13 @@ async fn check(plan: Plan) -> Result<()> {
             )?;
         }
     }
-    if plan.source == "go" {
+    if plan.source == "go" && !have_next {
         // Seal only the independently listed continuation. Never synthesize
         // Go intents, successful operations or a completed journal page.
         sqlx::query(
             "INSERT INTO batch_journal.selection
              (job_run,namespace_id,job_id,page,selector,incoming,members,outgoing,attempt)
-             VALUES($1,$2,$3,1,$4,$5,$6,$7,2)",
+             VALUES($1,$2,$3,$8,$4,$5,$6,$7,$9)",
         )
         .bind(&p.run)
         .bind(&plan.namespace_id)
@@ -259,6 +279,8 @@ async fn check(plan: Plan) -> Result<()> {
         .bind(token)
         .bind(serde_json::to_string(&plan.next)?)
         .bind(outgoing)
+        .bind(p.current_page)
+        .bind(attempt+1)
         .execute(&mut *tx)
         .await?;
     }

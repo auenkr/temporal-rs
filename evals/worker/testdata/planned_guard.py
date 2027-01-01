@@ -6,15 +6,17 @@ import subprocess
 import sys
 
 root = Path(sys.argv[1])
-assert os.environ['GITHUB_ACTIONS']=='true' and root.name in ('gggg','gggr')
+later = root.name == 'second'
+base = root.parent if later else root
+assert os.environ['GITHUB_ACTIONS']=='true' and base.name in ('gggg','gggr')
 
 def read(name):
     return json.loads((root/(name+'.json')).read_text())
 
-worker = read('before')['worker']
+worker = json.loads((base/('replacement.json' if later else 'before.json')).read_text())['worker']
 ns = worker['namespace']
-host = 'rust-worker-'+str(worker['pid']) if worker['impl']=='rust' else (root.parent/'hostname.txt').read_text().strip()
-pre = read('preflight')
+host = 'rust-worker-'+str(worker['pid']) if worker['impl']=='rust' else (base.parent/'hostname.txt').read_text().strip()
+pre = json.loads((base/'preflight.json').read_text())
 selected = [[w,r] for page in pre['selected'] for w,r in page.items()]
 requested = read('requested')
 stopped = read('stopped')
@@ -22,11 +24,13 @@ active = read('stopped-adjusted')
 continuation = read('continuation')
 assert continuation['incoming']==stopped['PageToken']
 assert pre['namespace']==ns and active['query']==f"({pre['query']}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"
-assert set(requested)=={w+'/'+r for w,r in pre['selected'][0].items()}
+assert set(requested)=={w+'/'+r for page in pre['selected'][:stopped['CurrentPage']] for w,r in page.items()}
 assert read('stopped-base')['entries']=={w+'/'+r:'Canceled' if w+'/'+r in requested else 'Running' for w,r in selected}
 assert all(status=='Running' for status in active['entries'].values())
 plan = dict(first=list(pre['selected'][0].items()),incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'])
-(root.parent/'plan.json').write_text(json.dumps(plan))
+if later:
+    plan['previous'] = json.loads((base.parent/'plan.json').read_text())
+(base.parent/('later-plan.json' if later else 'plan.json')).write_text(json.dumps(plan))
 
 def verify(value, refusal=None):
     result=subprocess.run([os.environ['HANDOFF']],input=json.dumps(value),text=True,capture_output=True,timeout=5)
@@ -42,7 +46,11 @@ def verify(value, refusal=None):
 verify(dict(plan,remaining=plan['remaining']+plan['next']), 'ambiguous membership')
 verify(dict(plan,reaped_pid=0),'missing source fence')
 verify(dict(plan,stopped=dict(stopped,Visible=3)), 'unconfirmed checkpoint')
-if worker['impl']=='go':
+if later:
+    stale = plan['previous']['incoming']
+    altered = dict(stopped, PageToken=stale)
+    verify(dict(plan,partial=altered,stopped=altered,incoming=stale),'stale handoff receipt')
+elif worker['impl']=='go':
     altered = dict(stopped, PageToken='YWJj')
     verify(dict(plan,partial=altered,stopped=altered,incoming='YWJj'),'durable cursor')
 if worker['impl']=='rust':
