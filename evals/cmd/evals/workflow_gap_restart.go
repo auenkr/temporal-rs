@@ -30,9 +30,9 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	child := "/_sys/" + q.Name + "/1"
 	apis := []wf.WorkflowServiceClient{goAPI, rustAPI}
 	const kind = enums.TASK_QUEUE_TYPE_WORKFLOW
-	var runs [2]*common.WorkflowExecution
-	var ids [2]int64
-	for i := range runs {
+	var runs [3]*common.WorkflowExecution
+	var ids [3]int64
+	enqueue := func(i int, impl string, count int64, pollers map[string]bool) error {
 		r := smokeStartRequest(ns)
 		r.TaskQueue = q
 		r.WorkflowTaskTimeout = durationpb.New(2 * time.Minute)
@@ -42,7 +42,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 			return err
 		}
 		runs[i] = &common.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: res.RunId}
-		if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, int64(i+1), map[string]bool{}, false); err != nil {
+		if _, err := awaitMultipart(ctx, ns, impl, q.Name, apis, kind, count, pollers, false); err != nil {
 			return err
 		}
 		var data []byte
@@ -52,6 +52,12 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		var task pb.AllocatedTaskInfo
 		if err := proto.Unmarshal(data, &task); err != nil || task.GetData().GetRunId() != res.RunId || task.GetData().GetScheduledEventId() != 2 || ids[i] <= 0 || i == 1 && ids[1] <= ids[0] {
 			return fmt.Errorf("unexpected stored task ids=%v run=%s: %v", ids, task.GetData().GetRunId(), err)
+		}
+		return nil
+	}
+	for i := range 2 {
+		if err := enqueue(i, owner, int64(i+1), map[string]bool{}); err != nil {
+			return err
 		}
 	}
 	var lease, ack int64
@@ -71,6 +77,20 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 		if stage == "flushed" && (current != lease || info.AckLevel < ids[1] || info.ApproximateBacklogCount != 0 || info.Subqueues[0].ApproximateBacklogCount != 0) {
 			return fmt.Errorf("final durable checkpoint does not cover both tasks")
+		}
+		switch stage {
+		case "empty":
+			if current <= lease || rows != 0 || info.ApproximateBacklogCount != 0 {
+				return fmt.Errorf("stale queue after reacquisition")
+			}
+		case "fresh":
+			if current != lease || rows != 1 || ids[2] <= info.AckLevel {
+				return fmt.Errorf("expected one fresh task beyond durable ack")
+			}
+		case "final":
+			if current != lease || rows != 0 || info.AckLevel < ids[2] || info.ApproximateBacklogCount != 0 || info.Subqueues[0].ApproximateBacklogCount != 0 {
+				return fmt.Errorf("fresh task not durably drained")
+			}
 		}
 		lease, ack = current, info.AckLevel
 		return nil
@@ -117,11 +137,17 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		return err
 	}
 	// Give a reloaded copy of the later task a poller while its token is live.
-	limit, cancel := context.WithTimeout(ctx, 8*time.Second)
-	dup, err := goAPI.PollWorkflowTaskQueue(limit, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: "root"})
-	cancel()
-	if err != nil && status.Code(err) != codes.DeadlineExceeded || len(dup.GetTaskToken()) != 0 || dup.GetWorkflowExecution() != nil {
-		return fmt.Errorf("duplicate poll execution=%v err=%v", dup.GetWorkflowExecution(), err)
+	emptyPoll := func(timeout time.Duration) error {
+		limit, cancel := context.WithTimeout(ctx, timeout)
+		dup, err := goAPI.PollWorkflowTaskQueue(limit, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: "root"})
+		cancel()
+		if err != nil && status.Code(err) != codes.DeadlineExceeded || len(dup.GetTaskToken()) != 0 || dup.GetWorkflowExecution() != nil {
+			return fmt.Errorf("duplicate poll execution=%v err=%v", dup.GetWorkflowExecution(), err)
+		}
+		return nil
+	}
+	if err := emptyPoll(8 * time.Second); err != nil {
+		return err
 	}
 	if _, err := awaitMultipart(ctx, ns, next, q.Name, apis, kind, 0, map[string]bool{"root": true}, false); err != nil {
 		return err
@@ -129,11 +155,14 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err := durable("drained", false); err != nil {
 		return err
 	}
-	for i, token := range [][]byte{head, later} {
+	complete := func(i int, token []byte) error {
 		command := &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}
-		if _, err := apis[i].RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Commands: []*cmd.Command{command}}); err != nil {
+		if _, err := apis[i%2].RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Commands: []*cmd.Command{command}}); err != nil {
 			return err
 		}
+		return nil
+	}
+	checkHistory := func(i int) error {
 		var first *wf.GetWorkflowExecutionHistoryResponse
 		for _, api := range apis {
 			res, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: runs[i]})
@@ -148,23 +177,76 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 			}
 			first = res
 		}
+		return nil
 	}
-	// Read after graceful exit, before another process can acquire the lease.
-	pid := c.PIDs()["matching"]
-	if err := c.StopService("matching"); err != nil {
-		return err
-	}
-	if err := durable("flushed", false); err != nil {
-		return err
-	}
-	if err := c.StartMatchingReplacement(ctx, next, pid); err != nil {
-		return err
-	}
-	for _, api := range apis {
-		if err := waitForQueuePeer(ctx, ns, api); err != nil {
+	for i, token := range [][]byte{head, later} {
+		if err := complete(i, token); err != nil {
+			return err
+		}
+		if err := checkHistory(i); err != nil {
 			return err
 		}
 	}
-	fmt.Printf("Gap verified %s to %s ids=%v\n", owner, next, ids)
+	// Read after graceful exit, before another process can acquire the lease.
+	replace := func(stage, impl string) error {
+		pid := c.PIDs()["matching"]
+		if err := c.StopService("matching"); err != nil {
+			return err
+		}
+		if err := durable(stage, false); err != nil {
+			return err
+		}
+		if err := c.StartMatchingReplacement(ctx, impl, pid); err != nil {
+			return err
+		}
+		for _, api := range apis {
+			if err := waitForQueuePeer(ctx, ns, api); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := replace("flushed", owner); err != nil {
+		return err
+	}
+	if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, map[string]bool{}, false); err != nil {
+		return err
+	}
+	if err := durable("empty", false); err != nil {
+		return err
+	}
+	// Let the reader age beyond the default deletion interval while checking
+	// for old work. No worker is waiting when the fresh write is submitted.
+	if err := emptyPoll(17 * time.Second); err != nil {
+		return err
+	}
+	if err := enqueue(2, owner, 1, map[string]bool{"root": true}); err != nil {
+		return err
+	}
+	if err := durable("fresh", false); err != nil {
+		return err
+	}
+	fresh, err := poll(2, "root")
+	if err != nil {
+		return err
+	}
+	if err := complete(2, fresh); err != nil {
+		return err
+	}
+	if err := emptyPoll(8 * time.Second); err != nil {
+		return err
+	}
+	if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, map[string]bool{"root": true}, false); err != nil {
+		return err
+	}
+	for i := range runs {
+		if err := checkHistory(i); err != nil {
+			return err
+		}
+	}
+	if err := replace("final", next); err != nil {
+		return err
+	}
+	fmt.Printf("Gap verified %s to %s back to %s ids=%v\n", owner, next, owner, ids)
 	return nil
 }
