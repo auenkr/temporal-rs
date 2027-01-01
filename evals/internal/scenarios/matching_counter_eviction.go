@@ -14,6 +14,7 @@ import (
 const counterLimit = 100
 
 type counterEviction struct {
+	load     bool
 	departed map[string]int64
 	retained string
 	evicted  string
@@ -37,6 +38,9 @@ func (e *counterEviction) key(index int) string {
 	if index < counterLimit {
 		return fmt.Sprintf("tie-%03d", index)
 	}
+	if e.load {
+		return []string{"promoted", "amber", "blue", "cyan", "amber"}[index-counterLimit]
+	}
 	return []string{"promoted", e.retained, "promoted", e.evicted, "fresh"}[index-counterLimit]
 }
 
@@ -56,6 +60,23 @@ func (b *reconnectBatch) waitForEvictionWrite(ctx context.Context, id string) er
 }
 
 func (e *counterEviction) verify(phase string, entries int, got, allocated map[string]int64, ack cleanupLevel) error {
+	if e.load {
+		if entries != counterLimit || len(got) != counterLimit || ack != (cleanupLevel{}) {
+			return fmt.Errorf("%s invalid sketch checkpoint %d/%d ack=%v", phase, entries, len(got), ack)
+		}
+		for i, key := range []string{"amber", "blue", "cyan"} {
+			target := int64(32768 * (1000 >> i))
+			if got[key] < target*95/100 || got[key] > target*105/100 {
+				return fmt.Errorf("%s weighted sketch %s pass=%d target=%d", phase, key, got[key], target)
+			}
+		}
+		if phase == "departed" {
+			e.departed = maps.Clone(got)
+		} else if !maps.Equal(got, e.departed) {
+			return fmt.Errorf("%s changed the persisted sketch counters", phase)
+		}
+		return nil
+	}
 	if entries != counterLimit || len(got) != counterLimit || len(allocated) != counterLimit+1 || got["promoted"] != 2000 || ack != (cleanupLevel{}) {
 		return fmt.Errorf("%s invalid top keys: entries=%d distinct=%d allocated=%d promoted=%d ack=%v", phase, entries, len(got), len(allocated), got["promoted"], ack)
 	}
@@ -102,6 +123,22 @@ func (f *fairCleanup) checkEvictionPasses(order []client.WorkflowRun, pending ma
 			return fmt.Errorf("unexpected eviction probe %d key=%q", i, f.keys[id])
 		}
 		passes[i] = f.levels[id].pass
+	}
+	if f.eviction.load {
+		for i, key := range []string{"amber", "blue", "cyan"} {
+			if passes[i] != f.restored[key]+(1000>>i) {
+				return fmt.Errorf("restored sketch %s pass=%d previous=%d", key, passes[i], f.restored[key])
+			}
+		}
+		// The third refill drives the replacement's counter. Observe the
+		// resulting pass with one more real workflow on the same key.
+		delta := passes[3] - passes[0] - 1000
+		const target = 32768 * 1000
+		if delta < target*95/100 || delta > target*105/100 {
+			return fmt.Errorf("replacement sketch growth outside pass budget: %d", delta)
+		}
+		fmt.Printf("sketch SQL restored=%v post_load=%d\n", passes[:3], passes[3])
+		return nil
 	}
 	if passes[0] != 2000 || passes[1] != 4000 || passes[2] != 1000 {
 		return fmt.Errorf("unexpected retained, promoted and evicted passes %v", passes)

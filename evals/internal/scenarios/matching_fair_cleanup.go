@@ -207,7 +207,7 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 		}
 	}
 	keyCount := 3
-	if f.restore {
+	if f.restore && (f.eviction == nil || !f.eviction.load) {
 		keyCount = 4
 	}
 	refilled := len(pending) == b.initialCount()-refillAfter+b.refillCount() && len(b.runs) > b.initialCount()

@@ -38,7 +38,7 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 		b.fair.weighted = os.Getenv("MATCHING_WEIGHTED_CLEANUP") == "true"
 		b.fair.restore = os.Getenv("MATCHING_COUNTER_RESTORE") == "true"
 		if os.Getenv("MATCHING_COUNTER_EVICTION") == "true" {
-			b.fair.eviction = &counterEviction{}
+			b.fair.eviction = &counterEviction{load: os.Getenv("MATCHING_SKETCH_LOAD") == "true"}
 		}
 	}
 	if err := b.appendRuns(ctx, b.initialCount()); err != nil {
