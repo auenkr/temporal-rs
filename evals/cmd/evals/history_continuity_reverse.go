@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+var errMissingQueue = errors.New("missing persisted replication queue")
+var errMissingReader = errors.New("missing persisted reverse reader")
 
 func reverseReaderNext(ctx context.Context) (int64, error) {
 	raw, err := standbyHeartbeatSQL(ctx, "SELECT encode(data,'hex') FROM shards WHERE shard_id=1")
@@ -21,7 +26,15 @@ func reverseReaderNext(ctx context.Context) (int64, error) {
 	if err != nil || proto.Unmarshal(data, &shard) != nil {
 		return 0, fmt.Errorf("invalid persisted reverse shard")
 	}
-	return durableNext(shard.QueueStates[3].GetReaderStates()[1<<32|1])
+	queue := shard.QueueStates[3]
+	if queue == nil {
+		return 0, errMissingQueue
+	}
+	reader := queue.GetReaderStates()[1<<32|1]
+	if reader == nil {
+		return 0, errMissingReader
+	}
+	return durableNext(reader)
 }
 
 func (f *continuityFixture) reverseTask(ctx context.Context, first int64) (int64, error) {
@@ -30,6 +43,10 @@ func (f *continuityFixture) reverseTask(ctx context.Context, first int64) (int64
 	if f.inflight != nil && first == 6 {
 		run, end = f.inflight.execution, 9
 	}
+	return f.reverseHistoryTask(ctx, run, first, end)
+}
+
+func (f *continuityFixture) reverseHistoryTask(ctx context.Context, run *common.WorkflowExecution, first, end int64) (int64, error) {
 	id, err := uuid.Parse(run.RunId)
 	if err != nil {
 		return 0, err

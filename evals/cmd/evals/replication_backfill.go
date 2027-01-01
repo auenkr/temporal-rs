@@ -39,6 +39,7 @@ type middleOutage struct {
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	cancelStream      *cancelStreamTrace
 	loss              *reverseLoss
 	reverseReport     func(rawReport)
 	terminal          *rawTerminal
@@ -297,6 +298,22 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return ctx.Err()
 	}
 	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
+	trace := r.cancelStream
+	if !firstShard {
+		trace = nil
+	}
+	if trace != nil && trace.hold.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-trace.release:
+		}
+	}
+	if trace != nil && trace.mode == "bootstrap" {
+		if err := trace.bootstrap.admit(ctx); err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+	}
 	if r.updateQueue != nil && firstShard {
 		select {
 		case <-ctx.Done():
@@ -329,7 +346,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	if r.reverseReport != nil && firstShard {
+	if trace != nil {
+		stream = trace.open(cancel)
+	} else if r.reverseReport != nil && firstShard {
 		stream = r.streams.Add(1)
 		r.reverseReport(rawReport{Kind: "reverse-open", Stream: stream})
 		defer r.reverseReport(rawReport{Kind: "reverse-close", Stream: stream})
@@ -343,6 +362,20 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if trace != nil {
+				state := req.GetSyncReplicationState()
+				fmt.Printf("cancel receiver stream=%d base=%d high=%d\n", stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if bootstrap := trace.bootstrap; bootstrap != nil && !bootstrap.restarted.Load() {
+					bootstrap.firstOnce.Do(func() { close(bootstrap.first) })
+					<-ctx.Done()
+					return
+				}
+				if up.Send(req) != nil {
+					return
+				}
+				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				continue
 			}
 			if r.loss != nil && firstShard {
 				state := req.GetSyncReplicationState()
@@ -490,6 +523,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if trace != nil {
+			batch := resp.GetMessages()
+			fmt.Printf("cancel sender stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.GetExclusiveHighWatermark(), batch.GetPriority(), len(batch.GetReplicationTasks()))
+			if err := down.SendMsg(resp); err != nil {
+				return err
+			}
+			for _, task := range batch.GetReplicationTasks() {
+				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
+					trace.deliver(stream, run, task.SourceTaskId)
+				}
+			}
+			continue
 		}
 		if r.loss != nil && firstShard {
 			for _, task := range resp.GetMessages().GetReplicationTasks() {

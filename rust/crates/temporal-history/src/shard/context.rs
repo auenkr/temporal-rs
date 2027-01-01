@@ -134,6 +134,7 @@ pub(super) struct State {
 pub(super) type Gate<'a> = tokio::sync::MutexGuard<'a, ()>;
 
 pub struct ShardImpl {
+    reader_policy: std::result::Result<Option<(i64, bool)>, &'static str>,
     pub(super) me: Weak<Self>,
     pub(super) id: i32,
     pub(super) owner: String,
@@ -154,6 +155,32 @@ pub struct ShardImpl {
     metrics_started: std::sync::Once,
 }
 
+fn reader_policy(
+    id: i32,
+    services: &ShardServices,
+) -> std::result::Result<Option<(i64, bool)>, &'static str> {
+    let Some(value) = std::env::var_os("TEMPORAL_HISTORY_REQUIRED_READER") else {
+        return Ok(None);
+    };
+    let invalid = "invalid required reader: expected new|existing:remote_cluster_id:shard_id";
+    let mut fields = value.to_str().ok_or(invalid)?.split(':');
+    let new = match fields.next() {
+        Some("new") => true,
+        Some("existing") => false,
+        _ => return Err(invalid),
+    };
+    let cluster: i64 = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+    let shard: i32 = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+    if fields.next().is_some()
+        || !(1..=i64::from(i32::MAX)).contains(&cluster)
+        || cluster == services.clusters.cluster_id()
+        || !(1..=services.config.shard_count).contains(&shard)
+    {
+        return Err(invalid);
+    }
+    Ok((shard == id).then_some((super::replication_reader_id(cluster, shard), new)))
+}
+
 impl ShardImpl {
     /// Call [`Self::start`] then.
     pub(super) fn new(
@@ -162,6 +189,7 @@ impl ShardImpl {
         services: Arc<ShardServices>,
         close_callback: CloseCallback<Self>,
     ) -> Arc<Self> {
+        let reader_policy = reader_policy(id, &services);
         let config = &services.config;
         let concurrency = if services.serialize_writes {
             1
@@ -204,6 +232,7 @@ impl ShardImpl {
         let business_id_limiters = BusinessIdLimiters::new(config, services.time_source.clone());
         let finalizer = Finalizer::new(services.metrics.clone());
         Arc::new_cyclic(|me| Self {
+            reader_policy,
             me: me.clone(),
             id,
             owner,
@@ -421,7 +450,18 @@ impl ShardImpl {
             .enable_separate_replication_enable_flag
             .get();
         let clusters = self.services.clusters.all_cluster_info();
+        let required = self.required_reader().and_then(|id| {
+            let queue = info.queue_states.get(&Category::REPLICATION.id)?;
+            Some((id, queue.reader_states.get(&id)?.clone()))
+        });
         trim_shard_info(info, &clusters, separate_flag);
+        if let Some((id, reader)) = required {
+            info.queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default()
+                .reader_states
+                .insert(id, reader);
+        }
     }
 
     /// Takes a new range ID in the background if few task IDs are left, so that
@@ -460,13 +500,29 @@ impl ShardImpl {
         if self.state().loaded {
             return Ok(());
         }
+        let policy = self.reader_policy.map_err(Error::invalid_argument)?;
+        let initial = policy.filter(|(_, new)| *new).map(|(reader, _)| {
+            let mut info = ShardInfo::default();
+            info.queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default()
+                .reader_states
+                .insert(reader, crate::handler::replication_checkpoint(1));
+            info
+        });
         let load = self
             .services
             .shard_manager
-            .get_or_create_shard(self.id, None);
+            .get_or_create_shard(self.id, initial);
         let mut info = self.shard_io(load).await.inspect_err(|error| {
             tracing::error!(shard_id = self.id, %error, "Failed to load shard");
         })?;
+        if let Some((reader, _)) = policy {
+            let limit = info.range_id.checked_add(1)
+                .and_then(|range| range.checked_mul(1_i64 << self.services.config.range_size_bits))
+                .ok_or_else(|| Error::unavailable("invalid reader range"))?;
+            super::required_cursor(&info, reader, limit)?;
+        }
         *ownership_changed = info.owner != self.owner;
         self.trim(&mut info);
         info.owner.clone_from(&self.owner);
@@ -678,6 +734,10 @@ impl ShardContext for ShardImpl {
 
     fn shard_id(&self) -> i32 {
         self.id
+    }
+
+    fn required_reader(&self) -> Option<i64> {
+        self.reader_policy.ok().flatten().map(|(reader, _)| reader)
     }
 
     fn owner(&self) -> &str {

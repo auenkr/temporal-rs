@@ -7,6 +7,19 @@ on:
         type: choice
         options: [matching, history, rollback]
         default: matching
+      cancellation_stream:
+        description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
+        type: choice
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust]
+        default: 'off'
+      pending_cancel_restart:
+        description: Restart promoted History between cancellation heartbeat and worker acknowledgment
+        type: boolean
+        default: false
+      running_cancel:
+        description: With the rollback probe, hand off a running activity after a cancellation request
+        type: boolean
+        default: false
       rollback_cancel:
         description: Commit workflow activity cancellation during retry backoff before rollback
         type: boolean
@@ -91,9 +104,15 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'runtime-rust' && '["matching_both"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
+            || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
+        recovery: >-
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream == 'prevention' && '["immediate","durable"]'
+            || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -118,6 +137,9 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
+      CANCEL_STREAM: ${{ matrix.recovery == 'runtime-rust' && 'runtime' || matrix.recovery }}
+      RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart || matrix.recovery != 'off') }}
+      PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && (inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}
       ROLLBACK_OVERDUE: ${{ inputs.probe == 'rollback' && (inputs.rollback_overdue || inputs.rollback_expired) }}
       ROLLBACK_EXPIRED: ${{ inputs.probe == 'rollback' && inputs.rollback_expired }}
@@ -144,6 +166,9 @@ jobs:
           mkdir -p "$RESULTS"
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS $ACTIVITY_RETRY_STAMP partitions=$MATCHING_PARTITIONS" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap || ( "$CANCEL_STREAM" == runtime && "$RESTORE_RUST_PEERS" != matching_both ) ]]; then
+            printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
             printf 'matching.numTaskqueueWritePartitions:\n  - value: %s\nmatching.numTaskqueueReadPartitions:\n  - value: %s\n' "$MATCHING_PARTITIONS" "$MATCHING_PARTITIONS" >> "$DYNAMIC_CONFIG"
           elif [[ "$MATCHING_PARTITIONS" != 1 ]]; then
@@ -162,10 +187,19 @@ jobs:
           for cluster in active standby; do
             scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
           done
+          if [[ "$CANCEL_STREAM" == bootstrap ]]; then
+            psql -X -v ON_ERROR_STOP=1 -h "$SQL_HOST" -U "$SQL_USER" -d global_standby -c \
+              'CREATE TABLE eval_reverse_subscription (initialized boolean NOT NULL); INSERT INTO eval_reverse_subscription VALUES (false);'
+          fi
           outcome=passed
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log" || outcome=failed
           if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then
-            if [[ "$ROLLBACK_CANCEL" == true ]]; then
+            if [[ "$RUNNING_CANCEL" == true ]]; then
+              grep -F 'running cancellation verified after restart' "$RESULTS/control.log"
+              if [[ "$PENDING_CANCEL_RESTART" == true ]]; then
+                grep -F 'repeat heartbeat saw cancellation before acknowledgment' "$RESULTS/control.log"
+              fi
+            elif [[ "$ROLLBACK_CANCEL" == true ]]; then
               grep -F 'rollback cancellation verified' "$RESULTS/control.log"
             elif [[ "$ROLLBACK_EXPIRED" == true ]]; then
               grep -F 'rollback timeout verified' "$RESULTS/control.log"
@@ -195,7 +229,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}
+          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}${{ matrix.recovery != 'off' && format('-{0}', matrix.recovery) || '' }}
           path: |
             results/revision.txt
             results/dynamic-*.yaml

@@ -36,6 +36,7 @@ import (
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
 	terminal              *rawTerminal
+	cancelStream          *cancelStreamTrace
 	outbound              *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
@@ -69,6 +70,13 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log
+	if os.Getenv("CANCEL_STREAM") == "runtime" && c.name == "standby" && binary == os.Getenv("RUST_SERVER") && len(services) == 1 && services[0] == "history" {
+		mode := "existing"
+		if label == "history-rust" {
+			mode = "new"
+		}
+		cmd.Env = append(cmd.Env, "TEMPORAL_HISTORY_REQUIRED_READER="+mode+":1:1")
+	}
 	if c.name == "active" && strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") && len(services) == 1 && services[0] == "history" {
 		cmd.Env = append(cmd.Env, "TRANSFER_PHASE="+label)
 	}
@@ -330,8 +338,9 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		c.peers = append(c.peers, worker)
 		goServices = nil
 	}
+	restartStandby := offset == 1000 && (os.Getenv("ROLLBACK_OVERDUE") == "true" || os.Getenv("RUNNING_CANCEL") == "true")
 	for _, service := range []string{"matching", "history"} {
-		if service == "history" && (isolateHistory && mode == "go" || offset == 1000 && os.Getenv("ROLLBACK_OVERDUE") == "true" && (mode == "go" || mode == "matching")) {
+		if service == "history" && (isolateHistory && mode == "go" || restartStandby && (mode == "go" || mode == "matching")) {
 			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
 			if err != nil {
 				return err
@@ -634,6 +643,19 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
+	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" || mode == "bootstrap" || mode == "runtime" {
+		standby.cancelStream = &cancelStreamTrace{mode: mode, release: make(chan struct{})}
+		if mode == "bootstrap" || mode == "runtime" {
+			standby.cancelStream.bootstrap = &reverseBootstrap{first: make(chan struct{}), denied: make(chan struct{})}
+		}
+		observer := &gapRelay{source: standby.conn, cancelStream: standby.cancelStream}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		outboundAddress = address
+	}
 	if os.Getenv("READER_ACK_LOSS") == "true" {
 		if continuity.stall == nil || len(continuity.runs) != 2 || os.Getenv("READER_REVERSE") != "true" {
 			return fmt.Errorf("expected disposable reverse reader fixture")
@@ -697,6 +719,11 @@ func globalRestore() (err error) {
 		return nil
 	}); err != nil {
 		return err
+	}
+	if trace := standby.cancelStream; trace != nil && trace.bootstrap != nil {
+		if err := trace.bootstrap.initialize(ctx, standby); err != nil {
+			return err
+		}
 	}
 	if os.Getenv("READER_READINESS") == "true" {
 		if err := fixtureReaders(ctx, "caught-up", active, standby); err != nil {

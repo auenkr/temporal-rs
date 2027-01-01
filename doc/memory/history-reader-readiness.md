@@ -811,3 +811,192 @@ finished checks 9.015 seconds past due. Rust → Go → Rust returned with
 token returned NotFound on both sides of rollback. Polling the returning
 owner through at least eight seconds past due yielded no late task. Only
 the initial call and keyed claim remained, with zero activity completions.
+
+### Running activity cancellation across promotion and restart
+
+Use `probe=rollback`, `running_cancel=true` and `rollback_matching=rust`
+in `history-activity-failover-start.yml`, leaving outage and backoff
+cancellation options off. This case uses the shared ownership fixture for
+one promotion, followed by a same-implementation restart of the new owner.
+[Actions 53050834472](https://github.com/auenkr/temporal-rs/actions/runs/53050834472)
+passed Go → Rust and Rust → Go sequentially at `b8f74e60a`. Rust Matching
+stayed running on both clusters.
+
+Both databases showed attempt 1 started, the original heartbeat and
+cancel request 10 before promotion. After all four shards confirmed
+ownership, the first heartbeat with the original token returned
+CancelRequested. The worker acknowledged cancellation with run-specific
+details. Pinned Go materializes the transient start when recording the
+terminal event. Both implementations produced start 11 for scheduled
+event 5, cancellation 12 linked to request 10 and start 11 with the worker
+identity and exact details, then workflow task scheduled 13.
+
+The complete history replicated before shutdown and matched after restart.
+Stale completion returned NotFound before and after restarting History.
+Only the original worker call and keyed claim remained. This case restarts
+after the worker acknowledgment, not while cancellation is pending.
+
+### Restart between cancellation heartbeat and worker acknowledgment
+
+Use `probe=rollback`, `rollback_matching=rust` and `pending_cancel_restart=true`
+in `history-activity-failover-start.yml`. This selects one restart of the
+promoted History process after the first heartbeat reports cancellation.
+Both directions kept Matching running and retained the original task token.
+
+In [Actions 53051720416](https://github.com/auenkr/temporal-rs/actions/runs/53051720416)
+both restarted owners returned CancelRequested on the repeat heartbeat.
+Both accepted the immediate worker acknowledgment and recorded the correct
+13 events locally, but both passive histories still ended at request 10
+after 90 seconds. This affected pinned Go and Rust alike.
+
+[Actions 53052882410](https://github.com/auenkr/temporal-rs/actions/runs/53052882410)
+passed at `85e77a2c5` after adding a fresh reverse replication acknowledgment
+check on all four shards between the repeat heartbeat and terminal write.
+Both pre-restart shard-1 cursor probes reported unsupported scope layout,
+so neither established a durable cursor. The exact cause of the earlier
+replication miss remains unproven. Local heartbeat readiness alone did
+not guarantee replication readiness in these runs.
+
+The ten pending events were identical across restart and repeat heartbeat.
+Both clusters then agreed on one cancellation linked to request 10 and
+start 11, including the worker identity and run-specific payload. The stale
+completion returned NotFound without changing history or the keyed claim.
+Immediate acknowledgment without the replication wait remains uncovered
+by the passing case. No service or configuration defaults changed.
+
+## Terminal cancellation before reverse stream recovery
+
+Focused Actions run [53054467701](https://github.com/auenkr/temporal-rs/actions/runs/53054467701)
+at `b91d618ca` (`probe=rollback`, `rollback_matching=rust`,
+`cancellation_stream=compare`) failed all three immediate controls and
+passed all three ready jobs. History was pinned Go → Go, Go → Rust and
+Rust → Go, sequentially, with Rust Matching held stable. The opt-in relay
+disconnects reverse shard 1 before promoted History restart. All six
+pre-restart shard records lacked the replication queue, not merely a
+recognizable reader scope. The repeat heartbeat still saw cancellation.
+
+Immediate holds reconnect until the terminal write is durable. The version-2
+task for events [11,14) was 2097159, 2097159 and 2097158 respectively.
+Both the first recovered stream and a forced reconnect acknowledged 2097160
+without forwarding that task. After a further 45-second bounded wait the
+persisted cursor was also 2097160 and passive history still ended at 10 in
+each case. This is a skipped task, not just delayed application. It is
+consistent with pinned Go `stream_sender.go` `catchupBeginWatermark`
+starting at the end without a reader; it is not a Rust-only divergence.
+
+Ready releases the stream and waits for fresh reverse ACKs on all four
+shards after restart **before** the worker acknowledges cancellation.
+Each job forwarded task 2097159 once, reached 13 passive events and
+retained that count across forced reconnect, with exact history and stale
+completion checks intact. A persisted queue was still absent at the two
+ready checkpoints. This is evidence for a live pre-write barrier, not a
+durability guarantee or a repair for an already skipped task. Use `ready`
+or `immediate` to isolate one arm; `off` remains the default. No service
+change or fixed readiness delay was introduced.
+
+## Immediate cancellation with persisted reader initialization
+
+[53056168371](https://github.com/auenkr/temporal-rs/actions/runs/53056168371)
+at `88aab9484` used `probe=rollback`, `rollback_matching=rust` and
+`cancellation_stream=prevention`. Both arms kept reverse shard 1 disconnected
+through the worker acknowledgment and durable terminal write. No caller
+wait for replication. The relay logs raw sender frames and receiver ACKs
+before forwarding them unchanged, bypassing all fault transformations.
+
+All three stock controls failed strict completeness. With no persisted
+replication queue at restart, the **first service frame** advertised exclusive
+2097160 with zero tasks, before the receiver returned 2097160. Task 2097159
+already existed. The relay controlled timing but did not advance the cursor.
+Go `StreamSenderImpl.catchupBeginWatermark` returns the current end without
+reader state; Rust `handler/replication.rs` initializes missing positions to
+`[end(shard.as_ref()); 3]`. Reconnect did not repair the omission.
+
+`cancellation_stream=durable` alone sets `history.shardFirstUpdateInterval`
+and `history.shardUpdateMinInterval` to `0s` in the eval config, leaving
+batch size unchanged. Go → Go, Go → Rust and Rust → Go persisted cursors
+1048576, 1048591 and 1048593 respectively, unchanged across restart before
+release. All passed: the frame crossing 2097159 carried the task, and after
+forced reconnect each recorded one delivery, 13 passive events and durable
+2097160. The paired workflow stays red because stock failures are not masked.
+This prevents the missing-reader case when a prior ACK exists; it cannot
+bootstrap a never-connected reader or repair skipped history. More frequent
+shard writes are an opt-in test tradeoff, not a production default.
+
+## First-use reverse subscription and pre-ACK crash
+
+[53057771850](https://github.com/auenkr/temporal-rs/actions/runs/53057771850)
+at `902aa7933` passed Go → Go, Go → Rust and Rust → Go with stable Rust
+Matching (`probe=rollback`, `rollback_matching=rust`, `cancellation_stream=bootstrap`).
+This is an **eval admission protocol**, scoped to the isolated reverse shard 1
+subscription, not a runtime fix or an automatic recovery procedure.
+
+* The workflow creates a subscription marker only on its new standby test
+  database and enables the two zero shard update intervals. An uninitialized
+  marker plus no shard executions or replication tasks permits first use
+  while the fixture withholds workflow admission. Empty tables alone are
+  not evidence of a new subscription. Never create this marker to repair
+  an existing cluster.
+* `evals/cmd/evals/activity_reverse_bootstrap.go` and `replication_backfill.go`
+  intercept the first reverse ACK, SIGKILL and reap isolated standby History,
+  verify the reader is absent and recheck the empty fixture before relaunch.
+  The real service persists the reader through normal ACK handling. The
+  fixture validates the cursor and seals the marker before admitting work.
+* After promotion and another History restart, cancellation is acknowledged
+  immediately with the stream held. The fixture masks the established reader
+  **at the admission read**, not by deleting service data. The relay rejects
+  reconnect before opening upstream, with passive history still at 10. Only
+  restoring access to the real checkpoint permits retry. No synthetic ACK,
+  rewind, task injection or manual history delivery is used.
+* After a further reconnect, each job saw exactly one reverse history task,
+  13 passive events and durable next 3145736. Task IDs were 3145735, 3145735
+  and 3145734 respectively. The stock controls remain separate.
+
+No Rust runtime code changed. `rust/crates/temporal-history/src/handler/replication.rs`
+still uses the current end when `reader_position` is absent, like pinned Go.
+The fixture cannot protect callers bypassing the relay or recover a genuinely
+lost checkpoint; without independent proof of a safe cursor, keep admission
+closed. The marker is not a general multi-writer fencing mechanism.
+
+## Opt-in Rust required reader (supersedes fixture-only prevention)
+
+Rust History now recognizes `TEMPORAL_HISTORY_REQUIRED_READER` for one
+same-numbered source/target shard and one remote initial failover version.
+Unset retains stock behavior. `new:1:1` means remote cluster ID 1, shard 1,
+**only for a newly provisioned shard**. `shard/context.rs` supplies cursor 1
+in the atomic create-if-absent payload, before taking a range or starting
+the engine. It never adds a missing reader to an existing row. Subsequent
+launches use `existing:1:1` (no seed). Never use `new` to recover a lost
+shard row. Invalid or absent required state blocks acquisition. The pinned
+reader survives metadata trimming and bounds replication cleanup. This
+mode targets canonical single-lane, equal-shard streams, not tiered or
+unequal-shard migration. Configure the matching peer explicitly.
+
+`handler/replication.rs` checks the durable owner, range and canonical
+cursor on each required stream open, including warm reconnect. An older
+persisted cursor can coexist with a newer live ACK under normal throttling;
+missing or ahead-of-memory evidence is not permission to start at the end.
+This adds a shard read on protected opens, not continuous monitoring of
+out-of-band writes. A crash after delivery but before ACK persistence can
+still cause replay; this is not a general exactly-once guarantee.
+
+* [53058992515](https://github.com/auenkr/temporal-rs/actions/runs/53058992515)
+  (`842334f4c`, `probe=rollback`, `cancellation_stream=runtime`) passed all
+  three sequential History pairs with Rust Matching stable. No fixture
+  subscription table or admission check. The relay withheld the first
+  reverse ACK; after SIGKILL the Rust sender already had cursor 1. Removing
+  the reader in the actual shard blob prevented cold acquisition; the eval
+  reaped the rejected process and restored the exact original row by CAS.
+* [53060062268](https://github.com/auenkr/temporal-rs/actions/runs/53060062268)
+  (`21c374fd5`, `runtime-rust`) also removed the durable reader on warm
+  reconnect with task 3145735 pending after immediate worker cancellation.
+  Rust refused the stream; no delivery or ACK past the task, passive count
+  10. After CAS restoration the task crossed once, ACK 3145736, passive
+  count 13 across another reconnect. Durable next was still 1 at both ACK
+  samples; the final assertion waited for durable advancement past the task.
+
+Only Go → Rust exercised the protected reverse sender, with normal shard
+update intervals. Go → Go and Rust → Go are pinned Go sender controls using
+zero shard update intervals and ordinary initial ACK readiness; they lack
+the pre-ACK seed and missing-reader fence. Stock Go failures above remain
+reproducible separately. SQL fault injection and restoration are disposable
+eval operations only, not runtime repair or production activation.

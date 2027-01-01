@@ -154,9 +154,36 @@ impl HistoryHandler {
         shard.engine().await.map_err(|e| self.status(e))?;
         let reader = replication_reader_id(i64::from(client.cluster_id), client.shard_id);
         let tiered = ENABLE_REPLICATION_TASK_TIERED_PROCESSING.get(&self.dynamic_config);
-        let positions = reader_position(shard.as_ref(), reader)
-            .map_err(|e| self.status(e))?
-            .unwrap_or_else(|| [end(shard.as_ref()); 3]);
+        if shard.required_reader() == Some(reader)
+            && (tiered.get() || target_count != services.config.shard_count)
+        {
+            return Err(Status::failed_precondition(
+                "required reader needs equal single-lane shards",
+            ));
+        }
+        let positions = match reader_position(shard.as_ref(), reader).map_err(|e| self.status(e))? {
+            Some(positions) => positions,
+            None if shard.required_reader() == Some(reader) => {
+                return Err(Status::failed_precondition(
+                    "missing required replication reader",
+                ));
+            }
+            None => [end(shard.as_ref()); 3],
+        };
+        if shard.required_reader() == Some(reader) {
+            let durable = services
+                .shard_manager
+                .get_or_create_shard(server.shard_id, None)
+                .await
+                .map_err(|e| self.status(e.into()))?;
+            if durable.range_id != shard.range_id() || durable.owner != shard.owner() {
+                return Err(Status::unavailable("required reader ownership changed"));
+            }
+            crate::shard::required_cursor(&durable, reader, positions[0]).map_err(|error| {
+                tracing::error!(reader, %error, "Rejected unsafe replication reconnect");
+                Status::failed_precondition("unsafe required replication checkpoint")
+            })?;
+        }
         let lanes = if tiered.get() {
             vec![
                 Lane::new(TaskPriority::High, positions[1]),
@@ -200,7 +227,7 @@ fn reader_position(shard: &dyn ShardContext, reader: i64) -> Result<Option<[i64;
     lanes::positions(state).map(Some)
 }
 
-pub(super) fn checkpoint(id: i64) -> pb::QueueReaderState {
+pub(crate) fn checkpoint(id: i64) -> pb::QueueReaderState {
     pb::QueueReaderState {
         scopes: vec![checkpoint_scope(id)],
         ..Default::default()
