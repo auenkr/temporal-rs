@@ -6,13 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	command "go.temporal.io/api/command/v1"
 	api "go.temporal.io/api/common/v1"
-    command "go.temporal.io/api/command/v1"
-    enum "go.temporal.io/api/enums/v1"
-    tq "go.temporal.io/api/taskqueue/v1"
-    "go.temporal.io/server/common/searchattribute/sadefs"
-    "go.temporal.io/server/common/tasktoken"
+	enum "go.temporal.io/api/enums/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	frontend "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/tasktoken"
 	"io"
 	"net/http"
 	"os"
@@ -41,12 +41,16 @@ func main() {
 		panic("runner only")
 	}
 	// Queue V2 retains the last physical row even when the logical queue is empty.
-	if os.Args[1]=="query" {
-        ctx,cancel:=context.WithTimeout(context.Background(),20*time.Second);defer cancel()
-        conn,err:=grpc.NewClient("127.0.0.1:7233",grpc.WithTransportCredentials(insecure.NewCredentials()));check(err);defer conn.Close()
-        queryUpdate(ctx,frontend.NewWorkflowServiceClient(conn),os.Args[2],os.Args[3]);return
-    }
-    if os.Args[1] == "task-type" {
+	if os.Args[1] == "query" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		defer conn.Close()
+		queryUpdate(ctx, frontend.NewWorkflowServiceClient(conn), os.Args[2], os.Args[3])
+		return
+	}
+	if os.Args[1] == "task-type" {
 		raw, err := hex.DecodeString(os.Args[2])
 		check(err)
 		var task persistence.VisibilityTaskInfo
@@ -283,16 +287,16 @@ func updateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClien
 	if !ok {
 		panic(order[0])
 	}
-    live:=os.Getenv("LIVE_UPSERT")=="1"
-    if live {
-        upsert(ctx,wid,run)
-    } else {
-	_, err = client.TerminateWorkflowExecution(ctx, &frontend.TerminateWorkflowExecutionRequest{
-		Namespace: "local", WorkflowExecution: &api.WorkflowExecution{WorkflowId: wid, RunId: run},
-		Reason: "newer visibility state before replay", Identity: "visibility-eval",
-	})
-	check(err)
-    }
+	live := os.Getenv("LIVE_UPSERT") == "1"
+	if live {
+		upsert(ctx, wid, run)
+	} else {
+		_, err = client.TerminateWorkflowExecution(ctx, &frontend.TerminateWorkflowExecutionRequest{
+			Namespace: "local", WorkflowExecution: &api.WorkflowExecution{WorkflowId: wid, RunId: run},
+			Reason: "newer visibility state before replay", Identity: "visibility-eval",
+		})
+		check(err)
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:19200/"+index+"/_doc/"+order[0], nil)
 	check(err)
 	for {
@@ -305,16 +309,22 @@ func updateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClien
 			panic(string(raw))
 		}
 		var hit struct {
-			Source struct{ ExecutionStatus string; TemporalChangeVersion []string } `json:"_source"`
+			Source struct {
+				ExecutionStatus       string
+				TemporalChangeVersion []string
+			} `json:"_source"`
 		}
 		check(json.Unmarshal(raw, &hit))
-		if live && len(hit.Source.TemporalChangeVersion)>0 {
-            if hit.Source.ExecutionStatus!="Running" {panic(string(raw))}
-            check(os.WriteFile(path+".upsert.json",raw,0600))
-            queryUpdate(ctx,client,index,order[0]);return
-        }
-        if !live && hit.Source.ExecutionStatus == "Terminated" {
-            check(os.WriteFile(path+".closed.json", raw, 0600))
+		if live && len(hit.Source.TemporalChangeVersion) > 0 {
+			if hit.Source.ExecutionStatus != "Running" {
+				panic(string(raw))
+			}
+			check(os.WriteFile(path+".upsert.json", raw, 0600))
+			queryUpdate(ctx, client, index, order[0])
+			return
+		}
+		if !live && hit.Source.ExecutionStatus == "Terminated" {
+			check(os.WriteFile(path+".closed.json", raw, 0600))
 			fmt.Printf("before retry %s\n", raw)
 			return
 		}
@@ -323,34 +333,59 @@ func updateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClien
 	}
 }
 
-func upsert(ctx context.Context,wid,run string) {
-    const ns="07f740a0-f6bb-4157-a30f-22063109b9e6"
-    conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()));check(err);defer conn.Close()
-    h:=history.NewHistoryServiceClient(conn)
-    execution:=&api.WorkflowExecution{WorkflowId:wid,RunId:run}
-    state,err:=h.DescribeMutableState(ctx,&history.DescribeMutableStateRequest{NamespaceId:ns,Execution:execution,SkipForceReload:true});check(err)
-    info:=state.DatabaseMutableState.ExecutionInfo
-    task,err:=h.RecordWorkflowTaskStarted(ctx,&history.RecordWorkflowTaskStartedRequest{NamespaceId:ns,WorkflowExecution:execution,ScheduledEventId:info.WorkflowTaskScheduledEventId,Stamp:info.WorkflowTaskStamp,RequestId:"visibility-upsert-"+run,PollRequest:&frontend.PollWorkflowTaskQueueRequest{Namespace:"local",Identity:"visibility-eval",TaskQueue:&tq.TaskQueue{Name:"task-queue",Kind:enum.TASK_QUEUE_KIND_NORMAL}}});check(err)
-    token,err:=tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns,wid,run,task.ScheduledEventId,task.StartedEventId,task.StartedTime,task.Attempt,task.Clock,task.Version));check(err)
-    value,err:=sadefs.EncodeValue([]string{"handoff-2","routing-7"},enum.INDEXED_VALUE_TYPE_KEYWORD_LIST);check(err)
-    cmd:=&command.Command{CommandType:enum.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,Attributes:&command.Command_UpsertWorkflowSearchAttributesCommandAttributes{UpsertWorkflowSearchAttributesCommandAttributes:&command.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes:&api.SearchAttributes{IndexedFields:map[string]*api.Payload{sadefs.TemporalChangeVersion:value}}}}}
-    _,err=h.RespondWorkflowTaskCompleted(ctx,&history.RespondWorkflowTaskCompletedRequest{NamespaceId:ns,CompleteRequest:&frontend.RespondWorkflowTaskCompletedRequest{Namespace:"local",Identity:"visibility-eval",TaskToken:token,Commands:[]*command.Command{cmd}}});check(err)
+func upsert(ctx context.Context, wid, run string) {
+	const ns = "07f740a0-f6bb-4157-a30f-22063109b9e6"
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer conn.Close()
+	h := history.NewHistoryServiceClient(conn)
+	execution := &api.WorkflowExecution{WorkflowId: wid, RunId: run}
+	state, err := h.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: ns, Execution: execution, SkipForceReload: true})
+	check(err)
+	info := state.DatabaseMutableState.ExecutionInfo
+	task, err := h.RecordWorkflowTaskStarted(ctx, &history.RecordWorkflowTaskStartedRequest{NamespaceId: ns, WorkflowExecution: execution, ScheduledEventId: info.WorkflowTaskScheduledEventId, Stamp: info.WorkflowTaskStamp, RequestId: "visibility-upsert-" + run, PollRequest: &frontend.PollWorkflowTaskQueueRequest{Namespace: "local", Identity: "visibility-eval", TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL}}})
+	check(err)
+	token, err := tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns, wid, run, task.ScheduledEventId, task.StartedEventId, task.StartedTime, task.Attempt, task.Clock, task.Version))
+	check(err)
+	value, err := sadefs.EncodeValue([]string{"handoff-2", "routing-7"}, enum.INDEXED_VALUE_TYPE_KEYWORD_LIST)
+	check(err)
+	cmd := &command.Command{CommandType: enum.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, Attributes: &command.Command_UpsertWorkflowSearchAttributesCommandAttributes{UpsertWorkflowSearchAttributesCommandAttributes: &command.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes: &api.SearchAttributes{IndexedFields: map[string]*api.Payload{sadefs.TemporalChangeVersion: value}}}}}
+	_, err = h.RespondWorkflowTaskCompleted(ctx, &history.RespondWorkflowTaskCompletedRequest{NamespaceId: ns, CompleteRequest: &frontend.RespondWorkflowTaskCompletedRequest{Namespace: "local", Identity: "visibility-eval", TaskToken: token, Commands: []*command.Command{cmd}}})
+	check(err)
 }
 
-func queryUpdate(ctx context.Context,client frontend.WorkflowServiceClient,index,doc string) {
-    req,err:=http.NewRequestWithContext(ctx,"POST","http://127.0.0.1:19200/"+index+"/_refresh",nil);check(err)
-    res,err:=http.DefaultClient.Do(req);check(err);res.Body.Close();if res.StatusCode!=200 {panic(res.Status)}
-    for _,value:=range []string{"handoff-2","routing-7","handoff-1"} {
-        query:=fmt.Sprintf("ExecutionStatus = 'Running' AND TemporalChangeVersion = '%s'",value)
-        page,err:=client.ListWorkflowExecutions(ctx,&frontend.ListWorkflowExecutionsRequest{Namespace:"local",Query:query,PageSize:10});check(err)
-        count:=1;if value=="handoff-1" {count=0}
-        if len(page.Executions)!=count || len(page.NextPageToken)!=0 {panic(page.String())}
-        if count==1 {
-            row:=page.Executions[0];id:=row.Execution.WorkflowId+"~"+row.Execution.RunId
-            if id!=doc || row.Status!=enum.WORKFLOW_EXECUTION_STATUS_RUNNING {panic(row.String())}
-            var fields []string;check(json.Unmarshal(row.SearchAttributes.IndexedFields[sadefs.TemporalChangeVersion].Data,&fields))
-            if strings.Join(fields,",")!="handoff-2,routing-7" {panic(row.String())}
-        }
-        fmt.Printf("query %s hits=%d target=%s\n",query,count,doc)
-    }
+func queryUpdate(ctx context.Context, client frontend.WorkflowServiceClient, index, doc string) {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:19200/"+index+"/_refresh", nil)
+	check(err)
+	res, err := http.DefaultClient.Do(req)
+	check(err)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		panic(res.Status)
+	}
+	for _, value := range []string{"handoff-2", "routing-7", "handoff-1"} {
+		query := fmt.Sprintf("ExecutionStatus = 'Running' AND TemporalChangeVersion = '%s'", value)
+		page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: query, PageSize: 10})
+		check(err)
+		count := 1
+		if value == "handoff-1" {
+			count = 0
+		}
+		if len(page.Executions) != count || len(page.NextPageToken) != 0 {
+			panic(page.String())
+		}
+		if count == 1 {
+			row := page.Executions[0]
+			id := row.Execution.WorkflowId + "~" + row.Execution.RunId
+			if id != doc || row.Status != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				panic(row.String())
+			}
+			var fields []string
+			check(json.Unmarshal(row.SearchAttributes.IndexedFields[sadefs.TemporalChangeVersion].Data, &fields))
+			if strings.Join(fields, ",") != "handoff-2,routing-7" {
+				panic(row.String())
+			}
+		}
+		fmt.Printf("query %s hits=%d target=%s\n", query, count, doc)
+	}
 }
