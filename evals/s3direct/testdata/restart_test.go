@@ -47,8 +47,10 @@ func TestS3DirectRestart(t *testing.T) {
 	preflight := os.Getenv("ARCHIVE_MODE") == "preflight" || inventory
 	handoff := os.Getenv("ARCHIVE_MODE") == "handoff" || preflight
 	conflict := os.Getenv("ARCHIVE_MODE") == "conflict" || handoff
-	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict
-	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
+	backend := os.Getenv("ARCHIVE_MODE")
+	planned := backend == "mysql" || backend == "postgres"
+	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict || planned
+	failback := os.Getenv("ARCHIVE_MODE") == "failback" || (final && !planned)
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
 	heldIndex := 1
@@ -62,6 +64,10 @@ func TestS3DirectRestart(t *testing.T) {
 	}
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != db || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
+	}
+	if planned && (os.Getenv("VISIBILITY_DBNAME") != strings.Replace(db, "archive_restart_", "archive_restart_visibility_", 1) ||
+		os.Getenv("SQL_PORT") != map[string]string{"mysql": "33306", "postgres": "5432"}[backend]) {
+		t.Fatal("unexpected service handoff database")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
@@ -131,7 +137,7 @@ func TestS3DirectRestart(t *testing.T) {
 			if r.Method == "GET" {
 				prefix := r.URL.Query().Get("prefix")
 				w.Header().Set("Content-Type", "application/xml")
-				if inventory && r.URL.Query().Get("max-keys") == "1" && r.URL.Query().Get("delimiter") == "" {
+				if (inventory || planned) && r.URL.Query().Get("max-keys") == "1" && r.URL.Query().Get("delimiter") == "" {
 					mu.Lock()
 					defer mu.Unlock()
 					var keys []string
@@ -337,6 +343,15 @@ func TestS3DirectRestart(t *testing.T) {
 	check(os.WriteFile(config, []byte(strings.Replace(string(template), "      filestore:", provider+"      filestore:", 1)), 0600))
 	environment, err := serverEnvironment()
 	check(err)
+	if backend == "mysql" {
+		for i, entry := range environment {
+			if entry == "DB=postgres12" {
+				environment[i] = "DB=mysql8"
+			} else if strings.HasPrefix(entry, "POSTGRES_") {
+				environment[i] = strings.Replace(entry, "POSTGRES_", "MYSQL_", 1)
+			}
+		}
+	}
 	environment = append(environment, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture")
 	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": first}
 	if failback {
@@ -533,7 +548,8 @@ func TestS3DirectRestart(t *testing.T) {
 		objects[outsideKey] = []byte(sentinel)
 		mu.Unlock()
 	}
-	sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
+	if !planned {
+		sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
 CREATE TABLE gate (blocked boolean);
 INSERT INTO gate VALUES (true);
 CREATE FUNCTION reject_retention() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -548,6 +564,7 @@ BEGIN
  RETURN NEW;
 END $$;
 CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION reject_retention();`, companionRun, run))
+	}
 	if inventory {
 		_, err := service.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: companion, Reason: "companion"})
 		check(err)
@@ -614,7 +631,27 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	pending := fmt.Sprintf(`SELECT t.task_id FROM executions e JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)
 JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
 WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.data)>0`, run, run)
-	task := sql(pending)
+	var successor *commonpb.WorkflowExecution
+	var evidence func() string
+	var deleted func() bool
+	var task string
+	if planned {
+		resp, err := service.StartWorkflowExecution(local, &wf.StartWorkflowExecutionRequest{
+			Namespace: ns, WorkflowId: id, RequestId: uuid.NewString(),
+			WorkflowIdReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			WorkflowType:          &commonpb.WorkflowType{Name: "successor"},
+			TaskQueue:             &taskqueuepb.TaskQueue{Name: "archive"},
+		})
+		check(err)
+		successor = &commonpb.WorkflowExecution{WorkflowId: id, RunId: resp.RunId}
+		if successor.RunId == run || successor.RunId == "" {
+			t.Fatal("missing distinct successor")
+		}
+		evidence, deleted = serviceEvidence(ctx, t, backend, db, run, successor.RunId)
+		task = evidence()
+	} else {
+		task = sql(pending)
+	}
 	if task == "" || strings.Contains(task, "\n") {
 		t.Fatalf("expected one durable archival task, got %q", task)
 	}
@@ -624,12 +661,16 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatalf("object %d never committed", heldIndex)
 	}
 	firstPID := servers.PIDs()["history"]
-	if outage {
+	if outage || planned {
 		check(servers.StopService("history"))
 	} else {
 		check(servers.CrashService("history"))
 	}
-	if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
+	if planned {
+		if evidence() != task {
+			t.Fatal("service task or execution changed during shutdown")
+		}
+	} else if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
 		t.Fatal("lost execution, changed task or scheduled retention before publication")
 	}
 	prefix := fmt.Sprintf("archive/%s/history/%s/%s/", namespaceID, id, run)
@@ -699,7 +740,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if boundary != wantBoundary {
 		t.Fatalf("unexpected crash boundary %s", boundary)
 	}
-	t.Logf("task %s survived %s shutdown with execution and no retention attempt", task, first)
+	t.Logf("task %s survived %s shutdown with execution", strings.Split(task, "/")[0], first)
 	var altered *historypb.History
 	var damaged []byte
 	finalKey := fmt.Sprintf("%s%d/2", prefix, version)
@@ -767,12 +808,34 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	rowQuery := strings.Replace(pending, "SELECT t.task_id", "SELECT row_to_json(t)::text", 1)
 	var originalRow string
 	var captured map[string]pendingArchive
-	runLive := func(label, want string) {
+	var copyMysql func()
+	var changeMysql func()
+	if inventory {
+		loader, copyRows := mysqlFixture(ctx, t)
+		copyMysql = copyRows
+		changeMysql = func() {
+			result, err := loader.ExecContext(ctx, "UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=UUID_TO_BIN(?)", run)
+			check(err)
+			count, err := result.RowsAffected()
+			check(err)
+			if count != 1 {
+				t.Fatal("expected one MySQL version change")
+			}
+		}
+	}
+	runBackend := func(label, want, backend string) {
 		t.Helper()
 		if servers.PIDs()["history"] != 0 {
 			t.Fatal("live preflight requires stopped History")
 		}
-		cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), strings.TrimPrefix(store.URL, "http://127.0.0.1:"), "--live", ns, namespaceID)
+		args := []string{strings.TrimPrefix(store.URL, "http://127.0.0.1:")}
+		if backend == "mysql" {
+			if inventory {
+				copyMysql()
+			}
+			args = append(args, "--mysql")
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), append(args, "--live", ns, namespaceID)...)
 		var output bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &output, &output
 		check(cmd.Start())
@@ -782,7 +845,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if label == "version-change" {
 			select {
 			case <-readingStore:
-				sql(fmt.Sprintf("UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=uuid_send('%s'::uuid)", run))
+				if backend == "mysql" {
+					changeMysql()
+				} else {
+					sql(fmt.Sprintf("UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=uuid_send('%s'::uuid)", run))
+				}
 				close(changedVersion)
 				err = <-done
 			case err = <-done:
@@ -793,13 +860,28 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		result := strings.TrimSpace(output.String())
 		if want == "" {
-			if err != nil || result != "verified 2 runs, 4 parts" {
+			expected := "verified 2 runs, 4 parts"
+			if planned {
+				expected = "verified 1 runs, 3 parts"
+			}
+			if err != nil || result != expected {
 				t.Fatalf("live preflight failed: %v %s", err, result)
 			}
 		} else if cmd.ProcessState.ExitCode() != 1 || !strings.HasPrefix(result, "refused: "+want) {
 			t.Fatalf("live %q expected %q, got %v %s", label, want, err, result)
 		}
-		t.Logf("Rust live %q %s", label, result)
+		t.Logf("Rust %s live %q %s", backend, label, result)
+	}
+	runLive := func(label, want string) {
+		t.Helper()
+		runBackend(label, want, "postgres")
+		if label == "version-change" {
+			mu.Lock()
+			readingStore, changedVersion = make(chan struct{}), make(chan struct{})
+			readFault = label
+			mu.Unlock()
+		}
+		runBackend(label, want, "mysql")
 	}
 	trusted := map[string]*historypb.History{}
 	runPreflight := func(fault string, allow bool) {
@@ -844,8 +926,35 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			t.Fatalf("expected explicit Rust refusal for %q, got %v %s", fault, err, result)
 		}
 		t.Logf("Rust preflight %q %s", fault, result)
+		if allow {
+			copyMysql()
+			cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), strings.TrimPrefix(store.URL, "http://127.0.0.1:"), "--mysql")
+			cmd.Stdin = bytes.NewReader(input)
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != result {
+				t.Fatalf("MySQL trusted export failed: %v %s", err, out)
+			}
+			t.Logf("Rust MySQL trusted export %s", result)
+		}
 	}
-	var successor *commonpb.WorkflowExecution
+	if planned {
+		mu.Lock()
+		readFault = "unavailable"
+		mu.Unlock()
+		runBackend("blocked-read", "service error", backend)
+		mu.Lock()
+		readFault = ""
+		mu.Unlock()
+		if evidence() != task {
+			t.Fatal("service state changed on refusal")
+		}
+		_, before := snapshot(3)
+		runBackend("planned", "", backend)
+		_, boundary = snapshot(3)
+		if boundary != before+" GET0 GET1 GET2" || evidence() != task {
+			t.Fatal("incomplete preflight or changed service rows")
+		}
+	}
 	if handoff {
 		originalRow = sql(rowQuery)
 		if originalRow == "" || first != cluster.Rust {
@@ -1152,9 +1261,16 @@ DELETE FROM history_node h USING saved_tail s WHERE h.tree_id=s.tree_id AND h.br
 			t.Fatal("could not confirm intact task and no retention before restoration")
 		}
 	}
-	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
-	if sql(pending) != task {
-		t.Fatal("execution or task lost before retention transaction could commit")
+	if planned {
+		wait("replacement final probe", func() bool {
+			_, requests := snapshot(3)
+			return strings.Contains(strings.TrimPrefix(requests, boundary), map[string]string{cluster.Go: "HEAD2", cluster.Rust: "GET2"}[second])
+		})
+	} else {
+		wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
+		if sql(pending) != task {
+			t.Fatal("execution or task lost before retention transaction could commit")
+		}
 	}
 	if handoff {
 		if sql(rowQuery) != originalRow {
@@ -1233,9 +1349,14 @@ DELETE FROM history_node h USING saved_tail s WHERE h.tree_id=s.tree_id AND h.br
 	}
 	pages := verify(parts, expected)
 	t.Logf("verified object close version %d and part versions %v before retention", version, partVersions)
-	sql("UPDATE gate SET blocked=false")
+	if !planned {
+		sql("UPDATE gate SET blocked=false")
+	}
 	wait("live retention", func() bool {
 		_, _, err := read(true)
+		if planned {
+			return status.Code(err) == codes.NotFound && deleted()
+		}
 		return status.Code(err) == codes.NotFound && sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", run)) == "0"
 	})
 	if handoff {
@@ -1349,6 +1470,17 @@ DELETE FROM history_node h USING saved_tail s WHERE h.tree_id=s.tree_id AND h.br
 		t.Logf("%s to %s resumed both archived cursors at version %d", from, impl["frontend"], version)
 	}
 	checkCompanion := func() {
+		if planned {
+			current, archived, err := readRun(&commonpb.WorkflowExecution{WorkflowId: id}, true)
+			check(err)
+			exact, exactArchived, err := readRun(successor, true)
+			check(err)
+			if archived || exactArchived || len(exact.Events) == 0 || !proto.Equal(current, exact) || exact.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName() != "successor" {
+				t.Fatal("retention changed current run of reused ID")
+			}
+			t.Logf("%s %s confirmed live successor and exact old-run deletion", backend, impl["frontend"])
+			return
+		}
 		if !inventory {
 			return
 		}
@@ -1396,7 +1528,7 @@ DELETE FROM history_node h USING saved_tail s WHERE h.tree_id=s.tree_id AND h.br
 			runLive("post-retention", "missing exact execution")
 		}
 	}
-	if !global {
+	if !global && !planned {
 		seed(9, [3]int64{9, 9, 9})
 		goNine := traverse(9)
 		seed(10, [3]int64{7, 10, 10})

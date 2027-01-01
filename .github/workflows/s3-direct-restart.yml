@@ -11,6 +11,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+          MYSQL_DATABASE: archive_restart_rust_go_inventory
+        ports: ["127.0.0.1:33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s --health-timeout 5s --health-retries 40
       postgres:
         image: postgres:17.5
         env:
@@ -44,6 +54,10 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - name: Initialize isolated MySQL archive copy and SELECT-only readers
+        run: |
+          docker exec -i ${{ job.services.mysql.id }} mysql -uroot -ptemporal archive_restart_rust_go_inventory < go/schema/mysql/v8/temporal/schema.sql
+          docker exec ${{ job.services.mysql.id }} mysql -uroot -ptemporal -e "CREATE USER 'temporal'@'%' IDENTIFIED BY 'temporal'; GRANT SELECT ON archive_restart_rust_go_inventory.* TO 'temporal'@'%';"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -72,17 +86,44 @@ jobs:
           target="$PWD/cmd/evals/s3_direct_test.go"
           inventory="$PWD/s3direct/testdata/inventory_test.go"
           fork="$PWD/s3direct/testdata/fork_test.go"
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" "$PWD/cmd/evals/s3_fork_test.go" "$fork" > "$RUNNER_TEMP/overlay.json"
-          go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
+          mysql="$PWD/s3direct/testdata/mysql_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" "$PWD/cmd/evals/s3_fork_test.go" "$fork" "$PWD/cmd/evals/s3_mysql_test.go" "$mysql" > "$RUNNER_TEMP/overlay.json"
+          go test -mod=mod -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
-          for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
+          # Service-owned databases are separate from the mirrored inventory.
+          for pair in go_rust_mysql rust_go_mysql go_rust_postgres rust_go_postgres; do
+            (
+              cp archival/restart.yaml "$DYNAMIC_CONFIG"
+              writers=${pair%_*}
+              export FIRST=${writers%_*} SECOND=${writers#*_} ARCHIVE_MODE=${pair##*_}
+              export DBNAME="archive_restart_$pair" VISIBILITY_DBNAME="archive_restart_visibility_$pair"
+              export RESULTS="$GITHUB_WORKSPACE/logs/$pair"
+              if [[ "$ARCHIVE_MODE" == mysql ]]; then
+                export SQL_PORT=33306 SQL_PLUGIN=mysql8 SQL_USER=root
+                for db in "$DBNAME" "$VISIBILITY_DBNAME"; do
+                  kind=temporal
+                  if [[ "$db" == "$VISIBILITY_DBNAME" ]]; then kind=visibility; fi
+                  "$SQL_TOOL" --db "$db" create
+                  "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+                  "$SQL_TOOL" --db "$db" update-schema -d "$GITHUB_WORKSPACE/go/schema/mysql/v8/$kind/versioned"
+                done
+                docker exec ${{ job.services.mysql.id }} mysql -uroot -ptemporal -e "GRANT SELECT ON $DBNAME.* TO 'temporal'@'%';"
+              else
+                bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
+              fi
+              echo "Planned service handoff $pair"
+              "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log"
+              grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log"
+            )
+          done
+          for pair in rust_go_inventory go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
                       go_rust_failback rust_go_failback rust_rust_failback go_go_final go_rust_final rust_go_final \
                       go_go_outage go_rust_outage rust_go_outage rust_rust_outage \
                       go_go_transient rust_rust_transient \
                       go_go_verify go_rust_verify rust_go_verify rust_rust_verify \
                       go_go_conflict go_rust_conflict rust_go_conflict rust_rust_conflict \
-                      rust_go_handoff rust_rust_handoff rust_go_preflight rust_go_inventory; do
+                      rust_go_handoff rust_rust_handoff rust_go_preflight; do
             cp archival/restart.yaml "$DYNAMIC_CONFIG"
             printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
             writers=${pair%_*}
@@ -100,6 +141,7 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
             "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || failed=1
             grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || failed=1
+            if [[ "$pair" == rust_go_inventory && "$failed" == 1 ]]; then exit 1; fi
             if [[ "$pair" != *_global && "$writers" != "$pair" ]]; then
               # The standby launcher expects fixed names. Preserve each stopped
               # cluster's databases and create a fresh pair for the next run.
@@ -109,8 +151,8 @@ jobs:
               done
             fi
           done
-          gofmt -d "$source" "$inventory" "$fork"
-          test -z "$(gofmt -l "$source" "$inventory" "$fork")"
+          gofmt -d "$source" "$inventory" "$fork" "$mysql"
+          test -z "$(gofmt -l "$source" "$inventory" "$fork" "$mysql")"
           exit "$failed"
       - if: failure()
         run: tail -n 30 logs/*/*history*.log | cut -c1-500 || true

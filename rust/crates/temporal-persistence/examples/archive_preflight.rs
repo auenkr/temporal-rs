@@ -1,4 +1,4 @@
-//! Read-only handoff check for isolated PostgreSQL and a loopback S3 fixture.
+//! Read-only handoff check for isolated SQL and a loopback S3 fixture.
 //! Use --live NAME UUID or a trusted live export on stdin. Any nonzero exit refuses handoff.
 #[path = "archive_preflight/live.rs"]
 mod live;
@@ -10,6 +10,7 @@ use aws_sdk_s3::{Client, Config};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use prost::Message;
 use serde::Deserialize;
+use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection, PgConnection};
 use temporal_common::archival::decode_archive;
@@ -235,21 +236,33 @@ async fn check() -> Result<()> {
     if !database.starts_with("archive_restart_") || port == 0 {
         return Err("requires isolated fixture".into());
     }
-    let options = PgConnectOptions::new()
-        .host("127.0.0.1")
-        .port(5432)
-        .username("temporal")
-        .password(&env::var("SQL_PASSWORD")?)
-        .database(&database)
-        .ssl_mode(PgSslMode::Disable);
-    let mut db = PgConnection::connect_with(&options).await?;
-    let args: Vec<_> = env::args().skip(2).collect();
+    let mut args: Vec<_> = env::args().skip(2).collect();
+    let mut db = if args.first().is_some_and(|arg| arg == "--mysql") {
+        args.remove(0);
+        let options = MySqlConnectOptions::new()
+            .host("127.0.0.1")
+            .port(33306)
+            .username("temporal")
+            .password(&env::var("SQL_PASSWORD")?)
+            .database(&database)
+            .ssl_mode(MySqlSslMode::Disabled);
+        live::Database::Mysql(sqlx::MySqlConnection::connect_with(&options).await?)
+    } else {
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(5432)
+            .username("temporal")
+            .password(&env::var("SQL_PASSWORD")?)
+            .database(&database)
+            .ssl_mode(PgSslMode::Disable);
+        live::Database::Postgres(PgConnection::connect_with(&options).await?)
+    };
     let snapshot = match args.as_slice() {
         [] => None,
         [mode, name, id] if mode == "--live" => {
             Some(live::read(&mut db, name, Uuid::parse_str(id)?).await?)
         }
-        _ => return Err("expected <port> [--live NAME UUID]".into()),
+        _ => return Err("expected <port> [--mysql] [--live NAME UUID]".into()),
     };
     let exported;
     let input = if let Some(before) = &snapshot {
@@ -260,9 +273,23 @@ async fn check() -> Result<()> {
     };
     let namespace = Uuid::parse_str(&input.namespace_id)?;
     let runs = trusted(input)?;
-    if snapshot.is_none() {
-        check_sql(&mut db, namespace, &runs).await?;
-    }
+    let mysql_export = if snapshot.is_none() {
+        match &mut db {
+            live::Database::Postgres(conn) => {
+                check_sql(conn, namespace, &runs).await?;
+                None
+            }
+            live::Database::Mysql(_) => {
+                let actual = live::read(&mut db, &input.namespace, namespace).await?;
+                if trusted(&actual.export)? != runs {
+                    return Err("export differs from MySQL history".into());
+                }
+                Some(actual)
+            }
+        }
+    } else {
+        None
+    };
     let config = Config::builder()
         .behavior_version_latest()
         .endpoint_url(format!("http://127.0.0.1:{port}"))
@@ -274,12 +301,14 @@ async fn check() -> Result<()> {
         .retry_config(RetryConfig::disabled())
         .build();
     let count = check_store(&Client::from_conf(config), input, &runs).await?;
-    if let Some(before) = &snapshot {
+    if let Some(before) = snapshot.as_ref().or(mysql_export.as_ref()) {
         if &live::read(&mut db, &input.namespace, namespace).await? != before {
             return Err("live evidence changed during comparison".into());
         }
+    } else if let live::Database::Postgres(conn) = &mut db {
+        check_sql(conn, namespace, &runs).await?;
     } else {
-        check_sql(&mut db, namespace, &runs).await?;
+        return Err("missing initial snapshot".into());
     }
     println!("verified {} runs, {count} parts", runs.len());
     Ok(())

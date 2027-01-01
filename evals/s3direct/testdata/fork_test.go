@@ -79,17 +79,17 @@ WHERE shard_id=%d AND tree_id=%s AND branch_id=%s AND node_id >= %d`,
 		sql(fmt.Sprintf("UPDATE executions SET data=decode('%x','hex')", encode(info)) + where)
 	}
 
-	logger, serializer := log.NewNoopLogger(), serialization.NewSerializer()
-	factory := pg.NewFactory(config.SQL{
-		PluginName: "postgres12", DatabaseName: os.Getenv("DBNAME"), ConnectAddr: "127.0.0.1:5432",
-		User: "temporal", Password: os.Getenv("SQL_PASSWORD"), ConnectProtocol: "tcp", MaxConns: 3, MaxIdleConns: 1,
-	}, resolver.NewNoopResolver(), "active", logger, metrics.NoopMetricsHandler, serializer)
-	defer factory.Close()
-	store, err := factory.NewExecutionStore()
-	check(err)
-	manager := persistence.NewExecutionManager(store, serializer, nil, logger, func() int { return 4 << 20 }, func() bool { return false })
-	defer manager.Close()
-	goRead := func(want *historypb.History) {
+	goRead := func(want *historypb.History, plugin, addr string) {
+		logger, serializer := log.NewNoopLogger(), serialization.NewSerializer()
+		factory := pg.NewFactory(config.SQL{
+			PluginName: plugin, DatabaseName: os.Getenv("DBNAME"), ConnectAddr: addr,
+			User: "temporal", Password: os.Getenv("SQL_PASSWORD"), ConnectProtocol: "tcp", MaxConns: 3, MaxIdleConns: 1,
+		}, resolver.NewNoopResolver(), "active", logger, metrics.NoopMetricsHandler, serializer)
+		defer factory.Close()
+		store, err := factory.NewExecutionStore()
+		check(err)
+		manager := persistence.NewExecutionManager(store, serializer, nil, logger, func() int { return 4 << 20 }, func() bool { return false })
+		defer manager.Close()
 		req := &persistence.ReadHistoryBranchRequest{ShardID: shard, BranchToken: current.BranchToken, MinEventID: 1, MaxEventID: 8, PageSize: 1}
 		got := &historypb.History{}
 		for page := 1; page <= 20; page++ {
@@ -100,7 +100,7 @@ WHERE shard_id=%d AND tree_id=%s AND branch_id=%s AND node_id >= %d`,
 				if page < 3 || !proto.Equal(got, want) {
 					t.Fatal("pinned Go returned wrong branch history")
 				}
-				t.Logf("pinned Go verified seven events over %d pages, reason %s", page, got.Events[6].GetWorkflowExecutionTerminatedEventAttributes().Reason)
+				t.Logf("pinned Go %s verified seven events over %d pages, reason %s", plugin, page, got.Events[6].GetWorkflowExecutionTerminatedEventAttributes().Reason)
 				return
 			}
 			req.NextPageToken = resp.NextPageToken
@@ -109,11 +109,13 @@ WHERE shard_id=%d AND tree_id=%s AND branch_id=%s AND node_id >= %d`,
 	}
 
 	selectBranch(a)
-	goRead(live)
 	preflight("fork-a", "")
+	goRead(live, "postgres12", "127.0.0.1:5432")
+	goRead(live, "mysql8", "127.0.0.1:33306")
 	selectBranch(b)
-	goRead(sibling)
 	preflight("wrong-sibling", "event mismatch")
+	goRead(sibling, "postgres12", "127.0.0.1:5432")
+	goRead(sibling, "mysql8", "127.0.0.1:33306")
 	selectArchive(true)
 	preflight("fork-b", "")
 	selectArchive(false)
