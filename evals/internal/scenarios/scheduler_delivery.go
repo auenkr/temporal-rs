@@ -105,8 +105,13 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	target := s.Schedule.Action.GetStartWorkflow()
 	wantStatus := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	var wantFailure *failurepb.Failure
-	switch os.Getenv("SCHEDULER_RECEIPT_OUTCOME") {
-	case "failure":
+	outcome := os.Getenv("SCHEDULER_RECEIPT_OUTCOME")
+	retrying := outcome == "retry_success" || outcome == "retry_failure"
+	if retrying {
+		target.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumInterval: durationpb.New(time.Second), BackoffCoefficient: 1, MaximumAttempts: 3}
+	}
+	switch outcome {
+	case "failure", "retry_failure":
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
 	case "cancellation":
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
@@ -130,10 +135,34 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	var start *schedulespb.BufferedStart
 	var beforeAck *schedulespb.BufferedStart
+	failAttempt := func(blocker resetWorkflow, runID string, attempt int) (*failurepb.Failure, error) {
+		failure := &failurepb.Failure{Message: fmt.Sprintf("retry %s attempt %d", id, attempt), FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "SchedulerRetry", Details: input},
+		}}
+		return failure, blocker.sendCommands(ctx, runID, &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{
+				FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{Failure: failure},
+			},
+		})
+	}
 	complete := func(workflow, runID string) error {
 		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 			blocker := resetWorkflow{env: env, id: workflow, queue: target.TaskQueue.Name}
-			if err := closeExhaustedTarget(ctx, blocker, runID, id, wantStatus); err != nil {
+			if retrying {
+				failure, err := failAttempt(blocker, runID, 3)
+				if err != nil {
+					return err
+				}
+				events, err := blocker.history(ctx, runID)
+				if err != nil || len(events) == 0 {
+					return fmt.Errorf("missing exhausted history: %v", err)
+				}
+				closed := events[len(events)-1].GetWorkflowExecutionFailedEventAttributes()
+				if closed.GetRetryState() != enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || closed.GetNewExecutionRunId() != "" || !proto.Equal(closed.GetFailure(), failure) {
+					return fmt.Errorf("invalid exhausted retry: %v", closed)
+				}
+			} else if err := closeExhaustedTarget(ctx, blocker, runID, id, wantStatus); err != nil {
 				return err
 			}
 			event, err := env.Client.GetWorkflowHistory(ctx, workflow, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
@@ -425,7 +454,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	// Inspect the actual source callback independently of the receiver.
 	var token *tokenpb.NexusOperationCompletion
 	var backoff *callbackpb.CallbackState
-	continued := os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "continue"
+	continued := outcome == "continue" || retrying
 	terminalRun := start.RunId
 	targetCount := 1
 	source := func(closed bool) error {
@@ -473,7 +502,14 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			err := run(cluster.Go, func(_ schedulerpb.SchedulerServiceClient) error {
 				previous := terminalRun
 				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}
-				if err := blocker.sendCommands(ctx, previous, &commandpb.Command{
+				var failed *failurepb.Failure
+				if retrying {
+					var err error
+					failed, err = failAttempt(blocker, previous, hop)
+					if err != nil {
+						return err
+					}
+				} else if err := blocker.sendCommands(ctx, previous, &commandpb.Command{
 					CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
 					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 						ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
@@ -488,11 +524,21 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return fmt.Errorf("missing continuation history: %v", err)
 				}
 				terminalRun = events[len(events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+				if retrying {
+					link := events[len(events)-1].GetWorkflowExecutionFailedEventAttributes()
+					if link.GetRetryState() != enumspb.RETRY_STATE_IN_PROGRESS || !proto.Equal(link.GetFailure(), failed) {
+						return fmt.Errorf("invalid retry link: %v", link)
+					}
+					terminalRun = link.GetNewExecutionRunId()
+				}
 				if terminalRun == "" || terminalRun == previous || terminalRun == start.RunId {
 					return fmt.Errorf("invalid continuation from %s to %s", previous, terminalRun)
 				}
 				first, err := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, terminalRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
 				attrs := first.GetWorkflowExecutionStartedEventAttributes()
+				if retrying && (attrs.GetAttempt() != int32(hop+1) || attrs.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(attrs.GetContinuedFailure(), failed)) {
+					return fmt.Errorf("invalid retry start: %v", attrs)
+				}
 				if err != nil || attrs.GetContinuedExecutionRunId() != previous || attrs.GetFirstExecutionRunId() != start.RunId || len(attrs.GetCompletionCallbacks()) != 1 {
 					return fmt.Errorf("invalid successor start %v: %v", attrs, err)
 				}
@@ -569,8 +615,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
 		if continued {
 			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Rust, cluster.Go}
-		}
-		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+		} else if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Go}
 		}
 	}
@@ -587,7 +632,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
-		limited := routed && phase == 2 && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		limited := routed && !continued && phase == 2 && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		linkProbe := ""
 		if routed && continued && (phase == 2 || phase == 3) {
 			linkProbe = []string{"missing-link", "stale-link"}[phase-2]

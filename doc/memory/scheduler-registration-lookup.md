@@ -244,6 +244,25 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Workflow retry receipt chains
+
+Focused `scheduler_claim_retry` [Actions run 53080864279](https://github.com/auenkr/temporal-rs/actions/runs/53080864279)
+passed `retry_success` and `retry_failure` on `0088a1ca6`. Pinned Go authored both
+retry links in each lane. Attempts one and two failed with `IN_PROGRESS` (65 and
+5 events); both callbacks remained standby at attempt zero, with the original
+buffered start unchanged and no scheduler result. Go in the baseline and Rust
+in the mixed lane closed attempt three (5 events) with success or the exact
+application failure and `MAXIMUM_ATTEMPTS_REACHED`, without another successor.
+
+After SQL lease transfer, the mixed reader follows the original grant across
+all 75 events, checking the successor against mutable state, predecessor,
+retry initiator, incremented attempt, policy, continued failure and callback.
+Separate Rust restarts rejected missing forward and stale backward links in
+both cases. Duplicate and conflicting deliveries left one action under the
+original run ID and one terminal result through the final Go restart.
+The 16-run, 1,024-event, 65-page and 8 MiB bounds remain chain-wide. This
+does not test Rust creating retry successors or enable production registration.
+
 ## Continue-as-new receipt chains
 
 Focused `scheduler_claim_continue` [run 53075454493](https://github.com/auenkr/temporal-rs/actions/runs/53075454493)
