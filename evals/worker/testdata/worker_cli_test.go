@@ -710,8 +710,34 @@ func TestIsolatedWorkerScopes(t *testing.T) {
 	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	roles := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Rust}
-	scopes := map[string][]string{"worker": {selector + a + "," + b}}
-	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: roles, Env: env, ServiceEnv: scopes, LogDir: t.TempDir()})
+	logDir := t.TempDir()
+	template, err := os.ReadFile(filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "rust/crates/temporal-config/src/config_template_embedded.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(logDir, "worker.yaml")
+	dynamic := filepath.Join(logDir, "count.yaml")
+	server := strings.Replace(string(template), `pollInterval: "60s"`, `pollInterval: "5s"`, 1)
+	if server == string(template) {
+		t.Fatal("missing dynamic configuration polling interval")
+	}
+	if err := os.WriteFile(config, []byte(server), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setCount := func(count int) {
+		t.Helper()
+		// D has a positive count throughout but is outside the first allowlist.
+		data := fmt.Sprintf("worker.perNamespaceWorkerCount:\n  - value: %d\n    constraints:\n      namespace: %s\n  - value: 1\n    constraints:\n      namespace: %s\n", count, a, d)
+		if err := os.WriteFile(dynamic+".new", []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dynamic+".new", dynamic); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCount(1)
+	scopes := map[string][]string{"worker": {selector + a + "," + b, "TEMPORAL_SERVER_CONFIG_FILE_PATH=" + config, "DYNAMIC_CONFIG_FILE_PATH=" + dynamic}}
+	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: roles, Env: env, ServiceEnv: scopes, LogDir: logDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -846,10 +872,41 @@ func TestIsolatedWorkerScopes(t *testing.T) {
 	verify(submit(a, "first"), false)
 	register(b)
 	verify(submit(b, "first"), false)
+	register(d)
+	outside := submit(d, "second")
+	setCount(0)
+	logs, err := filepath.Glob(filepath.Join(logDir, "*-worker-rust.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("worker logs %v: %v", logs, err)
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		output, err := os.ReadFile(logs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(output, []byte("Drained isolated Worker for "+a)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing drain acknowledgement: %s", output)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	paused := submit(a, "paused")
+	verify(submit(b, "control"), false)
+	verify(paused, true)
+	verify(outside, true)
+	setCount(1)
+	verify(paused, false)
+	verify(outside, true)
+	if workerProcess(t, c, binaries[cluster.Rust]) != pid {
+		t.Fatal("in-process refresh replaced the Worker")
+	}
+	t.Logf("in-process refresh PID=%d disabled=1 resumed=1 outside=0", pid)
 	replace(cluster.Rust, b, d)
 	held := submit(a, "removed")
-	register(d)
-	verify(submit(d, "second"), false)
+	verify(outside, false)
 	verify(submit(b, "second"), false)
 	verify(held, true)
 	replace(cluster.Go)

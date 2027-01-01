@@ -94,6 +94,11 @@ jobs:
           BATCH_FIRST_WRITER: "1"
         run: |
           set -euo pipefail
+          if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
+            cp worker/testdata/recreate_test.go cmd/evals/recreate_test.go
+            gofmt -d cmd/evals/recreate_test.go | tee "$RUNNER_TEMP/recreate.patch"
+            test ! -s "$RUNNER_TEMP/recreate.patch"
+          fi
           test -z "$(gofmt -l worker/testdata/worker_cli_test.go worker/testdata/batch_gate.go)"
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
@@ -105,9 +110,11 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
-          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 12m -run '^(TestBatchWorkerSwap|TestIsolatedWorkerScopes)$' ./cmd/evals | tee "$RUNNER_TEMP/swap.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 12m -run '^(TestWorkerNamespaceRecreation|TestBatchWorkerSwap|TestIsolatedWorkerScopes)$' ./cmd/evals | tee "$RUNNER_TEMP/swap.log"
           if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
-            grep -F "isolated scopes targets=8 duplicate=0 skipped=0 drains=4" "$RUNNER_TEMP/swap.log"
+            grep -F "recreation identities=3 stale=denied fresh=rust,go duplicate=0 skipped=0" "$RUNNER_TEMP/swap.log"
+            grep -F "disabled=1 resumed=1 outside=0" "$RUNNER_TEMP/swap.log"
+            grep -F "isolated scopes targets=10 duplicate=0 skipped=0 drains=4" "$RUNNER_TEMP/swap.log"
           fi
           for pair in go-to-rust rust-to-go; do
             grep -F -- "--- PASS: TestBatchWorkerSwap/$pair (" "$RUNNER_TEMP/swap.log"

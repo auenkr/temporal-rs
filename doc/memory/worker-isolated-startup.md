@@ -88,3 +88,87 @@ swaps. Reproduce with the manual batch swap workflow and
 This covers restart-based selection and registry additions in an isolated
 cluster. Live selector reload, namespace deletion, concurrent ownership,
 automatic takeover and unrestricted system polling remain outside scope.
+
+## Refresh inside an isolated Worker process
+
+Go at `6f1263af4e13f70502187053004d4680d582e043` subscribes to namespace
+state, membership, count and option changes in pernamespaceworker.go.
+A zero count removes local allocation. Inactive, deleted and soft-deleted
+namespaces are ineligible. Rust already subscribes to the count and options
+and wakes on registry changes. Use `worker.perNamespaceWorkerCount` with an
+exact namespace constraint to set zero and later one within the startup
+allowlist. Wait for the namespace drain acknowledgement before assuming
+polling has stopped. This acknowledgement is not process exit evidence.
+
+The isolated runtime now cross-checks the registry's name mapping at
+selection and launch, and pins the first eligible ID for each allowed name
+in memory. A missing mapping grants nothing. A different ID under the same
+name cannot inherit that process's permission. Changing the startup list
+or authorizing a replacement namespace ID requires a fresh explicit launch.
+This is a conservative restriction relative to Go's registry discovery.
+
+[Actions 53152413175](https://github.com/auenkr/temporal-rs/actions/runs/53152413175)
+passed on `abb1680b1009737f38ccd0dfb80713c6d3193329`. To repeat, select
+`standard_worker=true` in the manual batch swap workflow. Only the first
+disposable Rust Worker used a five-second dynamic config poll interval.
+
+* PID 27015 picked up A and B after startup. With A drained, B completed a
+  control while A's new job had zero workflow and activity starts. Returning
+  A to count one completed that job on PID 27015. C stayed pending through
+  both updates despite its positive count.
+* PID 27239 served B and C only after confirmed exit and relaunch. A's
+  removed-scope job remained pending until the next Go owner. The last
+  Rust owner served A and C. All four owners exited cleanly in sequence.
+  Ten exact-run histories each showed one expected signal and the two
+  15-target crash swaps resumed their original tokens without skips or
+  duplicates.
+* The 23 passing Rust tests include stale ID and rebinding checks. Actual
+  namespace deletion and recreation were not performed. The live test
+  queued work after drain and did not interrupt an admitted operation
+  during count reduction. Shared polling and automatic failover remain off.
+
+## Live deletion, name reuse and restart authorization
+
+A first-seen binding lasts for one process. A bare name on a restarted
+Worker could previously bind a newly created namespace even when the
+launcher intended the old ID. For a standard single-scope Rust Worker,
+pair `TEMPORAL_WORKER_BATCH_NAMESPACE` with the optional
+`TEMPORAL_WORKER_BATCH_NAMESPACE_ID` from the authorized registration.
+Only canonical, non-nil UUIDs are accepted. Name lists and the feature
+build reject this pin. The pin seeds the existing identity check at
+selection and launch. A mismatch leaves the process available but no
+runtime for that scope. Process health does not prove polling.
+
+[Actions 53154217631](https://github.com/auenkr/temporal-rs/actions/runs/53154217631)
+passed at `86427e48b72e194dd2b572c680d09c9ff880d6f5`. Repeat the manual
+batch swap workflow with `standard_worker=true`. The run also passed
+24 Rust tests, the feature check, both checkpoint swaps and the in-process
+refresh comparison. The disposable fixture used one name across three IDs.
+
+1. Rust PID 27042 started before registration. Its 20-target batch had
+   two credits and a 170-byte persisted page token when the fixture
+   requested public soft deletion by ID. After observing the runtime drain,
+   the fixture checked the exact name, ID and soft-deleted state and used
+   the pinned Go persistence manager to delete that metadata row. This
+   intentionally leaves old execution and visibility data in the disposable
+   stores and requires no second owner.
+2. The same process refused ID two. Both the old batch run and old target
+   run returned NotFound in the new namespace. Reusing workflow and job
+   names left the new job with no workflow or activity starts, even across
+   a restart pinned to ID one. An explicit launch pinned to ID two completed
+   the one-target job with one fresh signal on attempt one.
+3. After Rust exited, the pinned Go Worker handled public DeleteNamespace
+   for ID two's name, including the rename. The fixture delayed asynchronous
+   reclamation by an hour. Go exited before registration of ID three.
+   Old run lookups again failed. A Rust launch pinned to ID two refused
+   ID three. The explicitly started Go owner then completed the new job
+   on attempt one with exactly one expected signal. All six Worker processes
+   exited cleanly and were reaped sequentially.
+
+These checks cover identity isolation after observed drain. They do not
+prove final reclamation or resumption of deleted work, nor safety of a
+rename racing an in-flight RPC without external fencing. The first deletion
+is a synthetic persistence intervention, not a Rust system deletion workflow.
+Go lacks this Rust pin. Its authorization is external. A name-only Rust
+restart still uses first-seen binding. Unscoped startup, shared polling and
+automatic failover remain disabled.

@@ -49,6 +49,7 @@ use crate::startup::{Listener, Service, Shared};
 /// Turns on the batcher and the scheduler for one namespace.
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
 const BATCH_NAMESPACES: &str = "TEMPORAL_WORKER_BATCH_NAMESPACES";
+const BATCH_NAMESPACE_ID: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE_ID";
 #[cfg(feature = "worker-batch")]
 const DEPLOYMENT_EVAL: &str = "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL";
 #[cfg(feature = "worker-batch")]
@@ -88,8 +89,11 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
-    if std::env::var_os(BATCH_NAMESPACES).is_some() {
-        return Err("multiple scopes require the isolated standard Worker".into());
+    if [BATCH_NAMESPACES, BATCH_NAMESPACE_ID]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("namespace lists and ID pins require the isolated standard Worker".into());
     }
     // Restore selectors never enable the Worker by themselves. Only the discovery
     // list may reserve an exact name that is absent at construction.
