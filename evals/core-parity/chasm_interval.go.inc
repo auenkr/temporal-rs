@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+    "time"
 
 	"github.com/google/uuid"
 	e "go.temporal.io/api/enums/v1"
@@ -37,7 +38,9 @@ func (p *methodProbe) intervalCase(original string) crossCase {
 		p.trace = json.NewEncoder(f)
 		defer func() { p.trace = old; f.Close() }()
 		if phase == "seed" {
-			for _, check := range checks {
+            // Leave a full interval to create the three schedules on one UTC boundary.
+            select{case <-ctx.Done():return ctx.Err();case <-time.After(time.Until(time.Now().Truncate(5*time.Second).Add(5*time.Second))):}
+            for _, check := range checks {
 				if err := check(ctx, "arm"); err != nil {
 					return err
 				}
@@ -82,24 +85,26 @@ func (r *intervalRelay) StartWorkflowExecution(ctx context.Context, req *wf.Star
 		return nil, status.Error(codes.InvalidArgument, "wrong interval target")
 	}
 	conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
-    if err != nil {return nil,err}
-    defer conn.Close()
-    svc := wf.NewWorkflowServiceClient(conn)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	svc := wf.NewWorkflowServiceClient(conn)
 	altered := proto.Clone(req).(*wf.StartWorkflowExecutionRequest)
 	altered.WorkflowId += "-changed"
 	if _, err := svc.StartWorkflowExecution(ctx, altered); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "scheduler registration mismatch") {
-		fmt.Printf("RELAY changed %v %v\n",status.Code(err),err)
-        return nil, status.Errorf(codes.Internal, "changed target accepted or wrong error: %v", err)
+		fmt.Printf("RELAY changed %v %v\n", status.Code(err), err)
+		return nil, status.Errorf(codes.Internal, "changed target accepted or wrong error: %v", err)
 	}
 	out, err := svc.StartWorkflowExecution(ctx, req)
 	if err != nil {
-        fmt.Printf("RELAY genuine %v\n",err)
+		fmt.Printf("RELAY genuine %v\n", err)
 		return nil, err
 	}
 	replay, err := svc.StartWorkflowExecution(ctx, req)
 	if err != nil || out.RunId == "" || out.RunId != replay.GetRunId() {
-		fmt.Printf("RELAY repeat %v\n",err)
-        return nil, status.Errorf(codes.Internal, "repeat start %v %v", replay, err)
+		fmt.Printf("RELAY repeat %v\n", err)
+		return nil, status.Errorf(codes.Internal, "repeat start %v %v", replay, err)
 	}
 	fmt.Printf("INTERVAL_RPC sender=%d receiver=%d target=%s run=%s changed=InvalidArgument replay=same\n", os.Getpid(), pid, req.WorkflowId, out.RunId)
 	return out, nil

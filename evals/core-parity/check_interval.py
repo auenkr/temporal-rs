@@ -18,12 +18,12 @@ for first in ("go", "rust"):
     trace = (root / f"{first}.trace").read_text().splitlines()
     marks = [line for line in trace if line.startswith("INTERVAL ")]
     saved, expected = {}, set()
-    assert len(intervals) == 33 and len(marks) == 9
+    assert len(intervals) == 24 and len(marks) == 9
     for index, phase in enumerate(("seed", "takeover", "return")):
         owner, = {(c["owner"], c["pid"], c["peer"]) for c in cross if c["phase"] == phase}
         batch = [c for c in intervals if c["phase"] == phase]
         assert all((c["owner"], c["pid"], c["peer"]) == owner and c["code"] == "OK" for c in batch)
-        want = {service + "PatchSchedule": 3, service + "DescribeSchedule": 6 if index else 3}
+        want = {service + "DescribeSchedule": 6 if index else 3}
         want[callback if index else service + "CreateSchedule"] = 3
         assert Counter(c["method"] for c in batch) == want
         for retained in (1, 2, 3):
@@ -61,4 +61,4 @@ for first in ("go", "rust"):
         senders.add(sender)
         expected.remove((int(receiver), target, rid))
     assert len(senders) == 1 and not expected, expected
-    print(first, "33 automatic RPCs, 6 unique targets and exact cross-process dispatches")
+    print(first, "24 automatic RPCs, 6 unique targets and exact cross-process dispatches")

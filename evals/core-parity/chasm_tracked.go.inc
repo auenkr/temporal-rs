@@ -76,7 +76,7 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 			if automatic {
 				sch.Policies.OverlapPolicy = policy
 				sch.Spec.Interval[0].Interval = durationpb.New(step)
-				patch.FrontendRequest.Patch.BackfillRequest = nil
+				sch.Spec.EndTime=timestamppb.New(time.Now().UTC().Truncate(step).Add(3*step))
 			}
 			sch.Action.GetStartWorkflow().TaskQueue.Name = id
 			if _, err := c.CreateSchedule(ctx, &s.CreateScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.CreateScheduleRequest{Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(), Schedule: sch}}); err != nil {
@@ -88,6 +88,7 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 					return fmt.Errorf("automatic creation %v %v", root, err)
 				}
 				base = root.Info.CreateTime.AsTime().UTC().Truncate(step).Add(step)
+                if !sch.Spec.EndTime.AsTime().Equal(at(2)){return fmt.Errorf("schedule creation crossed tick boundary")}
 				return nil
 			}
 		}
@@ -103,9 +104,11 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 				return err
 			}
 		}
-		if _, err := c.PatchSchedule(ctx, patch); err != nil {
-			return err
-		}
+        tokenValue:=int64(1)
+        if !automatic{
+            tokenValue=2
+            if _, err := c.PatchSchedule(ctx, patch); err != nil {return err}
+        }
 		expected := hours
 		if hours > 1000 && phase == "seed" {
 			expected = 450
@@ -114,7 +117,7 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 			count := min(done+1, total)
 			err := eventually(ctx, 15*time.Second, func() error {
 				rid, root, err := schedulerRoot(ctx, p.ns, id, true)
-				if err != nil || rid == "" || run != "" && rid != run || root.GetConflictToken() != 2 || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != int64(expected-total) {
+				if err != nil || rid == "" || run != "" && rid != run || root.GetConflictToken() != tokenValue || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != int64(expected-total) {
 					return fmt.Errorf("root %v %v", root, err)
 				}
 				_, inv, last, err := schedulerCallbackRows(ctx, p.ns, id)
@@ -155,7 +158,8 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 			}
 			d, err := c.DescribeSchedule(ctx, &s.DescribeScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeScheduleRequest{Namespace: ns, ScheduleId: id}})
 			info := d.GetFrontendResponse().GetInfo()
-			if err != nil || info.GetActionCount() != int64(count) || info.GetOverlapSkipped() != int64(expected-total) || info.GetBufferSize() != int64(total-count) || len(info.GetRunningWorkflows()) != count-done || len(info.GetRecentActions()) != count {
+			if automatic && (len(info.GetFutureActionTimes())!=0 || d.GetFrontendResponse().GetSchedule().GetState().GetPaused()){return fmt.Errorf("ended interval projection %v",info)}
+            if err != nil || info.GetActionCount() != int64(count) || info.GetOverlapSkipped() != int64(expected-total) || info.GetBufferSize() != int64(total-count) || len(info.GetRunningWorkflows()) != count-done || len(info.GetRecentActions()) != count {
 				return fmt.Errorf("describe %v %v", info, err)
 			}
 			if count > done && info.RunningWorkflows[0].RunId != targets[wid(done)] {
@@ -234,12 +238,12 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 			}
 		}
 		label := "TRACKED"
-        unit:="hours"
+		unit := "hours"
 		if automatic {
 			label = "INTERVAL"
-            unit="ticks"
+			unit = "ticks"
 		}
-		fmt.Printf("%s %s %s %s=%d retained=%d done=%d run=%s targets=%v\n", label, p.owner, phase,unit, hours, total, done, run, targets)
+		fmt.Printf("%s %s %s %s=%d retained=%d done=%d run=%s targets=%v\n", label, p.owner, phase, unit, hours, total, done, run, targets)
 		return nil
 	}
 }

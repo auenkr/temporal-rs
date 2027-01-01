@@ -88,6 +88,7 @@ pub(super) fn fixed_period(schedule: &Schedule) -> Option<i64> {
         || *spec
             != (ScheduleSpec {
                 interval: spec.interval.clone(),
+                end_time:spec.end_time,
                 ..Default::default()
             })
         || window.is_some_and(|w| w.nanos != 0 || w.seconds < 0)
@@ -218,8 +219,10 @@ pub(super) fn upcoming(
     } else {
         10
     };
+    let end=s.schedule.as_ref().and_then(|sch|sch.spec.as_ref()) .and_then(|spec|spec.end_time);
     Ok((0..count)
         .map(|n| to_proto_timestamp(first + chrono::Duration::seconds(n * period)))
+        .take_while(|time|end.is_none_or(|e|time.seconds<=e.seconds))
         .collect())
 }
 
@@ -350,7 +353,7 @@ pub(super) fn generate(
     }
     .timestamp();
     // This path only supports integral UTC boundaries. The number of them before a second:
-    let before = |second: i64| ((second - first).max(0) + period - 1) / period;
+    let before = |second: i64| second.saturating_sub(first).max(0).saturating_add(period-1) / period;
     let at = |n: i64| {
         n.checked_mul(period)
             .and_then(|seconds| seconds.checked_add(first))
@@ -359,8 +362,9 @@ pub(super) fn generate(
     };
     let policy = schedule.policies.as_ref().ok_or_else(invalid)?;
     let tweakables = ctx.scheduler_tweakables();
-    let missed = before(cutoff(now, catchup_window(policy, tweakables)));
-    let due = before(now.timestamp() + 1);
+    let end=schedule.spec.as_ref().and_then(|spec|spec.end_time).map_or(i64::MAX, |t|t.seconds);
+    let due=before(now.timestamp().min(end).saturating_add(1));
+    let missed = before(cutoff(now, catchup_window(policy, tweakables))).min(due);
     // Go buffers what is due while earlier starts wait for their next attempt, so that their
     // delay does not use up the catch-up window. What does not fit is dropped.
     let room = match tweakables.max_buffer_size {
@@ -409,7 +413,7 @@ pub(super) fn generate(
             .ok_or_else(invalid)?
             .remaining_actions -= taken;
     }
-    let more = s.schedule.as_ref().is_some_and(fresh);
+    let more = next.timestamp()<=end && s.schedule.as_ref().is_some_and(fresh);
     let future = upcoming(ctx.data(root)?, period, now)?;
     let generator = ctx.data_mut(g)?;
     generator.last_processed_time = mark;
@@ -553,6 +557,7 @@ fn tracked_identity(s: &SchedulerState, b: &BufferedStart) -> bool {
     if time.nanos != 0
         || time.seconds.rem_euclid(interval) != 0
         || time.seconds <= created.seconds
+        || schedule.spec.as_ref().and_then(|spec|spec.end_time).is_some_and(|end|time.seconds>end.seconds)
         || b.nominal_time != Some(time)
         || !schedule
             .policies
