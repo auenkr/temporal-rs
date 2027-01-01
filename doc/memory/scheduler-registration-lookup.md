@@ -244,6 +244,41 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Routed owner attestation and durable target reconciliation
+
+[scheduler_claim_mixed_retry 53175122718](https://github.com/auenkr/temporal-rs/actions/runs/53175122718)
+passed all four comparisons at `5aa013d707263491cf592a62ab0b55bcaae2e76e`.
+The scheduler-reconciled.txt artifacts each had one confirmation, for shard
+pairs 1 → 4, 2 → 1, 4 → 3 and 3 → 4. Each issuer was replaced before
+recovery. Go/Rust and Rust/Go authored attempts 2 and 3; both eventual
+success and exhausted failure matched their all-Go controls. Duplicate
+delivery and restart retained one action and one terminal outcome.
+
+In the committed PostgreSQL fixture, the target releases its pointer and
+execution leases before requesting an attestation via the server's routed
+History client. The scheduler DescribeSchedule route selects the shard from
+the namespace and schedule ID in the grant callback. Only the instrumented
+handler recognizes the binary lookup metadata. HMAC-SHA256 binds the request
+to a fresh challenge, grant digest and route. The response binds that
+challenge to the owning shard and range after checking the current run and
+ownership. Invalid signatures and signed stale digests were rejected.
+
+Recovery rereads the reserved execution, original start event and standby
+registration. A PostgreSQL transaction locks the published source generation
+and version, both shard ranges, target pointer and target execution version
+before confirming the unexpired replacement lease and recording the target
+version. A stale target version failed before valid confirmation. The
+persisted confirmation was checked after process replacement and Go replay.
+
+This authenticates **same-process** shard owners using a random key that
+does not survive restart. It does not authenticate independent hosts or Go
+issuers. Go controls and handbacks use ordinary APIs, not the private proof.
+Production still needs managed service identities and key rotation, a shared
+Go/Rust decision protocol with restricted roles and per-generation keys,
+reconciliation for missing or already closed targets, retention across
+deletion and ID reuse, and complete request normalization. Initial creation
+is not atomic with publication. Default registration remains disabled.
+
 ## Terminal timeout exhaustion and fenced source publication
 
 [Focused scheduler_claim_timeout_exhaustion](https://github.com/auenkr/temporal-rs/actions/runs/53162881347)
