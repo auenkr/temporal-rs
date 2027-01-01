@@ -170,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b2a1e19faa8899a059561538e16a102b59b25aa3
+          ref: 80a529620262ce7ad88099b6fcd0b55aef0129bd
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
