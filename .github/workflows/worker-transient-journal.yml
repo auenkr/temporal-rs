@@ -105,6 +105,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           git diff --exit-code -- .
+          rustfmt --check --edition 2024 crates/temporal-history/src/engine/history.rs
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
             (cd .. && python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_probe.py")
