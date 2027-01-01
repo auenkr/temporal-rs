@@ -249,7 +249,12 @@ pub(super) async fn receipt(
                 })
             }
             (Status::TimedOut, Attributes::WorkflowExecutionTimedOutEventAttributes(timeout))
-                if timeout.new_execution_run_id.is_empty() =>
+                if timeout.new_execution_run_id.is_empty()
+                    && (start.initiator() != ContinueAsNewInitiator::Retry
+                        || (timeout.retry_state() == RetryState::MaximumAttemptsReached
+                            && start.retry_policy.as_ref().is_some_and(|policy| {
+                                policy.maximum_attempts == start.attempt
+                            }))) =>
             {
                 Outcome::Failure(Failure {
                     message: "operation exceeded internal timeout".into(),

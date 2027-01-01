@@ -58,8 +58,9 @@ func checkRetryDispatch(events []*historypb.HistoryEvent, attempt int32) error {
 	due := events[0].EventTime.AsTime().Add(delay)
 	scheduled := events[1].EventTime.AsTime()
 	started := events[2].EventTime.AsTime()
+	timedOut := events[2].GetWorkflowExecutionTimedOutEventAttributes() != nil
 	if start.GetAttempt() != attempt || delay != time.Second || events[1].GetWorkflowTaskScheduledEventAttributes() == nil ||
-		events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[1].EventId || scheduled.Before(due) || started.Before(scheduled) {
+		(!timedOut && events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[1].EventId) || scheduled.Before(due) || started.Before(scheduled) {
 		return fmt.Errorf("invalid retry dispatch attempt=%d delay=%v due=%v scheduled=%v started=%v", attempt, delay, due, scheduled, started)
 	}
 	fmt.Printf("scheduler retry attempt=%d backoff=%v scheduled-after-due=%v\n", attempt, delay, scheduled.Sub(due))
@@ -127,7 +128,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	outcome, order, _ := strings.Cut(receipt, "-")
 	rustContinuation := strings.HasSuffix(order, "-rustcan")
 	order = strings.TrimSuffix(order, "-rustcan")
-	retrying := outcome == "retry_success" || outcome == "retry_failure"
+	timeoutExhaustion := timeoutRetry && outcome == "retry_timeout"
+	retrying := outcome == "retry_success" || outcome == "retry_failure" || timeoutExhaustion
+	var continuationTimeout *durationpb.Duration
+	if timeoutExhaustion {
+		continuationTimeout = durationpb.New(45 * time.Second)
+	}
 	resetChain := (outcome == "retry_failure" || (timeoutRetry && retrying)) && order == "retry-can-retry"
 	mixedContinuation := resetChain || (outcome == "retry_success" && (order == "retry-can" || order == "can-retry"))
 	if timeoutRetry {
@@ -150,7 +156,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
 	case "cancellation":
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
-	case "timeout":
+	case "timeout", "retry_timeout":
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
 		target.WorkflowRunTimeout = durationpb.New(exhaustedRunTimeout)
 	}
@@ -184,7 +190,23 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	complete := func(workflow, runID string) error {
 		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 			blocker := resetWorkflow{env: env, id: workflow, queue: target.TaskQueue.Name}
-			if retrying {
+			if timeoutExhaustion {
+				first, err := env.Client.GetWorkflowHistory(ctx, workflow, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				attrs := first.GetWorkflowExecutionStartedEventAttributes()
+				if err != nil || attrs.GetAttempt() != 2 || !proto.Equal(attrs.GetWorkflowRunTimeout(), continuationTimeout) || attrs.GetRetryPolicy().GetMaximumAttempts() != 2 {
+					return fmt.Errorf("invalid final timeout start %v: %v", attrs, err)
+				}
+				deadline := first.EventTime.AsTime().Add(attrs.GetFirstWorkflowTaskBackoff().AsDuration() + continuationTimeout.AsDuration())
+				if !time.Now().Before(deadline) {
+					return fmt.Errorf("missed terminal timeout handoff: %v", deadline)
+				}
+				end, err := env.Client.GetWorkflowHistory(ctx, workflow, runID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+				link := end.GetWorkflowExecutionTimedOutEventAttributes()
+				if err != nil || link.GetRetryState() != enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || link.GetNewExecutionRunId() != "" || end.GetEventTime().AsTime().Before(deadline.Add(-time.Millisecond)) {
+					return fmt.Errorf("invalid exhausted timeout %v: %v", end, err)
+				}
+				fmt.Printf("scheduler timeout exhausted owner=%s run=%s attempt=2\n", original, runID)
+			} else if retrying {
 				failure, err := failAttempt(blocker, runID, int(target.RetryPolicy.MaximumAttempts))
 				if err != nil {
 					return err
@@ -597,6 +619,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 						ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
 							WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: input, RetryPolicy: target.RetryPolicy,
+							WorkflowRunTimeout: continuationTimeout,
 						},
 					},
 				}); err != nil {
@@ -981,7 +1004,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 					expected := os.Getenv("SCHEDULER_RECEIPT_EVENTS")
 					if continued {
-						expected = "5"
+						expected = fmt.Sprint(base)
 					}
 					if fmt.Sprint(count) != expected || signals != count-base || completions != 1 {
 						return fmt.Errorf("unexpected receipt events=%d signals=%d completions=%d", count, signals, completions)
