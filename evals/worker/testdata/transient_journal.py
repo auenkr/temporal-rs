@@ -12,7 +12,7 @@ edit(launcher, '"LOG_LEVEL=info",', '''"LOG_LEVEL=debug",
 checker = 'scripts/check-batch-cancel.py'
 if phase == 'competitor':
     batch = 'cmd/sdk-canary/batch_cancel.go'
-    edit(batch, 'desc.CompleteOperationCount != int64(count) || desc.FailureOperationCount != 0',
+    edit(batch, 'desc.CompleteOperationCount != int64(count)-0 || desc.FailureOperationCount != 0',
          'desc.CompleteOperationCount != int64(count)-1 || desc.FailureOperationCount != 1')
     edit(batch, 'if err := observeCanceled(ctx, c, ns, dir, filter, count, runs); err != nil {', '''
         path := filepath.Join(dir, "outage-target")
