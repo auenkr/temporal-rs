@@ -162,6 +162,13 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if schedulerTLSDir != "" {
+		env, err := schedulerInternodeEnv(service)
+		if err != nil {
+			return err
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), env...)
+	}
 	if service == "history" && os.Getenv("MIGRATION_SQL_POOL") == "true" && os.Getenv("GITHUB_ACTIONS") == "true" {
 		dir := filepath.Join(c.cfg.LogDir, "pool-"+impl)
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -370,6 +377,13 @@ func probeHealth(ctx context.Context, service string) error {
 
 func withConn(address string, f func(*grpc.ClientConn) error) error {
 	var creds credentials.TransportCredentials = insecure.NewCredentials()
+	if schedulerTLSDir != "" && address != FrontendAddress {
+		cfg, err := schedulerTLS("probe")
+		if err != nil {
+			return err
+		}
+		creds = credentials.NewTLS(cfg)
+	}
 	if address == FrontendAddress && ContinuousNexusTLS() {
 		cfg, err := NexusClientTLS()
 		if err != nil {

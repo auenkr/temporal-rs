@@ -1,5 +1,6 @@
 //! One irreversible dispatch decision per isolated History fixture.
 mod history;
+pub(crate) mod owner;
 mod postgres;
 use super::*;
 pub(super) use postgres::{routed_target, validate_callback_task};
@@ -190,6 +191,7 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
 }
 
 pub(super) async fn verify_claim(
+    api: &WorkflowApi,
     input: &api::StartWorkflowExecutionRequest,
     workflow: &str,
     request: &str,
@@ -200,7 +202,7 @@ pub(super) async fn verify_claim(
         if grant.target_run != run || grant.decision.as_ref() != Some(input) {
             return Err(Error::invalid_argument("scheduler grant mismatch"));
         }
-        return postgres::advance(&grant, "rearmed", "resumed").await;
+        return owner::reconcile(api, &grant).await;
     }
     let grant = if postgres::enabled() {
         postgres::load("resumed").await?

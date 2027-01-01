@@ -182,6 +182,8 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
                }
                { if (NF != 8 || $6 <= 0 || $7 != expected || $8 < 2 || $8 > 65) bad=1; receipts[$4,$5,$6,$7]++ }
                END { exit (bad || NR < 7 || length(receipts) != 1) }'
+        grep -rh '^scheduler reconciled ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-reconciled.txt" |
+          awk 'END { exit (NR != 1 || NF != 5 || $3 == $4 || $3 <= 0 || $4 <= 0) }'
         grep -rh '^scheduler publication fenced ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-publication.txt" |
           awk 'NF != 8 { bad=1 }
                { phases[$4]++; sources[$5,$8]++; ranges[$4]=$6; versions[$4]=$7 }

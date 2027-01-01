@@ -2,6 +2,8 @@ package scenarios
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -22,7 +24,9 @@ import (
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -110,7 +114,7 @@ func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pend
 	}); err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := cluster.SchedulerHistory(false)
 	if err != nil {
 		return err
 	}
@@ -148,6 +152,64 @@ func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pend
 	return schedulerTargetCount(ctx, ns, id, targets)
 }
 
+func observeSchedulerOwner(ctx context.Context, ns, id, target string, probe schedulerpb.SchedulerServiceClient) error {
+	row, err := executionRows(ctx, ns, id, target, `SELECT encode(sha256(g.decision),'hex'), s.shard_id, s.range_id
+		FROM eval_scheduler_grant g, current_chasm_executions c JOIN shards s USING (shard_id)
+		WHERE g.phase='resumed' AND g.reserved=:'rid' AND g.target_version>0 AND g.epoch=2
+		AND c.namespace_id=uuid_send(:'ns'::uuid) AND c.business_id=:'wid';`)
+	fields := strings.Fields(row)
+	if err != nil || len(fields) != 3 {
+		return fmt.Errorf("missing reconciled scheduler decision: %q %v", row, err)
+	}
+	digest, err := hex.DecodeString(fields[0])
+	if err != nil || len(digest) != sha256.Size {
+		return fmt.Errorf("invalid decision digest: %v", err)
+	}
+	shard, err := strconv.ParseUint(fields[1], 10, 32)
+	if err != nil {
+		return err
+	}
+	current, err := strconv.ParseUint(fields[2], 10, 64)
+	if err != nil {
+		return err
+	}
+	conn, err := cluster.SchedulerHistory(true)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	observer := schedulerpb.NewSchedulerServiceClient(conn)
+	const header = "eval-scheduler-owner-bin"
+	nonce := uuid.New()
+	challenge := append(nonce[:], digest...)
+	call := func(client schedulerpb.SchedulerServiceClient, data []byte) ([]string, error) {
+		var headers metadata.MD
+		_, err := client.DescribeSchedule(metadata.AppendToOutgoingContext(ctx, header, string(data)), &schedulerpb.DescribeScheduleRequest{
+			NamespaceId: ns, FrontendRequest: &workflowservice.DescribeScheduleRequest{ScheduleId: id},
+		}, grpc.Header(&headers))
+		return headers.Get(header), err
+	}
+	if _, err := call(probe, challenge); status.Code(err) != codes.Unauthenticated {
+		return fmt.Errorf("expected unapproved peer rejection: %v", err)
+	}
+	stale := append([]byte(nil), challenge...)
+	stale[16] ^= 1
+	if _, err := call(observer, stale); status.Code(err) != codes.Unauthenticated {
+		return fmt.Errorf("expected stale grant rejection: %v", err)
+	}
+	proofs, err := call(observer, challenge)
+	data := append([]byte("scheduler-owner-response-v1"), challenge...)
+	data = binary.BigEndian.AppendUint32(data, uint32(shard))
+	data = binary.BigEndian.AppendUint64(data, current)
+	hash := sha256.Sum256(data)
+	expected := append(binary.BigEndian.AppendUint64(nil, current), hash[:]...)
+	if err != nil || len(proofs) != 1 || proofs[0] != string(expected) {
+		return fmt.Errorf("invalid owner response for shard %d range %d: %v", shard, current, err)
+	}
+	fmt.Printf("scheduler mTLS observer shard=%d range=%d wrong-role=denied stale=denied\n", shard, current)
+	return nil
+}
+
 // Lose the response inside the start client, before the Invoker classifies
 // the result. Each owner must reload the exact backoff set by its predecessor.
 func checkTransferRetry(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) (*schedulespb.BufferedStart, error) {
@@ -167,6 +229,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 			slot integer PRIMARY KEY CHECK (slot=1), decision bytea NOT NULL, reserved text NOT NULL,
 			phase text NOT NULL CHECK (phase IN ('issued','claimed','rearmed','resumed')),
 			issuer bigint NOT NULL, holder bigint, winner integer,
+			source_range bigint, source_version bigint, target_version bigint,
 			epoch bigint NOT NULL DEFAULT 0, deadline timestamptz);`)
 		if err != nil {
 			return nil, err
@@ -413,9 +476,14 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		return nil, err
 	}
 	for index, owner := range []string{original, cluster.Go} {
-		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
+		err := run(owner, func(client schedulerpb.SchedulerServiceClient) error {
 			if err := replayTimerRegistration(ctx, env, id, seed.State.SchedulerState.Schedule.Action.GetStartWorkflow(), previous, saved, owner == cluster.Rust); err != nil {
 				return err
+			}
+			if owner == cluster.Rust && committed && os.Getenv("SCHEDULER_OWNER_TLS") == "1" {
+				if err := observeSchedulerOwner(ctx, ns, id, target, client); err != nil {
+					return err
+				}
 			}
 			if err := checkTimerRegistration(ctx, env, ref, previous, &saved); err != nil {
 				return err
@@ -445,7 +513,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	if postgres {
 		query := `SELECT issuer,holder FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND issuer<>holder`
 		if committed {
-			query += ` AND epoch=2 AND winner>0`
+			query += ` AND epoch=2 AND winner>0 AND source_range>0 AND source_version>0 AND target_version>0`
 		}
 		row, err := executionRows(ctx, ns, id, target, query+";")
 		if err != nil || row != fmt.Sprintf("%d %d", issuer, recovery) {

@@ -136,6 +136,11 @@ func run(label string, impl map[string]string, logs string, iterations int, isol
 
 func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int, isolated bool) (err error) {
 	ctx := context.Background()
+	cleanupTLS, err := cluster.PrepareSchedulerTLS()
+	if err != nil {
+		return err
+	}
+	defer cleanupTLS()
 	if os.Getenv("HISTORY_TRACE") == "true" {
 		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", impl["history"])); err != nil {
 			return err

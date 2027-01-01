@@ -23,6 +23,15 @@ func authorityProbe(address string, authorities []string, contentType string, ho
 		return false, err
 	}
 	scheme := "http"
+	if schedulerTLSDir != "" && address != FrontendAddress {
+		cfg, err := schedulerTLS("probe")
+		if err != nil {
+			return false, err
+		}
+		cfg.NextProtos = []string{"h2"}
+		conn = tls.Client(conn, cfg)
+		scheme = "https"
+	}
 	if address == FrontendAddress && ContinuousNexusTLS() {
 		cfg, err := NexusClientTLS()
 		if err != nil {
