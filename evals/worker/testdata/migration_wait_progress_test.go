@@ -56,7 +56,7 @@ func TestMigrationWaitProgress(t *testing.T) {
 	pairs := [][2]*restoreCluster{{a, b}, {b, a}}
 	members := []*rep.ClusterReplicationConfig{{ClusterName: "active"}, {ClusterName: "standby"}}
 	if extended {
-		require.Contains(t, []string{"active", "standby","both"}, os.Getenv("EVALS_WAIT_RUST_HISTORY"))
+		require.Contains(t, []string{"active", "standby", "both"}, os.Getenv("EVALS_WAIT_RUST_HISTORY"))
 		defer func() { require.NoError(t, target.close()) }()
 		require.NoError(t, target.startWithPeers(ctx, 2000, "wait-progress"))
 		pairs = append(pairs, [2]*restoreCluster{a, target}, [2]*restoreCluster{target, a})
@@ -129,7 +129,11 @@ func TestMigrationWaitProgress(t *testing.T) {
 	driver := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true, DisableEagerActivities: true})
 	driver.RegisterWorkflow(progressDriver)
 	require.NoError(t, driver.Start())
-	defer func(){if driver!=nil{driver.Stop()}}()
+	defer func() {
+		if driver != nil {
+			driver.Stop()
+		}
+	}()
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer conn.Close()
@@ -345,85 +349,133 @@ func TestMigrationWaitProgress(t *testing.T) {
 		}
 		stop(false)
 	}
-	if os.Getenv("EVALS_WAIT_MARKERS")=="1" {
+	if os.Getenv("EVALS_WAIT_MARKERS") == "1" {
 		driver.Stop()
-		driver=nil
-		verifyWaitMarkers(t,ctx,a,b,hc,ns,desc.NamespaceInfo.Id)
+		driver = nil
+		verifyWaitMarkers(t, ctx, a, b, hc, ns, desc.NamespaceInfo.Id)
 	}
 }
 
 // Frontend fences workflow APIs during handover. Run registered handlers against
 // History directly after stopping every Worker, without changing that fence.
-func verifyWaitMarkers(t *testing.T,ctx context.Context,a,b *restoreCluster,hc hs.HistoryServiceClient,ns,nsID string){
-require.NoError(t,b.close())
-*b=restoreCluster{name:"standby"}
-req:=smokeStartRequest(ns)
-req.WorkflowId=shardOnePrefixed(nsID,"marker-")
-req.WorkflowExecutionTimeout=durationpb.New(15*time.Minute)
-start,err:=a.workflow.StartWorkflowExecution(ctx,req);require.NoError(t,err)
-run:=&common.WorkflowExecution{WorkflowId:req.WorkflowId,RunId:start.RunId}
-local:=metadata.AppendToOutgoingContext(ctx,"xdc-redirection","false")
-want,err:=fullLocalHistory(local,a.workflow,ns,run);require.NoError(t,err);require.Len(t,want.Events,2)
-set:=func(state enums.ReplicationState)error{
-call,end:=context.WithTimeout(ctx,10*time.Second);defer end()
-resp,e:=a.workflow.UpdateNamespace(call,&ws.UpdateNamespaceRequest{Namespace:ns,ReplicationConfig:&rep.NamespaceReplicationConfig{State:state}})
-if e!=nil{return e}
-if resp.ReplicationConfig.State!=state||resp.ReplicationConfig.ActiveClusterName!="active"{return fmt.Errorf("unexpected replication configuration %v",resp.ReplicationConfig)}
-return nil
-}
-require.NoError(t,set(enums.REPLICATION_STATE_HANDOVER))
-restored:=false
-defer func(){if !restored{require.NoError(t,set(enums.REPLICATION_STATE_NORMAL))}}()
-markers:=map[int32]int64{}
-check:=func(call context.Context,phase string)error{
-s,e:=hc.GetReplicationStatus(call,&hs.GetReplicationStatusRequest{RemoteClusters:[]string{"standby"}})
-if e!=nil{return e}
-if len(s.Shards)!=4{return fmt.Errorf("status count=%d",len(s.Shards))}
-seen:=map[int32]bool{}
-for _,sh:=range s.Shards{
-id:=sh.ShardId
-if id<1||id>4||seen[id]{return fmt.Errorf("unexpected shard %d",id)}
-seen[id]=true
-m:=sh.HandoverNamespaces[ns]
-if phase=="cleared"{if m!=nil{return fmt.Errorf("marker retained on %d",id)};continue}
-r:=sh.RemoteClusters["standby"]
-if m==nil||r==nil{return fmt.Errorf("phase=%s shard=%d namespace=%s marker=%v progress=%v",phase,id,ns,m,r)}
-goal:=m.HandoverReplicationTaskId
-if goal<=0||goal==int64(1<<63-1){return fmt.Errorf("shard %d unresolved marker=%d",id,goal)}
-if phase=="held"{
-if id==1&&r.AckedTaskId>=goal{return fmt.Errorf("shard one already covered %d/%d",r.AckedTaskId,goal)}
-markers[id]=goal
-}else{
-if goal!=markers[id]||r.AckedTaskId<goal{return fmt.Errorf("shard %d marker %d prior %d ack %d",id,goal,markers[id],r.AckedTaskId)}
-_,scopes,e:=mappedReaderScopes(call,int64(id),int64(id))
-if e!=nil||len(scopes)!=1||scopes[0].GetRange().GetInclusiveMin().GetTaskId()<=goal{return fmt.Errorf("shard %d cursor behind %d: %v %v",id,goal,scopes,e)}
-}
-t.Logf("marker phase=%s shard=%d goal=%d ack=%d",phase,id,goal,r.AckedTaskId)
-}
-return nil
-}
-require.NoError(t,awaitRestore(ctx,"all four real markers published with shard one held",func(call context.Context)error{return check(call,"held")}))
-beat:=filepath.Join(t.TempDir(),"marker-beat")
-env:=append(os.Environ(),"MARKER_NAMESPACE="+ns,"MARKER_BEAT="+beat)
-probeCtx,end:=context.WithTimeout(ctx,150*time.Second);defer end()
-rust:=exec.CommandContext(probeCtx,os.Getenv("RUST_MARKER_PROBE"),"--ignored","--exact","global::migration::wait_handover::tests::live_markers","--nocapture")
-rust.Env=env;rust.Stdout=os.Stdout;rust.Stderr=os.Stderr
-require.NoError(t,rust.Start())
-defer func(){if rust.ProcessState==nil{_ = rust.Process.Kill();_ = rust.Wait()}}()
-require.Eventually(t,func()bool{_,e:=os.Stat(beat);return e==nil},15*time.Second,100*time.Millisecond)
-require.NoError(t,b.startWithPeers(ctx,1000,"wait-progress"))
-require.NoError(t,awaitRestore(ctx,"all marker ACKs durable",func(call context.Context)error{return check(call,"covered")}))
-require.NoError(t,rust.Wait())
-goProbe:=exec.CommandContext(probeCtx,os.Getenv("GO_MARKER_PROBE"),"-test.v","-test.run","^TestLiveHandoverMarkers$","-test.timeout=30s")
-goProbe.Env=env;goProbe.Stdout=os.Stdout;goProbe.Stderr=os.Stderr
-require.NoError(t,goProbe.Run())
-require.NoError(t,set(enums.REPLICATION_STATE_NORMAL));restored=true
-require.NoError(t,awaitRestore(local,"markers cleared and local standby history identical",func(call context.Context)error{
-if e:=check(call,"cleared");e!=nil{return e}
-for _,peer:=range []*restoreCluster{a,b}{
-got,e:=fullLocalHistory(call,peer.workflow,ns,run)
-if e!=nil||!proto.Equal(want,got){return fmt.Errorf("%s marker history differs: %v",peer.name,e)}
-}
-return nil
-}))
+func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, hc hs.HistoryServiceClient, ns, nsID string) {
+	require.NoError(t, b.close())
+	*b = restoreCluster{name: "standby"}
+	req := smokeStartRequest(ns)
+	req.WorkflowId = shardOnePrefixed(nsID, "marker-")
+	req.WorkflowExecutionTimeout = durationpb.New(15 * time.Minute)
+	start, err := a.workflow.StartWorkflowExecution(ctx, req)
+	require.NoError(t, err)
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	want, err := fullLocalHistory(local, a.workflow, ns, run)
+	require.NoError(t, err)
+	require.Len(t, want.Events, 2)
+	set := func(state enums.ReplicationState) error {
+		call, end := context.WithTimeout(ctx, 10*time.Second)
+		defer end()
+		resp, e := a.workflow.UpdateNamespace(call, &ws.UpdateNamespaceRequest{Namespace: ns, ReplicationConfig: &rep.NamespaceReplicationConfig{State: state}})
+		if e != nil {
+			return e
+		}
+		if resp.ReplicationConfig.State != state || resp.ReplicationConfig.ActiveClusterName != "active" {
+			return fmt.Errorf("unexpected replication configuration %v", resp.ReplicationConfig)
+		}
+		return nil
+	}
+	require.NoError(t, set(enums.REPLICATION_STATE_HANDOVER))
+	restored := false
+	defer func() {
+		if !restored {
+			require.NoError(t, set(enums.REPLICATION_STATE_NORMAL))
+		}
+	}()
+	markers := map[int32]int64{}
+	check := func(call context.Context, phase string) error {
+		s, e := hc.GetReplicationStatus(call, &hs.GetReplicationStatusRequest{RemoteClusters: []string{"standby"}})
+		if e != nil {
+			return e
+		}
+		if len(s.Shards) != 4 {
+			return fmt.Errorf("status count=%d", len(s.Shards))
+		}
+		seen := map[int32]bool{}
+		for _, sh := range s.Shards {
+			id := sh.ShardId
+			if id < 1 || id > 4 || seen[id] {
+				return fmt.Errorf("unexpected shard %d", id)
+			}
+			seen[id] = true
+			m := sh.HandoverNamespaces[ns]
+			if phase == "cleared" {
+				if m != nil {
+					return fmt.Errorf("marker retained on %d", id)
+				}
+				continue
+			}
+			r := sh.RemoteClusters["standby"]
+			if m == nil || r == nil {
+				return fmt.Errorf("phase=%s shard=%d namespace=%s marker=%v progress=%v", phase, id, ns, m, r)
+			}
+			goal := m.HandoverReplicationTaskId
+			if goal <= 0 || goal == int64(1<<63-1) {
+				return fmt.Errorf("shard %d unresolved marker=%d", id, goal)
+			}
+			if phase == "held" {
+				if id == 1 && r.AckedTaskId >= goal {
+					return fmt.Errorf("shard one already covered %d/%d", r.AckedTaskId, goal)
+				}
+				markers[id] = goal
+			} else {
+				if goal != markers[id] || r.AckedTaskId < goal {
+					return fmt.Errorf("shard %d marker %d prior %d ack %d", id, goal, markers[id], r.AckedTaskId)
+				}
+				_, scopes, e := mappedReaderScopes(call, int64(id), int64(id))
+				if e != nil || len(scopes) != 1 || scopes[0].GetRange().GetInclusiveMin().GetTaskId() <= goal {
+					return fmt.Errorf("shard %d cursor behind %d: %v %v", id, goal, scopes, e)
+				}
+			}
+			t.Logf("marker phase=%s shard=%d goal=%d ack=%d", phase, id, goal, r.AckedTaskId)
+		}
+		return nil
+	}
+	require.NoError(t, awaitRestore(ctx, "all four real markers published with shard one held", func(call context.Context) error { return check(call, "held") }))
+	beat := filepath.Join(t.TempDir(), "marker-beat")
+	env := append(os.Environ(), "MARKER_NAMESPACE="+ns, "MARKER_BEAT="+beat)
+	probeCtx, end := context.WithTimeout(ctx, 150*time.Second)
+	defer end()
+	rust := exec.CommandContext(probeCtx, os.Getenv("RUST_MARKER_PROBE"), "--ignored", "--exact", "global::migration::wait_handover::tests::live_markers", "--nocapture")
+	rust.Env = env
+	rust.Stdout = os.Stdout
+	rust.Stderr = os.Stderr
+	require.NoError(t, rust.Start())
+	defer func() {
+		if rust.ProcessState == nil {
+			_ = rust.Process.Kill()
+			_ = rust.Wait()
+		}
+	}()
+	require.Eventually(t, func() bool { _, e := os.Stat(beat); return e == nil }, 15*time.Second, 100*time.Millisecond)
+	require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+	require.NoError(t, awaitRestore(ctx, "all marker ACKs durable", func(call context.Context) error { return check(call, "covered") }))
+	require.NoError(t, rust.Wait())
+	goProbe := exec.CommandContext(probeCtx, os.Getenv("GO_MARKER_PROBE"), "-test.v", "-test.run", "^TestLiveHandoverMarkers$", "-test.timeout=30s")
+	goProbe.Env = env
+	goProbe.Stdout = os.Stdout
+	goProbe.Stderr = os.Stderr
+	require.NoError(t, goProbe.Run())
+	require.NoError(t, set(enums.REPLICATION_STATE_NORMAL))
+	restored = true
+	require.NoError(t, awaitRestore(local, "markers cleared and local standby history identical", func(call context.Context) error {
+		if e := check(call, "cleared"); e != nil {
+			return e
+		}
+		for _, peer := range []*restoreCluster{a, b} {
+			got, e := fullLocalHistory(call, peer.workflow, ns, run)
+			if e != nil || !proto.Equal(want, got) {
+				return fmt.Errorf("%s marker history differs: %v", peer.name, e)
+			}
+		}
+		return nil
+	}))
 }

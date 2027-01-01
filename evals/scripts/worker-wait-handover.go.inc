@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
@@ -21,7 +22,6 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"github.com/google/uuid"
 	"strings"
 )
 
@@ -133,21 +133,32 @@ func TestHandoverRegistry(t *testing.T) {
 }
 
 // Called only once all four markers are covered, with no SDK poller in the handing-over namespace.
-func TestLiveHandoverMarkers(t *testing.T){
-require.Equal(t,"true",os.Getenv("GITHUB_ACTIONS"))
-require.Equal(t,"127.0.0.1",os.Getenv("SQL_HOST"))
-ns:=os.Getenv("MARKER_NAMESPACE")
-id,ok:=strings.CutPrefix(ns,"evals-migration-");require.True(t,ok);require.NoError(t,uuid.Validate(id))
-conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()))
-require.NoError(t,err);defer conn.Close()
-a:=&activities{HistoryClient:hs.NewHistoryServiceClient(conn),Logger:log.NewNoopLogger(),MetricsHandler:metrics.NoopMetricsHandler}
-for _,route:=range []struct{queue string;sharded bool}{{primitives.DefaultWorkerTaskQueue,false},{primitives.DefaultWorkerTaskQueue,true},{primitives.MigrationActivityTQ,false},{primitives.MigrationShardedActivityTQ,true}}{
-var suite testsuite.WorkflowTestSuite
-env:=suite.NewTestActivityEnvironment()
-name:="WaitHandover"
-if route.sharded{env.RegisterActivityWithOptions(&shardedActivities{activities:a},activity.RegisterOptions{Name:shardedActivityPrefix});name=shardedActivityPrefix+name}else{env.RegisterActivity(a)}
-_,e:=env.ExecuteActivity(name,waitHandoverRequest{Namespace:ns,RemoteCluster:"standby",ShardCount:4})
-require.NoError(t,e)
-t.Logf("marker success=go queue=%s name=%s",route.queue,name)
-}
+func TestLiveHandoverMarkers(t *testing.T) {
+	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
+	ns := os.Getenv("MARKER_NAMESPACE")
+	id, ok := strings.CutPrefix(ns, "evals-migration-")
+	require.True(t, ok)
+	require.NoError(t, uuid.Validate(id))
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	a := &activities{HistoryClient: hs.NewHistoryServiceClient(conn), Logger: log.NewNoopLogger(), MetricsHandler: metrics.NoopMetricsHandler}
+	for _, route := range []struct {
+		queue   string
+		sharded bool
+	}{{primitives.DefaultWorkerTaskQueue, false}, {primitives.DefaultWorkerTaskQueue, true}, {primitives.MigrationActivityTQ, false}, {primitives.MigrationShardedActivityTQ, true}} {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		name := "WaitHandover"
+		if route.sharded {
+			env.RegisterActivityWithOptions(&shardedActivities{activities: a}, activity.RegisterOptions{Name: shardedActivityPrefix})
+			name = shardedActivityPrefix + name
+		} else {
+			env.RegisterActivity(a)
+		}
+		_, e := env.ExecuteActivity(name, waitHandoverRequest{Namespace: ns, RemoteCluster: "standby", ShardCount: 4})
+		require.NoError(t, e)
+		t.Logf("marker success=go queue=%s name=%s", route.queue, name)
+	}
 }

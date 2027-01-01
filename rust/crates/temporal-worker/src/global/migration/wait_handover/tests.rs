@@ -255,41 +255,50 @@ use temporal_proto::temporal::server::api::historyservice::v1::history_service_c
 struct LiveMarker(HistoryServiceClient<tonic::transport::Channel>);
 
 #[async_trait]
-impl HistoryService for LiveMarker{
-    async fn get_replication_status(&self,req:Request<GetReplicationStatusRequest>)->Result<Response<GetReplicationStatusResponse>,Status>{
-        assert_eq!(req.get_ref().remote_clusters,["standby"]);
-        let caller=CallerInfo::from_metadata(req.metadata());
-        assert_eq!(caller.name,std::env::var("MARKER_NAMESPACE").unwrap());
-        assert_eq!(caller.kind,"api");
+impl HistoryService for LiveMarker {
+    async fn get_replication_status(
+        &self,
+        req: Request<GetReplicationStatusRequest>,
+    ) -> Result<Response<GetReplicationStatusResponse>, Status> {
+        assert_eq!(req.get_ref().remote_clusters, ["standby"]);
+        let caller = CallerInfo::from_metadata(req.metadata());
+        assert_eq!(caller.name, std::env::var("MARKER_NAMESPACE").unwrap());
+        assert_eq!(caller.kind, "api");
         self.0.clone().get_replication_status(req).await
     }
 }
 
 #[tokio::test]
-#[ignore="disposable three-cluster Actions fixture only"]
-async fn live_markers(){
-    assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(),"true");
-    assert_eq!(std::env::var("SQL_HOST").unwrap(),"127.0.0.1");
-    let ns=std::env::var("MARKER_NAMESPACE").unwrap();
+#[ignore = "disposable three-cluster Actions fixture only"]
+async fn live_markers() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
+    assert_eq!(std::env::var("SQL_HOST").unwrap(), "127.0.0.1");
+    let ns = std::env::var("MARKER_NAMESPACE").unwrap();
     uuid::Uuid::parse_str(ns.strip_prefix("evals-migration-").unwrap()).unwrap();
-    let history=Arc::new(LiveMarker(HistoryServiceClient::connect("http://127.0.0.1:7234").await.unwrap()));
-    let queues=crate::global::isolation::wait_queues_for(&ns,history,"standby");
-    for (i,name) in [(0,CLASSIC),(0,SHARDED),(1,CLASSIC),(2,SHARDED)]{
-        let (queue,registry)=&queues[i];
-        let mut ctx=context(queue,name);
-        ctx.info.namespace=ns.clone();
-        let (tx,mut rx)=tokio::sync::watch::channel(None);
-        ctx.heartbeat=Some(tx);
-        let payload=value::single(value::json(&json!({"Namespace":ns,"RemoteCluster":"standby","ShardCount":4})));
-        let dispatch=registry.dispatch_for_test(ctx,Some(payload));
+    let history = Arc::new(LiveMarker(
+        HistoryServiceClient::connect("http://127.0.0.1:7234")
+            .await
+            .unwrap(),
+    ));
+    let queues = crate::global::isolation::wait_queues_for(&ns, history, "standby");
+    for (i, name) in [(0, CLASSIC), (0, SHARDED), (1, CLASSIC), (2, SHARDED)] {
+        let (queue, registry) = &queues[i];
+        let mut ctx = context(queue, name);
+        ctx.info.namespace = ns.clone();
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        ctx.heartbeat = Some(tx);
+        let payload = value::single(value::json(
+            &json!({"Namespace":ns,"RemoteCluster":"standby","ShardCount":4}),
+        ));
+        let dispatch = registry.dispatch_for_test(ctx, Some(payload));
         tokio::pin!(dispatch);
-        if i==0 && name==CLASSIC{
-            tokio::select!{
+        if i == 0 && name == CLASSIC {
+            tokio::select! {
                 result=&mut dispatch=>panic!("finished before native ACK: {result:?}"),
                 beat=rx.changed()=>beat.unwrap(),
             }
             assert!(rx.borrow().is_none());
-            std::fs::write(std::env::var_os("MARKER_BEAT").unwrap(),[]).unwrap();
+            std::fs::write(std::env::var_os("MARKER_BEAT").unwrap(), []).unwrap();
         }
         assert!(dispatch.await.unwrap().unwrap().is_none());
         println!("marker success=rust queue={queue} name={name}");

@@ -490,12 +490,14 @@ pub(super) fn wait_queues(
     name: &str,
     history: Arc<dyn HistoryService>,
 ) -> Vec<(&'static str, Registry)> {
-    wait_queues_for(name,history,"remote")
+    wait_queues_for(name, history, "remote")
 }
 
 pub(super) fn wait_queues_for(
-    name:&str, history:Arc<dyn HistoryService>,remote:&str
-)->Vec<(&'static str,Registry)>{
+    name: &str,
+    history: Arc<dyn HistoryService>,
+    remote: &str,
+) -> Vec<(&'static str, Registry)> {
     let reads = || {
         isolated(name)
             .with_migration_counts(Arc::new(Offline))
