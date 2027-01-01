@@ -434,7 +434,9 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 				if id == 1 && r.AckedTaskId >= goal {
 					return fmt.Errorf("shard one already covered %d/%d", r.AckedTaskId, goal)
 				}
-				if prior,ok:=markers[id];ok&&prior!=goal{return fmt.Errorf("handover marker changed on shard %d from %d to %d",id,prior,goal)}
+				if prior, ok := markers[id]; ok && prior != goal {
+					return fmt.Errorf("handover marker changed on shard %d from %d to %d", id, prior, goal)
+				}
 				markers[id] = goal
 			} else {
 				if goal != markers[id] || r.AckedTaskId < goal {
@@ -484,16 +486,18 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 
 		}
 	}
-	if queued!=nil&&queued.cancelPrimary {
+	if queued != nil && queued.cancelPrimary {
 		finish()
-		require.NoError(t,awaitRestore(ctx,"cancellation cleared markers before reconnect",func(call context.Context)error{return check(call,"cleared")}))
-		require.NoError(t,b.startWithPeers(ctx,1000,"wait-progress"))
-		require.NoError(t,awaitRestore(ctx,"post-cancellation cursor covered held task",func(call context.Context)error{
-			_,next,e:=pollCheckpoint(call)
-			if e!=nil||next<=markers[1]{return fmt.Errorf("cursor=%d marker=%d err=%v",next,markers[1],e)}
+		require.NoError(t, awaitRestore(ctx, "cancellation cleared markers before reconnect", func(call context.Context) error { return check(call, "cleared") }))
+		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, awaitRestore(ctx, "post-cancellation cursor covered held task", func(call context.Context) error {
+			_, next, e := pollCheckpoint(call)
+			if e != nil || next <= markers[1] {
+				return fmt.Errorf("cursor=%d marker=%d err=%v", next, markers[1], e)
+			}
 			return nil
 		}))
-	}else{
+	} else {
 		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
 		require.NoError(t, awaitRestore(ctx, "all marker ACKs durable", func(call context.Context) error { return check(call, "covered") }))
 		finish()
@@ -513,7 +517,10 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 	}))
 }
 
-type stateHooks struct{ start, replace, finish func(); cancelPrimary bool }
+type stateHooks struct {
+	start, replace, finish func()
+	cancelPrimary          bool
+}
 
 // A private control workflow remains available while the subject is fenced.
 // Duplicate state requests exercise the Describe-before-Update no-op path.
@@ -618,10 +625,10 @@ func queuedState(t *testing.T, ctx context.Context, a, b *restoreCluster, ns, id
 			return fmt.Errorf("expected wait attempt %d got %v", attempt, p)
 		}))
 	}
-	for wave, pair := range [][2]string{{"rust", "go"}, {"go", "rust"},{"rust","go"},{"go","rust"}} {
+	for wave, pair := range [][2]string{{"rust", "go"}, {"go", "rust"}, {"rust", "go"}, {"go", "rust"}} {
 		var mainRun, cancelRun client.WorkflowRun
-		sharded := wave == 1 || wave==2
-		hooks := &stateHooks{cancelPrimary:wave>=2}
+		sharded := wave == 1 || wave == 2
+		hooks := &stateHooks{cancelPrimary: wave >= 2}
 		hooks.start = func() {
 			launch(a, pair[0], fmt.Sprintf("state-sender-%d", wave), control)
 			if pair[0] == "rust" {
@@ -651,10 +658,10 @@ func queuedState(t *testing.T, ctx context.Context, a, b *restoreCluster, ns, id
 			verify(enums.REPLICATION_STATE_HANDOVER)
 		}
 		hooks.finish = func() {
-			if hooks.cancelPrimary{
-				require.NoError(t,cli.CancelWorkflow(ctx,mainRun.GetID(),mainRun.GetRunID()))
-				require.True(t,temporal.IsCanceledError(mainRun.Get(ctx,nil)))
-			}else{
+			if hooks.cancelPrimary {
+				require.NoError(t, cli.CancelWorkflow(ctx, mainRun.GetID(), mainRun.GetRunID()))
+				require.True(t, temporal.IsCanceledError(mainRun.Get(ctx, nil)))
+			} else {
 				require.NoError(t, cli.SignalWorkflow(ctx, mainRun.GetID(), mainRun.GetRunID(), "durable", true))
 				require.NoError(t, mainRun.Get(ctx, nil))
 			}
@@ -700,14 +707,20 @@ func queuedState(t *testing.T, ctx context.Context, a, b *restoreCluster, ns, id
 					}
 					update := prefix + "UpdateNamespaceState"
 					require.Equal(t, []string{update, update, prefix + "WaitHandover", update, update}, names)
-					if hooks.cancelPrimary{require.Equal(t,4,completed);require.Equal(t,1,canceled)}else{require.Equal(t, 5, completed);require.Zero(t, canceled)}
+					if hooks.cancelPrimary {
+						require.Equal(t, 4, completed)
+						require.Equal(t, 1, canceled)
+					} else {
+						require.Equal(t, 5, completed)
+						require.Zero(t, canceled)
+					}
 				} else {
 					require.Equal(t, 1, canceled)
 					require.Zero(t, completed)
 				}
 			}
 			stop(false)
-			t.Logf("queued state=%s-to-%s sharded=%t attempt=2 primary_canceled=%t normal=true", pair[0], pair[1], sharded,hooks.cancelPrimary)
+			t.Logf("queued state=%s-to-%s sharded=%t attempt=2 primary_canceled=%t normal=true", pair[0], pair[1], sharded, hooks.cancelPrimary)
 		}
 		verifyWaitMarkers(t, ctx, a, b, hc, ns, id, hooks)
 	}
