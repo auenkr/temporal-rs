@@ -36,6 +36,11 @@ type middleOutage struct {
 	interrupted chan struct{}
 }
 
+type retryReplay struct {
+	root, middle string
+	tasks        map[string]int64
+}
+
 // The forward relay drops nodes. The optional reverse relay gates delivery
 // until failback and traces acknowledgements without inventing watermarks.
 // Hide the workflow-task-started node, without changing reader watermarks.
@@ -59,6 +64,7 @@ type gapRelay struct {
 	stateReads        atomic.Int32
 	middleOutage      atomic.Pointer[middleOutage]
 	middleRestored    atomic.Bool
+	retryReplay       atomic.Pointer[retryReplay]
 	updateQueue       *updateQueueProbe
 	alterStart        atomic.Pointer[snapshotStartOverride]
 	snapshotBarrier   atomic.Pointer[snapshotBarrier]
@@ -223,6 +229,24 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if r.rejectSnapshot.Swap(false) {
 			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
+		}
+		// A replacement stream may coalesce LOW tasks. Keep their actual
+		// imports ordered without modifying frames or gating ancestry reads.
+		if replay := r.retryReplay.Load(); replay != nil && req.EndEventId > 0 {
+			var gate chan struct{}
+			switch req.GetExecution().GetRunId() {
+			case replay.root:
+				gate = r.rootRelease
+			case replay.middle:
+				gate = r.midRelease
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 		}
 		outage := r.middleOutage.Load()
 		middle := r.reverseReport != nil && outage != nil && req.GetExecution().GetRunId() == outage.runID
@@ -510,6 +534,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var earlier *replicationspb.ReplicationTask
 	split := reverseShard == 1 && rawSplitPriority()
 	holdLow := split && os.Getenv("RAW_HOLD_LOW") == "true"
+	replay := r.retryReplay.Load()
+	if replay != nil {
+		split = false
+	}
 	bootstrapPrefix := "gap-bootstrap-"
 	if os.Getenv("RAW_COMPLETED") == "true" {
 		bootstrapPrefix = "closed-snapshot-"
@@ -778,6 +806,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
 						}
 						if tailFirst {
+							if replay != nil {
+								if replay.tasks[raw.RunId] != task.SourceTaskId {
+									return fmt.Errorf("unexpected LOW redelivery %s %d", raw.RunId, task.SourceTaskId)
+								}
+								fmt.Printf("bootstrap LOW redelivery stream=%d id=%d run=%s\n", stream, task.SourceTaskId, raw.RunId)
+								continue
+							}
 							data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
 								NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
 								IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
@@ -795,6 +830,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 								}
 								midFrame, middleTip = resp, snapshot.WorkflowState.NextEventId-1
 								if os.Getenv("RAW_MIDDLE_OUTAGE") == "true" {
+									if os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true" {
+										r.retryReplay.Store(&retryReplay{rootRun, middleRun, map[string]int64{nextRun: r.firstID.Load(), rootRun: rootID, middleRun: task.SourceTaskId}})
+									}
 									r.middleOutage.Store(&middleOutage{runID: middleRun})
 								}
 								r.reverseReport(rawReport{Kind: "middle-state", Page: data})

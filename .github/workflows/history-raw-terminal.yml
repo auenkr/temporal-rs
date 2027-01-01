@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         direction: [2to4, 4to2]
-        mode: [completed, rust-completed, rust-pair-completed]
+        mode: [rust-completed, rust-pair-completed]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

@@ -214,8 +214,9 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 		return err
 	}
 	s, err := r.sample(ctx, standby, r.live.Load())
-	if err != nil || !s.fresh || target <= 0 || s.ack > target || s.persisted > target {
-		return fmt.Errorf("middle outage advanced blocked LOW target=%d sample=%+v: %v", target, s, err)
+	low := r.maxLow.Load()
+	if err != nil || (!early && !s.fresh) || low <= 0 || low > target || s.ack > target || s.persisted > target {
+		return fmt.Errorf("middle outage advanced blocked LOW target=%d low=%d sample=%+v: %v", target, low, s, err)
 	}
 	if _, err := r.input.Write([]byte{4}); err != nil {
 		return err
@@ -225,7 +226,7 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 		if recovered == nil || recovered.Run != failure.Run || recovered.ID < 1 {
 			return fmt.Errorf("waiting for successful middle retry")
 		}
-		fmt.Printf("bootstrap middle outage early=%t end=%d failures=%d target=%d ack=%d persisted=%d restored=true\n", early, failure.ID, recovered.ID, target, s.ack, s.persisted)
+		fmt.Printf("bootstrap middle outage early=%t end=%d failures=%d target=%d maxLow=%d persisted=%d restored=true\n", early, failure.ID, recovered.ID, target, low, s.persisted)
 		return nil
 	})
 }

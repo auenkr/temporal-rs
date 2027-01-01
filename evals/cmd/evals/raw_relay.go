@@ -158,6 +158,7 @@ type rawProcess struct {
 	failed    atomic.Pointer[rawReport]
 	recovered atomic.Pointer[rawReport]
 	tailID    atomic.Int64
+	maxLow    atomic.Int64
 	other     [3]reverseLane
 	targets   [4]int64
 	prior     *reverseStream
@@ -251,6 +252,9 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					lane.ack.Store(0)
 				}
 			case "reverse-ack":
+				if event.Shard == 1 && event.Low > r.maxLow.Load() {
+					r.maxLow.Store(event.Low)
+				}
 				if current := lane.live.Load(); current != nil && current.id == event.Stream {
 					current.positions.Store(&[2]int64{event.High, event.Low})
 					current.ack.Store(event.ID)
