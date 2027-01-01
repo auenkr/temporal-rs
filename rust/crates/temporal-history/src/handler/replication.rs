@@ -587,6 +587,33 @@ impl Sender {
             payload.raw_task_info = Some(raw);
             return Ok(Some(payload));
         }
+        if let TaskKind::SyncHsm {
+            priority: TaskPriority::Low,
+            target_clusters,
+        } = &task.kind
+            && self.lanes.len() == 2
+        {
+            if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
+                return Ok(None);
+            }
+            let raw = crate::tasks::serialization::to_replication(&task)?
+                .ok_or_else(|| Error::internal("missing HSM migration task"))?;
+            let info = ReplicationTaskInfo {
+                task_type: TaskType::ReplicationSyncHsm as i32,
+                task_id: task.task_id,
+                namespace_id: key.namespace_id.clone(),
+                workflow_id: key.workflow_id.clone(),
+                run_id: key.run_id.clone(),
+                priority: TaskPriority::Low as i32,
+                ..Default::default()
+            };
+            let mut payload =
+                super::replication_sync::convert(&*self.shard, info, task.visibility_time).await?;
+            if let Some(payload) = &mut payload {
+                payload.raw_task_info = Some(raw);
+            }
+            return Ok(payload);
+        }
         if let TaskKind::SyncActivity {
             version,
             scheduled_event_id,

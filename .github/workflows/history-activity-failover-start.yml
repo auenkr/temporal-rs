@@ -104,7 +104,8 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && (inputs.cancellation_stream == 'runtime-rust' || startsWith(inputs.cancellation_stream, 'mapped') || startsWith(inputs.cancellation_stream, 'tiered')) && '["matching_both"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && (inputs.cancellation_stream == 'tiered-mapped' || inputs.cancellation_stream == 'tiered-2-4' || inputs.cancellation_stream == 'tiered-4-2') && '["matching_matching","matching_both"]'
+            || inputs.probe == 'rollback' && (inputs.cancellation_stream == 'runtime-rust' || startsWith(inputs.cancellation_stream, 'mapped') || startsWith(inputs.cancellation_stream, 'tiered')) && '["matching_both"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
