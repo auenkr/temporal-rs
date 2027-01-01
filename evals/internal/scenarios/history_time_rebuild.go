@@ -110,6 +110,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 				(count == 1 && events[7].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes() == nil) {
 				return fmt.Errorf("unexpected clock events %v", events)
 			}
+			fmt.Printf("TIME_OPTIONS %s first=%v second=%v\n", key, events[4].GetWorkflowExecutionOptionsUpdatedEventAttributes().GetTimeSkippingConfig(), events[6].GetWorkflowExecutionOptionsUpdatedEventAttributes().GetTimeSkippingConfig())
 		}
 		before, err := readRepair(ctx, id, run)
 		if err != nil {
@@ -140,7 +141,9 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 			} else if key == "clockClear" {
 				valid = b.GetConfig() == nil && b.GetFastForwardInfo() == nil && b.GetAccumulatedSkippedDuration().AsDuration() > 4*time.Minute
 			} else if key == "clockReplace" {
-				base := b.GetFastForwardInfo().GetTargetTime().AsTime().Add(-5 * time.Minute).Add(-events[5].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().TargetTime.AsTime().Sub(events[5].EventTime.AsTime()))
+				first := events[5].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes()
+				offset := first.TargetTime.AsTime().Sub(events[5].EventTime.AsTime())
+				base := b.GetFastForwardInfo().GetTargetTime().AsTime().Add(-5 * time.Minute).Add(-offset)
 				valid = !base.Before(start.Add(-time.Second)) && !base.After(time.Now().Add(time.Second)) && b.GetAccumulatedSkippedDuration().AsDuration() > 9*time.Minute
 			}
 			if after.version != before.version+1 || after.next != before.next || !proto.Equal(before.info.VersionHistories, after.info.VersionHistories) ||

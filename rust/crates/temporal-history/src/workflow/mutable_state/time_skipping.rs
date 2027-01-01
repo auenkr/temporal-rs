@@ -256,7 +256,12 @@ impl MutableState {
             .as_ref()
             .ok_or_else(invalid)?;
         let config = ts.config.as_ref().ok_or_else(invalid)?;
-        if !config.enabled || ts.fast_forward_info.is_none() || event.event_time.is_none() {
+        let ff = ts.fast_forward_info.as_ref().ok_or_else(invalid)?;
+        // Go shares the options event's config with mutable state until commit.
+        // A same-batch skip can therefore already have disabled the config.
+        let completed_session =
+            a.disabled_after_fast_forward && !ff.has_reached && ts.session_skip_count == 0;
+        if (!config.enabled && !completed_session) || event.event_time.is_none() {
             return Err(invalid());
         }
         let delta = match a.target_time.as_ref() {
@@ -289,7 +294,7 @@ impl MutableState {
             ts.fast_forward_info_last_update_versioned_transition = Some(stamp);
         }
         ts.session_skip_count += 1;
-        config.enabled = !reached && ts.session_skip_count < config.max_session_skip_count;
+        config.enabled &= !reached && ts.session_skip_count < config.max_session_skip_count;
         ts.last_update_versioned_transition = self.transition_history_enabled.then_some(stamp);
         self.base_size += super::size_of(&self.execution_info, &self.execution_state);
         self.restore_clock();
