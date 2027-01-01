@@ -1450,3 +1450,48 @@ kinds. Remote snapshot import also rejects some competing owners, forks,
 mixed pending work and successor chains. These require separate fixtures
 and validation. Real network partitions, simultaneous owners and unbounded
 backlogs remain outside this sequential loopback experiment.
+
+## Failed and canceled roots first delivered after failback
+
+[Focused Actions comparison](https://github.com/auenkr/temporal-rs/actions/runs/53163051556)
+passed both paths at `4b76b202302daedea1ec98b546e1ac341e2e693a`. Use the
+two manual n64wavedlshape options with the same Go pin as above
+(`6f1263af4e13f70502187053004d4680d582e043`).
+
+Go SyncWorkflowState in service/history/ndc/workflow_state_replicator.go
+checks completed execution state before handling existing or missing
+executions. A failed or canceled status can still be a completed execution.
+Rust already validates these task batches in RootBatch but excluded them
+from delayed_root when the peer had just ceased to be active. This blocked
+ordinary terminal workflows even though they needed no ancestry repair.
+
+Allow a missing first-attempt root closed by failure (five events), direct
+cancellation (five) or requested cancellation (six). Retain forced LOW
+source identity, immediate prior namespace epoch, no current owner, batch
+and task link checks. Exclude linked, forked, scheduled, retry, child,
+pending-work and update cases from the new path. Check start ancestry,
+a populated failure and no successor. Existing retry-chain rules still apply.
+
+The 2→4 sender-first loopback fixture withholds ordinary HIGH history and
+closes each shape twice on private queues, once behind a source gate
+(indices 2–4) and once in the healthy tail (64–66). The control replaces Go
+with Go. The mixed path replaces the Rust sender with Go and the Go receiver
+with Rust, waiting for each old process to exit first. On both paths:
+
+- The three wave holds saw 6/6, 12/12 and 18/18 with mixed DeadlineExceeded
+  and Unavailable gates. Rust wire and durable LOW stayed at 3147136, Go
+  at 3147123. Partial recovery reached 57/57 with a ceiling of 4194336.
+  Rust wire/durable were 4194329/4194313 and Go 4194336/4194304. Maximum
+  failed reads per extra gate were 8 and 12 respectively (limit 100).
+- All 87 same-pair histories matched through 4194390. Durable next was
+  4194391 before reconnect and 4194391 Rust or 4194395 Go afterward.
+- Direct duplicate delivery of all six captured LOW snapshots left execution,
+  current, history-tree and history-node row versions unchanged. Each had
+  one execution and one current owner at the expected next event ID.
+  Current histories matched the originals again after relay reconnect.
+  The separate retry chain passed exact 11/5/5, duplicate, reuse and drain checks.
+
+This run did not exercise longer canceled histories, arbitrary retries,
+competing owners or pending work in the new shapes. Handover publication
+was untouched. Its separate [marker comparison](https://github.com/auenkr/temporal-rs/actions/runs/53161392086)
+is recorded in history-namespace-handover.md.
