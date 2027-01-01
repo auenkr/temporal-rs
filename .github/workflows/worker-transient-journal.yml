@@ -1,8 +1,6 @@
 name: Transient Worker journal recovery
 on:
-  push:
-    branches: [t3/batch-journal-transient]
-    paths: [.github/workflows/worker-transient-journal.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -10,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recovery: [activity]
+        recovery: [target, activity]
         scenario: [intent, outcome, competitor]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
