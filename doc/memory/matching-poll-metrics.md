@@ -719,3 +719,51 @@ queue reached hot pass 308000 and drained all 257 workflows. All 2,056
 receipts and histories passed exact checks. Both task tables emptied,
 final acknowledgements survived restart and all eight restart polls were
 empty with zero backlog. No production change was indicated.
+
+## Late weighted arrivals across a queued handover, 2027-01-01
+
+`matching_late_overload` first restarts the same root implementation to
+identify the actual victim of top-100 eviction. It holds back the returning
+and fresh workflows from the initial refill. Eight waves of five hot arrivals
+per four receipts grow the SQL-confirmed pending set from 115 to 123.
+Polling pauses for 68 seconds before insertion so the next write samples
+counters after the ordinary jittered timer in pinned Go `fair_task_writer.go`.
+This pause is excluded from probe delay. The synthetic scenario and drain
+budgets each allow two extra minutes for that interval and a second graceful
+handover. Server defaults, per-poll limits and receipt checks stay unchanged.
+
+At 52 completed receipts, the harness serializes both new SQL allocations.
+The returning key ties the floor and triggers migration without displacing
+a top entry according to `counter/map.go` and `counter/hybrid.go`. The fresh
+key follows that sample. With 125 outstanding tasks the harness stops the
+root, checks the fair acknowledgement and all 100 counters, replaces the
+process, waits for both resolvers and the queue owners, and checks the
+checkpoint and pending bytes before polling again. Later hot writes must
+continue from the sampled pass of 148000 in increments of 2000.
+
+Delay in receipt positions is one-based from insertion, with the original
+absolute limit of 116 and two-wave allowance against the same-trial Go
+control. Elapsed delay runs from each SQL confirmation through receipt
+processing, including replacement and reconnection. Wall times are recorded
+for comparison without treating one observation as a latency guarantee.
+
+[Actions 53093248264](https://github.com/auenkr/temporal-rs/actions/runs/53093248264)
+passed on `3eac7382b` against Go `6f1263af4e13f70502187053004d4680d582e043`.
+Every transition delivered the returning and fresh probes at the 49th and
+50th receipts after insertion (absolute positions 101 and 102). Elapsed
+milliseconds below list returning / fresh in each trial.
+
+| Root transition | Weights 2 / 4 | Weights 4 / 2 |
+| --- | ---: | ---: |
+| Go → Go | 7021 / 6993 | 6398 / 6368 |
+| Go → Rust | 6599 / 6572 | 4781 / 4752 |
+| Rust → Go | 6436 / 6408 | 7581 / 7555 |
+| Rust → Rust | 4356 / 4325 | 4598 / 4571 |
+
+Each queue grew from 115 to 123 before insertion, held 125 tasks at
+handover and reached 141 after wave 24. All 100 counters survived at
+the expected values. The checkpoint was pass 1000 with ID 52 in trial
+one and ID 51 in trial two. The hot pass advanced from 148000 to 308000.
+All 2,056 workflows passed receipt and history checks. Both task tables
+emptied, the final acknowledgement survived restart and all eight restart
+polls returned empty with zero backlog. No production fix was indicated.
