@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
+	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/protobuf/proto"
@@ -155,16 +156,19 @@ func (b *memberBalancer) sdkCall(ctx context.Context, side int, path, mode strin
 			return "", "", "", fmt.Errorf("unexpected routes %v", f.sides)
 		}
 	}
-	if mode == "deadline" {
-		if err == nil || len(f.sides) < 2 || elapsed > timeout+time.Second {
+	switch mode {
+	case "deadline":
+		if _, ok := err.(*serviceerror.DeadlineExceeded); !ok || len(f.sides) < 2 || elapsed < timeout-time.Millisecond || elapsed > timeout+time.Second {
 			return "", "", "", fmt.Errorf("unexpected bounded SDK retry: %v", err)
 		}
-	} else if err == nil {
-		if len(f.sides) != 2 || path != sdkSignalPath && visible != f.run {
-			return "", "", "", fmt.Errorf("unexpected SDK success %q after %v", visible, f.sides)
+	case "partial":
+		if _, ok := err.(*serviceerror.Internal); !ok || len(f.sides) != 1 {
+			return "", "", "", fmt.Errorf("unexpected truncated SDK response: %v", err)
 		}
-	} else if mode != "partial" || len(f.sides) != 1 {
-		return "", "", "", fmt.Errorf("unexpected SDK error: %w", err)
+	case "lost":
+		if err != nil || len(f.sides) != 2 || path != sdkSignalPath && visible != f.run {
+			return "", "", "", fmt.Errorf("unexpected SDK result %q after %v: %v", visible, f.sides, err)
+		}
 	}
 	return f.id, f.run, outcome, nil
 }
