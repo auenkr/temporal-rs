@@ -1,5 +1,7 @@
 //! Read-only handoff check for isolated PostgreSQL and a loopback S3 fixture.
-//! Input is a trusted live export on stdin. Any nonzero exit refuses handoff.
+//! Use --live NAME UUID or a trusted live export on stdin. Any nonzero exit refuses handoff.
+#[path = "archive_preflight/live.rs"]
+mod live;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{env, io, process::ExitCode, time::Duration};
 
@@ -21,7 +23,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Export {
     namespace: String,
@@ -29,7 +31,7 @@ struct Export {
     runs: Vec<Evidence>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
     shard: i32,
@@ -233,9 +235,6 @@ async fn check() -> Result<()> {
     if !database.starts_with("archive_restart_") || port == 0 {
         return Err("requires isolated fixture".into());
     }
-    let input: Export = serde_json::from_reader(io::stdin().lock())?;
-    let namespace = Uuid::parse_str(&input.namespace_id)?;
-    let runs = trusted(&input)?;
     let options = PgConnectOptions::new()
         .host("127.0.0.1")
         .port(5432)
@@ -244,7 +243,26 @@ async fn check() -> Result<()> {
         .database(&database)
         .ssl_mode(PgSslMode::Disable);
     let mut db = PgConnection::connect_with(&options).await?;
-    check_sql(&mut db, namespace, &runs).await?;
+    let args: Vec<_> = env::args().skip(2).collect();
+    let snapshot = match args.as_slice() {
+        [] => None,
+        [mode, name, id] if mode == "--live" => {
+            Some(live::read(&mut db, name, Uuid::parse_str(id)?).await?)
+        }
+        _ => return Err("expected <port> [--live NAME UUID]".into()),
+    };
+    let exported;
+    let input = if let Some(before) = &snapshot {
+        &before.export
+    } else {
+        exported = serde_json::from_reader::<_, Export>(io::stdin().lock())?;
+        &exported
+    };
+    let namespace = Uuid::parse_str(&input.namespace_id)?;
+    let runs = trusted(input)?;
+    if snapshot.is_none() {
+        check_sql(&mut db, namespace, &runs).await?;
+    }
     let config = Config::builder()
         .behavior_version_latest()
         .endpoint_url(format!("http://127.0.0.1:{port}"))
@@ -255,8 +273,14 @@ async fn check() -> Result<()> {
         ))
         .retry_config(RetryConfig::disabled())
         .build();
-    let count = check_store(&Client::from_conf(config), &input, &runs).await?;
-    check_sql(&mut db, namespace, &runs).await?;
+    let count = check_store(&Client::from_conf(config), input, &runs).await?;
+    if let Some(before) = &snapshot {
+        if &live::read(&mut db, &input.namespace, namespace).await? != before {
+            return Err("live evidence changed during comparison".into());
+        }
+    } else {
+        check_sql(&mut db, namespace, &runs).await?;
+    }
     println!("verified {} runs, {count} parts", runs.len());
     Ok(())
 }

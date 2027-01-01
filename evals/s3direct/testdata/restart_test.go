@@ -106,6 +106,8 @@ func TestS3DirectRestart(t *testing.T) {
 	objects := map[string][]byte{}
 	var trace, puts []string
 	var readFault string
+	readingStore := make(chan struct{})
+	changedVersion := make(chan struct{})
 	var companionKey, outsideKey string
 	var companionPuts int
 	const sentinel = "out-of-scope fixture"
@@ -171,6 +173,17 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		index := filepath.Base(key)
 		mu.Lock()
+		if readFault == "version-change" && r.Method == "GET" {
+			readFault = ""
+			mu.Unlock()
+			close(readingStore)
+			select {
+			case <-changedVersion:
+			case <-r.Context().Done():
+				return
+			}
+			mu.Lock()
+		}
 		if verifying && index == "2" && r.Method == verifyMethod {
 			verifyTimes = append(verifyTimes, time.Now())
 			// Exhaust the first pass. On the next pass fail twice, then
@@ -754,6 +767,40 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	rowQuery := strings.Replace(pending, "SELECT t.task_id", "SELECT row_to_json(t)::text", 1)
 	var originalRow string
 	var captured map[string]pendingArchive
+	runLive := func(label, want string) {
+		t.Helper()
+		if servers.PIDs()["history"] != 0 {
+			t.Fatal("live preflight requires stopped History")
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), strings.TrimPrefix(store.URL, "http://127.0.0.1:"), "--live", ns, namespaceID)
+		var output bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &output, &output
+		check(cmd.Start())
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		var err error
+		if label == "version-change" {
+			select {
+			case <-readingStore:
+				sql(fmt.Sprintf("UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=uuid_send('%s'::uuid)", run))
+				close(changedVersion)
+				err = <-done
+			case err = <-done:
+				t.Fatalf("live reader did not reach storage: %v %s", err, output.String())
+			}
+		} else {
+			err = <-done
+		}
+		result := strings.TrimSpace(output.String())
+		if want == "" {
+			if err != nil || result != "verified 2 runs, 4 parts" {
+				t.Fatalf("live preflight failed: %v %s", err, result)
+			}
+		} else if cmd.ProcessState.ExitCode() != 1 || !strings.HasPrefix(result, "refused: "+want) {
+			t.Fatalf("live %q expected %q, got %v %s", label, want, err, result)
+		}
+		t.Logf("Rust live %q %s", label, result)
+	}
 	trusted := map[string]*historypb.History{}
 	runPreflight := func(fault string, allow bool) {
 		t.Helper()
@@ -961,6 +1008,20 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 				fault = "partial"
 			}
 			runPreflight(fault, false)
+			if inventory {
+				switch fault {
+				case "":
+					runLive(fault, "event mismatch")
+				case "missing", "unavailable":
+					runLive(fault, "service error")
+				case "malformed":
+					runLive(fault, "EOF")
+				case "no-token":
+					runLive(fault, "incomplete pagination")
+				case "early-end", "omit-run":
+					runLive(fault, "missing run or part")
+				}
+			}
 			mu.Lock()
 			readFault = ""
 			mu.Unlock()
@@ -982,6 +1043,32 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			t.Logf("refused Go handoff: %v, primary and task intact", err)
 		}
 		// Never reuse a partial comparison when granting the handoff.
+		if inventory {
+			// Modify only the disposable fixture with the owner stopped. The
+			// verifier connects separately and uses read-only transactions.
+			sql(fmt.Sprintf(`CREATE TABLE saved_tail AS SELECT * FROM history_node
+WHERE tree_id=uuid_send('%s'::uuid) ORDER BY node_id DESC LIMIT 1;
+DELETE FROM history_node h USING saved_tail s WHERE h.tree_id=s.tree_id AND h.branch_id=s.branch_id AND h.node_id=s.node_id AND h.txn_id=s.txn_id`, run))
+			runLive("missing-tail", "truncated history")
+			sql("INSERT INTO history_node SELECT * FROM saved_tail; DROP TABLE saved_tail")
+			mu.Lock()
+			readFault = "version-change"
+			mu.Unlock()
+			runLive("version-change", "live evidence changed during comparison")
+			if sql(nodes) != primary || sql(rowQuery) != originalRow || sql(companionQuery) != companionState || sql("SELECT is_called FROM attempts") != "f" {
+				t.Fatal("live evidence tests changed primary history or allowed retention")
+			}
+			runLive("stable", "")
+			compareForks(ctx, t, sql, run, live, altered, runLive, func(other bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				if other {
+					objects[finalKey] = damaged
+				} else {
+					objects[finalKey] = committed[2]
+				}
+			})
+		}
 		runPreflight("repaired", true)
 		_, before := snapshot(3)
 		check(inspect(3))
@@ -1301,6 +1388,14 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	rustOriginal := traverse(version)
 	replace(cluster.Go)
 	resume(cluster.Rust, version, rustOriginal)
+	if inventory {
+		check(servers.StopService("history"))
+		if sql("SELECT count(*) FROM history_scheduled_tasks WHERE category_id=5") == "0" {
+			runLive("post-retention", "empty inventory")
+		} else {
+			runLive("post-retention", "missing exact execution")
+		}
+	}
 	if !global {
 		seed(9, [3]int64{9, 9, 9})
 		goNine := traverse(9)

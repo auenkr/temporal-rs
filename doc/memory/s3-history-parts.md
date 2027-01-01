@@ -698,3 +698,83 @@ after approval, or absent from all evidence can escape detection. Keep all
 owners and object writes quiescent through handoff. An external coordinator
 must discard stale results. Stock Go does not consult this check, and the
 example provides neither fencing nor an atomic handoff.
+
+## Exact-run live SQL mode for planned archive handoff
+
+[Focused Actions run 53149685463](https://github.com/auenkr/temporal-rs/actions/runs/53149685463)
+passed at `89c9a96ff44cc5780bc119c97618af17090ee324` on the isolated
+PostgreSQL and loopback S3 workflow. Both Rust files matched the runner's
+formatted artifact. The first build (53149214055) exposed that the generated
+branch token is Bytes. Compare those bytes across snapshots.
+
+In the existing disposable runner setup invoke
+`archive_preflight <port> --live <namespace-name> <namespace-uuid>` after
+the active History owner exits and before starting its replacement. No stdin
+export is required. The original port-only invocation still accepts the
+trusted export. Both modes retain the fixture database restriction, numeric
+loopback endpoint, synthetic credentials, read-only SQL and refusal on error.
+Never start the next owner on missing output, timeout or a nonzero exit.
+
+Each live scan uses a fresh read-only repeatable-read transaction. Page the
+category 5 tasks in primary key order, resolve each exact execution by shard,
+namespace, workflow and run, then decode the selected version history and
+branch. Page history nodes by node ID until exhaustion, reject duplicates,
+gaps and empty batches, and check next event ID, contiguous events, close
+status and each version range. Compare all archive parts to those events.
+Repeat the full SQL read and require unchanged task bytes, execution record
+version, last write version, branch token and decoded history. Do not follow
+current_executions when a newer run reuses an ID.
+
+The eval compared Go SkipArchival evidence, export mode and live mode.
+Rust live mode refused seven object/listing faults, a removed SQL tail,
+a db_record_version change after the first snapshot and a stale task with
+no exact execution after retention. The fixture alone temporarily removed
+and restored the last node and advanced the record version while History
+was stopped. Both Rust modes verified two runs and four parts after repair.
+Go and Rust Frontends recovered ten original events, exchanged both version
+11 cursors and saw the distinct live successor. No recovery PUT occurred.
+
+The supported live scope is deliberately narrow. It requires Proto3, a
+terminated execution, a run-rooted tree without ancestors, unambiguous
+nodes and the existing small synthetic inventory. Forked/reset histories
+and ambiguous transactions need a branch-aware verifier before use. No
+claim is made for evidence absent from both scans, changes reverted between
+observations or writes after the last scan. Keep ownership and storage
+quiescent. Stock Go supplies no fence or enforcement of this decision.
+
+## Live preflight with forked exact-run histories
+
+[Focused Actions run 53153370370](https://github.com/auenkr/temporal-rs/actions/runs/53153370370)
+passed at `5e2614606c5cd4d25e394607876f58b0922b3ade` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. The runner formatted live.rs
+before building it. The follow-up copies the tested file (Git blob
+`ed8f53e1e01267f69231ba03888733edd8be1714`). This supersedes the previous
+unbranched-only limitation of --live. The invocation and export mode are unchanged.
+
+Select the exact execution's current version-history token. For a fork its
+tree UUID can differ from the run UUID. Verify each referenced branch's
+history_tree record, including agreement with the ancestor prefix and any
+legacy token. Require distinct branch IDs and contiguous, ordered half-open
+ranges starting at 1. Read only nodes belonging to each range, rejecting
+duplicate node transactions, gaps and batches spanning boundaries. Exclude
+parent tails. Compare the resulting events to all version ranges and the
+archive, and compare the raw lineage records across both SQL observations.
+
+With active History stopped, the fixture copied nodes into a synthetic tree
+with root [1,5), intermediate [5,7) and two leaves [7,8). Parent tails
+remained in storage. Go ReadHistoryBranch with page size one returned all
+seven events in nine pages for each sibling, differing only in termination
+reason. Rust verified each matching three-part archive alongside the
+one-part companion. It refused the wrong sibling's archive, missing ancestor
+metadata, a repeated branch, a range gap, conflicting lineage, a missing
+ancestor node and a stale ancestor version. After fixture restoration the
+original export check passed, both Frontends read the companion and exchanged
+both version 11 cursors, and no recovery PUT occurred.
+
+This exercises persisted synthetic branches, not a live reset operation.
+The verifier conservatively rejects legacy omissions of begin IDs, absent
+branch info, inconsistent metadata or multiple candidate node transactions.
+It does not choose a winner or repair history. The owner must remain stopped
+and storage quiescent. Two snapshots cannot fence concurrent writers or
+guarantee an atomic handoff. The fixture alone creates and removes synthetic
+rows in disposable PostgreSQL. Scanner deletion and stock Go are unchanged.

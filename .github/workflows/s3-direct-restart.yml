@@ -59,6 +59,7 @@ jobs:
           rustfmt --edition 2024 crates/temporal-persistence/examples/archive_preflight.rs
           mkdir -p ../logs/formatted
           cp crates/temporal-persistence/examples/archive_preflight.rs ../logs/formatted/
+          cp crates/temporal-persistence/examples/archive_preflight/live.rs ../logs/formatted/
           cargo build --locked -p temporal-persistence --example archive_preflight
           cargo build --locked -p temporal-server
           cargo test --locked -p temporal-persistence --lib archival::s3::history_retry_is_operation_scoped -- --exact | tee "$RUNNER_TEMP/retry-test.log"
@@ -70,7 +71,8 @@ jobs:
           source="$PWD/s3direct/testdata/restart_test.go"
           target="$PWD/cmd/evals/s3_direct_test.go"
           inventory="$PWD/s3direct/testdata/inventory_test.go"
-          printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" > "$RUNNER_TEMP/overlay.json"
+          fork="$PWD/s3direct/testdata/fork_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" "$PWD/cmd/evals/s3_fork_test.go" "$fork" > "$RUNNER_TEMP/overlay.json"
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
@@ -107,8 +109,8 @@ jobs:
               done
             fi
           done
-          gofmt -d "$source" "$inventory"
-          test -z "$(gofmt -l "$source" "$inventory")"
+          gofmt -d "$source" "$inventory" "$fork"
+          test -z "$(gofmt -l "$source" "$inventory" "$fork")"
           exit "$failed"
       - if: failure()
         run: tail -n 30 logs/*/*history*.log | cut -c1-500 || true
