@@ -934,9 +934,9 @@ func publicPoll(ctx context.Context, client frontend.WorkflowServiceClient) *fro
 func publicComplete(ctx context.Context, client frontend.WorkflowServiceClient, token []byte) error {
 	for {
 		_, err := client.RespondWorkflowTaskCompleted(ctx, &frontend.RespondWorkflowTaskCompletedRequest{
-		Namespace: "local", Identity: "visibility-public", TaskToken: token,
-		Commands: []*command.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
-	})
+			Namespace: "local", Identity: "visibility-public", TaskToken: token,
+			Commands: []*command.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
+		})
 		// The Frontend may hear of a new History host after Matching does.
 		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "Not enough hosts") || ctx.Err() != nil {
 			return err
