@@ -1,5 +1,5 @@
 """Compare isolated History owners using the same pending rows and one ES store each."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import gzip
 import http.client
 import http.server
@@ -157,14 +157,19 @@ def merge_env(db, phase):
         env['BEFORE_DELETE'] = '1'
     if db.startswith('partial_active_delete_lost_'):
         env['LOSE_ADD'] = '1'
+    if db.startswith('partial_active_delete_lost_live_'):
+        env['LIVE_UPSERT'] = '1'
+    if db.startswith(('partial_active_delete_lost_close_', 'partial_active_delete_lost_live_')):
+        env['UPDATE_INDEX'] = 'temporal_visibility_v1_eval_' + db
+    if db.startswith('partial_active_delete_lost_live_remove_'):
+        env['REMOVE_FIELD'] = '1'
     return env
 
 
 def go_owner(db, index, phase, log, previous, expected):
     config = go_config(db, index, phase)
     admin = phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_'))
-    names = ['history', 'matching', 'frontend', 'worker'] if admin and not db.startswith('partial_active_') else ['history']
-    with services(config, log, *names) as proc:
+    with services(config, log, 'history') as proc:
         redriven = False
         deadline = time.monotonic() + 125
         while time.monotonic() < deadline:
@@ -214,13 +219,9 @@ def run(language, index, phase, expected, handoff=None):
             if phase.startswith('dlq'):
                 env['MAPPING_DLQ'] = '1'
             test = 'settled' if phase.endswith('settled') else 'recover'
-            companion = nullcontext()
             if phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_')):
                 env.update(merge_env(db, phase))
-                if not db.startswith('partial_active_'):
-                    companion = services(go_config(db, index, phase), log, 'matching', 'frontend', 'worker')
-            with companion:
-                subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
+            subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
                             'elasticsearch_service::' + test, '--', '--exact', '--nocapture'],
                            cwd='rust', env=env, stdout=log, stderr=subprocess.STDOUT, timeout=175, check=True)
     owner, pending, dlq = state(db)
@@ -241,6 +242,10 @@ def run(language, index, phase, expected, handoff=None):
             expected_items = [(order[int(phase == 'remaining')], 201, None)]
             if db.startswith('partial_active_delete_lost_') and phase == 'remaining':
                 expected_items.append((order[0], 200, None))
+                if db.startswith('partial_active_delete_lost_live_'):
+                    expected_items.append((order[0], 200, None))
+                if db.startswith('partial_active_delete_lost_live_remove_'):
+                    expected_items.append((order[0], 200, None))
             assert sorted(fixture_items()) == sorted(expected_items), fixture_items()
         return phase, pending, dlq
     if phase.endswith('settled'):
@@ -295,14 +300,42 @@ def replace_owner(first, second, prefix='handoff'):
     trace.append(run(second, index, 'dlq', (0, 1), db))
     trace.append(run(first, index, 'dlq-settled', (0, 1), db))
     es('/' + index + '/_mapping', mapping(True))
-    trace.append(run(first, index, 'redrive', (0, 0), db))
-    repaired = es(f'/{index}/_doc/{bad}')
-    assert repaired['_version'] > int(bad_version)
-    assert repaired['_source']['VisibilityTaskKey'] == f"1~{repaired['_version']}"
-    trace.append(run(second, index, 'settled', (0, 0), db))
+    with active_companions(db, index) if prefix == 'admin' else nullcontext():
+        trace.append(run(first, index, 'redrive', (0, 0), db))
+        repaired = es(f'/{index}/_doc/{bad}')
+        assert repaired['_version'] > int(bad_version)
+        assert repaired['_source']['VisibilityTaskKey'] == f"1~{repaired['_version']}"
+        trace.append(run(second, index, 'settled', (0, 0), db))
     assert es(f'/{index}/_doc/{good}') == peer
     assert es(f'/{index}/_doc/{bad}') == repaired
     return trace
+
+
+@contextmanager
+def rust_frontend(db, index):
+    # Use the production binary, namespace registry, public interceptors and
+    # PostgreSQL cluster metadata. Only the process's own listener ports differ.
+    config = tmp / 'rust-frontend.yaml'
+    template = go_config(db, index, 'remaining').read_text()
+    config.write_text(template.replace('grpcPort: 7233', 'grpcPort: 17233')
+                      .replace('membershipPort: 6933', 'membershipPort: 16933')
+                      .replace('httpPort: 7243', 'httpPort: 17243')
+                      .replace('port: 7936', 'port: 17936')
+                      .replace('127.0.0.1:8000', '127.0.0.1:18000')
+                      .replace('127.0.0.1:19201', '127.0.0.1:19200'))
+    with (results / f'{db}-rust-frontend.log').open('w') as log:
+        proc = subprocess.Popen(['rust/target/debug/temporal-server', '--config-file', config,
+                                 '--allow-no-auth', 'start', '--service', 'frontend'],
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            subprocess.run([tmp / 'visibility-redrive', 'ready'], check=True, timeout=50)
+            assert proc.poll() is None, log.name
+            yield
+            assert proc.poll() is None, log.name
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            assert proc.wait(60) == 0, log.name
 
 
 @contextmanager
@@ -312,7 +345,8 @@ def active_companions(db, index):
     template = go_config(db, index, 'redrive').read_text()
     config.write_text(template.replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
     with (results / f'{db}-companions.log').open('w') as log:
-        with services(config, log, 'matching', 'frontend', 'worker', gate=results / db) as proc:
+        gate = results / db if db.startswith('partial_active_') else None
+        with services(config, log, 'matching', 'frontend', 'worker', gate=gate) as proc:
             yield
             assert proc.poll() is None
 
@@ -326,11 +360,28 @@ def audit_inserts(db, repaired, prior):
         expected = [str(prior[doc])] if doc in prior else []
         if doc in repaired:
             expected.append(str(repaired[doc]['_version']))
-        assert rows == expected, (doc, rows, expected)
+        live = db.startswith('partial_active_delete_lost_live_')
+        if doc in prior and (live or db.startswith('partial_active_delete_lost_close_')):
+            blobs = sql(db, f"""SELECT encode(data,'hex') FROM visibility_audit
+                WHERE position(convert_to('{run_id}', 'UTF8') IN data)>0 ORDER BY task_id""").splitlines()
+            types = [int(subprocess.check_output([tmp / 'visibility-redrive', 'task-type', blob])) for blob in blobs]
+            if live:
+                stages = ['upsert']
+                if db.startswith('partial_active_delete_lost_live_remove_'):
+                    stages.append('removed')
+                assert types == [19] + [20] * len(stages) + [19], types
+                versions = [str(json.loads((results / f'{db}.{stage}.json').read_text())['_version']) for stage in stages]
+                assert rows == [expected[0], *versions, expected[1]], rows
+            else:
+                assert types == [19, 21, 19], types
+                assert rows[:2] == expected and int(rows[2]) > int(rows[1]), rows
+            print(db, 'task types', types, 'IDs', rows, 'final ES version', expected[-1])
+        else:
+            assert rows == expected, (doc, rows, expected)
     print(db, 'committed repairs', {doc: hit['_version'] for doc, hit in repaired.items()})
 
 
-def partial_merge(first, second, active=False, before_delete=False, lose_add=False):
+def partial_merge(first, second, active=False, before_delete=False, lose_add=False, close=False, live=False, remove=False):
     prefix = 'partial_active' if active else 'partial'
     if before_delete:
         assert active
@@ -338,6 +389,15 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     if lose_add:
         assert before_delete
         prefix += '_lost'
+    if close:
+        assert lose_add
+        prefix += '_close'
+    if live:
+        assert lose_add and not close
+        prefix += '_live'
+    if remove:
+        assert live
+        prefix += '_remove'
     db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('partial_seed', db)
@@ -359,8 +419,10 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    with active_companions(db, index) if active else nullcontext():
+    with active_companions(db, index), ExitStack() as readers:
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
+            if remove and phase == 'remaining':
+                readers.enter_context(rust_frontend(db, index))
             expected_depth = 2 if before_delete and phase == 'redrive' else depth
             trace.append(run(owner, index, phase, (0, expected_depth), db))
             order = json.loads((results / f'{db}.json').read_text())
@@ -376,7 +438,33 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
                 assert updated['_version'] > original['_version']
                 assert updated['_seq_no'] > original['_seq_no']
                 assert updated['_source']['VisibilityTaskKey'] == f"1~{updated['_version']}"
-                for key in ('WorkflowId', 'RunId', 'NamespaceId', 'ExecutionStatus'):
+                if close:
+                    assert original['_source']['ExecutionStatus'] == 'Running'
+                    assert updated == json.loads((results / f'{db}.closed.json').read_text())
+                    source = updated['_source']
+                    assert source['ExecutionStatus'] == 'Terminated' and source['CloseTime']
+                    assert source['HistoryLength'] > 0 and source['ExecutionDuration'] >= 0
+                else:
+                    assert updated['_source']['ExecutionStatus'] == original['_source']['ExecutionStatus']
+                if live:
+                    upsert = json.loads((results / f'{db}.upsert.json').read_text())
+                    assert original['_version'] < upsert['_version'] < updated['_version']
+                    assert upsert['_source']['VisibilityTaskKey'] == f"1~{upsert['_version']}"
+                    assert 'TemporalChangeVersion' not in original['_source']
+                    snapshots = [upsert, updated]
+                    if remove:
+                        cleared = json.loads((results / f'{db}.removed.json').read_text())
+                        assert upsert['_version'] < cleared['_version'] < updated['_version']
+                        assert cleared['_source']['VisibilityTaskKey'] == f"1~{cleared['_version']}"
+                        assert upsert['_source']['TemporalScheduledById'] == 'previous-schedule'
+                        for snapshot in (cleared, updated):
+                            assert 'TemporalScheduledById' not in snapshot['_source']
+                        snapshots.append(cleared)
+                    for snapshot in snapshots:
+                        assert snapshot['_source']['ExecutionStatus'] == 'Running'
+                        assert snapshot['_source']['TemporalChangeVersion'] == ['handoff-2', 'routing-7']
+                    subprocess.run([tmp / 'visibility-redrive', 'query', index, replay], check=True)
+                for key in ('WorkflowId', 'RunId', 'NamespaceId'):
                     assert updated['_source'][key] == original['_source'][key]
                 prior[replay] = original['_version']
                 repaired[replay] = updated
@@ -388,6 +476,8 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
                 assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
         # Keep bootstrap members reachable through the final ownership check.
         trace.append(run(first, index, 'settled', (0, 0), db))
+        if live:
+            subprocess.run([tmp / 'visibility-redrive', 'query', index, order[0]], check=True)
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()
@@ -446,5 +536,20 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
             assert partial_merge(first, second, active=True, before_delete=True, lose_add=True) == baseline
         print('Lost AddTasks response handoff parity', baseline)
+        close_case = dict(active=True, before_delete=True, lose_add=True, close=True)
+        baseline = partial_merge('go', 'go', **close_case)
+        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+            assert partial_merge(first, second, **close_case) == baseline
+        print('Termination before lost AddTasks retry parity', baseline)
+        live_case = dict(active=True, before_delete=True, lose_add=True, live=True)
+        baseline = partial_merge('go', 'go', **live_case)
+        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+            assert partial_merge(first, second, **live_case) == baseline
+        print('Live upsert before lost AddTasks retry parity', baseline)
+        removal_case = dict(live_case, remove=True)
+        baseline = partial_merge('go', 'go', **removal_case)
+        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+            assert partial_merge(first, second, **removal_case) == baseline
+        print('Search attribute removal before lost AddTasks retry parity', baseline)
     finally:
         recorder.shutdown()
