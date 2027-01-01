@@ -40,7 +40,7 @@ on:
       nexus_rejections:
         type: choice
         description: Compare Nexus command failures, optionally with worker delivery
-        options: ['false', 'true', delivery, delivery-cross, delivery-policy]
+        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss]
         default: 'false'
       child_pre:
         type: boolean
@@ -149,8 +149,9 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_NEXUS_REJECTIONS: ${{ inputs.nexus_rejections == 'true' || startsWith(inputs.nexus_rejections, 'delivery') }}
       REAPPLY_NEXUS_DELIVERY: ${{ startsWith(inputs.nexus_rejections, 'delivery') }}
-      REAPPLY_NEXUS_CROSS: ${{ inputs.nexus_rejections == 'delivery-cross' || inputs.nexus_rejections == 'delivery-policy' }}
-      REAPPLY_NEXUS_POLICY: ${{ inputs.nexus_rejections == 'delivery-policy' }}
+      REAPPLY_NEXUS_CROSS: ${{ inputs.nexus_rejections == 'delivery-cross' || inputs.nexus_rejections == 'delivery-policy' || inputs.nexus_rejections == 'delivery-loss' }}
+      REAPPLY_NEXUS_POLICY: ${{ inputs.nexus_rejections == 'delivery-policy' || inputs.nexus_rejections == 'delivery-loss' }}
+      REAPPLY_NEXUS_LOSS: ${{ inputs.nexus_rejections == 'delivery-loss' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
@@ -266,6 +267,11 @@ jobs:
               test "$(grep -c '^Nexus namespace isolation verified ' "$RESULTS/reapply.trace")" = 6
             fi
             for target in GO_SERVER RUST_SERVER; do
+              if [[ "$REAPPLY_NEXUS_LOSS" == true ]]; then
+                for phase in dispatch retry cancel deny-cancel; do
+                  grep -Fx "Nexus loss verified phase=$phase target=$target" "$RESULTS/reapply.trace"
+                done
+              fi
               if [[ "$REAPPLY_NEXUS_POLICY" == true ]]; then
                 test "$(grep -c "^Nexus denial verified deny-$target " "$RESULTS/reapply.trace")" = 2
                 grep -F "Nexus retarget verified target=$target " "$RESULTS/reapply.trace"
