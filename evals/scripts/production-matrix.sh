@@ -241,7 +241,7 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
     grep -rh '^scheduler reconcile ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-reconcile.txt" |
       awk '$3 == "proven" { if (NF != 7 || $6 != "closed" || $7 != 8) bad=1; proven[$4]++; total++ }
            $3 == "refused" { if (NF != 6 || $6 != 2) bad=1; refused[$4]=$5 }
-           END { for (id in refused) { reasons[refused[id]]++; if (proven[id]) bad=1 }
+           END { for (id in refused) { reasons[refused[id]]++; if (id in proven) bad=1 }
                  exit (bad || total != 3 || length(proven) != 3 || length(refused) != 2 ||
                        reasons["missing"] != 1 || reasons["unmatched"] != 1) }'
     if grep -rh '^scheduler configured Frontend start ' "$RESULTS/rust_history-logs"; then exit 1; fi
