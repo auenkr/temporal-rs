@@ -1280,3 +1280,24 @@ local request ID and zero attempts stayed unchanged. Aggregate ACK and
 durable minimum converged to 5242880 after reconnect. This establishes
 separate ACK granularity under paced delivery, not a guarantee that unpaced
 traffic produces one ACK per task. No runtime changes were required.
+
+## Graceful replacement before the partial LOW checkpoint flushes
+
+Focused Actions run 53088606951 (`a20de4a8b`, rollback, Rust Matching,
+`tiered-swap-partial-buffered`) passed Go→Go→Go, Go→Rust→Go and Rust→Go→Rust
+on both 2→4 and 4→2 with a pinned Go receiver. Only the intermediate History
+sender used a 20s shard update minimum. The relay waited for a successful
+send of the genuine LOW 4194305 before releasing SyncHSM, not for a SQL
+flush. The receiver processed through 4194306; HIGH advanced independently
+to 4194306 on the wire while LOW stayed at 4194305.
+
+In all six cases SQL overall/HIGH/LOW was `[3145737,4194304,3145737]` both
+before SIGTERM and after process exit, before starting the next owner.
+Graceful shutdown therefore does **not** guarantee a final ACK flush. Use
+the post-exit inclusive LOW position, not the transmitted ACK, to predict
+replay. Original SyncHSM 3145737, fresh History 4194304 and fresh SyncHSM
+4194305 each replayed once. No original HIGH History replayed on return.
+These duplicates were permitted, not lost work: fresh History had two
+deliveries total, passive history stayed at 13 events, callback state and
+local request ID were unchanged, and ACK and durable minimum reached
+5242880 after reconnect. No Go/Rust divergence or runtime fix was observed.
