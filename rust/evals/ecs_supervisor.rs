@@ -59,8 +59,10 @@ async fn supervise_cutover() {
             Ok(Ok(Some(value))) => {
                 epoch = value;
                 if matches!(command.as_str(), "go" | "rust") {
-                    let fault=std::env::var("STARTUP_FAULT").unwrap_or_default();
-                    if fault=="pending" {std::process::exit(81);}
+                    let fault = std::env::var("STARTUP_FAULT").unwrap_or_default();
+                    if fault == "pending" {
+                        std::process::exit(81);
+                    }
                     let env = |k| std::env::var(k).unwrap();
                     let mut cmd = if command == "go" {
                         let mut cmd = std::process::Command::new(env("GO_PROBE"));
@@ -89,18 +91,24 @@ async fn supervise_cutover() {
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn();
-                    let Ok(worker)=spawned else {
+                    let Ok(worker) = spawned else {
                         // A failed exec cannot be used as permission to discard the reservation.
                         report("spawn-failed");
                         return;
                     };
-                    if fault=="spawned" {std::process::exit(83);}
-                    let register=sqlx::query("UPDATE eval_admission SET child_pid=$3 WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND child_pending AND child_pid IS NULL").bind(&owner).bind(epoch).bind(i64::from(worker.id())).execute(&mut db);
-                    if !matches!(tokio::time::timeout(Duration::from_secs(3),register).await,Ok(Ok(result)) if result.rows_affected()==1){
-                        // Registration can be ambiguous. A live process may still exist.
-                        report("registration-unknown");return;
+                    if fault == "spawned" {
+                        std::process::exit(83);
                     }
-                    if fault=="registered" {std::process::exit(84);}
+                    let register=sqlx::query("UPDATE eval_admission SET child_pid=$3 WHERE singleton AND owner=$1 AND epoch=$2 AND backend=pg_backend_pid() AND child_pending AND child_pid IS NULL").bind(&owner).bind(epoch).bind(i64::from(worker.id())).execute(&mut db);
+                    if !matches!(tokio::time::timeout(Duration::from_secs(3),register).await,Ok(Ok(result)) if result.rows_affected()==1)
+                    {
+                        // Registration can be ambiguous. A live process may still exist.
+                        report("registration-unknown");
+                        return;
+                    }
+                    if fault == "registered" {
+                        std::process::exit(84);
+                    }
 
                     report(&format!("child={}", worker.id()));
                     child = Some(worker);

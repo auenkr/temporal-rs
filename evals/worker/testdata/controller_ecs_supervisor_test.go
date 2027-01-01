@@ -9,8 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
- "syscall"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -26,8 +26,8 @@ type supervisor struct {
 
 func newSupervisor(t *testing.T, ctx context.Context, addr string, env ...string) *supervisor {
 	cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::supervise_cutover", "--nocapture")
-	cmd.SysProcAttr=&syscall.SysProcAttr{Setpgid:true}
- cmd.Dir = t.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Dir = t.TempDir()
 	lock := cmd.Dir + "/dispatch.lock"
 	require.NoError(t, os.WriteFile(lock, nil, 0600))
 	cmd.Env = append([]string{"PG_CLAIMS=" + addr, "CUTOVER_LOCK=" + lock}, env...)

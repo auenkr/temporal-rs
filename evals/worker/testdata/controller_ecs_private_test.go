@@ -141,24 +141,31 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 		}
 		require.Equal(t, 1, starts)
 	}
-	if mode == "children" || mode == "ambiguous-child" || mode=="startup" {
+	if mode == "children" || mode == "ambiguous-child" || mode == "startup" {
 		exe, err := os.Executable()
 		require.NoError(t, err)
 		env := []string{"GO_PROBE=" + exe, "ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "FRONTEND=" + ts.GetFrontendHostPort(), "PRIVATE_NS=" + ts.GetDefaultNamespace()}
-		work:=func(impl, id, target string, size int) {
+		work := func(impl, id, target string, size int) {
 			to = impl
 			run := schedule(id, target, size)
-			if mode == "ambiguous-child" || id=="unknown-startup" {
+			if mode == "ambiguous-child" || id == "unknown-startup" {
 				require.ErrorContains(t, run.Get(ctx, nil), "unknown outcome")
 				return
 			}
 			check(run, 1, false)
-        }
-        if mode=="startup"{startupBoundaries(t,ctx,addr,env,query,work)}else{childLifecycle(t,ctx,addr,env,query,mode=="ambiguous-child",work)}
+		}
+		if mode == "startup" {
+			startupBoundaries(t, ctx, addr, env, query, work)
+		} else {
+			childLifecycle(t, ctx, addr, env, query, mode == "ambiguous-child", work)
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		require.Zero(t, s.reads)
-		if mode=="startup"{require.Equal(t,[]int{7},s.writes);require.Equal(t,[]int{5,4,2},s.independent)}else if mode == "children" {
+		if mode == "startup" {
+			require.Equal(t, []int{7}, s.writes)
+			require.Equal(t, []int{5, 4, 2}, s.independent)
+		} else if mode == "children" {
 			require.Equal(t, []int{7, 4, 3}, s.writes)
 			require.Equal(t, []int{5, 4, 2, 1}, s.independent)
 		} else {
