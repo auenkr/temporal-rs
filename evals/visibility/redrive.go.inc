@@ -932,11 +932,17 @@ func publicPoll(ctx context.Context, client frontend.WorkflowServiceClient) *fro
 }
 
 func publicComplete(ctx context.Context, client frontend.WorkflowServiceClient, token []byte) error {
-	_, err := client.RespondWorkflowTaskCompleted(ctx, &frontend.RespondWorkflowTaskCompletedRequest{
+	for {
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &frontend.RespondWorkflowTaskCompletedRequest{
 		Namespace: "local", Identity: "visibility-public", TaskToken: token,
 		Commands: []*command.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
 	})
-	return err
+		// The Frontend may hear of a new History host after Matching does.
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "Not enough hosts") || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // Poll every first workflow task. Complete all but that of `wf`, whose token is kept in a file.
