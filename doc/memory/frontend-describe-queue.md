@@ -199,3 +199,55 @@ With Rust History and Go → Go, hints 9/5 for 12 pending became 9/2 for 11
 after another delivery. Both sides retained 9/2 across replacement. The
 other 23 swaps occurred with 12 pending. The test does not guarantee exact
 approximate counts at every paused position or under crash recovery.
+
+## Fixed partial backlog without another delivery
+
+[Ordinary routing run 53074091801](https://github.com/auenkr/temporal-rs/actions/runs/53074091801)
+used candidate `0131814af` and driver `46dbbb862` on
+`wip/jan01-check-fixed-drain`. Enable EVALS_FIXED_DRAIN and
+EVALS_MULTIPART_QUEUE inside the mixed description fixture. The two isolated
+History jobs each ran Go Matching then Rust Matching on separate private
+queues. Before polling a batch, read the PostgreSQL tasks table and decode
+AllocatedTaskInfo in task ID order for scheduled events 2, 5 or 8. Require
+one row per expected workflow/run and actual work on both partitions.
+The snapshot survives later garbage collection. Subtract observed deliveries
+by workflow and run to obtain the pending count per partition. Independently
+count from the earliest pending ID to the end of each partition, including
+later delivered tasks. This predicts the backlog under contiguous FIFO ack.
+
+At 18, 12 and 6 pending, stop polling and completing tasks. Sample both
+Frontends once per second for 12 seconds with a 20-second RPC budget.
+Require three consecutive agreeing samples at the end, including poller
+identities. Each of the 36 holds matched actual pending work at the end.
+Across 468 paired samples, the first simultaneous exact legacy and enhanced
+aggregate readings occurred at 1.017–5.059 seconds with Go Matching and
+1.032–5.096 seconds with Rust Matching. This is sampled timing under the
+five-second cache TTL. The retained task order showed no gap at these cuts.
+
+[Controlled routing run 53075918486](https://github.com/auenkr/temporal-rs/actions/runs/53075918486)
+used `b4cf2367d`, driver `170c66d2d`, Go History and EVALS_CHILD_FIRST.
+Only the runner's Go client load balancer directed its first read per
+held-child queue name and type to partition 1. Subsequent reads used normal
+routing. Neither Matching implementation was modified. Hold after one
+public delivery in each batch, with 23 runs still pending. Both Frontends
+reported these root/child hints and both aggregate modes agreed with the sum.
+
+| Matching | Batch | Pending | Observed after 12 s | Aggregate |
+| --- | --- | --- | --- | --- |
+| Go | Initial workflow | 8/15 | 8/16 | 24 |
+| Go | Activity | 5/18 | 5/18 | 23 |
+| Go | Final workflow | 11/12 | 11/13 | 24 |
+| Rust | Initial workflow | 14/9 | 14/10 | 24 |
+| Rust | Activity | 12/11 | 12/12 | 24 |
+| Rust | Final workflow | 12/11 | 12/11 | 23 |
+
+All four overestimates matched the stored FIFO suffix exactly. Each included
+one delivered child task behind an earlier pending task. This agrees with
+Go priTaskReader.ackTaskLocked and Rust FifoReader::ack_in_memory. Waiting
+through two cache lifetimes alone did not correct those hints. The routing
+hook does not force delivery order. The test reports which order occurred.
+This explains a mechanism consistent with the earlier observations without
+proving their precise cause. Across both runs all 432 task deliveries and
+144 final histories passed the original exact checks. No runtime change was
+indicated. These measurements cover private PostgreSQL FIFO queues and a
+bounded pause, without a restart during the hold or a claim of permanent lag.
