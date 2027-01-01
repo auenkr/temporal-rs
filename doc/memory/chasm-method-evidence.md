@@ -5,7 +5,49 @@ The original follow-up covers the 22 rows without a prior citation in the
 `52050a59d6000f02494306739e541dd0c78eb695` and the Go submodule is
 `6f1263af4e13f70502187053004d4680d582e043`.
 
-## Strict parity after the fixes
+## Sequential History ownership changes
+
+[Run 53153256181](https://github.com/auenkr/temporal-rs/actions/runs/53153256181)
+on `32dc6231de8d0abde74d81bee3ab771ed550f1ee` passed both Go → Rust → Go
+and Rust → Go → Rust. The [handoff cases](../../evals/core-parity/chasm_cross.go.inc)
+follow the original 22-method comparison and same-language restart in each
+database. Each swap stops History, waits for membership removal, starts the
+new owner and reconnects. The client verifies the old PID is gone and checks
+the new executable and peer. The [trace check](../../evals/core-parity/check_cross.py)
+requires three different PIDs, the expected owners in order and exact call
+counts by phase. Only nine CHASM methods participate directly in these
+additional checks. The Go Frontend handles worker poll, heartbeat and
+completion calls on private queues.
+
+[Run 53154498908](https://github.com/auenkr/temporal-rs/actions/runs/53154498908)
+at `09569511eb3b64b93e8d5c1d02e5af385aa70166` passed the expanded comparison,
+all 22 strict method checks, seven same-language recovery checks per owner
+and 14 Rust retry tests. The running edit requested a 120-second heartbeat
+with a 100-second start-to-close timeout. Both owners returned and persisted
+100 seconds for each. A distinct request with a negative heartbeat returned
+InvalidArgument and exactly `invalid HeartbeatTimeout: negative duration`.
+Both the saved options and original request ID survived this error.
+
+The [Go-first trace](core-parity/chasm-handoff/go-cross.jsonl) and
+[Rust-first trace](core-parity/chasm-handoff/rust-cross.jsonl) each record
+16 initial calls, 19 takeover calls and seven return calls. The separate
+[status ledger](core-parity/chasm-handoff/methods.tsv) covers the original
+22 methods on each owner. The inventory workflow checks both trace sets.
+
+| Case | Before handoff | Second owner and return |
+|---|---|---|
+| Delayed first dispatch | Schedule attempt one with a 20-second delay | Require the same future delivery time while still pending, poll no earlier than that time, complete and read the same completed run on return. |
+| First-dispatch pause | Pause an unpolled activity, then change heartbeat and start-to-close to 80 and 100 seconds | Check both durations, replay pause and the edit, unpause, poll and complete. The returning owner sees completed attempt one. |
+| Running edit | Eager attempt with a 10-second heartbeat and 60-second start-to-close. Change both timers. | Read saved options, replay the same request ID with a one-second heartbeat and require the saved response. After the delayed control has fired, heartbeat and complete with the original token. Check completion on return. |
+| Schedule patch | Pause an hourly ALLOW_ALL schedule and save its SQL run, update time and conflict token 2 | Replay pause, unpause twice with one ID, then apply a combined pause and unpause. Require tokens 2, 3 and 4 and final unpause notes. Replay on return with unchanged update time and token. |
+| Schedule deletion | Create and delete an independent schedule | Require the same closed SQL run and FailedPrecondition with `schedule closed` in all three phases. |
+
+This covers graceful single-owner replacement on loopback PostgreSQL.
+Crash recovery, concurrent ownership, arbitrary schedule triggers, backfills,
+option restoration and policy edits are outside these cases. No default
+feature, public Frontend, Nexus, classic scheduler or child workflow changed.
+
+## Strict parity after the first five fixes
 
 [53150187400](https://github.com/auenkr/temporal-rs/actions/runs/53150187400)
 on `281eb73cf39b3fe5a59ac47116d789bb0d5667a7` passed all **22 direct
@@ -25,8 +67,8 @@ error sets for both owners. The previous traces remain under `core-parity/chasm`
 | PatchSchedule | Replay the same pause request. Verify notes, paused state, update time and conflict token 2 in SQL, including after restart. |
 | DescribeSchedule | Read an independent active schedule, delete it, then require FailedPrecondition and exactly `schedule closed`. |
 
-The new patch path supports isolated pause. Immediate triggers retain the
-existing feature guard. This evidence does not cover arbitrary patches,
+That revision supported isolated pause. Immediate triggers retain the
+existing feature guard. That earlier comparison did not cover arbitrary patches,
 running-attempt option edits, or mixed-owner recovery. The runtime changes
 are limited to the CHASM scheduler and standalone activity paths. The public
 Frontend and classic scheduler are unchanged.
@@ -77,8 +119,9 @@ Each History owner gets separate disposable PostgreSQL default and visibility
 databases. The client calls History on 127.0.0.1 port 7234 with retries disabled,
 checks the peer and History executable, then reconnects after a graceful
 same-language History restart with a new PID. All IDs and queues are synthetic.
-The Nexus worker uses a task queue endpoint. This does not test cross-language
-takeover, public Frontend routing, crashes, external endpoints or other stores.
+The Nexus worker uses a task queue endpoint. The separate handoff phase
+then replaces History twice. The direct RPC checks do not establish public
+Frontend parity, crash recovery, external endpoint behavior or other stores.
 
 The `chasm-methods` artifact contains per-owner JSONL traces (method, peer,
 phase, PID, status and message), scenario output, service logs and the

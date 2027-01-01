@@ -83,8 +83,14 @@ fn normalize_standalone_timeouts(
 ) -> Result<()> {
     use crate::time::from_proto_duration;
     for (name, timeout) in [
-        ("ScheduleToCloseTimeout", &mut options.schedule_to_close_timeout),
-        ("ScheduleToStartTimeout", &mut options.schedule_to_start_timeout),
+        (
+            "ScheduleToCloseTimeout",
+            &mut options.schedule_to_close_timeout,
+        ),
+        (
+            "ScheduleToStartTimeout",
+            &mut options.schedule_to_start_timeout,
+        ),
         ("StartToCloseTimeout", &mut options.start_to_close_timeout),
         ("HeartbeatTimeout", &mut options.heartbeat_timeout),
     ] {
@@ -95,7 +101,13 @@ fn normalize_standalone_timeouts(
     let mut start = from_proto_duration(options.start_to_close_timeout.as_ref());
     let mut pickup = from_proto_duration(options.schedule_to_start_timeout.as_ref());
     if !total.is_zero() {
-        let limit = |value: Duration| if value.is_zero() { total } else { value.min(total) };
+        let limit = |value: Duration| {
+            if value.is_zero() {
+                total
+            } else {
+                value.min(total)
+            }
+        };
         start = limit(start);
         pickup = limit(pickup);
     } else if start.is_zero() {
@@ -820,7 +832,9 @@ impl MutableState {
             normalize_standalone_timeouts(
                 &mut options,
                 &request.activity_id,
-                root.activity_type.as_ref().map_or("", |kind| kind.name.as_str()),
+                root.activity_type
+                    .as_ref()
+                    .map_or("", |kind| kind.name.as_str()),
             )?;
             let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
             attempt.stamp = attempt

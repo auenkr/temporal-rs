@@ -1,6 +1,8 @@
 name: Core parity inventory
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/chasm-owner-recovery]
 permissions:
   contents: read
 jobs:
@@ -19,9 +21,10 @@ jobs:
       - run: python3 evals/core-parity/audit.py inventory
       - run: |
           cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
-          cp doc/memory/core-parity/chasm-fixed/*.jsonl inventory/
+          cp doc/memory/core-parity/chasm-handoff/*.jsonl inventory/
           python3 evals/core-parity/check_chasm.py inventory
-          cmp inventory/methods.tsv doc/memory/core-parity/chasm-fixed/methods.tsv
+          python3 evals/core-parity/check_cross.py inventory
+          cmp inventory/methods.tsv doc/memory/core-parity/chasm-handoff/methods.tsv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

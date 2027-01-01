@@ -16,7 +16,9 @@ expected = {
 }
 for original, other in (("go", "rust"), ("rust", "go")):
     calls = [json.loads(line) for line in (root / f"{original}-cross.jsonl").read_text().splitlines()]
-    assert list(dict.fromkeys(c["phase"] for c in calls)) == list(expected)
+    assert [c["phase"] for c in calls] == [
+        phase for phase, counts in expected.items() for _ in range(sum(counts.values()))
+    ]
     pids = set()
     for phase, owner in zip(expected, (original, other, original)):
         rows = [c for c in calls if c["phase"] == phase]
@@ -25,6 +27,9 @@ for original, other in (("go", "rust"), ("rust", "go")):
         pids.add(pid)
         for c in rows:
             assert c["owner"] == owner and c["peer"] == "127.0.0.1:7234"
+            method = c["method"].split("/")[-1]
+            service = "scheduler.proto.v1.SchedulerService" if method.endswith("Schedule") else "activity.proto.v1.ActivityService"
+            assert c["method"] == f"/temporal.server.chasm.lib.{service}/{method}"
         methods = Counter(c["method"].split("/")[-1] for c in rows)
         assert methods == expected[phase], (owner, phase, methods)
         errors = [(c["method"].split("/")[-1], c["code"], c["message"]) for c in rows if c["code"] != "OK"]

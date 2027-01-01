@@ -81,8 +81,10 @@ func (p *methodProbe) crossActivity(mode string) crossCase {
 	var run string
 	var token []byte
 	var due time.Time
-	wantHeartbeat := 80*time.Second
-	if mode=="running"{wantHeartbeat=100*time.Second}
+	wantHeartbeat := 80 * time.Second
+	if mode == "running" {
+		wantHeartbeat = 100 * time.Second
+	}
 	pause := &wf.PauseActivityExecutionRequest{Namespace: ns, ActivityId: id, RequestId: uuid.NewString(), Reason: "handoff"}
 	edit := &wf.UpdateActivityExecutionOptionsRequest{Namespace: ns, ActivityId: id, RequestId: uuid.NewString(), Identity: "probe", ActivityOptions: &activity.ActivityOptions{HeartbeatTimeout: durationpb.New(80 * time.Second), StartToCloseTimeout: durationpb.New(100 * time.Second)}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout", "start_to_close_timeout"}}}
 	return func(ctx context.Context, phase string) error {
@@ -129,8 +131,8 @@ func (p *methodProbe) crossActivity(mode string) crossCase {
 				return err
 			}
 		}
-		if mode == "running" && phase=="seed" {
-			edit.ActivityOptions.HeartbeatTimeout=durationpb.New(120*time.Second)
+		if mode == "running" && phase == "seed" {
+			edit.ActivityOptions.HeartbeatTimeout = durationpb.New(120 * time.Second)
 		}
 		if mode != "delayed" {
 			if phase == "takeover" {
@@ -150,10 +152,12 @@ func (p *methodProbe) crossActivity(mode string) crossCase {
 			if err != nil || opts.GetHeartbeatTimeout().AsDuration() != wantHeartbeat || opts.GetStartToCloseTimeout().AsDuration() != 100*time.Second {
 				return fmt.Errorf("edit %v %v", opts, err)
 			}
-			if mode=="running" && phase=="seed"{
-				bad:=&wf.UpdateActivityExecutionOptionsRequest{Namespace:ns,ActivityId:id,RunId:run,RequestId:uuid.NewString(),Identity:"probe",ActivityOptions:&activity.ActivityOptions{HeartbeatTimeout:durationpb.New(-time.Second)},UpdateMask:&fieldmaskpb.FieldMask{Paths:[]string{"heartbeat_timeout"}}}
-				_,err:=c.UpdateActivityExecutionOptions(ctx,&a.UpdateActivityExecutionOptionsRequest{NamespaceId:p.ns,FrontendRequest:bad})
-				if status.Code(err)!=codes.InvalidArgument || status.Convert(err).Message()!="invalid HeartbeatTimeout: negative duration"{return fmt.Errorf("invalid timeout %v",err)}
+			if mode == "running" && phase == "seed" {
+				bad := &wf.UpdateActivityExecutionOptionsRequest{Namespace: ns, ActivityId: id, RunId: run, RequestId: uuid.NewString(), Identity: "probe", ActivityOptions: &activity.ActivityOptions{HeartbeatTimeout: durationpb.New(-time.Second)}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}}
+				_, err := c.UpdateActivityExecutionOptions(ctx, &a.UpdateActivityExecutionOptionsRequest{NamespaceId: p.ns, FrontendRequest: bad})
+				if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "invalid HeartbeatTimeout: negative duration" {
+					return fmt.Errorf("invalid timeout %v", err)
+				}
 			}
 			edit.ActivityOptions.HeartbeatTimeout = durationpb.New(time.Second)
 		}
@@ -161,7 +165,9 @@ func (p *methodProbe) crossActivity(mode string) crossCase {
 		if err != nil {
 			return err
 		}
-		if mode!="delayed" && (info.GetHeartbeatTimeout().AsDuration()!=wantHeartbeat || info.GetStartToCloseTimeout().AsDuration()!=100*time.Second){return fmt.Errorf("edited timeout changed %v",info)}
+		if mode != "delayed" && (info.GetHeartbeatTimeout().AsDuration() != wantHeartbeat || info.GetStartToCloseTimeout().AsDuration() != 100*time.Second) {
+			return fmt.Errorf("edited timeout changed %v", info)
+		}
 		switch mode {
 		case "delayed":
 			if phase == "seed" {

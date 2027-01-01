@@ -1,9 +1,6 @@
 name: CHASM method evidence
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/chasm-owner-recovery]
-    paths: ['rust/**', 'evals/core-parity/**', '.github/workflows/chasm-methods.yml']
 permissions:
   contents: read
 jobs:
@@ -65,11 +62,6 @@ jobs:
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd rust
           rustup toolchain install --no-self-update
-          mkdir -p ../results/formatted
-          for file in crates/temporal-chasm/src/scheduler/operator.rs crates/temporal-history/src/{engine/{scheduler,standalone},handler/scheduler,workflow/mutable_state/standalone}.rs; do
-            cp --parents "$file" ../results/formatted/
-            rustfmt --edition 2024 --config skip_children=true "../results/formatted/$file"
-          done
           cargo build --locked -p temporal-server
       - name: Compare isolated History owners
         working-directory: evals
