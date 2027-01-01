@@ -5,9 +5,7 @@ use super::*;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::Connection;
 use temporal_chasm::component_ref::ComponentRef;
-use temporal_proto::temporal::server::api::persistence::v1::{
-    ChasmNexusCompletion, chasm_nexus_completion::Outcome as Stored,
-};
+use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 
 fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequest) -> Result<WorkflowKey> {
     let invalid = || Error::invalid_argument("scheduler callback route mismatch");
@@ -28,40 +26,27 @@ fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequ
     Ok(WorkflowKey::new(&decision.namespace_id, &start.workflow_id, &grant.target_run))
 }
 
-pub(in crate::engine) async fn publish_callback(
+pub(in crate::engine) async fn validate_callback_task(
     task: &WorkflowKey,
     request: &api::CompleteNexusOperationChasmRequest,
 ) -> Result<()> {
     let mut db = connect().await?;
-    let (grant, bytes, phase) = snapshot(&mut db).await?;
+    let (grant, _, phase) = snapshot(&mut db).await?;
     if phase != "resumed" || callback_target(&grant, request)? != *task {
         return Err(Error::invalid_argument("scheduler callback target mismatch"));
-    }
-    let result = sqlx::query(
-        "UPDATE eval_scheduler_grant SET receipt=$1 WHERE slot=1 AND phase='resumed'
-         AND epoch=2 AND decision=$2 AND reserved=$3 AND (receipt IS NULL OR receipt=$1)",
-    )
-    .bind(request.encode_to_vec())
-    .bind(bytes)
-    .bind(&task.run_id)
-    .execute(&mut db)
-    .await
-    .map_err(unavailable)?;
-    if result.rows_affected() != 1 {
-        return Err(Error::invalid_argument("scheduler callback publication failed"));
     }
     Ok(())
 }
 
 pub(in crate::engine) async fn routed_target(
+    shard: &dyn ShardContext,
     reference: &ComponentRef,
     completion: &ChasmNexusCompletion,
 ) -> Result<WorkflowKey> {
-    use api::complete_nexus_operation_chasm_request::Outcome;
     let invalid = || Error::invalid_argument("untrusted scheduler completion");
     let mut db = connect().await?;
-    let (bytes, receipt, reserved): (Vec<u8>, Option<Vec<u8>>, String) = sqlx::query_as(
-        "SELECT decision,receipt,reserved FROM eval_scheduler_grant
+    let (bytes, reserved): (Vec<u8>, String) = sqlx::query_as(
+        "SELECT decision,reserved FROM eval_scheduler_grant
          WHERE slot=1 AND phase='resumed' AND epoch=2",
     )
     .fetch_optional(&mut db)
@@ -69,23 +54,15 @@ pub(in crate::engine) async fn routed_target(
     .map_err(unavailable)?
     .ok_or_else(invalid)?;
     let grant = Grant::decode(bytes.as_slice()).map_err(|_| invalid())?;
-    let request = api::CompleteNexusOperationChasmRequest::decode(
-        receipt.as_deref().ok_or_else(invalid)?,
-    ).map_err(|_| invalid())?;
-    let target = callback_target(&grant, &request)?;
-    let token = request.completion.ok_or_else(invalid)?;
-    let expected = ChasmNexusCompletion {
-        request_id: token.request_id,
-        close_time: request.close_time,
-        outcome: Some(match request.outcome.ok_or_else(invalid)? {
-            Outcome::Success(value) => Stored::Success(value),
-            Outcome::Failure(value) => Stored::Failure(value),
-        }),
-        ..Default::default()
-    };
-    if target.run_id != reserved || token.component_ref.as_ref() != reference.serialize().as_slice()
-        || completion != &expected
-    {
+    let decision = grant.decision.ok_or_else(invalid)?;
+    let start = decision.start_request.ok_or_else(invalid)?;
+    let target = WorkflowKey::new(decision.namespace_id, start.workflow_id, reserved);
+    if target.run_id != grant.target_run || target.namespace_id != reference.key.namespace_id
+        || start.request_id != completion.request_id {
+        return Err(invalid());
+    }
+    let expected = history::receipt(shard, &target, reference, &start.request_id).await?;
+    if completion != &expected {
         return Err(invalid());
     }
     Ok(target)
