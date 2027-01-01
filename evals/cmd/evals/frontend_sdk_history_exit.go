@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -54,8 +55,8 @@ func (p *sdkPending) beforeAdmission(ctx context.Context, c client.Client, queue
 		}
 		select {
 		case err := <-done:
-			if err == nil {
-				return fmt.Errorf("success before admission")
+			if fmt.Sprintf("%T", err) != "*internal.WorkflowUpdateServiceTimeoutOrCanceledError" || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+				return fmt.Errorf("unexpected SDK result before admission %T: %v", err, err)
 			}
 			fmt.Printf("SDK pre-admission exit multi=%t error=%T %v\n", p.multi, err, err)
 			return nil
@@ -128,6 +129,7 @@ func sdkHistoryExit(ctx context.Context, ns string, api wf.WorkflowServiceClient
 		clients = append(clients, c)
 	}
 	sdk := clients[2]
+	readers := [2]client.Client{clients[0], clients[1]}
 	if control {
 		clients[1] = clients[0]
 	}
@@ -160,12 +162,24 @@ func sdkHistoryExit(ctx context.Context, ns string, api wf.WorkflowServiceClient
 			if err := db.QueryRowContext(ctx, q, nsID[:], start.WorkflowId).Scan(&start.RequestId); err != nil {
 				return err
 			}
-			if err := interruptionRows(ctx, db, nsID, start)(p.ref.RunID, 2, false); err != nil {
+			p.check = interruptionRows(ctx, db, nsID, start)
+			if err := p.check(p.ref.RunID, 2, false); err != nil {
 				return err
 			}
-		}
-		if !multi {
-			p.check = interruptionRows(ctx, db, nsID, start)
+			// Membership converges before a cached History connection necessarily
+			// reconnects. Require both public paths to read the untouched run.
+			run := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: p.ref.RunID}
+			for _, reader := range readers {
+				if err := awaitRestoreFor(ctx, 30*time.Second, "SDK History exact run reachable", func(call context.Context) error {
+					h, err := fullLocalHistory(call, reader.WorkflowService(), ns, run)
+					if err != nil || len(h.GetEvents()) != 2 {
+						return fmt.Errorf("pre-worker history events=%d: %v", len(h.GetEvents()), err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
 		}
 		pending = append(pending, p)
 	}
