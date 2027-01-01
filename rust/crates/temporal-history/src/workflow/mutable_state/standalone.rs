@@ -74,6 +74,55 @@ fn heartbeat_timer() -> u32 {
     temporal_chasm::type_id::generate_type_id("activity.heartbeatTimer")
 }
 
+// Match CHASM validateAndNormalizeTimeouts after merging an operator mask.
+// Standalone activities have no enclosing workflow run deadline.
+fn normalize_standalone_timeouts(
+    options: &mut ActivityOptions,
+    id: &str,
+    activity_type: &str,
+) -> Result<()> {
+    use crate::time::from_proto_duration;
+    for (name, timeout) in [
+        (
+            "ScheduleToCloseTimeout",
+            &mut options.schedule_to_close_timeout,
+        ),
+        (
+            "ScheduleToStartTimeout",
+            &mut options.schedule_to_start_timeout,
+        ),
+        ("StartToCloseTimeout", &mut options.start_to_close_timeout),
+        ("HeartbeatTimeout", &mut options.heartbeat_timeout),
+    ] {
+        temporal_common::timestamp::validate_and_cap(timeout.as_mut())
+            .map_err(|err| Error::invalid_argument(format!("invalid {name}: {err}")))?;
+    }
+    let total = from_proto_duration(options.schedule_to_close_timeout.as_ref());
+    let mut start = from_proto_duration(options.start_to_close_timeout.as_ref());
+    let mut pickup = from_proto_duration(options.schedule_to_start_timeout.as_ref());
+    if !total.is_zero() {
+        let limit = |value: Duration| {
+            if value.is_zero() {
+                total
+            } else {
+                value.min(total)
+            }
+        };
+        start = limit(start);
+        pickup = limit(pickup);
+    } else if start.is_zero() {
+        return Err(Error::invalid_argument(format!(
+            "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={id} ActivityType={activity_type}"
+        )));
+    }
+    let heartbeat = from_proto_duration(options.heartbeat_timeout.as_ref());
+    options.schedule_to_close_timeout = Some(to_proto_duration(total));
+    options.schedule_to_start_timeout = Some(to_proto_duration(pickup));
+    options.start_to_close_timeout = Some(to_proto_duration(start));
+    options.heartbeat_timeout = Some(to_proto_duration(heartbeat.min(start)));
+    Ok(())
+}
+
 impl MutableState {
     pub(crate) fn import_standalone(
         &mut self,
@@ -742,7 +791,7 @@ impl MutableState {
         self.enqueue_activity_visibility()
     }
 
-    pub(crate) fn update_paused_options(
+    pub(crate) fn update_standalone_options(
         &mut self,
         request: &wf::UpdateActivityExecutionOptionsRequest,
         merge: impl FnOnce(&mut ActivityOptions) -> Result<()>,
@@ -773,12 +822,20 @@ impl MutableState {
                 )
                 .into());
             }
-            if root.status() != Phase::Paused || request.restore_original {
+            if !matches!(root.status(), Phase::Paused | Phase::Started) || request.restore_original
+            {
                 return Err(Error::NotPorted(
-                    "expected paused standalone options update",
+                    "expected paused or started standalone options update",
                 ));
             }
             merge(&mut options)?;
+            normalize_standalone_timeouts(
+                &mut options,
+                &request.activity_id,
+                root.activity_type
+                    .as_ref()
+                    .map_or("", |kind| kind.name.as_str()),
+            )?;
             let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
             attempt.stamp = attempt
                 .stamp
@@ -787,6 +844,29 @@ impl MutableState {
             root.task_queue.clone_from(&options.task_queue);
             root.priority.clone_from(&options.priority);
             root.heartbeat_timeout = options.heartbeat_timeout;
+            root.start_to_close_timeout = options.start_to_close_timeout;
+            root.schedule_to_close_timeout = options.schedule_to_close_timeout;
+            root.schedule_to_start_timeout = options.schedule_to_start_timeout;
+            if root.status() == Phase::Started {
+                // Preserve started_stamp for the worker token. Old timers use the
+                // previous stamp and cannot expire the edited attempt.
+                let started = time_value(attempt.started_time.as_ref());
+                let heartbeat = started.max(time_value(
+                    self.standalone_info(false)?.last_heartbeat_time.as_ref(),
+                ));
+                self.schedule_standalone_timer(
+                    start_timer(),
+                    started,
+                    root.start_to_close_timeout,
+                    attempt.stamp,
+                )?;
+                self.schedule_standalone_timer(
+                    heartbeat_timer(),
+                    heartbeat,
+                    root.heartbeat_timeout,
+                    attempt.stamp,
+                )?;
+            }
             if !request.request_id.is_empty() {
                 root.last_update_options_request_id
                     .clone_from(&request.request_id);

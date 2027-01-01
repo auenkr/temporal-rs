@@ -193,20 +193,21 @@ impl SchedulerService for HistoryHandler {
             .patch
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing patch"))?;
-        let op = if !patch.pause.is_empty()
+        let op = if (!patch.pause.is_empty() || !patch.unpause.is_empty())
             && *patch
                 == (SchedulePatch {
                     pause: patch.pause.clone(),
+                    unpause: patch.unpause.clone(),
                     ..Default::default()
                 }) {
-            Operation::Update(Change::Pause {
+            Operation::Update(Change::Patch {
                 request_id: &f.request_id,
-                notes: &patch.pause,
+                patch,
             })
         } else {
             #[cfg(not(feature = "eval-scheduler-chain"))]
             return Err(Status::unimplemented(
-                "only isolated pause patches are supported",
+                "only pause and unpause patches are supported",
             ));
             #[cfg(feature = "eval-scheduler-chain")]
             {

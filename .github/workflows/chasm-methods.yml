@@ -51,7 +51,8 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           mkdir -p bin results
           gofmt evals/core-parity/chasm.go.inc > results/chasm_methods.go
-          cp results/chasm_methods.go evals/internal/scenarios/
+          gofmt evals/core-parity/chasm_cross.go.inc > results/chasm_cross.go
+          cp results/chasm_*.go evals/internal/scenarios/
           sed -i '/selected := scenarios.All/a\ if os.Getenv("EVALS_SCENARIO")=="chasm_methods" {selected=[]scenarios.Scenario{scenarios.CHASMMethods(impl["history"])}}' evals/cmd/evals/main.go
           grep -F 'scenarios.CHASMMethods' evals/cmd/evals/main.go
           go -C evals build -o ../bin/evals ./cmd/evals
@@ -76,6 +77,7 @@ jobs:
             ../bin/evals run -label "$owner" -iterations 1 -out "../results/$owner.json" -logs "../results/$owner" 2>&1 | tee "../results/$owner.trace" || failed=1
           done
           python3 core-parity/check_chasm.py ../results || failed=1
+          python3 core-parity/check_cross.py ../results || failed=1
           exit "$failed"
       - name: Check standalone retry timers
         working-directory: rust

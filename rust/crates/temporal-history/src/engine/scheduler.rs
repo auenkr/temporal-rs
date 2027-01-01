@@ -124,7 +124,7 @@ impl WorkflowApi {
                 }
                 if let Operation::Update(request) = op {
                     if sentinel
-                        && matches!(request, temporal_chasm::scheduler::Change::Pause { .. })
+                        && matches!(request, temporal_chasm::scheduler::Change::Patch { .. })
                     {
                         return Err(Error::unavailable(
                             "schedule is a sentinel; please retry after sentinel expires",

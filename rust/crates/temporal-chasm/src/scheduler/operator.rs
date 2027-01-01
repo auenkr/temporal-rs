@@ -54,14 +54,17 @@ pub(super) fn matches(
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
     Replace(&'a UpdateScheduleRequest),
-    Pause { request_id: &'a str, notes: &'a str },
+    Patch {
+        request_id: &'a str,
+        patch: &'a temporal_proto::temporal::api::schedule::v1::SchedulePatch,
+    },
 }
 
 impl<'a> Change<'a> {
     pub fn request_id(self) -> &'a str {
         match self {
             Self::Replace(request) => &request.request_id,
-            Self::Pause { request_id, .. } => request_id,
+            Self::Patch { request_id, .. } => request_id,
         }
     }
 
@@ -72,22 +75,37 @@ impl<'a> Change<'a> {
     ) -> Result<(), ServiceError> {
         match self {
             Self::Replace(request) => update(ctx, root, request),
-            Self::Pause { notes, .. } => {
+            Self::Patch { patch, .. } => {
                 let s = ctx.data_mut(root)?;
                 if s.workflow_migration.is_some() {
                     return Err(ServiceError::unavailable(
                         "schedule has a pending migration to workflow; please retry later",
                     ));
                 }
-                let state = s
-                    .schedule
-                    .as_mut()
-                    .ok_or_else(|| ServiceError::internal("missing schedule"))?
-                    .state
-                    .get_or_insert_default();
-                state.paused = true;
-                state.notes = notes.to_owned();
-                finish_change(ctx, root, format!("paused via API: {notes}"))
+                // Go applies both fields in order when a patch supplies both.
+                for (paused, notes, verb) in [
+                    (true, &patch.pause, "paused"),
+                    (false, &patch.unpause, "unpaused"),
+                ] {
+                    if notes.is_empty() {
+                        continue;
+                    }
+                    let schedule = ctx
+                        .data_mut(root)?
+                        .schedule
+                        .as_mut()
+                        .ok_or_else(|| ServiceError::internal("missing schedule"))?;
+                    let state = schedule.state.get_or_insert_default();
+                    state.paused = paused;
+                    state.notes.clone_from(notes);
+                    if !paused && active::period(schedule).is_none() {
+                        return Err(ServiceError::failed_precondition(
+                            "unsupported active schedule",
+                        ));
+                    }
+                    completion::log(ctx, root, format!("{verb} via API: {notes}"))?;
+                }
+                finish_change(ctx, root)
             }
         }
     }
@@ -179,19 +197,18 @@ pub fn update(
         }
     }
     ctx.data_mut(root)?.schedule = Some(schedule);
-    finish_change(ctx, root, "updated via API".into())
+    completion::log(ctx, root, "updated via API".into())?;
+    finish_change(ctx, root)
 }
 
 fn finish_change(
     ctx: &mut MutableContext<'_>,
     root: Handle<Scheduler>,
-    event: String,
 ) -> Result<(), ServiceError> {
     let now = to_proto_timestamp(ctx.now());
     let s = ctx.data_mut(root)?;
     s.info.get_or_insert_default().update_time = Some(now);
     s.conflict_token = s.conflict_token.wrapping_add(1);
-    completion::log(ctx, root, event)?;
     let generator = ctx
         .component(root, ComponentField::<Generator>::new("Generator"))?
         .ok_or_else(|| ServiceError::internal("missing generator"))?;

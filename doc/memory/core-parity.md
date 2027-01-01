@@ -81,8 +81,10 @@ remaining nine Activity, two Concurrency, four NexusOperation and seven
 Scheduler methods. It found 17 direct successes and five confirmed
 divergences, including a feature-gated PatchSchedule dispatch site.
 [Strict comparison 53150187400](chasm-method-evidence.md) subsequently
-passed the 22 cases on both owners after the five fixes. The ledger retains
-both revisions and distinguishes static handler locations from observed
+passed the 22 cases on both owners after the five fixes.
+[Run 53154498908](chasm-method-evidence.md) retained all 22 successes and
+tested nine methods across graceful Go → Rust → Go and Rust → Go → Rust
+History replacement. The ledger retains the earlier evidence and distinguishes static handler locations from observed
 behavior. All 342 rows now have citations. This does not establish combined parity.
 
 ## Worker subsystem matrix

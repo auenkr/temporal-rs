@@ -1141,7 +1141,7 @@ impl WorkflowApi {
             ));
         }
         self.mutate_standalone(&token, |state| {
-            state.update_paused_options(&request, |options| {
+            state.update_standalone_options(&request, |options| {
                 let mask = request
                     .update_mask
                     .as_ref()
@@ -1153,6 +1153,7 @@ impl WorkflowApi {
                             path,
                             "taskQueue.name"
                                 | "heartbeatTimeout"
+                                | "startToCloseTimeout"
                                 | "priority"
                                 | "priority.priorityKey"
                                 | "priority.fairnessKey"
