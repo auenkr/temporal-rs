@@ -6,11 +6,19 @@ use temporal_persistence::store::{
 
 pub struct CassandraFactory {
     session: Arc<Session>,
+    cluster_name: String,
 }
 
 impl CassandraFactory {
     pub fn new(session: Arc<Session>) -> Self {
-        Self { session }
+        Self::with_cluster(session, "")
+    }
+
+    pub fn with_cluster(session: Arc<Session>, cluster: &str) -> Self {
+        Self {
+            session,
+            cluster_name: cluster.into(),
+        }
     }
     fn store(&self, schema: Schema) -> Arc<CassandraQueues> {
         Arc::new(CassandraQueues::new(self.session.clone(), schema))
@@ -30,7 +38,10 @@ impl DataStoreFactory for CassandraFactory {
         Ok(self.store(Schema::Fair))
     }
     fn new_shard_store(&self) -> Result<Arc<dyn ShardStore>> {
-        Err(unsupported("shard store"))
+        Ok(Arc::new(shard::CassandraShards {
+            session: self.session.clone(),
+            cluster_name: self.cluster_name.clone(),
+        }))
     }
     fn new_metadata_store(&self) -> Result<Arc<dyn MetadataStore>> {
         Ok(Arc::new(metadata::CassandraMetadata::new(

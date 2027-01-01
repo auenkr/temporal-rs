@@ -1,9 +1,10 @@
-//! Cassandra persistence for Matching.
+//! Cassandra persistence for Matching and shard ownership.
 
 mod connection;
 mod factory;
 mod nexus;
 mod replication;
+mod shard;
 pub use connection::connect;
 pub use factory::CassandraFactory;
 pub mod cluster;
