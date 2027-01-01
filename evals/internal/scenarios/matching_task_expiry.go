@@ -13,11 +13,14 @@ import (
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
+	nexus "go.temporal.io/api/nexus/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -173,6 +176,58 @@ func (p pollProbe) expiryPoll(ctx context.Context, a *expiryActivity, attempt in
 
 func (p pollProbe) expiryKey() string {
 	return strings.ReplaceAll(p.ns, "-", "") + hex.EncodeToString([]byte(p.queue.Name)) + "02"
+}
+
+// Exercise missing result channels directly. These IDs were never registered,
+// which reaches the same lookup failure as an expired or duplicate result.
+func (p pollProbe) missingResults(ctx context.Context) error {
+	_, queryErr := p.service.RespondQueryTaskCompleted(ctx, &matching.RespondQueryTaskCompletedRequest{
+		NamespaceId: p.ns, TaskQueue: p.queue, TaskId: uuid.NewString(),
+		CompletedRequest: &wf.RespondQueryTaskCompletedRequest{CompletedType: enums.QUERY_RESULT_TYPE_ANSWERED},
+	})
+	_, completedErr := p.service.RespondNexusTaskCompleted(ctx, &matching.RespondNexusTaskCompletedRequest{
+		NamespaceId: p.ns, TaskQueue: p.queue, TaskId: uuid.NewString(),
+		Request: &wf.RespondNexusTaskCompletedRequest{Response: &nexus.Response{
+			Variant: &nexus.Response_CancelOperation{CancelOperation: &nexus.CancelOperationResponse{}},
+		}},
+	})
+	_, failedErr := p.service.RespondNexusTaskFailed(ctx, &matching.RespondNexusTaskFailedRequest{
+		NamespaceId: p.ns, TaskQueue: p.queue, TaskId: uuid.NewString(),
+		Request: &wf.RespondNexusTaskFailedRequest{Failure: &failure.Failure{Message: "late"}},
+	})
+	for _, err := range []error{queryErr, completedErr, failedErr} {
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected missing result, got %v", err)
+		}
+	}
+	return eventually(ctx, 5*time.Second, func() error {
+		families, err := scrapePollMetrics(ctx, "root")
+		if err != nil {
+			return err
+		}
+		for _, op := range []string{"RespondQueryTaskCompleted", "RespondNexusTaskCompleted", "RespondNexusTaskFailed"} {
+			metric, kind := "respond_nexus_failed", "Nexus"
+			if op == "RespondQueryTaskCompleted" {
+				metric, kind = "respond_query_failed", "Workflow"
+			}
+			var count float64
+			for _, sample := range families[metric].GetMetric() {
+				tags := make(map[string]string)
+				for _, label := range sample.GetLabel() {
+					tags[label.GetName()] = label.GetValue()
+				}
+				if tags["namespace"] == strings.ReplaceAll(p.namespace, "-", "_") && tags["operation"] == op &&
+					tags["task_type"] == kind && strings.ReplaceAll(tags["taskqueue"], "_", "-") == p.queue.Name {
+					count += sample.GetCounter().GetValue()
+				}
+			}
+			if count != 1 {
+				return fmt.Errorf("missing result %s %s count=%g", op, metric, count)
+			}
+		}
+		fmt.Println("missing result query=1 nexus_completed=1 nexus_failed=1 status=NotFound")
+		return nil
+	})
 }
 
 func (p pollProbe) expiryMatches(ctx context.Context, want uint64) error {
@@ -331,6 +386,9 @@ func (e *Env) matchingTaskExpiry(ctx context.Context, ns, pair string, peer *clu
 		}
 	}
 	if err := p.expiryMatches(ctx, 5); err != nil {
+		return err
+	}
+	if err := p.missingResults(ctx); err != nil {
 		return err
 	}
 	pid := peer.PIDs()["matching"]

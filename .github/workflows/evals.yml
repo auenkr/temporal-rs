@@ -425,6 +425,8 @@ jobs:
         run: |
           overlay=()
           if [[ "${MATCHING_TASK_EXPIRY:-}" == true ]]; then
+            gofmt -d ../evals/internal/scenarios/matching_task_expiry.go | tee "$RUNNER_TEMP/expiry-format.diff"
+            test ! -s "$RUNNER_TEMP/expiry-format.diff"
             python3 ../evals/scripts/matching-task-expiry.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/matching-task-expiry.json")
           fi
@@ -521,6 +523,10 @@ jobs:
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
+      - name: Check Matching expiry and response metrics formatting
+        if: inputs.scenario == 'matching_task_expiry'
+        working-directory: rust
+        run: rustfmt --edition 2024 --check --config skip_children=true crates/temporal-matching/src/{dispatch,handler,handler/telemetry}.rs
       - name: Check schedule operator formatting
         if: env.EVALS_SCENARIO == 'scheduler_update_times' || env.EVALS_SCENARIO == 'scheduler_update_handoff'
         working-directory: rust
