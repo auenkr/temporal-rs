@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -701,10 +702,10 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 				continue
 			}
 			if os.Getenv("MIGRATION_SQL_POOL") == "true" {
-				if err := poolRound(ctx, impl, "audit", nil, nil); err != nil {
+				if err := poolRound(ctx, impl, "audit", nil, nil, nil, nil); err != nil {
 					return err
 				}
-				fmt.Printf("SQL pool verified impl=%s capacity=4 rounds=4\n", impl)
+				fmt.Printf("SQL pool verified impl=%s capacity=4\n", impl)
 			}
 			fmt.Printf("Migration live History verified impl=%s pid=%d start_ticks=%s services=%v\n", impl, pids["history"], start, pids)
 		}
@@ -849,12 +850,20 @@ func (o *sqlStartObservation) attempt(ctx context.Context, client wf.WorkflowSer
 }
 
 func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservation, error) {
-	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	count := 3
+	options := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry()}
+	var sent chan string
+	if os.Getenv("MIGRATION_SQL_MIXED") == "true" {
+		count = 72
+		sent = make(chan string, count)
+		options = append(options, grpc.WithStatsHandler(poolSends{sent: sent}))
+	}
+	conn, err := grpc.NewClient(cluster.FrontendAddress, options...)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	observations := make([]sqlStartObservation, 3)
+	observations := make([]sqlStartObservation, count)
 	for i := range observations {
 		id := uuid.NewString()
 		observations[i].request = &wf.StartWorkflowExecutionRequest{
@@ -865,8 +874,17 @@ func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservati
 	}
 	if os.Getenv("MIGRATION_SQL_POOL") == "true" {
 		client := wf.NewWorkflowServiceClient(conn)
+		if sent != nil {
+			for i := range 6 {
+				wave := observations[i*12 : (i+1)*12]
+				if err := poolRound(ctx, impl, fmt.Sprintf("wave%d", i), client, nil, wave, sent); err != nil {
+					return nil, err
+				}
+			}
+			return observations, nil
+		}
 		for i, round := range []string{"early", "late", "reuse"} {
-			if err := poolRound(ctx, impl, round, client, &observations[i]); err != nil {
+			if err := poolRound(ctx, impl, round, client, &observations[i], nil, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -981,7 +999,7 @@ func verifySQLStarts(ctx context.Context, ns, impl string, observations []sqlSta
 
 // The History-only overlay holds actual connections. Release is synchronized
 // with the blocked transaction or the client result, independent of SQL speed.
-func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServiceClient, o *sqlStartObservation) error {
+func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServiceClient, o *sqlStartObservation, wave []sqlStartObservation, sent <-chan string) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	base := filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "pool-"+impl, round)
@@ -1006,8 +1024,16 @@ func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServic
 		return err
 	}
 	defer signal(".release")
+	if wave != nil {
+		defer signal(".one")
+	}
 	if err := wait(".held"); err != nil {
 		return err
+	}
+	if wave != nil {
+		if err := contendPool(ctx, impl, round, client, wave, sent, signal, wait); err != nil {
+			return err
+		}
 	}
 	result := make(chan error, 1)
 	if o != nil {
@@ -1042,6 +1068,76 @@ func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServic
 			return o.attempt(ctx, client, impl, "late-replay", 5*time.Second)
 		}
 		return <-result
+	}
+	return nil
+}
+
+// Count distinct outbound messages before canceling any client. The pool
+// marker independently establishes contention in the History process.
+type poolSends struct{ sent chan<- string }
+
+func (poolSends) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+func (poolSends) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (poolSends) HandleConn(context.Context, stats.ConnStats) {}
+func (s poolSends) HandleRPC(_ context.Context, event stats.RPCStats) {
+	if out, ok := event.(*stats.OutPayload); ok {
+		if req, ok := out.Payload.(*wf.StartWorkflowExecutionRequest); ok {
+			s.sent <- req.RequestId
+		}
+	}
+}
+
+func contendPool(ctx context.Context, impl, round string, client wf.WorkflowServiceClient, wave []sqlStartObservation, sent <-chan string, signal, wait func(string) error) error {
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pending := map[string]bool{}
+	short, canceled, long := make(chan error, 3), make(chan error, 3), make(chan error, 6)
+	for i := range wave {
+		o := &wave[i]
+		pending[o.request.RequestId] = true
+		switch i % 4 {
+		case 0:
+			go func() { short <- o.attempt(ctx, client, impl, round+"-short", 400*time.Millisecond) }()
+		case 1:
+			go func() { canceled <- o.attempt(cancelCtx, client, impl, round+"-cancel", 6*time.Second) }()
+		default:
+			go func() { long <- o.attempt(ctx, client, impl, round+"-long", 6*time.Second) }()
+		}
+	}
+	for len(pending) > 0 {
+		select {
+		case id := <-sent:
+			delete(pending, id)
+		case <-ctx.Done():
+			return fmt.Errorf("%s missed outbound messages: %v", round, pending)
+		}
+	}
+	if err := wait(".waiting"); err != nil {
+		return err
+	}
+	for range 3 {
+		if err := <-short; status.Code(err) != codes.DeadlineExceeded {
+			return fmt.Errorf("%s short call while held: %v", round, err)
+		}
+	}
+	cancel()
+	for range 3 {
+		if err := <-canceled; status.Code(err) != codes.Canceled {
+			return fmt.Errorf("%s canceled call while held: %v", round, err)
+		}
+	}
+	select {
+	case err := <-long:
+		return fmt.Errorf("%s long call returned before release: %v", round, err)
+	default:
+	}
+	if err := signal(".one"); err != nil {
+		return err
+	}
+	for range 6 {
+		if err := <-long; err != nil {
+			return fmt.Errorf("%s long waiter: %w", round, err)
+		}
 	}
 	return nil
 }

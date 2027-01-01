@@ -15,6 +15,9 @@ def replace(path, before, after, suffix=''):
     if text.count(before) != 1:
         raise RuntimeError(f'unexpected pool instrumentation site {path}')
     text = text.replace(before, after) + suffix
+    if os.getenv("MIGRATION_SQL_MIXED") == "true":
+        waves = ", ".join(json.dumps(f"wave{i}") for i in range(6))
+        text = text.replace('"early", "late", "reuse"', waves)
     if path.suffix == '.go':
         target = root / f'pool-{len(overlays)}.go'
         target.write_text(text)
@@ -55,6 +58,11 @@ func ProbeBranch(ctx context.Context, db *sqlx.DB) {
                     wait(base+".branch")
                     for db.Stats().WaitCount <= stats.WaitCount { time.Sleep(5*time.Millisecond) }
                     os.WriteFile(base+".waiting", nil, 0600)
+                }
+                if len(round) >= 4 && round[:4] == "wave" {
+                    wait(base+".one")
+                    if err := held[0].Close(); err != nil { panic(err) }
+                    held = held[1:]
                 }
                 wait(base+".release")
                 for _, conn := range held { if err := conn.Close(); err != nil { panic(err) } }
@@ -100,6 +108,10 @@ replace(rust / 'db.rs', site, site + r'''
                                 for _ in 0..4 { held.push(p.acquire().await.unwrap()); }
                                 assert!(p.try_acquire().is_none());
                                 std::fs::write(format!("{base}.held"), []).unwrap();
+                                if round.starts_with("wave") {
+                                    wait(format!("{base}.one")).await;
+                                    drop(held.pop().unwrap());
+                                }
                                 wait(format!("{base}.release")).await;
                                 drop(held);
                                 std::fs::write(format!("{base}.done"), []).unwrap();

@@ -96,14 +96,15 @@ elif action in ("restart", "start"):
     print(f"Migration SQL restarted {image} {old} -> {new} membership readable")
 elif action == "starts":
     expected = json.load(sys.stdin)
-    if len(expected) != 3 or not all(re.fullmatch(r"sql-start-[0-9a-f-]{36}", k) for k in expected):
+    count = 72 if env.get("MIGRATION_SQL_MIXED") == "true" else 3
+    if len(expected) != count or not all(re.fullmatch(r"sql-start-[0-9a-f-]{36}", k) for k in expected):
         raise RuntimeError("unexpected workflow fixture IDs")
     ids = ",".join(f"'{k}'" for k in expected)
     key = "LOWER(HEX(run_id))" if mysql else "encode(run_id,'hex')"
     actual = query_rows(f"SELECT workflow_id, {key}, next_event_id FROM executions WHERE workflow_id IN ({ids});\n")
     if sorted(actual) != sorted([k, v.replace("-", ""), "4"] for k, v in expected.items()):
         raise RuntimeError(f"unexpected durable runs: {actual}")
-    print(f"SQL start rows verified {image} requests=3 runs=3 next_event_id=4")
+    print(f"SQL start rows verified {image} requests={count} runs={count} next_event_id=4")
 elif action == "verify":
     started, baseline = json.loads(state_file.read_text())
     if inspect_service() != started:
