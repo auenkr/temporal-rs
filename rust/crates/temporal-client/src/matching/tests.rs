@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use temporal_dynamicconfig::MemoryClient;
 use temporal_proto::temporal::api::workflowservice::v1 as workflowservice;
@@ -360,4 +361,67 @@ async fn wrappers() {
     assert_eq!(servers[0].take().len(), 4);
     client.close();
     assert_eq!(cluster.hosts.listeners(), 0);
+}
+
+#[tokio::test]
+async fn repeats_within_the_time_of_the_caller() {
+    use crate::call::take_deadline;
+
+    let cluster = Cluster::start(1).await;
+    let server = &cluster.servers[0];
+    let metered = Metered::new(Arc::new(cluster.client), Role::Matching, Handler::noop());
+    let client = Retryable::new(
+        Arc::new(metered),
+        temporal_common::backoff::policies::matching_client(|| false),
+        ServiceError::is_client_transient,
+    );
+    let request = |timeout| {
+        let mut request = Request::new(add("q"));
+        request.set_timeout(timeout);
+        request
+    };
+
+    // The next attempt would start too late, so the error of the first one comes back at once.
+    server.answer(Err(Status::unavailable("try again")));
+    let begin = std::time::Instant::now();
+    let error = client
+        .add_workflow_task(request(Duration::from_millis(500)))
+        .await
+        .unwrap_err();
+    assert_eq!((error.code(), error.message()), (Code::Unavailable, "try again"));
+    assert!(begin.elapsed() < Duration::from_millis(450));
+    assert_eq!(server.take().len(), 1);
+
+    // The second attempt only gets what the first one and the wait have left.
+    server.answer(Err(Status::unavailable("try again")));
+    client
+        .add_workflow_task(request(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let mut seen = server.take();
+    assert_eq!(seen.len(), 2);
+    let second = take_deadline(&mut seen[1].metadata).unwrap();
+    let first = take_deadline(&mut seen[0].metadata).unwrap();
+    assert!(first - second > Duration::from_millis(500));
+
+    // There is no third attempt, and none after an error that is not transient.
+    for _ in 0..2 {
+        server.answer(Err(Status::unavailable("try again")));
+    }
+    let error = client.add_workflow_task(request(Duration::from_secs(10)));
+    assert_eq!(error.await.unwrap_err().code(), Code::Unavailable);
+    assert_eq!(server.take().len(), 2);
+    server.answer(Err(Status::deadline_exceeded("unknown outcome")));
+    let error = client.add_workflow_task(request(Duration::from_secs(10)));
+    assert_eq!(error.await.unwrap_err().code(), Code::DeadlineExceeded);
+    assert_eq!(server.take().len(), 1);
+
+    // A grant may have been used up, so it is never repeated.
+    server.answer(Err(Status::unavailable("try again")));
+    let error = client.grant_eager_dispatch(grant(None)).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    let mut seen = server.take();
+    assert_eq!(seen.len(), 1);
+    let left = take_deadline(&mut seen[0].metadata).unwrap() - tokio::time::Instant::now();
+    assert!(left <= Duration::from_secs(1));
 }
