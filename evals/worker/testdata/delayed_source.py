@@ -1,7 +1,11 @@
 """Pause the launcher's own Worker, then require explicit permission to kill it."""
 from stock_query_restart import edit
+import os
 
 launcher = 'cmd/canary-cluster/main.go'
+if os.getenv('INFLIGHT') == 'true':
+    edit(launcher, 'binaries := map[string]string', '''env=append(env,"FLIGHT_DIR="+dir,"FLIGHT_NS="+ns)
+    binaries := map[string]string''')
 edit(launcher, '"os/exec"', '"os/exec"\n"syscall"')
 edit(launcher, 'pid, err := c.CrashCanaryService("worker")', '''
     source := c.PIDs()["worker"]

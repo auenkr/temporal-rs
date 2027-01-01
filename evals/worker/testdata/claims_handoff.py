@@ -6,6 +6,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import uuid
 
 if not __debug__ or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('SQL_HOST') != '127.0.0.1':
     raise SystemExit('requires isolated Actions fixture')
@@ -16,6 +17,8 @@ base = Path(os.environ['RESULTS']) / arm
 probe = os.environ['CLAIMS_PROBE']
 dual = os.getenv("RESTORE_ORDER")
 delayed = os.getenv('DELAY_SOURCE_EXIT') == 'true'
+flight = os.getenv('INFLIGHT') == 'true'
+assert not flight or delayed
 assert not delayed or dual
 if dual:
     import dual_handoff as journal
@@ -89,13 +92,13 @@ def confirm_exit(pid, epoch, root, launcher):
     assert point['Visible'] == point['SuccessCount'] == 4 * epoch
 
 
-def paused(pid, root, launcher):
+def source_state(pid, root, launcher, *, running=False):
     proc = Path(f'/proc/{pid}')
     deadline = time.monotonic() + 2
     while True:
         fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
         assert int(fields[1]) == launcher.pid and launcher.poll() is None
-        if fields[0] == 'T':
+        if fields[0] in (("R", "S", "D") if running else ("T",)):
             break
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -103,12 +106,36 @@ def paused(pid, root, launcher):
     return fields[19]  # /proc stat field 22, process start time
 
 
+def request_key(epoch, source, root):
+    key = (root / 'admitted').read_text()
+    pair, request = key.split()
+    workflow, run = pair.split('/')
+    ns = source['namespace']
+    assert request == str(uuid.uuid5(uuid.UUID(int=0), f'{ns}-cancel-job:cancel:{workflow}:{run}'))
+    assert key == (base / f'dispatch-{4*epoch}').read_text()
+    assert not (base / 'unexpected-flight').exists()
+    return key
+
+
+def check_intent(source, key, confirmed):
+    pair, request = key.split()
+    target = str(uuid.UUID(pair.split('/')[1]))
+    row = sp.check_output(['psql', '-XAt', '-v', 'ON_ERROR_STOP=1', journal.url, '-c',
+        f"SELECT request,confirmed,winner FROM batch_journal.intent WHERE target='{target}'"], text=True).strip()
+    expected = f'{request}|t|{request}' if confirmed else f'{request}|f|'
+    assert row == (expected if source['impl'] == 'rust' else ''), row
+
+
 def cutover(current, epoch, root, launcher):
-    wait(root / ('pause.request' if delayed else 'claims.request'), launcher)
+    wait(root / ('admitted' if flight else 'pause.request' if delayed else 'claims.request'), launcher)
     source = json.loads((base / ('before.json' if epoch == 1 else 'replacement.json')).read_text())['worker']
     pid = source['pid']
-    if delayed:
-        birth = paused(pid, root, launcher)
+    if flight:
+        birth = source_state(pid, root, launcher, running=True)
+        key = request_key(epoch, source, root)
+        check_intent(source, key, False)
+    elif delayed:
+        birth = source_state(pid, root, launcher)
         partial = json.loads((root / 'partial.json').read_text())
         assert partial['Visible'] == partial['SuccessCount'] == 4 * epoch
     else:
@@ -136,6 +163,13 @@ def cutover(current, epoch, root, launcher):
     current.join()
     peer.join()
     assert not replacement.exists()
+    if flight:
+        assert source_state(pid, root, launcher, running=True) == birth
+        (root / 'forward').touch(exist_ok=False)
+        wait(root / 'committed', launcher)
+        assert (root / 'committed').read_text() == key
+        assert source_state(pid, root, launcher, running=True) == birth
+        print(f'{source["impl"]} PID={pid} History accepted {key} with both stores offline', flush=True)
     if dual == "journal-first":
         if not delayed:
             journal.refuse(plan, offline=True)
@@ -155,18 +189,33 @@ def cutover(current, epoch, root, launcher):
         if dual == 'claims-first':
             journal.restore(saved)
         pending = f"owner='{owner}' AND epoch={epoch} AND child_pending AND child_pid={pid}"
+        if flight:
+            assert source_state(pid, root, launcher, running=True) == birth
+            recovery.expect('denied', 'recover')
+            successor.expect('denied', 'acquire')
+            assert journal.snapshot() == saved
+            check_intent(source, key, False)
+            (root / 'reply').touch(exist_ok=False)
+            wait(root / 'pause.request', launcher)
+            assert source_state(pid, root, launcher) == birth
+            check_intent(source, key, True)
+            saved = journal.snapshot()
         for _ in range(2):
-            assert paused(pid, root, launcher) == birth
+            assert source_state(pid, root, launcher) == birth
             assert sql(f'SELECT epoch FROM eval_admission WHERE {pending}') == number
             assert sql('SELECT count(*) FROM eval_ecs_claims') == '0'
             recovery.expect('denied', 'recover')
             successor.expect('denied', 'acquire')
             assert journal.snapshot() == saved
             time.sleep(0.25)
-        assert paused(pid, root, launcher) == birth
+        assert source_state(pid, root, launcher) == birth
         print(f'{dual} epoch={epoch} live suspended PID={pid} blocked after restoration', flush=True)
         (root / 'allow.kill').touch(exist_ok=False)
         confirm_exit(pid, epoch, root, launcher)
+        if flight:
+            assert key.split()[0] in json.loads((root / 'requested.json').read_text())
+            assert len(list(base.glob('dispatch-*'))) == 4 * epoch
+            assert not (base / 'unexpected-flight').exists()
         recovery.expect('denied', 'recover')
         successor.expect('denied', 'acquire')
         assert not replacement.exists() and sql(state) == before
@@ -217,6 +266,11 @@ with tempfile.TemporaryDirectory() as tmp:
         for epoch, root in enumerate([base, base / 'second'], 1):
             current = cutover(current, epoch, root, launcher)
         assert launcher.wait(timeout=150) == 0
+        if flight:
+            dispatches = [(base / f'dispatch-{i}').read_text().split() for i in range(1, 12)]
+            assert len({pair for pair, _ in dispatches}) == len({req for _, req in dispatches}) == 11
+            assert not (base / 'unexpected-flight').exists()
+            print('11 unique dispatches and request IDs, no extra attempts')
         current.expect('ok', 'release')
         current.join()
         assert sql('SELECT count(*),count(DISTINCT owner) FROM eval_releases') == '3|3'

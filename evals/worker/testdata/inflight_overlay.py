@@ -1,0 +1,56 @@
+"""Build-only Go Frontend gate for a single isolated canary namespace."""
+import json
+import os
+from pathlib import Path
+
+assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['SQL_HOST'] == '127.0.0.1'
+tmp = Path(os.environ['RUNNER_TEMP'])
+source = Path('go/service/frontend/workflow_handler.go').resolve()
+text = source.read_text().replace('import (', 'import (\n "os"', 1)
+call = '_, err = wh.historyClient.RequestCancelWorkflowExecution(ctx,'
+reply = 'return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil'
+assert text.count(call) == text.count(reply) == 1
+before = r'''
+    var held string
+    var key string
+    if dir := os.Getenv("FLIGHT_DIR"); dir != "" && request.Namespace == os.Getenv("FLIGHT_NS") {
+        seq := flightCalls.Add(1)
+        key = request.WorkflowExecution.GetWorkflowId()+"/"+request.WorkflowExecution.GetRunId()+" "+request.GetRequestId()
+        if request.Identity != "batch-canceler" || seq > 11 ||
+            (seq > 4 && !flightOpen(dir+"/claims.launch")) || (seq > 8 && !flightOpen(dir+"/second/claims.launch")) {
+            _ = os.WriteFile(dir+"/unexpected-flight", []byte(key), 0600)
+            return nil, serviceerror.NewUnavailable("canary admission closed")
+        }
+        if err := os.WriteFile(fmt.Sprintf("%s/dispatch-%d",dir,seq), []byte(key),0600); err != nil {return nil,err}
+        if seq == 4 || seq == 8 {
+            held = dir
+            if seq == 8 {held += "/second"}
+            if err:=flightWait(ctx,held,"admitted","forward",key);err!=nil{return nil,err}
+        }
+    }
+'''
+after = r'''
+    if held != "" {
+        if err:=flightWait(ctx,held,"committed","reply",key);err!=nil{return nil,err}
+    }
+'''
+text = text.replace(call, before + call).replace(reply, after + reply) + r'''
+var flightCalls atomic.Int64
+func flightOpen(path string) bool { _,err:=os.Stat(path); return err==nil }
+func flightWait(ctx context.Context,dir,stage,permit,key string) error {
+    if err:=os.WriteFile(dir+"/"+stage+".tmp",[]byte(key),0600);err!=nil{return err}
+    if err:=os.Rename(dir+"/"+stage+".tmp",dir+"/"+stage);err!=nil{return err}
+    deadline:=time.After(12*time.Second)
+    for !flightOpen(dir+"/"+permit) {
+        select {
+        case <-ctx.Done(): return ctx.Err()
+        case <-deadline: return serviceerror.NewUnavailable("flight permit timeout")
+        case <-time.After(5*time.Millisecond):
+        }
+    }
+    return nil
+}
+'''
+dest = tmp / 'flight.go'
+dest.write_text(text)
+(tmp / 'flight.json').write_text(json.dumps({'Replace': {str(source): str(dest)}}))
