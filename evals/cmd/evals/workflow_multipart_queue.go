@@ -115,6 +115,15 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			if i == queueBatch {
 				break
 			}
+			// Space successive polls during handoff checks. A forwarded task can
+			// still be awaiting acknowledgement when a later poll completes.
+			if replacements != nil && i > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
 			api := apis[i%2]
 			identity := fmt.Sprintf("worker-%d-%d", kind, i%2)
 			if replacements != nil && i >= queueBatch/2 {
