@@ -104,10 +104,12 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 	}
 	fmt.Printf("Nexus scheduled request=%s\n", scheduled.RequestId)
 	if workerName != name {
-		call, stop := context.WithTimeout(ctx, 2*time.Second)
+		call, stop := context.WithTimeout(ctx, 20*time.Second)
+		window := time.AfterFunc(2*time.Second, stop)
 		wrong, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: "isolated-negative-control"})
+		early := window.Stop()
 		stop()
-		if (err != nil && status.Code(err) != codes.DeadlineExceeded) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
+		if early || ctx.Err() != nil || (err != nil && status.Code(err) != codes.Canceled) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
 			return fmt.Errorf("unexpected source namespace poll %v: %v", wrong, err)
 		}
 		_, err = client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: workerName, Execution: run})
