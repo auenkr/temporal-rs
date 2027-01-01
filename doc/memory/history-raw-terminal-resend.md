@@ -784,3 +784,35 @@ All receivers matched the full history and payloads, reported Completed and
 next ID 12, and had no pending activities, workflow tasks or buffered events.
 Both duplicate deliveries preserved stored rows and the newer current run
 after ID reuse. Reconnect readiness passed for every pairing.
+
+## Exhausted activity propagates to a failed workflow
+
+[Focused Actions run 53078994157](https://github.com/auenkr/temporal-rs/actions/runs/53078994157)
+passed all eight isolated cases at `2b9030974` against Go `6f1263af4`. Select
+`low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-propagate-{2to4,4to2}`.
+The completed prefix selects the existing activity suite. The propagate
+suffix makes the workflow fail instead of returning a recovery result.
+
+Activity failure 7 reported MaximumAttemptsReached for schedule 5 and start
+6. The worker received that failure and wrapped it in ActivityFailureInfo.
+Workflow failure 11 referenced task completion 10, reported RetryPolicyNotSet
+and had no successor. The receiver checks the wrapper's activity ID, type,
+worker identity, schedule, start, retry state and exact nested cause against
+the prior activity events. The binary TransientBootstrap and UpstreamFailure
+details survive intact. The first attempt's failure remains on start 6.
+
+The delayed root exception retains the ownership, failover and linkage gates.
+This failed case covers one exhausted activity, no signals and no workflow
+retry policy. It does not establish recovery for a retrying workflow chain.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145814 / 3145835 | 3145794 / 3145817 |
+| Rust → Go | 3145810 / 3145837 | 3145814 / 3145823 |
+| Go → Rust | 4194358 / 4194379 | 4194358 / 4194371 |
+| Rust → Rust | 3145864 / 3145881 | 3145831 / 3145840 |
+
+Every receiver matched all 11 events and returned Failed with next ID 12.
+No pending work remained. Two duplicate deliveries preserved row versions,
+the failed history and the newer current run after workflow ID reuse. All
+eight cases regained readiness on reconnect.
