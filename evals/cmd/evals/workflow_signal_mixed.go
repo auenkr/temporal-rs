@@ -97,6 +97,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	if held && os.Getenv("EVALS_PLANNED_HANDOFF") == "true" {
+		if err := plannedMatchingHandoff(ctx, ns, api, c); err != nil {
+			return err
+		}
+		return verify()
+	}
 	if held && os.Getenv("EVALS_FRONTEND_MEMBERS") == "true" {
 		if err := pairedFrontendMembers(ctx, conn); err != nil {
 			return err

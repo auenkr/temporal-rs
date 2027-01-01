@@ -130,6 +130,9 @@ func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.Work
 	}
 	key := uuid.NewString()
 	q := &tq.TaskQueue{Name: "drain-" + key, Kind: enums.TASK_QUEUE_KIND_NORMAL}
+	if g.q != nil {
+		q.Name = g.q.Name
+	}
 	sticky := &tq.TaskQueue{Name: key, NormalName: q.Name, Kind: enums.TASK_QUEUE_KIND_STICKY}
 	opts := &session.WorkerSessionOptions{Admission: &session.WorkerSessionOptions_MultiSession{MultiSession: &session.MultiSessionOptions{}}}
 	poll := &wf.PollWorkflowTaskQueueRequest{Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q, SessionOptions: opts}
