@@ -290,3 +290,30 @@ or excluded target. Fresh run IDs determine ordering within each store.
 No Rust discrepancy surfaced. The target writer used Go Frontend. The
 listing retries switched both services sequentially on private queues and
 captured files only, without replication delivery.
+
+## Completed workflows written through Rust Frontend and Rust History
+
+At `740d57273`, dispatch `migration_mysql_completed_history_ties` and
+`migration_postgres_completed_history_ties` sequentially. Both executable
+paths are checked before the private Go SDK worker creates workflows.
+Pinned Go Frontend and History run the excluded control. Rust Frontend and
+History then run six selected workflows with an actual TransformSeed activity.
+Matching and SDK workers stay Go. Eager activity execution is disabled.
+
+| Backend | Actions | Rust writer Frontend / History PIDs | Recovery History PIDs Go → Rust → Go |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53059781209](https://github.com/auenkr/temporal-rs/actions/runs/53059781209) | 7218 / 7136 | 7244 → 7462 → 7650 |
+| PostgreSQL 17.5 | [53060541273](https://github.com/auenkr/temporal-rs/actions/runs/53060541273) | 7352 / 7254 | 7414 → 7711 → 8002 |
+
+Each Rust run matched the Go control's 11 event types in order, activity ID,
+and encoded workflow input, activity input, activity output and completion
+result. Each payload was independently checked against its expected binary
+value, including NUL and 0xff. The probe verifies the actual run and workflow
+IDs, task queue, activity attempt and event references for each run.
+
+All 36 post-retry reads matched deterministic serialization of the same
+run's complete pre-handoff History protobuf. This measures persisted events
+as returned by the API, without comparing physical SQL blob encodings.
+Each backend produced six identical capture files in tied visibility order
+with no duplicate targets. No Rust discrepancy surfaced. The workflow
+uses private queues and file capture only. No replication delivery occurs.
