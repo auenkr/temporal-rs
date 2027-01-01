@@ -3,10 +3,6 @@ package queues_test
 import (
 	"errors"
 	"fmt"
-    "os"
-    statuspb "google.golang.org/genproto/googleapis/rpc/status"
-    "google.golang.org/grpc/status"
-    "google.golang.org/protobuf/proto"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
@@ -16,6 +12,10 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"os"
 )
 
 func (s *executableSuite) TestVisibilityJoinedFailures() {
@@ -67,29 +67,44 @@ func (s *executableSuite) TestVisibilityJoinedFailures() {
 
 // Replay the real adapter status on a new executable after an ownership change.
 func (s *executableSuite) TestVisibilityMappingRestart() {
-    data, err := os.ReadFile(os.Getenv("NODE_RESULTS")+"/mapping-go.status")
-    s.NoError(err)
-    var st statuspb.Status
-    s.NoError(proto.Unmarshal(data,&st))
-    nack := errors.Join(nil,serviceerror.FromStatus(status.FromProto(&st)))
-    s.EqualError(nack,"visibility task received NACK")
-    for _, phase := range []string{"pending","exhausted","repaired"} {
-        writer:=&queuestest.FakeQueueWriter{}
-        e:=s.newTestExecutable(func(p *params){
-            p.task=&tasks.StartExecutionVisibilityTask{WorkflowKey:definition.NewWorkflowKey(tests.NamespaceID.String(),"wf",tests.RunID),VisibilityTimestamp:s.timeSource.Now(),TaskID:1,Version:1}
-            p.dlqWriter=queues.NewDLQWriter(writer,metrics.NoopMetricsHandler,log.NewTestLogger(),s.mockNamespaceRegistry,s.chasmRegistry)
-            p.dlqEnabled=func()bool{return true}
-            p.maxUnexpectedErrorAttempts=func()int{if phase=="exhausted" {return 2};return 70}
-        })
-        if phase=="repaired" {
-            s.mockExecutor.EXPECT().Execute(gomock.Any(),e).Return(queues.ExecuteResponse{ExecutedAsActive:true})
-            s.NoError(e.Execute());e.Ack();s.Empty(writer.EnqueueTaskRequests);continue
-        }
-        s.mockExecutor.EXPECT().Execute(gomock.Any(),e).Return(queues.ExecuteResponse{ExecutedAsActive:true,ExecutionErr:nack}).Times(2)
-        s.ErrorIs(e.HandleErr(e.Execute()),nack)
-        result:=e.HandleErr(e.Execute())
-        if phase=="pending" {s.ErrorIs(result,nack);s.Empty(writer.EnqueueTaskRequests);continue}
-        s.ErrorIs(result,queues.ErrTerminalTaskFailure);s.Empty(writer.EnqueueTaskRequests)
-        s.NoError(e.Execute());s.Len(writer.EnqueueTaskRequests,1);e.Ack()
-    }
+	data, err := os.ReadFile(os.Getenv("NODE_RESULTS") + "/mapping-go.status")
+	s.NoError(err)
+	var st statuspb.Status
+	s.NoError(proto.Unmarshal(data, &st))
+	nack := errors.Join(nil, serviceerror.FromStatus(status.FromProto(&st)))
+	s.EqualError(nack, "visibility task received NACK")
+	for _, phase := range []string{"pending", "exhausted", "repaired"} {
+		writer := &queuestest.FakeQueueWriter{}
+		e := s.newTestExecutable(func(p *params) {
+			p.task = &tasks.StartExecutionVisibilityTask{WorkflowKey: definition.NewWorkflowKey(tests.NamespaceID.String(), "wf", tests.RunID), VisibilityTimestamp: s.timeSource.Now(), TaskID: 1, Version: 1}
+			p.dlqWriter = queues.NewDLQWriter(writer, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+			p.dlqEnabled = func() bool { return true }
+			p.maxUnexpectedErrorAttempts = func() int {
+				if phase == "exhausted" {
+					return 2
+				}
+				return 70
+			}
+		})
+		if phase == "repaired" {
+			s.mockExecutor.EXPECT().Execute(gomock.Any(), e).Return(queues.ExecuteResponse{ExecutedAsActive: true})
+			s.NoError(e.Execute())
+			e.Ack()
+			s.Empty(writer.EnqueueTaskRequests)
+			continue
+		}
+		s.mockExecutor.EXPECT().Execute(gomock.Any(), e).Return(queues.ExecuteResponse{ExecutedAsActive: true, ExecutionErr: nack}).Times(2)
+		s.ErrorIs(e.HandleErr(e.Execute()), nack)
+		result := e.HandleErr(e.Execute())
+		if phase == "pending" {
+			s.ErrorIs(result, nack)
+			s.Empty(writer.EnqueueTaskRequests)
+			continue
+		}
+		s.ErrorIs(result, queues.ErrTerminalTaskFailure)
+		s.Empty(writer.EnqueueTaskRequests)
+		s.NoError(e.Execute())
+		s.Len(writer.EnqueueTaskRequests, 1)
+		e.Ack()
+	}
 }

@@ -51,7 +51,10 @@ struct Target {
 #[async_trait]
 impl BulkTransport for Target {
     async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
-        self.versions.lock().unwrap().extend(batch.iter().map(|r| r.version));
+        self.versions
+            .lock()
+            .unwrap()
+            .extend(batch.iter().map(|r| r.version));
         let response = self.http.submit(batch).await;
         println!("Elasticsearch bulk {response:?}");
         response
@@ -83,7 +86,13 @@ impl Services for Startup {
         })
         .collect();
         if std::env::var_os("MAPPING_DLQ").is_some() {
-            values.insert("history.taskdlqunexpectederrorattempts".to_string(), Arc::new(Values::from(vec![ConstrainedValue::new(Constraints::default(), Value::Int(2))])));
+            values.insert(
+                "history.taskdlqunexpectederrorattempts".to_string(),
+                Arc::new(Values::from(vec![ConstrainedValue::new(
+                    Constraints::default(),
+                    Value::Int(2),
+                )])),
+            );
         }
         shared.dynamic_config = Collection::new(Arc::new(StaticClient::new(values)));
         let target = ElasticsearchVisibility {
@@ -418,21 +427,49 @@ async fn service(settled: bool, outage: bool) {
     let shard = controller.shard(1).unwrap();
     assert!(shard.range_id() > saved.range_id);
     if mapping {
-        let bad = starts.iter().find(|t| t.workflow_key.workflow_id == "wf").unwrap();
-        let good = starts.iter().find(|t| t.workflow_key.workflow_id == "123").unwrap();
-        eventually("mapping rejection and independent peer acknowledgement", async || {
-            let info = db.shard_manager().unwrap().get_or_create_shard(1,None).await.unwrap();
-            let state = info.queue_states.get(&Category::VISIBILITY.id)?;
-            let versions = target.versions.lock().unwrap();
-            (versions.iter().filter(|&&id| id == bad.task_id).count() >= 2
-                && convert::is_task_acked(good,state).unwrap()
-                && !convert::is_task_acked(bad,state).unwrap()).then_some(())
-        }).await;
-        assert_eq!(target.versions.lock().unwrap().iter().filter(|&&id| id == good.task_id).count(),1);
-        println!("mapping peer acked={} rejected pending={}",good.task_id,bad.task_id);
+        let bad = starts
+            .iter()
+            .find(|t| t.workflow_key.workflow_id == "wf")
+            .unwrap();
+        let good = starts
+            .iter()
+            .find(|t| t.workflow_key.workflow_id == "123")
+            .unwrap();
+        eventually(
+            "mapping rejection and independent peer acknowledgement",
+            async || {
+                let info = db
+                    .shard_manager()
+                    .unwrap()
+                    .get_or_create_shard(1, None)
+                    .await
+                    .unwrap();
+                let state = info.queue_states.get(&Category::VISIBILITY.id)?;
+                let versions = target.versions.lock().unwrap();
+                (versions.iter().filter(|&&id| id == bad.task_id).count() >= 2
+                    && convert::is_task_acked(good, state).unwrap()
+                    && !convert::is_task_acked(bad, state).unwrap())
+                .then_some(())
+            },
+        )
+        .await;
+        assert_eq!(
+            target
+                .versions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&id| id == good.task_id)
+                .count(),
+            1
+        );
+        println!(
+            "mapping peer acked={} rejected pending={}",
+            good.task_id, bad.task_id
+        );
     } else if dlq && !settled {
         checkpoint(&db, starts[0].task_id).await;
-        assert_eq!(*target.versions.lock().unwrap(), vec![starts[0].task_id;2]);
+        assert_eq!(*target.versions.lock().unwrap(), vec![starts[0].task_id; 2]);
         println!("mapping DLQ checkpoint after two attempts");
     } else if outage {
         eventually("secondary retry", async || {
