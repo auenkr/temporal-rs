@@ -186,13 +186,18 @@ impl Global {
         remote: &str,
         history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
     ) -> Result<Self, String> {
-        let binding = self.migration.as_mut()
+        let binding = self
+            .migration
+            .as_mut()
             .filter(|b| self.namespace == namespace && b.watermarks.is_some() && b.waits.is_none())
             .ok_or("migration waits require matching scoped watermarks and a single provider")?;
         if remote.is_empty() || remote.trim() != remote {
             return Err("migration waits require an explicit cluster filter".into());
         }
-        binding.waits = Some(Arc::new(migration::wait_replication::Wait(history, Some(remote.into()))));
+        binding.waits = Some(Arc::new(migration::wait_replication::Wait(
+            history,
+            Some(remote.into()),
+        )));
         Ok(self)
     }
 

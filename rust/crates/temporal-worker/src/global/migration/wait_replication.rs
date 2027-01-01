@@ -12,7 +12,10 @@ use tonic::Request;
 const CLASSIC: &str = "WaitReplication";
 const SHARDED: &str = "ShardedWaitReplication";
 
-pub(in crate::global) struct Wait(pub(in crate::global) Arc<dyn HistoryService>, pub(in crate::global) Option<String>);
+pub(in crate::global) struct Wait(
+    pub(in crate::global) Arc<dyn HistoryService>,
+    pub(in crate::global) Option<String>,
+);
 
 /// Isolated registries for one activity pair. Never attach to stock pollers.
 pub fn registries(
@@ -117,7 +120,11 @@ impl Activities for Wait {
             .map_err(|err| Error::application(err.to_string(), "", false))?;
         if let Some(remote) = &self.1 {
             if params.namespace != ctx.info.namespace || remote != &params.remote_cluster {
-                return Err(Error::application("migration wait scope mismatch", "InvalidArgument", true));
+                return Err(Error::application(
+                    "migration wait scope mismatch",
+                    "InvalidArgument",
+                    true,
+                ));
             }
         }
         let result = poll_status(

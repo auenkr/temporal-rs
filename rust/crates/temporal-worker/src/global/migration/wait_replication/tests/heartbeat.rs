@@ -13,8 +13,16 @@ impl HistoryService for Gated {
     ) -> Result<Response<GetReplicationStatusResponse>, Status> {
         let n = self.0.fetch_add(1, Ordering::SeqCst);
         match std::env::var("WAIT_PHASE").as_deref() {
-            Ok("cancel") => return History(Mutex::new(("lag",0))).get_replication_status(req).await,
-            Ok("receiver") => return History(Mutex::new(("lag",1))).get_replication_status(req).await,
+            Ok("cancel") => {
+                return History(Mutex::new(("lag", 0)))
+                    .get_replication_status(req)
+                    .await;
+            }
+            Ok("receiver") => {
+                return History(Mutex::new(("lag", 1)))
+                    .get_replication_status(req)
+                    .await;
+            }
             Ok("sender" | "timeout") if n > 0 => return std::future::pending().await,
             _ => {}
         }
@@ -94,8 +102,8 @@ async fn transport() {
         task.unwrap().unwrap();
     }
     match std::env::var("WAIT_PHASE").as_deref() {
-        Ok("receiver") => assert_eq!(history.0.load(Ordering::SeqCst),1),
-        Ok("cancel") => assert!(history.0.load(Ordering::SeqCst)>=2),
-        _ => assert_eq!(history.0.load(Ordering::SeqCst),8),
+        Ok("receiver") => assert_eq!(history.0.load(Ordering::SeqCst), 1),
+        Ok("cancel") => assert!(history.0.load(Ordering::SeqCst) >= 2),
+        _ => assert_eq!(history.0.load(Ordering::SeqCst), 8),
     }
 }
