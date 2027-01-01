@@ -14,6 +14,9 @@ arm = os.environ['ARM']
 assert arm in ('gggg', 'gggr') and os.environ['MEMBERSHIP_CHANGE'] == 'stable'
 base = Path(os.environ['RESULTS']) / arm
 probe = os.environ['CLAIMS_PROBE']
+dual = os.getenv("RESTORE_ORDER")
+if dual:
+    import dual_handoff as journal
 
 
 def wait(path, process=None):
@@ -28,6 +31,9 @@ def wait(path, process=None):
 if len(sys.argv) == 2:
     root = Path(sys.argv[1])
     assert root in (base, base / 'second')
+    if dual:
+        prepared = sp.run([sys.executable, Path(__file__).with_name("planned_guard.py"), root, "--prepare-only"])
+        assert prepared.returncode == 43
     (root / 'claims.request').touch(exist_ok=False)
     wait(root / 'claims.recovered')
     sp.run([sys.executable, Path(__file__).with_name('planned_guard.py'), root], check=True)
@@ -90,12 +96,20 @@ def cutover(current, epoch, root, launcher):
     # prove this and resolve it, after the old supervisor and Worker are joined.
     sql("INSERT INTO eval_ecs_claims VALUES ('fixture','canary','never-sent')")
     peer = Supervisor()
+    if dual:
+        plan = base.parent / ("plan.json" if epoch == 1 else "later-plan.json")
+        saved = journal.stop()
     sp.run(['pg_ctl', '-D', data, '-m', 'fast', '-w', 'stop'], check=True)
     current.expect('unavailable', 'release')
     peer.expect('unavailable', 'acquire')
     current.join()
     peer.join()
     assert not replacement.exists()
+    if dual == "journal-first":
+        journal.refuse(plan, offline=True)
+        journal.restore(saved)
+        journal.refuse(plan, offline=False)
+        assert journal.snapshot() == saved and not replacement.exists()
     start()
     assert sql(state) == before
     successor = Supervisor()
@@ -113,6 +127,13 @@ def cutover(current, epoch, root, launcher):
     recovery.expect('already-released', 'recover')
     recovery.join()
     assert sql(state) == after and sql(f'SELECT owner FROM eval_releases WHERE epoch={epoch}') == owner
+    if dual == "claims-first":
+        journal.refuse(plan, offline=True)
+        assert not replacement.exists()
+        journal.restore(saved)
+    if dual:
+        assert journal.snapshot() == saved and not replacement.exists()
+        print(f"{dual} epoch={epoch} both restored, batch guard still required", flush=True)
     (root / 'claims.recovered').touch(exist_ok=False)
     wait(root / 'claims.verified', launcher)
     successor.expect('ok', 'check')
