@@ -260,6 +260,7 @@ pub struct MutableState {
     /// Failover version of new events and transitions.
     current_version: i64,
     transition_history_enabled: bool,
+    pub(crate) administrative_rebuild: bool,
 
     // The database record that this state was loaded from.
     buffered_events_in_db: Vec<Stored<HistoryEvent>>,
@@ -355,6 +356,7 @@ impl MutableState {
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
+            administrative_rebuild: false,
             buffered_events_in_db: Vec::new(),
             state_in_db: State::Void,
             next_event_id_in_db: FIRST_EVENT_ID,

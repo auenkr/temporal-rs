@@ -363,7 +363,7 @@ impl MutableState {
                 .into());
             }
             EventType::WorkflowExecutionTimeSkippingTransitioned => {
-                return Err(Error::NotPorted("time skipping"));
+                self.replay_time_transition(event)?;
             }
             EventType::NexusOperationScheduled
             | EventType::NexusOperationStarted
@@ -389,7 +389,9 @@ impl MutableState {
     }
 
     fn apply_start(&mut self, request_id: &str, event: &mut Stored<HistoryEvent>) -> Result<()> {
-        if matches!(&event.attributes, Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) if a.time_skipping_config.is_some())
+        if matches!(&event.attributes, Some(Attributes::WorkflowExecutionStartedEventAttributes(a))
+            if a.time_skipping_config.is_some()
+                && (!self.administrative_rebuild || a.time_skipping_state_propagation.is_some()))
         {
             return Err(Error::NotPorted("replay of timed workflow"));
         }

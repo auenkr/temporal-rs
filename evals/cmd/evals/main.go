@@ -1099,6 +1099,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if (s.Name == "history_time_write" || s.Name == "history_options" || s.Name == "history_reactivation_concurrent" || s.Name == "history_options_continue") && s.Status == report.Passed {
 			readBack := writes.ReadBack
 			readers := []string{impl["history"], cluster.Go}
+			if s.Name == "history_time_write" && os.Getenv("TIME_REBUILD") == "true" {
+				readers = []string{cluster.Rust, cluster.Go}
+				if impl["history"] == cluster.Rust {
+					readers = []string{cluster.Go, cluster.Rust}
+				}
+				readBack = writes.Rebuild
+			}
 			if s.Name == "history_options_continue" {
 				readBack = chain.Step
 				if os.Getenv("OPTIONS_SWAP") == "true" {

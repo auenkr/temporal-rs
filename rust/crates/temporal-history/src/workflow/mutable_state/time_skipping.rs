@@ -3,6 +3,7 @@ use super::*;
 use crate::tasks::TaskKind;
 use crate::time::{add, from_proto_duration, sub};
 use temporal_proto::temporal::api::common::v1::{TimeSkippingConfig, TimeSkippingStatePropagation};
+use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowBackoffType;
 use temporal_proto::temporal::server::api::persistence::v1::{FastForwardInfo, TimeSkippingInfo};
 
@@ -173,14 +174,54 @@ impl MutableState {
     }
 
     fn transition_time(&mut self, target: Option<Time>, reached: bool) {
-        self.base_size -= super::size_of(&self.execution_info, &self.execution_state);
         let event = self.history.add_time_skipping_transitioned(target, reached);
+        let now = time_value(event.event_time.as_ref());
+        let delta = target.map(|t| sub(t, now).max(Duration::ZERO));
+        self.apply_time_transition(delta, reached);
+    }
+
+    pub(super) fn replay_time_transition(&mut self, event: &HistoryEvent) -> Result<()> {
+        if !self.administrative_rebuild {
+            return Err(Error::NotPorted("time skipping"));
+        }
+        let invalid = || Error::internal("TimeSkippingTransitionedEvent failed to apply");
+        let Some(Attributes::WorkflowExecutionTimeSkippingTransitionedEventAttributes(a)) =
+            &event.attributes
+        else {
+            return Err(invalid());
+        };
+        let ts = self
+            .execution_info
+            .time_skipping_info
+            .as_ref()
+            .ok_or_else(invalid)?;
+        let config = ts.config.as_ref().ok_or_else(invalid)?;
+        if !config.enabled || ts.fast_forward_info.is_none() || event.event_time.is_none() {
+            return Err(invalid());
+        }
+        let delta = match a.target_time.as_ref() {
+            Some(target) => {
+                let now = time_value(event.event_time.as_ref());
+                let elapsed = sub(time_value(Some(target)), now);
+                if elapsed < Duration::ZERO || elapsed > self.settings.max_skip {
+                    return Err(invalid());
+                }
+                Some(elapsed)
+            }
+            None if a.disabled_after_fast_forward => None,
+            None => return Err(invalid()),
+        };
+        self.apply_time_transition(delta, a.disabled_after_fast_forward);
+        Ok(())
+    }
+
+    fn apply_time_transition(&mut self, delta: Option<Duration>, reached: bool) {
+        self.base_size -= super::size_of(&self.execution_info, &self.execution_state);
         let stamp = self.skip_stamp();
         let offset = self.skipped();
         let ts = self.execution_info.time_skipping_info.as_mut().unwrap();
         let config = ts.config.as_mut().unwrap();
-        if let Some(target) = target {
-            let delta = sub(target, time_value(event.event_time.as_ref())).max(Duration::ZERO);
+        if let Some(delta) = delta {
             ts.accumulated_skipped_duration = Some(to_proto_duration(Duration(offset.0 + delta.0)));
         }
         if reached {
