@@ -40,6 +40,10 @@ if later:
     plan['previous'] = json.loads((base.parent/'plan.json').read_text())
 (base.parent/('later-plan.json' if later else 'plan.json')).write_text(json.dumps(plan))
 
+# Export a plan for the isolated outage probe without ever authorizing launch.
+if sys.argv[2:] == ["--prepare-only"]:
+    sys.exit(43)
+
 def verify(value, refusal=None):
     result=subprocess.run([os.environ['HANDOFF']],input=json.dumps(value),text=True,capture_output=True,timeout=5)
     if refusal:
