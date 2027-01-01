@@ -388,9 +388,15 @@ func closeExhaustedTarget(ctx context.Context, w resetWorkflow, target, schedule
 // Use the original registration to replay a conflicting result. An absent
 // buffered request must remain absent even when the token is still valid.
 func replayExhaustedCompletion(ctx context.Context, saved *callbackpb.CallbackState) error {
+	return replayCompletion(ctx, saved, saved.RequestId)
+}
+
+// A retry successor registers the inherited callback under its own request ID,
+// but the token still names the request of the scheduler.
+func replayCompletion(ctx context.Context, saved *callbackpb.CallbackState, want string) error {
 	raw, request, err := chasm.UnpackNexusCallbackToken(saved.GetCallback().GetNexus().GetHeader()["temporal-callback-token"])
-	if err != nil || request != saved.RequestId {
-		return fmt.Errorf("invalid exhausted callback token: %v", err)
+	if err != nil || request != want {
+		return fmt.Errorf("invalid exhausted callback token for %q, want %q: %v", request, want, err)
 	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {

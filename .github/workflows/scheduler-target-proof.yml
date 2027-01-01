@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d53b3a7630bdeaca50b51212c7ae9cfa22523150
+          ref: 933ba99c0bf5d97578f220c409bb1d62505a5fc7
           persist-credentials: false
           submodules: true
       - working-directory: rust
