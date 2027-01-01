@@ -154,6 +154,14 @@ jobs:
           bin/sql --db visibility_active setup-schema -v 0.0
           bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
           (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features cassandra-certification)
+          if [[ $HISTORY_LIVE_RF3 == true ]]; then
+            (cd rust && cargo test --locked -p temporal-matching-cassandra --lib execution_cas_timeout_is_distinct_from_unavailable)
+            # Let the coordinator answer before the ten-second shard timer.
+            for n in 1 2 3; do
+              docker exec "m1-db$n" nodetool settimeout cascontention 3000
+              docker exec "m1-db$n" nodetool settimeout write 3000
+            done
+          fi
           gofmt -d evals/cmd/evals/cassandra_{history,live}_test.go
           cd evals
           go test -count=1 -v -run '^TestCassandraHistoryCertification$' ./cmd/evals

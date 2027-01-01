@@ -551,3 +551,32 @@ impl ExecutionStore for Executions {
     }
 }
 use mutable::Fields;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scylla::errors::{DbError, ExecutionError, RequestAttemptError, WriteType};
+    use scylla::statement::Consistency;
+
+    #[test]
+    fn execution_cas_timeout_is_distinct_from_unavailable() {
+        let classify = |error| {
+            execution_write_error(ExecutionError::LastAttemptError(
+                RequestAttemptError::DbError(error, "coordinator".into()),
+            ))
+        };
+        let timeout = classify(DbError::WriteTimeout {
+            consistency: Consistency::LocalSerial,
+            received: 1,
+            required: 2,
+            write_type: WriteType::Cas,
+        });
+        assert!(matches!(timeout, PersistenceError::Timeout(msg) if msg == "coordinator"));
+        let unavailable = classify(DbError::Unavailable {
+            consistency: Consistency::LocalQuorum,
+            alive: 1,
+            required: 2,
+        });
+        assert!(matches!(unavailable, PersistenceError::Unavailable(_)));
+    }
+}
