@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return, tiered-swap-return-fresh, tiered-swap-return-low]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -110,6 +110,7 @@ jobs:
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
+        remaining: ${{ fromJSON(inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap-return') && '["high","low"]' || '[""]') }}
         recovery: >-
           ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'mapped' && '["mapped-2-4","mapped-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered' && '["tiered-missing","tiered-inconsistent"]'
@@ -142,8 +143,11 @@ jobs:
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
       CANCEL_SWAP: ${{ inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap') }}
-      CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' || inputs.cancellation_stream == 'tiered-swap-both' }}
-      CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' || inputs.cancellation_stream == 'tiered-swap-both' }}
+      CANCEL_REMAINING: ${{ matrix.remaining }}
+      CANCEL_FRESH: ${{ inputs.cancellation_stream == 'tiered-swap-return-fresh' }}
+      CANCEL_FRESH_LOW: ${{ inputs.cancellation_stream == 'tiered-swap-return-low' }}
+      CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
+      CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
       CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}
       CANCEL_TIERED: ${{ (matrix.recovery == 'tiered-2-4' || matrix.recovery == 'tiered-4-2') && 'tiered-missing' || startsWith(matrix.recovery, 'tiered-') && matrix.recovery || '' }}
       CANCEL_MAPPING: ${{ matrix.recovery == 'tiered-2-4' && 'mapped-2-4' || matrix.recovery == 'tiered-4-2' && 'mapped-4-2' || startsWith(matrix.recovery, 'mapped-') && matrix.recovery || '' }}
@@ -248,7 +252,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}${{ matrix.recovery != 'off' && format('-{0}', matrix.recovery) || '' }}
+          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}${{ matrix.recovery != 'off' && format('-{0}', matrix.recovery) || '' }}${{ matrix.remaining != '' && format('-{0}', matrix.remaining) || '' }}
           path: |
             results/revision.txt
             results/dynamic-*.yaml

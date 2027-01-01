@@ -130,6 +130,12 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 			return err
 		}
 		cutoff, want = t.low.hsm.Load(), 2
+		if fresh := t.low.fresh.Load(); fresh != nil {
+			cutoff, want = fresh.task.Load(), 3
+		}
+		if fresh := t.low.migration.Load(); fresh != nil {
+			cutoff, want = fresh.hsm.Load().SourceTaskId, 3
+		}
 	}
 	for round := 1; round <= 2; round++ {
 		err := awaitRestoreFor(ctx, 45*time.Second, "reverse cancellation checkpoint", func(call context.Context) error {
@@ -163,7 +169,34 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		delivered := t.deliveries[task]
 		unique := len(t.deliveries)
 		migration := t.deliveries[t.low.task.Load()]
+		freshCount := t.deliveries[cutoff]
+		if fresh := t.low.migration.Load(); fresh != nil {
+			freshCount = t.deliveries[fresh.history.Load().SourceTaskId]
+		}
 		t.mu.Unlock()
+		if fresh := t.low.migration.Load(); fresh != nil {
+			var expected int32
+			if os.Getenv("CANCEL_REMAINING") == "low" {
+				expected = 2
+			}
+			if fresh.replays.Load() != expected || freshCount != 1+int(expected)/2 || unique != want {
+				return fmt.Errorf("fresh LOW replays=%d expected=%d history deliveries=%d", fresh.replays.Load(), expected, freshCount)
+			}
+			fmt.Printf("fresh LOW replays=%d history deliveries=%d\n", expected, freshCount)
+		}
+		if fresh := t.low.fresh.Load(); fresh != nil {
+			expected := 1
+			if os.Getenv("CANCEL_REMAINING") == "high" {
+				expected++
+			}
+			if freshCount != expected || unique != want {
+				return fmt.Errorf("fresh deliveries=%d expected=%d distinct=%d", freshCount, expected, unique)
+			}
+			if err := fresh.check(call, f.name, owner, passive); err != nil {
+				return err
+			}
+			fmt.Printf("fresh task=%d deliveries=%d stable request IDs and histories\n", cutoff, freshCount)
+		}
 		if mappedLow() && (migration != 1 || t.low.hsmCount.Load() != 1 || t.low.invalid.Load()) {
 			return fmt.Errorf("migration delivery history=%d HSM=%d invalid=%t", migration, t.low.hsmCount.Load(), t.low.invalid.Load())
 		}
@@ -177,6 +210,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		wantHigh := 1
 		if unackedHigh() {
 			wantHigh = 2
+			if t.low.returned.Load() && os.Getenv("CANCEL_REMAINING") == "high" {
+				wantHigh++
+			}
 		}
 		if delivered != wantHigh || len(h.Events) != 13 || (durable && (readerErr != nil || next <= cutoff)) {
 			return fmt.Errorf("cancel recovery incomplete task=%d durable=%d readerErr=%v delivered=%d passive=%d", task, next, readerErr, delivered, len(h.Events))

@@ -1205,3 +1205,58 @@ acknowledged LOW History 3145736 never repeated. Passive history matched
 all 13 events, and the callback tree retained its local request ID and zero
 attempts before replacement and after reconnect. Aggregate ACK and durable
 minimum converged to 4194304. No production changes were necessary.
+
+## Selective ACK between two graceful replacements
+
+Focused Actions `53079261307` (`7d855062f`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-return`) passed all eight Go→Rust→Go and
+Rust→Go→Rust combinations on 2→4 and 4→2 with either lane remaining.
+Both first replays had to match their original attributes, in either order.
+The relay retained one lane's prior ACK across the first replacement and
+observed processing on that lane before stopping the intermediate sender.
+
+With HIGH still pending, durable overall/high/low after the second stop was
+`[2097152,2097152,4194304]`; only HIGH History 3145735 replayed on return.
+With LOW still pending it was `[3145737,4194304,3145737]`; only LOW SyncHSM
+3145737 replayed on return. LOW History 3145736 never repeated. The passive
+callback tree including local request ID and zero attempts, and all 13 events,
+matched before each replacement and after reconnect. All eight aggregate
+ACKs and durable minima reached 5242880. No runtime divergence observed.
+
+## Fresh HIGH work between selective ACK and return
+
+Focused Actions `53082934917` (`c2eb35e50`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-return-fresh`) passed eight cases: both
+Go→Rust→Go and Rust→Go→Rust, 2→4 and 4→2, either lane pending. After the
+intermediate checkpoint, the owner started a different workflow on shard 1
+with a dedicated queue. Before stopping it, require the two start/schedule
+events on both clusters and the unblocked lane past the fresh task.
+
+When HIGH remained held, positions reached `[2097152,2097152,4194312]`.
+The returning sender replayed the older cancellation and then the fresh
+HIGH task: a cumulative HIGH ACK cannot skip the older task. With LOW held,
+positions reached `[3145737,4194312,3145737]`; only SyncHSM replayed, and
+the fresh HIGH task had one delivery total. No cross-lane order is required.
+The fresh task ID varied (4194309 or 4194310), so compare actual IDs, not
+offsets. After reconnect, both histories (13 and 2 events), callback identity,
+fresh current run and cluster-local create request IDs remained unchanged.
+All aggregate ACKs and durable minima reached 5242880. No runtime fix needed.
+
+## Fresh LOW migration between selective ACK and return
+
+Focused Actions `53084916033` (`786e96371`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-return-low`) passed all eight combinations
+of Go→Rust→Go and Rust→Go→Rust, 2→4 and 4→2 shards, HIGH or LOW held.
+After the selective ACK the intermediate owner called the migration API
+again on the running callback workflow. Fresh LOW History 4194304 and
+SyncHSM 4194305 matched source rows and prior payloads. Pinned Go reported
+LOW 4194306 before shutdown even when that ACK was withheld upstream.
+
+With HIGH pending, durable overall/high/low reached `[2097152,2097152,4194306]`;
+only HIGH cancellation replayed on return. With LOW pending the split was
+`[3145737,4194306,3145737]`; the older unacknowledged SyncHSM replayed
+before the fresh LOW History and SyncHSM, once each. The original acknowledged
+LOW History never repeated. Only within-lane order is asserted. All 13 events
+and the passive callback tree including local request ID and zero attempts
+were unchanged, and aggregate ACK and durable minimum reached 5242880.
+These are new task IDs for equal state, not a newer callback transition.
