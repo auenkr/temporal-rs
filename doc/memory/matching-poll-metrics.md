@@ -615,3 +615,36 @@ All RPCs met the five-second poll bound. Both SQL stores emptied, and each
 final fair acknowledgement survived restart with no replay. No production
 fix was indicated. This sample measures frequent-key pass growth, not a
 bound on every cold key or a guarantee of long-run worker dispatch shares.
+
+## Cold and returning keys under a hot backlog, 2027-01-01
+
+`matching_cold_keys` selects the private fair cleanup queue and runs two
+independent trials of all four graceful root transitions. Each trial starts
+with a Go control and uses fresh processes and databases for each pairing.
+No sketch instrumentation runs here. All 137 entries per queue are real
+workflows. After 100 tied keys and one promotion, the test identifies the
+actual key omitted from the departing top 100 and verifies the replacement
+restores exactly those 100 counters. After 20 receipts it queues a retained
+key, 33 more promoted tasks (weight 0.5), the omitted key and a fresh key.
+SQL confirms allocation order and passes before polling resumes.
+
+Positions count validated responses in arrival order across four concurrent
+pollers. The two probes are identified by workflow ID, since the omitted key
+also has an original task. Each must arrive by position 116 with at least 16
+hot receipts outstanding and no more than two poll waves later than its
+same-trial Go control. These are empirical regression thresholds. The load
+is finite and does not measure indefinite starvation or steady-state shares.
+
+[Actions 53080028700](https://github.com/auenkr/temporal-rs/actions/runs/53080028700)
+passed on `dd2f4652f` against Go `6f1263af4e13f70502187053004d4680d582e043`.
+Both trials of Go → Go, Go → Rust and Rust → Go delivered the returning
+key at 101 and the new key at 102, each at pass 1000 with 34 hot receipts
+outstanding. Rust → Rust matched those positions in trial two. In trial one
+its returning key was identical but the fresh key received pass 2000 and
+arrived at 104 with 33 hot receipts outstanding. This is consistent with a
+seeded sketch collision and stayed in the same four-poller wave. No probe
+starved. All eight queues omitted tie-000, so victim diversity is untested.
+All 1,096 workflows had one validated receipt and exact history counts.
+Final acknowledgements survived restart, both task stores emptied, and
+all eight direct restart polls were empty with zero backlog. No production
+change was indicated.

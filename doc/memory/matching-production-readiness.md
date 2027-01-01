@@ -135,3 +135,13 @@ change is justified by the incomplete comparison.
   the distinction between transport retries, repeated starts on different
   schedules and duplicate delivery of a single schedule when evaluating
   future incidents.
+
+### Cold-key delivery after graceful replacement, 2027-01-01
+
+[Focused run 53080028700](https://github.com/auenkr/temporal-rs/actions/runs/53080028700)
+passed two independent trials per root transition. Across 1,096 real workflows,
+all returning probes arrived at 101 and fresh probes at 102–104, with 33–34
+hot receipts outstanding. Exact delivery, SQL cleanup and restart checks passed.
+The [cold-key experiment](matching-poll-metrics.md#cold-and-returning-keys-under-a-hot-backlog-2027-01-01)
+covers finite backlog and one observed eviction victim. It leaves continuous
+arrivals and abrupt sticky retirement open.
