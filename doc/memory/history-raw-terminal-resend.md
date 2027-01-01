@@ -551,3 +551,34 @@ comparison, including binary payloads. Receivers returned Completed, next ID
 12 and no pending activities. Replaying the snapshot before and after workflow
 ID reuse preserved the old history, newer current run and persisted row
 versions. All eight regained readiness after reconnect.
+
+## Delayed LOW bootstrap with parallel activities
+
+[Isolated Actions run 53069240362](https://github.com/auenkr/temporal-rs/actions/runs/53069240362)
+passed all eight cases at `8d3c448ea` against Go `6f1263af4`. Select
+`low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-{2to4,4to2}`
+for the same sender and receiver combinations as the retry matrix.
+
+One workflow task issued two schedules. The worker polled both before
+returning distinct binary results in reverse schedule order. In every run,
+schedule 6 started at 7 and completed at 8. That result scheduled workflow
+task 9. Schedule 5 started at 10 and completed at 11 while task 9 was still
+pending. Task 9 started at 12 and completed at 13, closing the workflow at
+14. Preserve the pending task's ID across the intervening result. Deriving
+it from the event immediately before the workflow task start gives 11.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145820 / 3145837 | 3145862 / 3145875 |
+| Rust → Go | 3145866 / 3145893 | 3145830 / 3145849 |
+| Go → Rust | 4194360 / 4194391 | 4194360 / 4194373 |
+| Rust → Rust | 3145797 / 3145814 | 3145796 / 3145805 |
+
+Every receiver matched the exact 14-event history and binary payloads,
+reported Completed and next ID 15, and had no pending activities. Both
+snapshot replays preserved persisted rows and the second preserved the newer
+current run. Every reconnect reached readiness. The new Rust path covers
+two distinct schedules with first-attempt starts persisted alongside results
+before the next workflow task starts. Larger groups, retries within the pair
+and other interleavings remain unverified. Ownership and linkage gates are
+unchanged.
