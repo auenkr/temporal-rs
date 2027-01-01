@@ -31,6 +31,13 @@ func EvalECS(ctx workflow.Context, service string, size int) error {
 }
 
 func TestPrivateECS(t *testing.T) {
+ for _,tc:=range []struct{name,from,to string;single bool}{
+ {"rust-rust","ecs","ecs",false}, {"rust-go","ecs","go",false},
+ {"go-go","go","go",false},{"go-rust","go","ecs",false},
+ {"single-go-go","go","go",true},{"single-go-rust","go","ecs",true},
+ }{t.Run(tc.name,func(t *testing.T){privateECS(t,tc.from,tc.to,tc.single)})}
+}
+func privateECS(t *testing.T,from,to string,single bool) {
 	ts := temporaltest.NewServer(temporaltest.WithT(t))
 	c := ts.GetDefaultClient()
 	ts.NewWorker("ecs-driver", func(r worker.Registry) { r.RegisterWorkflow(EvalECS) })
@@ -57,9 +64,12 @@ func TestPrivateECS(t *testing.T) {
 	defer server.Close()
 	start := func(identity string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::private_poll", "--nocapture")
-		cmd.Dir = t.TempDir()
-		cmd.Env = []string{"PG_CLAIMS=" + addr, "ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "FRONTEND=" + ts.GetFrontendHostPort(), "PRIVATE_NS=" + ts.GetDefaultNamespace(), "IDENTITY=" + identity}
-		var log bytes.Buffer
+		goPoll:=strings.HasPrefix(identity,"go-")
+ if goPoll {exe,err:=os.Executable();require.NoError(t,err);cmd=exec.CommandContext(ctx,exe,"-test.run=^TestGoECSChild$","-test.v")}
+ cmd.Dir = t.TempDir()
+		cmd.Env = []string{"ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "FRONTEND=" + ts.GetFrontendHostPort(), "PRIVATE_NS=" + ts.GetDefaultNamespace(), "IDENTITY=" + identity}
+		if !goPoll {cmd.Env=append(cmd.Env,"PG_CLAIMS="+addr)} else if single {cmd.Env=append(cmd.Env,"AWS_MAX_ATTEMPTS=1")}
+ var log bytes.Buffer
 		cmd.Stdout = &log
 		cmd.Stderr = &log
 		require.NoError(t, cmd.Start())
@@ -92,7 +102,7 @@ func TestPrivateECS(t *testing.T) {
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
 				starts++
 				require.Equal(t, attempt, a.Attempt)
-				require.Contains(t, a.Identity, "replacement")
+				require.Contains(t, a.Identity, to+"-replacement")
 				if attempt == 2 {
 					require.NotNil(t, a.LastFailure.GetTimeoutFailureInfo())
 					require.Equal(t, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, a.LastFailure.GetTimeoutFailureInfo().TimeoutType)
@@ -102,24 +112,32 @@ func TestPrivateECS(t *testing.T) {
 		}
 		require.Equal(t, 1, starts)
 	}
-	first := start("ecs-first")
+	first := start(from+"-first")
 	original := schedule("original", "example", 7)
 	require.Error(t, first.Wait())
 	require.Equal(t, 86, first.ProcessState.ExitCode())
 	const state = `SELECT target,owner,operation FROM eval_ecs_claims ORDER BY target`
 	before := query(state)
-	require.Contains(t, before, `["`+ts.GetDefaultNamespace()+`","original","`+original.GetRunID()+`","resize",7]`)
-	replacement := start("ecs-replacement")
+	want:=[]int{7};if from=="go"&&!single{want=append(want,7)}
+ writes,_,_:=s.snapshot();require.Equal(t,want,writes);t.Logf("attempt one HTTP writes=%v claim=%s",writes,before)
+ if from=="ecs"{require.Contains(t, before, `["`+ts.GetDefaultNamespace()+`","original","`+original.GetRunID()+`","resize",7]`)
+	}else{require.Empty(t,before)}
+ replacement := start(to+"-replacement")
 	defer func() { replacement.Process.Kill(); replacement.Wait() }()
-	check(original, 2, true)
+	blocked:=from=="ecs"&&to=="ecs"
+ check(original, 2, blocked)
+ if !blocked{want=append(want,7)}
+ writes,_,_=s.snapshot();require.Equal(t,want,writes);require.Equal(t,before,query(state));t.Logf("through attempt two HTTP writes=%v claim=%s",writes,before)
 	check(schedule("other", "independent", 4), 1, false)
-	s.drain()
-	check(schedule("new", "example", 4), 1, true)
+	check(schedule("new", "example", 4), 1, blocked)
+ if !blocked{want=append(want,4);_,current,_:=s.snapshot();require.Equal(t,4,current)}
+ s.drain();_,after,_:=s.snapshot();require.Equal(t,7,after)
+ if blocked {check(schedule("after-drain","example",4),1,true)}
 	check(schedule("again", "independent", 2), 1, false)
 	require.Equal(t, before, query(state))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.Equal(t, []int{7}, s.writes)
+	require.Equal(t, want, s.writes)
 	require.Equal(t, []int{4, 2}, s.independent)
 	require.Zero(t, s.reads)
 	t.Logf("private Temporal writes=%v independent=%v reads=%d unchanged=%s", s.writes, s.independent, s.reads, before)

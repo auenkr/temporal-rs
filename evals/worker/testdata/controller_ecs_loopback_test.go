@@ -80,7 +80,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.desired = int(size)
-		fmt.Fprintf(w, `{"service":{"status":"ACTIVE","desiredCount":%d}}`, s.desired)
+		fmt.Fprintf(w, `{"service":{"serviceName":"example","status":"ACTIVE","desiredCount":%d}}`, s.desired)
 	case strings.HasSuffix(op, ".DescribeServices"):
 		s.reads++
 		fmt.Fprintf(w, `{"services":[{"serviceName":"example","status":"ACTIVE","desiredCount":%d,"runningCount":%d}]}`, s.desired, s.desired)
