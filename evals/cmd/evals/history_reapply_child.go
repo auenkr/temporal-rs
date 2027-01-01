@@ -30,6 +30,120 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+func childPreTransfer(suite context.Context, active *restoreCluster, db *workerCluster, name, ns, target, mode string) error {
+	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
+	defer cancel()
+	parent, child := smokeStartRequest(name), smokeStartRequest(name)
+	parent.VersioningOverride = childOverride(false)
+	if err := seedChildQueue(ctx, ns, parent.TaskQueue.Name, enums.TASK_QUEUE_TYPE_WORKFLOW); err != nil {
+		return err
+	}
+	kind := enums.TASK_QUEUE_TYPE_WORKFLOW
+	if mode == "absent" {
+		kind = enums.TASK_QUEUE_TYPE_ACTIVITY
+	}
+	if err := seedChildQueue(ctx, ns, child.TaskQueue.Name, kind); err != nil {
+		return err
+	}
+	client := active.workflow
+	started, err := client.StartWorkflowExecution(ctx, parent)
+	if err != nil {
+		return err
+	}
+	run := &common.WorkflowExecution{WorkflowId: parent.WorkflowId, RunId: started.RunId}
+	hold := filepath.Join(os.Getenv("RESULTS"), "child-pre", run.RunId)
+	if err := os.WriteFile(hold, nil, 0600); err != nil {
+		return err
+	}
+	defer os.Remove(hold)
+	poll, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: parent.TaskQueue, Identity: parent.Identity, DeploymentOptions: childWorker()})
+	if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) {
+		return fmt.Errorf("parent poll: %v", err)
+	}
+	attrs := &command.StartChildWorkflowExecutionCommandAttributes{
+		Namespace: name, WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue,
+		WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout,
+	}
+	var override *workflow.VersioningOverride
+	var version *deployment.WorkerDeploymentVersion
+	switch mode {
+	case "inherited":
+		override = parent.VersioningOverride
+		version = override.GetPinned().GetVersion()
+	case "explicit":
+		override = &workflow.VersioningOverride{Override: &workflow.VersioningOverride_AutoUpgrade{AutoUpgrade: true}}
+		attrs.VersioningOverride = override
+	}
+	spawn := &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: attrs}}
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: parent.Identity, Commands: []*command.Command{spawn}, DeploymentOptions: childWorker(), VersioningBehavior: enums.VERSIONING_BEHAVIOR_PINNED})
+	if err != nil {
+		return err
+	}
+	key := uuid.MustParse(run.RunId)
+	var record int64
+	var requestID string
+	held := func(call context.Context) error {
+		marker, err := os.ReadFile(fmt.Sprintf("%s.%d", hold, active.peers[0].Process.Pid))
+		if err != nil || len(marker) == 0 {
+			return fmt.Errorf("waiting for held transfer: %v", err)
+		}
+		row, err := db.sql(call, fmt.Sprintf(`SELECT e.db_record_version,encode(m.data,'hex') FROM executions e
+JOIN child_execution_info_maps m USING(shard_id,namespace_id,workflow_id,run_id)
+WHERE e.run_id=decode('%x','hex') AND e.next_event_id=6 AND m.initiated_id=5
+AND NOT EXISTS (SELECT 1 FROM executions WHERE workflow_id='%s')`, key[:], child.WorkflowId))
+		if err != nil {
+			return err
+		}
+		var encoded string
+		if _, err := fmt.Sscan(strings.ReplaceAll(row, "|", " "), &record, &encoded); err != nil {
+			return err
+		}
+		data, err := hex.DecodeString(encoded)
+		var pending persistence.ChildExecutionInfo
+		if err != nil || proto.Unmarshal(data, &pending) != nil || pending.StartedRunId != "" || pending.CreateRequestId != string(marker) || (requestID != "" && requestID != string(marker)) {
+			return fmt.Errorf("invalid pending link %v", &pending)
+		}
+		requestID = string(marker)
+		return nil
+	}
+	if err := awaitRestoreFor(ctx, 20*time.Second, "source transfer held", held); err != nil {
+		return err
+	}
+	swap := resetSwap{target: target, nextID: 6}
+	if err := swap.replace(suite, active, db, parent, run.RunId, record); err != nil {
+		return err
+	}
+	if err := awaitRestoreFor(ctx, 20*time.Second, "replacement transfer held", held); err != nil {
+		return err
+	}
+	if err := os.Remove(hold); err != nil {
+		return err
+	}
+	return awaitRestoreFor(ctx, 30*time.Second, "duplicate child start verified", func(call context.Context) error {
+		history, err := fullLocalHistory(call, client, name, run)
+		if err != nil || len(history.GetEvents()) != 7 {
+			return fmt.Errorf("parent history %v: %v", history, err)
+		}
+		link := history.Events[5].GetChildWorkflowExecutionStartedEventAttributes()
+		execution := link.GetWorkflowExecution()
+		reply, err := os.ReadFile(hold + ".reply")
+		if err != nil || link.GetInitiatedEventId() != 5 || execution.GetWorkflowId() != child.WorkflowId || string(reply) != execution.GetRunId()+" "+execution.GetRunId()+" "+requestID {
+			return fmt.Errorf("duplicate reply %s child %v: %v", reply, link, err)
+		}
+		childHistory, err := fullLocalHistory(call, client, name, execution)
+		if err != nil || len(childHistory.GetEvents()) != 2 {
+			return fmt.Errorf("child history %v: %v", childHistory, err)
+		}
+		first := childHistory.Events[0].GetWorkflowExecutionStartedEventAttributes()
+		if !proto.Equal(first.GetParentWorkflowExecution(), run) || first.GetParentInitiatedEventId() != 5 || !proto.Equal(first.GetVersioningOverride(), override) || !proto.Equal(first.GetInheritedPinnedVersion(), version) || first.GetInheritedAutoUpgradeInfo() != nil {
+			return fmt.Errorf("child inheritance: %v", first)
+		}
+		fmt.Printf("child pre-transfer verified target=%s mode=%s run=%s request=%s\n", target, mode, execution.RunId, requestID)
+		return nil
+	})
+}
+
 func childWorker() *deployment.WorkerDeploymentOptions {
 	return &deployment.WorkerDeploymentOptions{DeploymentName: "child-test", BuildId: "member", WorkerVersioningMode: enums.WORKER_VERSIONING_MODE_VERSIONED}
 }

@@ -4,11 +4,15 @@ use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::event_loader::EventLoader;
 use temporal_persistence::manager::execution::is_workflow_execution_not_found;
-use temporal_proto::temporal::api::enums::v1::{ParentClosePolicy, WorkflowIdConflictPolicy};
+use temporal_proto::temporal::api::deployment::v1::InheritedAutoUpgradeInfo;
+use temporal_proto::temporal::api::enums::v1::{
+    ParentClosePolicy, VersioningBehavior, WorkflowIdConflictPolicy,
+};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use temporal_proto::temporal::server::api::workflow::v1::{ParentExecutionInfo, RootExecutionInfo};
+use temporal_worker_versioning::{capabilities, overrides, version};
 
 pub(super) fn require_active(state: &MutableState, shard: &dyn ShardContext) -> Result<()> {
     if !state
@@ -252,7 +256,7 @@ impl WorkflowApi {
             return Err(Error::internal("invalid child initiation event"));
         };
         let info = state.execution_info();
-        let request = temporal_validation::start::history_request(
+        let mut request = temporal_validation::start::history_request(
             target_namespace_id.clone(),
             StartWorkflowExecutionRequest {
                 namespace: child.namespace.clone(),
@@ -299,6 +303,53 @@ impl WorkflowApi {
             }),
             state.now(),
         );
+        if a.versioning_override.is_none() {
+            let behavior = state.effective_versioning_behavior();
+            if a.inherit_build_id && behavior == VersioningBehavior::Unspecified {
+                request
+                    .inherited_build_id
+                    .clone_from(&info.assigned_build_id);
+                if request.inherited_build_id.is_empty() {
+                    request.source_version_stamp = capabilities::stamp_if_using_versioning(
+                        info.most_recent_worker_version_stamp.as_ref(),
+                    )
+                    .cloned();
+                }
+            }
+            let revision = state.versioning_revision_number();
+            if target_namespace_id == &parent.namespace_id
+                && (behavior == VersioningBehavior::Pinned
+                    || (behavior == VersioningBehavior::AutoUpgrade && revision != 0))
+                && let Some(deployment) = state.effective_deployment()
+            {
+                let source = version::external_from_deployment(&deployment);
+                let queue = a.task_queue.as_ref().map_or("", |queue| &queue.name);
+                let compatible = queue == info.task_queue
+                    || self
+                        .reset_versions
+                        .as_ref()
+                        .ok_or_else(|| Error::unavailable("missing Matching membership client"))?
+                        .checker
+                        .is_workflow_task_queue_in_version(target_namespace_id, queue, &source)
+                        .await?;
+                if compatible && behavior == VersioningBehavior::Pinned {
+                    request.inherited_pinned_version = Some(source);
+                    let start = request.start_request.as_mut().expect("child start request");
+                    start.versioning_override = info
+                        .versioning_info
+                        .as_ref()
+                        .and_then(|info| info.versioning_override.as_ref())
+                        .filter(|value| overrides::target_version(value).is_some())
+                        .cloned();
+                } else if compatible {
+                    request.inherited_auto_upgrade_info = Some(InheritedAutoUpgradeInfo {
+                        source_deployment_version: Some(source),
+                        source_deployment_revision_number: revision,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         lease.release()?;
         Ok(Some(ChildTransfer::Start(Box::new(request))))
     }

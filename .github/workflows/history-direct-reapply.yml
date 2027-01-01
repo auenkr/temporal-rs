@@ -37,6 +37,10 @@ on:
         type: boolean
         description: Kill History after durable child completion before the parent RPC
         default: false
+      child_pre:
+        type: boolean
+        description: Hold transfer before child start and verify inherited versions with child_swap
+        default: false
       child_versions:
         type: boolean
         description: Exercise pinned and one-time overrides in child_swap, optionally alongside child_auto
@@ -143,6 +147,7 @@ jobs:
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
       REAPPLY_CHILD_AUTO: ${{ (matrix.child_version == 'auto' || (inputs.child_auto && inputs.child_swap && matrix.child_version == '')) && 'true' || 'false' }}
       REAPPLY_CHILD_TARGETED: ${{ matrix.child_version == 'targeted' && 'true' || 'false' }}
+      REAPPLY_CHILD_PRE: ${{ inputs.child_pre && inputs.child_swap && 'true' || 'false' }}
       REAPPLY_CHILD_NETWORK: ${{ inputs.child_network && 'true' || 'false' }}
       REAPPLY_CHILD_RESPONSE: ${{ inputs.child_response && 'true' || 'false' }}
       REAPPLY_CHILD_ACK: ${{ (inputs.child_response || inputs.child_ack) && 'true' || 'false' }}
@@ -171,6 +176,11 @@ jobs:
           mkdir -p bin results
           go -C evals build -o ../bin/evals ./cmd/evals
           flags=()
+          if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
+            [[ "$REAPPLY_CHILD_NETWORK" == false && "$REAPPLY_CHILD_CRASH" == false && "$REAPPLY_CHILD_TARGETED" == false && "$REAPPLY_CHILD_AUTO" == false ]] || exit 1
+            python3 evals/scripts/child-pre-transfer.py
+            flags+=("-overlay=$RESULTS/child-overlay.json")
+          fi
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
             [[ "$REAPPLY_CHILD_SWAP" == false && "$REAPPLY_CHILD_REDIRECT" == false ]] || exit 1
             go -C evals test ./cmd/evals -run ^TestChildSenderResults$ -count=1
@@ -192,6 +202,9 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
+            git restore crates/temporal-server/src/services/history/transfer.rs
+          fi
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
             git restore crates/temporal-server/src/services/history/transfer.rs crates/temporal-client/src/history.rs
           fi
@@ -255,7 +268,13 @@ jobs:
           fi
           if [[ "$REAPPLY_CHILD_REDIRECT" == true ]]; then children=2; fi
           if [[ "$REAPPLY_CHILD_RETENTION" == true ]]; then removed=2; fi
-          if [[ "$REAPPLY_CHILD_SWAP" == true ]]; then
+          if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
+            for target in GO_SERVER RUST_SERVER; do
+              for mode in inherited explicit absent; do
+                test "$(grep -c "^child pre-transfer verified target=$target mode=$mode " "$RESULTS/reapply.trace")" = 1
+              done
+            done
+          elif [[ "$REAPPLY_CHILD_SWAP" == true ]]; then
             children=$((children+4))
             removed=$((removed+2))
             for target in GO_SERVER RUST_SERVER; do

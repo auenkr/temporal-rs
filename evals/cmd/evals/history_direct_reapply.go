@@ -283,7 +283,18 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 		}
 	}
-	if os.Getenv("REAPPLY_CHILD_SWAP") == "true" {
+	if os.Getenv("REAPPLY_CHILD_PRE") == "true" {
+		if mode != "sender" || active.address != "127.0.0.1:7233" {
+			return fmt.Errorf("child pre-transfer requires isolated Rust and Go peers")
+		}
+		for _, version := range []string{"inherited", "explicit", "absent"} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if err := childPreTransfer(ctx, active, db, name, ns, target, version); err != nil {
+					return fmt.Errorf("child pre-transfer %s %s: %w", target, version, err)
+				}
+			}
+		}
+	} else if os.Getenv("REAPPLY_CHILD_SWAP") == "true" {
 		if mode != "sender" || active.address != "127.0.0.1:7233" {
 			return fmt.Errorf("child swap requires isolated Rust and Go peers")
 		}
