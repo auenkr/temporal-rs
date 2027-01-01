@@ -671,3 +671,46 @@ pinned vendor patch for now despite its source size and upgrade cost. An
 upstream per-acquisition refusal policy would allow its removal. This review
 used the preceding refusal runs as evidence. The pool fixtures exercise
 healthy SQL separately and leave that production path unchanged.
+
+## Mixed waiters under repeated pool saturation
+
+The follow-up `374cb25fc` from frozen `3dc5b0997` passed focused
+[MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53083916098)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53084589717)
+Actions. Use `migration_mysql_mixed_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_mixed_pool_starts_live_loss_heartbeat_inflight`.
+
+Each History implementation runs six waves of twelve private starts. The
+fixture holds four real connections, observes twelve distinct outbound
+request IDs and a blocked branch transaction, waits for three 400 ms
+calls to expire, then explicitly cancels three more. All six remaining
+calls must complete within their 6 s client budgets while only one slot
+is released. The next wave reacquires all four slots. Timing percentiles
+are descriptive only. The report uses nearest ranks on integer milliseconds
+from client dispatch, including the deliberate hold and Frontend calls.
+
+| Database | History | Long OK, n=36, p50/p95/max | DeadlineExceeded, n=18 | Canceled, n=18 |
+| --- | --- | --- | --- | --- |
+| MySQL 8.4 | Go | 422/443/444 | 400/400/400 | 400/400/400 |
+| MySQL 8.4 | Rust | 447/488/503 | 400/400/400 | 400/400/400 |
+| PostgreSQL 17.5 | Go | 437/476/476 | 400/400/400 | 400/400/400 |
+| PostgreSQL 17.5 | Rust | 442/498/502 | 400/401/401 | 400/401/401 |
+
+All 144 long calls succeeded. Across the four cases, stable-ID retry and
+replay produced 288 distinct workflow IDs with one execution row each,
+matching run IDs, next_event_id 4, expected start and scheduling events,
+unchanged history prefixes and exact rereads after termination. Heartbeat
+recovery, fresh work and a final simultaneous checkout of four connections
+passed in every case. No persistent permit loss or duplicate was observed.
+A client send does not establish that every call reached the pool. Go's
+wait counter includes other traffic. Cancellation can leave a detached
+write running. These finite waves do not establish FIFO ordering, indefinite
+starvation freedom, or which attempt committed after an ambiguous outcome.
+
+Separate refusal reruns at the same commit passed on
+[MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53085231321)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53086046436).
+With 800/5000 ms budgets, MySQL Go took 503/530 ms and Rust 331/342 ms.
+PostgreSQL Go took 492/506 ms and Rust 349/316 ms. All eight returned
+Unavailable with live client contexts and four History calls each. No
+production changes or changes to pool defaults were needed.
