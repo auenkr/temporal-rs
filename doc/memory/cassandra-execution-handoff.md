@@ -235,3 +235,46 @@ live History ownership through partitions and unclean exits, ambiguous
 post-commit replies, independent hosts and failure domains, longer recovery,
 and the intended role, visibility and configuration matrix. This single-runner
 test does not establish multi-DC, Worker or combined-role support.
+
+## Live RF3 History owner, uncertain signal writes and unclean exit
+
+From e13b76d6a, dispatch `matching-cassandra-cluster.yml` with `shards=true`
+on `t3/appointy-cassandra-history-rf3-live`. [Actions 53171381611](https://github.com/auenkr/temporal-rs/actions/runs/53171381611)
+passed on 13b607c3e5907f698897f49f0d2bf0c79f484a8a with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. The shard, execution, interrupted
+queue, typed timeout and live service tests passed. The server uses the same
+isolated certification opt-in. Default startup permissions are unchanged.
+
+[Baseline 53167181834](https://github.com/auenkr/temporal-rs/actions/runs/53167181834)
+at 0b05bf43e exposed a mismatch despite successful recovery. Rust converted
+a Cassandra conditional batch write timeout to Unavailable. Go returned
+DeadlineExceeded. Execution batches now classify the driver's typed
+WriteTimeout as persistence Timeout and keep Unavailable separate.
+[Run 53169649846](https://github.com/auenkr/temporal-rs/actions/runs/53169649846)
+at 8f3496740 hit Rust's outer 10 s shard timer. For the final live phase
+only, set Cassandra write and CAS contention timeouts to 3 s on all nodes.
+Both coordinators reported one response. Rust returned DeadlineExceeded
+in 4.61 s and Go in 3.53 s, within the 12 s client deadline.
+
+For each owner, freeze all three nodes while a worker holds its task token.
+Observe the outgoing direct History signal RPC and check it stays pending,
+kill two replicas and thaw the survivor. Confirm the owner stays alive
+through loss and restoration. Read the execution at LOCAL_QUORUM before
+and after. Both attempts left db_record_version, next_event_id, signal IDs
+and buffered events unchanged. A timeout alone cannot establish this.
+Retry with the same UUID, intercept a real successful reply at the gRPC
+client boundary and return synthetic Unavailable. Quorum reads showed
+versions 3 to 4 and 6 to 7 respectively, one buffered batch and the new
+request ID. SIGKILL and wait for confirmed signal exit before launching
+each replacement. Replay through Frontend with the same ID. Neither retry
+changed the committed record. The held tokens completed across Rust to Go
+and Go to Rust. All 13 event IDs and types, signal names, pre-handoff
+histories and final result were preserved.
+
+Limits include a single runner and DC, a caller-side lost response,
+buffered workflow signals only and sequential ownership. This does not
+prove an ambiguous Cassandra protocol reply, a crash during Paxos, or
+availability during sustained partitions. Before general startup, cover
+independent hosts, broader workflow mutations and recovery windows, and
+the intended role, visibility and configuration matrix. Worker and
+combined roles remain guarded.
