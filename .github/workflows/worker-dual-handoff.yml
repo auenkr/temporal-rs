@@ -80,6 +80,10 @@ jobs:
           grep -Fq "round:=1" "$query"
           sed -i '/round:=1/,/err := poll(ctx, func() error {/s/err := poll(ctx, func() error {/err := pollCounts(ctx, func() error {/' "$query"
           sed -n '/^func poll(ctx /,/^}/p' producer/evals/cmd/sdk-canary/main.go | sed 's/func poll(/func pollCounts(/;s/110\*time.Second/180*time.Second/' >> "$query"
+          if [[ "$LOSS_WINDOW" == true ]]; then
+            grep -Fq "180*time.Second" "$query"
+            sed -i '/^func pollCounts(/,/^}/s/180[*]time.Second/220*time.Second/' "$query"
+          fi
           mv evals "$RUNNER_TEMP/current-evals"
           mv producer/evals evals
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
