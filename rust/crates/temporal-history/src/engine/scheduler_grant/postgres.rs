@@ -238,7 +238,16 @@ pub(super) async fn reconcile(
     .await
     .map_err(unavailable)?
     .ok_or_else(invalid)?;
-    if !lock_source(&mut tx, source, source_id, source_range, version, &source.run_id).await? {
+    if !lock_source(
+        &mut tx,
+        source,
+        source_id,
+        source_range,
+        version,
+        &source.run_id,
+    )
+    .await?
+    {
         return Err(invalid());
     }
     let current = sqlx::query(
