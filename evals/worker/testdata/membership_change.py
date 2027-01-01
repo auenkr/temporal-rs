@@ -65,3 +65,20 @@ if change == 'replace':
 
 if change in ('lag-new','lag-replace'):
     import visibility_lag
+
+if change == 'lag-replace' and os.environ['ARM'] == 'gggg':
+    # One processor, burst one. Leave room for a throttled heartbeat and
+    # visibility indexing between completions four and five. This is pacing,
+    # never a fence. Keep every checkpoint, ledger and refusal assertion.
+    edit('cmd/sdk-canary/batch_cancel.go', 'request.MaxOperationsPerSecond = 1.34',
+         'request.MaxOperationsPerSecond = 0.085')
+    # Once partial.json requests a kill the operation is irreversible. Stop
+    # only the outer retry loop, leaving the SDK and nested waits their ctx.
+    edit(query, 'err := poll(ctx, func() error {\n\t\tresp, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})',
+         '''observe, stopObserving := context.WithCancel(ctx)
+    defer stopObserving()
+    err := poll(observe, func() error {
+        resp, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})''')
+    edit(query, 'if err := write(dir, "partial.json", point);', '''stopObserving()
+            fmt.Printf("requesting source stop page=%d saved=%d visible=%d at=%d\\n",point.CurrentPage,point.SuccessCount,point.Visible,time.Now().UnixNano())
+            if err := write(dir, "partial.json", point);''')
