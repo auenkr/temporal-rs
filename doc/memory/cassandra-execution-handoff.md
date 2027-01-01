@@ -1,5 +1,11 @@
 # Cassandra execution store handoff
 
+> Startup is no longer limited to Matching, and the certification feature and
+> environment variable described below were removed. See
+> [History and Frontend startup](cassandra-startup.md) for what starts now. In
+> `matching-cassandra-cluster.yml` the History tests are now selected with the
+> `history` input (`none`, `single`, `ring`, `live`), not by branch name.
+
 Base 9e8ed45b9, Go 6f1263af4e13f70502187053004d4680d582e043. Dispatch
 matching-cassandra-cluster.yml with shards=true. The workflow installs
 the pinned schema in a disposable Cassandra 4.1 keyspace and runs the

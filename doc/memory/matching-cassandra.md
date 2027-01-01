@@ -6,9 +6,10 @@ Cassandra by default, or with `temporal_with_cassandra` in a `temporal_minimal`
 build. `NewTaskStore` and `NewFairTaskStore` select different tables on the
 same session. They are not fallback replicas of one another.
 
-`temporal-server/src/startup/persistence.rs` restricts a Cassandra main
-store to a Matching-only service selection. Other services must be Go in
-this fixture. Visibility is independent (PostgreSQL in the comparison).
+`temporal-server/src/startup/persistence.rs` restricts what may
+start on a Cassandra main store. Matching, History and Frontend each start
+alone, the latter two only in [verified configurations](cassandra-startup.md).
+Other services must be Go in this fixture. Visibility is independent (PostgreSQL in the comparison).
 The Matching factory supplies task stores, namespace metadata, cluster
 metadata and membership, Nexus endpoints and the namespace replication
 queue. It now provides [shard ownership](cassandra-shard-handoff.md). [Execution storage](cassandra-execution-handoff.md) is partial. [QueueV2 and replication DLQ](cassandra-execution-handoff.md) now have store-level coverage.

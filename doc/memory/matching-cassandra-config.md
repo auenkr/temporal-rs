@@ -2,7 +2,8 @@
 
 Based on `ad7d867a`, Go `6f1263af4e13f70502187053004d4680d582e043`,
 `common/persistence/nosql/nosqlplugin/cassandra/gocql/client.go`, gocql
-v1.7.0 and Scylla 1.10.0. Matching-only startup and the schema gate remain.
+v1.7.0 and Scylla 1.10.0. The schema gate remains.
+[Startup](cassandra-startup.md) lists the settings History and Frontend accept.
 
 - Go defaults to two connections per host, not a global limit. Positive
   `maxConns` replaces that target. Control connections are separate. All nine
@@ -13,8 +14,9 @@ v1.7.0 and Scylla 1.10.0. Matching-only startup and the schema gate remain.
   reads peer metadata and can use token information; unlike Go it cannot skip
   that lookup. Advertised RPC addresses must match resolved seeds. A Docker
   bridge address is not interchangeable with a localhost port forward. Do
-  not combine this setting with a DC filter. Authenticator allowlists and
-  custom address translators are still rejected.
+  not combine this setting with a DC filter. `allowedAuthenticators`
+  replaces gocql's default list of ten. Credentials are sent only if both user
+  and password are set. Named address translators are rejected.
 - TLS requires `enableHostVerification`. Supply PEM files or standard base64
   PEM data for CA, client cert chain and key; omitted CA uses native roots.
   The driver supplies the node IP to rustls. An explicit `serverName` changes
