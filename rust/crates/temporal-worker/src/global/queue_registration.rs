@@ -102,6 +102,10 @@ pub(super) fn validate(
             classic.activities.insert("WaitCatchup");
             sharded.activities.insert("ShardedWaitCatchup");
         }
+        if binding.state.is_some() {
+            classic.activities.insert("UpdateNamespaceState");
+            sharded.activities.insert("ShardedUpdateNamespaceState");
+        }
         if binding.seed.is_some() {
             sharded.activities.insert(super::migration::SEED);
         }

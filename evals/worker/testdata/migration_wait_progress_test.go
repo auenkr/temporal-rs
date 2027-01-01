@@ -122,6 +122,10 @@ func TestMigrationWaitProgress(t *testing.T) {
 	}
 	desc, err := a.workflow.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
 	require.NoError(t, err)
+	if os.Getenv("EVALS_QUEUE_STATE")=="1"{
+        queuedState(t,ctx,a,b,ns,desc.NamespaceInfo.Id,launch,stop)
+        return
+    }
 	cli, err := client.DialContext(ctx, client.Options{HostPort: a.address, Namespace: ns})
 	require.NoError(t, err)
 	defer cli.Close()
@@ -352,13 +356,13 @@ func TestMigrationWaitProgress(t *testing.T) {
 	if os.Getenv("EVALS_WAIT_MARKERS") == "1" {
 		driver.Stop()
 		driver = nil
-		verifyWaitMarkers(t, ctx, a, b, hc, ns, desc.NamespaceInfo.Id)
+		verifyWaitMarkers(t, ctx, a, b, hc, ns, desc.NamespaceInfo.Id,nil)
 	}
 }
 
 // Frontend fences workflow APIs during handover. Run registered handlers against
 // History directly after stopping every Worker, without changing that fence.
-func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, hc hs.HistoryServiceClient, ns, nsID string) {
+func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, hc hs.HistoryServiceClient, ns, nsID string, queued *stateHooks) {
 	require.NoError(t, b.close())
 	*b = restoreCluster{name: "standby"}
 	req := smokeStartRequest(ns)
@@ -383,13 +387,14 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 		}
 		return nil
 	}
-	require.NoError(t, set(enums.REPLICATION_STATE_HANDOVER))
+
 	restored := false
 	defer func() {
-		if !restored {
+		if !restored && queued==nil {
 			require.NoError(t, set(enums.REPLICATION_STATE_NORMAL))
 		}
 	}()
+	if queued==nil{require.NoError(t,set(enums.REPLICATION_STATE_HANDOVER))}else{queued.start()}
 	markers := map[int32]int64{}
 	check := func(call context.Context, phase string) error {
 		s, e := hc.GetReplicationStatus(call, &hs.GetReplicationStatusRequest{RemoteClusters: []string{"standby"}})
@@ -440,6 +445,12 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 		return nil
 	}
 	require.NoError(t, awaitRestore(ctx, "all four real markers published with shard one held", func(call context.Context) error { return check(call, "held") }))
+	var finish func()
+	if queued!=nil{
+		queued.replace()
+        require.NoError(t,check(ctx,"held"))
+		finish=queued.finish
+	}else{
 	beat := filepath.Join(t.TempDir(), "marker-beat")
 	env := append(os.Environ(), "MARKER_NAMESPACE="+ns, "MARKER_BEAT="+beat)
 	probeCtx, end := context.WithTimeout(ctx, 150*time.Second)
@@ -456,8 +467,8 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 		}
 	}()
 	require.Eventually(t, func() bool { _, e := os.Stat(beat); return e == nil }, 15*time.Second, 100*time.Millisecond)
-	require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
-	require.NoError(t, awaitRestore(ctx, "all marker ACKs durable", func(call context.Context) error { return check(call, "covered") }))
+
+        finish=func(){
 	require.NoError(t, rust.Wait())
 	goProbe := exec.CommandContext(probeCtx, os.Getenv("GO_MARKER_PROBE"), "-test.v", "-test.run", "^TestLiveHandoverMarkers$", "-test.timeout=30s")
 	goProbe.Env = env
@@ -465,6 +476,13 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 	goProbe.Stderr = os.Stderr
 	require.NoError(t, goProbe.Run())
 	require.NoError(t, set(enums.REPLICATION_STATE_NORMAL))
+
+        }
+    }
+	require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+	require.NoError(t, awaitRestore(ctx, "all marker ACKs durable", func(call context.Context) error { return check(call, "covered") }))
+
+    finish()
 	restored = true
 	require.NoError(t, awaitRestore(local, "markers cleared and local standby history identical", func(call context.Context) error {
 		if e := check(call, "cleared"); e != nil {
@@ -478,4 +496,130 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 		}
 		return nil
 	}))
+}
+
+type stateHooks struct{ start, replace,finish func() }
+
+// A private control workflow remains available while the subject is fenced.
+// Duplicate state requests exercise the Describe-before-Update no-op path.
+func stateDriver(ctx workflow.Context,ns string,sharded bool,negative bool)(err error){
+prefix,q:="",primitives.MigrationActivityTQ
+if sharded{prefix,q="Sharded",primitives.MigrationShardedActivityTQ}
+change:=func(parent workflow.Context,state enums.ReplicationState,queue string)error{
+call:=workflow.WithActivityOptions(parent,workflow.ActivityOptions{TaskQueue:queue,StartToCloseTimeout:20*time.Second,RetryPolicy:&temporal.RetryPolicy{MaximumAttempts:3}})
+return workflow.ExecuteActivity(call,prefix+"UpdateNamespaceState",map[string]any{"Namespace":ns,"NewState":int32(state)}).Get(call,nil)
+}
+if negative{return change(ctx,enums.REPLICATION_STATE_HANDOVER,q)}
+defer func(){
+cleanup,done:=workflow.NewDisconnectedContext(ctx);defer done()
+if e:=change(cleanup,enums.REPLICATION_STATE_NORMAL,primitives.DefaultWorkerTaskQueue);e!=nil{err=e;return}
+if e:=change(cleanup,enums.REPLICATION_STATE_NORMAL,q);e!=nil{err=e}
+}()
+if err=change(ctx,enums.REPLICATION_STATE_HANDOVER,q);err!=nil{return err}
+if err=change(ctx,enums.REPLICATION_STATE_HANDOVER,primitives.DefaultWorkerTaskQueue);err!=nil{return err}
+if err=progressDriver(ctx,progressRoute{q,prefix+"WaitHandover"},ns,0,2);err!=nil{return err}
+var release bool
+workflow.GetSignalChannel(ctx,"durable").Receive(ctx,&release)
+return nil
+}
+
+func queuedState(t *testing.T,ctx context.Context,a,b *restoreCluster,ns,id string,launch func(*restoreCluster,string,string,string),stop func(bool)){
+control:="evals-migration-"+uuid.NewString()
+_,err:=a.workflow.RegisterNamespace(ctx,&ws.RegisterNamespaceRequest{Namespace:control,WorkflowExecutionRetentionPeriod:durationpb.New(24*time.Hour)})
+require.NoError(t,err)
+desc,err:=a.workflow.DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:control});require.NoError(t,err)
+require.False(t,desc.IsGlobalNamespace)
+require.NotEqual(t,id,desc.NamespaceInfo.Id)
+a.env=append(a.env,"TEMPORAL_WORKER_MIGRATION_STATE_NAMESPACE="+ns,"TEMPORAL_WORKER_MIGRATION_STATE_ID="+id,"TEMPORAL_WORKER_MIGRATION_CONTROL_ID="+desc.NamespaceInfo.Id)
+conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()));require.NoError(t,err);defer conn.Close()
+hc:=hs.NewHistoryServiceClient(conn)
+cli,err:=client.DialContext(ctx,client.Options{HostPort:a.address,Namespace:control});require.NoError(t,err);defer cli.Close()
+require.NoError(t,awaitRestore(ctx,"private control and native reader ready",func(call context.Context)error{
+if _,e:=cli.CountWorkflow(call,&ws.CountWorkflowExecutionsRequest{Namespace:control});e!=nil{return e}
+_,next,e:=pollCheckpoint(call);if e!=nil||next<=0{return fmt.Errorf("reader=%d: %v",next,e)}
+return nil
+}))
+const queue="evals-state-driver"
+driver:=worker.New(cli,queue,worker.Options{LocalActivityWorkerOnly:true,DisableEagerActivities:true})
+driver.RegisterWorkflow(stateDriver)
+driver.RegisterWorkflow(progressDriver)
+require.NoError(t,driver.Start());defer driver.Stop()
+submit:=func(fn any,args ...any)client.WorkflowRun{
+r,e:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"state-"+uuid.NewString(),TaskQueue:queue,WorkflowExecutionTimeout:4*time.Minute},fn,args...)
+require.NoError(t,e);return r
+}
+verify:=func(state enums.ReplicationState){
+d,e:=a.workflow.DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns});require.NoError(t,e)
+require.Equal(t,id,d.NamespaceInfo.Id);require.Equal(t,state,d.ReplicationConfig.State);require.Equal(t,"active",d.ReplicationConfig.ActiveClusterName)
+d,e=a.workflow.DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:control});require.NoError(t,e)
+require.Equal(t,desc.NamespaceInfo.Id,d.NamespaceInfo.Id);require.False(t,d.IsGlobalNamespace)
+}
+beat:=func(r client.WorkflowRun,attempt int32){
+require.NoError(t,awaitRestoreFor(ctx,45*time.Second,"queued handover heartbeat",func(call context.Context)error{
+d,e:=cli.DescribeWorkflowExecution(call,r.GetID(),r.GetRunID());if e!=nil{return e}
+if len(d.PendingActivities)!=1{return fmt.Errorf("workflow %s status=%v pending=%v",r.GetRunID(),d.WorkflowExecutionInfo.Status,d.PendingActivities)}
+p:=d.PendingActivities[0]
+if (p.ActivityType.Name=="WaitHandover"||p.ActivityType.Name=="ShardedWaitHandover")&&p.Attempt==attempt&&p.LastHeartbeatTime!=nil&&p.LastStartedTime!=nil&&p.LastHeartbeatTime.AsTime().After(p.LastStartedTime.AsTime())&&len(p.HeartbeatDetails.GetPayloads())==0{return nil}
+return fmt.Errorf("expected wait attempt %d got %v",attempt,p)
+}))
+}
+for wave,pair:=range [][2]string{{"rust","go"},{"go","rust"}}{
+var mainRun,cancelRun client.WorkflowRun
+sharded:=wave==1
+hooks:=&stateHooks{}
+hooks.start=func(){
+launch(a,pair[0],fmt.Sprintf("state-sender-%d",wave),control)
+if pair[0]=="rust"{
+bad:=submit(stateDriver,"evals-migration-"+uuid.NewString(),false,true)
+var app *temporal.ApplicationError
+require.ErrorAs(t,bad.Get(ctx,nil),&app);require.Equal(t,"InvalidArgument",app.Type());require.True(t,app.NonRetryable())
+}
+mainRun=submit(stateDriver,ns,sharded,false)
+beat(mainRun,1)
+verify(enums.REPLICATION_STATE_HANDOVER)
+name:="ShardedWaitHandover";if sharded{name="WaitHandover"}
+cancelRun=submit(progressDriver,progressRoute{primitives.DefaultWorkerTaskQueue,name},ns,int64(0),int32(2))
+beat(cancelRun,1)
+}
+hooks.replace=func(){
+stop(true)
+launch(a,pair[1],fmt.Sprintf("state-receiver-%d",wave),control)
+beat(mainRun,2);beat(cancelRun,2)
+require.NoError(t,cli.CancelWorkflow(ctx,cancelRun.GetID(),cancelRun.GetRunID()))
+require.True(t,temporal.IsCanceledError(cancelRun.Get(ctx,nil)))
+verify(enums.REPLICATION_STATE_HANDOVER)
+}
+hooks.finish=func(){
+require.NoError(t,cli.SignalWorkflow(ctx,mainRun.GetID(),mainRun.GetRunID(),"durable",true))
+require.NoError(t,mainRun.Get(ctx,nil))
+verify(enums.REPLICATION_STATE_NORMAL)
+for _,r:=range []client.WorkflowRun{mainRun,cancelRun}{
+it:=cli.GetWorkflowHistory(ctx,r.GetID(),r.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+var names []string
+var schedule,started int64
+var completed,canceled int
+for it.HasNext(){
+ev,e:=it.Next();require.NoError(t,e)
+if x:=ev.GetActivityTaskScheduledEventAttributes();x!=nil{schedule=ev.EventId;names=append(names,x.ActivityType.Name)}
+if x:=ev.GetActivityTaskStartedEventAttributes();x!=nil{
+require.Equal(t,schedule,x.ScheduledEventId);started=ev.EventId
+if name:=names[len(names)-1];name=="WaitHandover"||name=="ShardedWaitHandover"{
+require.EqualValues(t,2,x.Attempt);require.Equal(t,enums.TIMEOUT_TYPE_HEARTBEAT,x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+}else{require.EqualValues(t,1,x.Attempt)}
+}
+if x:=ev.GetActivityTaskCompletedEventAttributes();x!=nil{require.Positive(t,started);require.Equal(t,schedule,x.ScheduledEventId);require.Equal(t,started,x.StartedEventId);completed++}
+if x:=ev.GetActivityTaskCanceledEventAttributes();x!=nil{require.Positive(t,started);require.Equal(t,started,x.StartedEventId);canceled++}
+}
+if r.GetRunID()==mainRun.GetRunID(){
+prefix:="";if sharded{prefix="Sharded"}
+update:=prefix+"UpdateNamespaceState"
+require.Equal(t,[]string{update,update,prefix+"WaitHandover",update,update},names)
+require.Equal(t,5,completed);require.Zero(t,canceled)
+}else{require.Equal(t,1,canceled);require.Zero(t,completed)}
+}
+stop(false)
+t.Logf("queued state=%s-to-%s sharded=%t attempt=2 canceled=1 normal=true",pair[0],pair[1],sharded)
+}
+verifyWaitMarkers(t,ctx,a,b,hc,ns,id,hooks)
+}
 }

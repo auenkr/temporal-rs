@@ -6,6 +6,8 @@ pub use catchup::Catchup;
 pub(super) use catchup::ScopedCatchup;
 mod metadata;
 mod seed;
+mod state;
+pub use state::State;
 pub(super) use seed::SEED;
 pub use seed::Seed;
 pub mod wait_handover;
@@ -46,6 +48,8 @@ pub struct Bindings {
     pub(super) catchup: Option<Arc<dyn Activities>>,
     pub(super) wait_cluster: Option<String>,
     pub(super) waits: Option<Arc<dyn Activities>>,
+    pub(super) state: Option<Arc<dyn Activities>>,
+    pub(super) control_id: Option<String>,
     pub(super) metadata: Option<Arc<dyn Activities>>,
     pub(super) seed: Option<Arc<dyn Activities>>,
     pub(super) target: Option<Arc<dyn Activities>>,
@@ -90,6 +94,8 @@ impl Bindings {
             reads: None,
             watermarks: None,
             waits: None,
+            state: None,
+            control_id: None,
             handover: None,
             catchup: None,
             wait_cluster: None,

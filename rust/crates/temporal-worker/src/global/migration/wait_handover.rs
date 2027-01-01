@@ -14,6 +14,7 @@ const SHARDED: &str = "ShardedWaitHandover";
 pub(in crate::global) struct Wait(
     pub(in crate::global) Arc<dyn HistoryService>,
     pub(in crate::global) Option<String>,
+    pub(in crate::global) Option<Arc<State>>,
 );
 
 /// Isolated registries for one activity pair. Never attach to stock pollers.
@@ -21,7 +22,7 @@ pub fn registries(
     namespace: &str,
     history: Arc<dyn HistoryService>,
 ) -> Result<[(&'static str, Registry); 3], String> {
-    watermarks::read_registries(namespace, Arc::new(Wait(history, None)), CLASSIC, SHARDED)
+    watermarks::read_registries(namespace, Arc::new(Wait(history, None,None)), CLASSIC, SHARDED)
 }
 
 #[derive(Default, Deserialize)]
@@ -110,8 +111,8 @@ impl Activities for Wait {
         let params: Params = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
 
-        // The isolated reader may only issue API-priority calls for its own namespace.
-        if params.namespace != ctx.info.namespace
+        // Only an explicitly pinned state group can observe a separate subject.
+        if (self.2.is_none() && params.namespace != ctx.info.namespace)
             || self
                 .1
                 .as_ref()
@@ -123,6 +124,9 @@ impl Activities for Wait {
                 true,
             ));
         }
+        if let Some(scope)=&self.2{
+            scope.check(&ctx.info.namespace,&params.namespace).await?;
+        }
         let result = wait_replication::poll_status(
             &ctx,
             self.0.as_ref(),
@@ -133,6 +137,9 @@ impl Activities for Wait {
         .await;
         if self.1.is_some() && ctx.cancel.is_cancelled() {
             return Err(Error::canceled(None));
+        }
+        if result.is_ok(){
+            if let Some(scope)=&self.2{scope.check(&ctx.info.namespace,&params.namespace).await?;}
         }
         result
     }

@@ -60,6 +60,7 @@ impl Bindings {
                 (&self.waits, "WaitReplication", "ShardedWaitReplication"),
                 (&self.handover, "WaitHandover", "ShardedWaitHandover"),
                 (&self.catchup, "WaitCatchup", "ShardedWaitCatchup"),
+                (&self.state, "UpdateNamespaceState", "ShardedUpdateNamespaceState"),
             ] {
                 let Some(provider) = provider else { continue };
                 let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {

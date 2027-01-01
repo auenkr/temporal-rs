@@ -198,11 +198,22 @@ impl Global {
         binding.handover = Some(Arc::new(migration::wait_handover::Wait(
             history.clone(),
             Some(remote.into()),
+            None,
         )));
         binding.waits = Some(Arc::new(migration::wait_replication::Wait(
             history,
             Some(remote.into()),
         )));
+        Ok(self)
+    }
+
+    /// Only this opt-in group can change one other disposable namespace's state.
+    pub fn with_migration_state(mut self,scope:migration::State,history:Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>)->Result<Self,String>{
+        let binding=self.migration.as_mut().filter(|b|b.state.is_none()&&b.wait_cluster.as_deref().is_some_and(|remote|scope.validate(&self.namespace,remote))).ok_or("state updates require distinct pinned migration identities and matching waits")?;
+        binding.control_id=Some(scope.control_id.clone());
+        let scope=Arc::new(scope);
+        binding.handover=Some(Arc::new(migration::wait_handover::Wait(history,binding.wait_cluster.clone(),Some(scope.clone()))));
+        binding.state=Some(scope);
         Ok(self)
     }
 
@@ -449,7 +460,7 @@ impl NamespaceRuntime for Global {
         plan: WorkerPlan,
         stop: CancellationToken,
     ) -> Result<(), RuntimeError> {
-        if namespace.name() != self.namespace || plan.namespace != self.namespace {
+        if namespace.name() != self.namespace || plan.namespace != self.namespace || self.migration.as_ref().and_then(|b|b.control_id.as_deref()).is_some_and(|id|id!=namespace.id()) {
             return Err(RuntimeError::Fatal(
                 "unexpected global worker namespace".into(),
             ));
