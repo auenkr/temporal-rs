@@ -1273,3 +1273,67 @@ The retry chain retained exact 11/5/5 histories, links, current ownership,
 duplicate safety across ID reuse and pending-work drain. Rust visibility
 remained slower than Go. The 32-ID limit, unlimited backlog fairness, other
 task types and concurrent owners were not tested.
+
+## Delayed LOW imports across the 32-workflow boundary
+
+Use the sender-first 2→4 m3-n31a, n32a, n33a and n64a cases in the manual
+History early terminal resend workflow. Go is pinned at
+`6f1263af4e13f70502187053004d4680d582e043`. Each isolated test uses sequential
+owners. The control ends Go→Go and the mixed case ends Go→Rust. Count the
+retry chain's missing middle as one blocked workflow. Gate N−1 more source
+reads ahead of 24 healthy imports on the same shard pair. A separate pair
+supplies the 25th healthy probe. Successful probe reads have a 125 ms delay.
+Restore the middle, then the first half of the gated probes, then the rest.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53151674119)
+at `8faf89c744fbeb3fc88b0253d88de9aad4f983e3` passed all Go controls.
+Rust took 9365/5950 ms to observe all healthy probes at 31/32 and 6103/7324 ms
+for the first restored group. At 33 and 64 only the separate pair progressed
+within 60 seconds. Reconnecting at the tracking limit replayed the same prefix.
+
+[First attempt](https://github.com/auenkr/temporal-rs/actions/runs/53152694860)
+at `76bcd417d331245269c9199170c3e1ebad988dd5` reached the healthy tail at 64
+but stalled at 29/57 during partial restoration. Go often sends one task per
+frame. Joining only within a frame left those imports serial. The
+[64 pilot](https://github.com/auenkr/temporal-rs/actions/runs/53153796623)
+at `a396bb6be242b022ac17466cb4ac7b07b07d8218` passed after bounded read-ahead,
+including the focused test for duplicate inserts and retention through 1024 IDs.
+
+The stream retains 32 exact workflow IDs and two bits per overflow insertion
+in a fixed 8192-bit filter. No eviction can let a later run bypass a failed
+workflow. Collisions defer work until redelivery with a fresh seed. Read-ahead
+stops at 128 frames or 1 MiB encoded plus the frame crossing the threshold.
+This is not a heap-size bound. Check each original watermark and join at most
+eight distinct delayed workflows in one namespace and version. Wait for all
+writes before publishing progress. A failed group pins the ACK and starts
+the two-second lookahead window. In-flight writes can finish beyond it.
+
+[Remaining ten jobs](https://github.com/auenkr/temporal-rs/actions/runs/53154655465)
+at `c99e6464391bf21fa5e49f87916ceecc9cef9ef7` all passed. The table combines
+Go a (baseline) and b (first attempt at 64, remaining jobs otherwise), Rust c
+(pilot at 64, remaining jobs otherwise) and d (remaining jobs). Each pair
+lists individual observations in ms. Healthy measures first 25/25 after
+enqueue, before the minimum eight-second hold ends. Restored measures time
+from opening the first probe group until all expected histories match while
+the second group stays gated. Both include polling and verification.
+The final backlog timer starts after other waits and excludes part of recovery.
+
+| Blocked | Go healthy | Rust healthy | Go restored | Rust restored |
+| --- | --- | --- | --- | --- |
+| 31 | 1286 / 1114 | 2473 / 5205 | 2466 / 4528 | 4750 / 5552 |
+| 32 | 2152 / 1216 | 2681 / 4752 | 2330 / 4605 | 4966 / 5008 |
+| 33 | 1108 / 2164 | 4020 / 5031 | 3384 / 4550 | 5228 / 5101 |
+| 64 | 1121 / 1270 | 4916 / 4830 | 4630 / 3741 | 5340 / 6126 |
+
+All 16 comparison cases kept sampled durable LOW and maximum observed wire
+ACK at or below the earliest blocked task. The fixture checks every extra
+gate was hit, allows at most 100 failed reads per gated probe, and checks
+held runs are absent in executions and current_executions. After release,
+54/55/56/87 same-pair probes respectively matched and durable progress covered
+the final task before and after relay reconnect. The chain retained exact
+11/5/5 histories, duplicate replay safety, ID reuse and drain.
+
+Rust still trails Go. Two trials per size cannot characterize tail latency.
+A saturated filter, slower reads or a longer prefix than the lookahead window
+can still defer healthy work. This does not establish unbounded fairness,
+other shard mappings, simultaneous owners or other replication task types.
