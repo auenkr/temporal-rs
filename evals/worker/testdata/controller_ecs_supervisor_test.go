@@ -74,7 +74,7 @@ func (s *supervisor) join() {
 	require.NoError(s.t, s.cmd.Wait())
 }
 func admissionTable(query func(string) string) {
-	query(`CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false,child_pid bigint CHECK(child_pid IS NULL OR child_pending)); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
+	query(`CREATE TABLE eval_releases(epoch bigint PRIMARY KEY,owner text NOT NULL); CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false,child_pid bigint CHECK(child_pid IS NULL OR child_pending)); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
 }
 func supervisedHandoff(t *testing.T, ctx context.Context, addr string, query func(string) string, cluster func(string), work func(*supervisor, int)) {
 	admissionTable(query)
