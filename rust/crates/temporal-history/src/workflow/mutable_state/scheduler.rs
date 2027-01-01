@@ -302,7 +302,11 @@ impl MutableState {
             };
             for task in &component.pure_tasks {
                 let at = time_value(task.scheduled_time.as_ref());
-                let range=!sentinel && task.type_id==id("scheduler.backfill") && name.strip_prefix("Backfillers#").is_some_and(|key|uuid::Uuid::parse_str(key).is_ok());
+                let range = !sentinel
+                    && task.type_id == id("scheduler.backfill")
+                    && name
+                        .strip_prefix("Backfillers#")
+                        .is_some_and(|key| uuid::Uuid::parse_str(key).is_ok());
                 if !range && !expected.contains(&(name.as_str(), task.type_id)) {
                     // Go adds this one with the last action, before its start succeeds.
                     if name.is_empty() && task.type_id == id("scheduler.idle") && at > self.now() {

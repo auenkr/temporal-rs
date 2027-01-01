@@ -452,7 +452,10 @@ impl StartCallbacks {
             // A scheduler token identifies a CHASM root, never an HTTP
             // destination. New registrations require the issuing scheduler transfer.
             if nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
-                if inherited_scheduler_id.is_none() && !cfg!(feature = "eval-scheduler-start") && !crate::engine::scheduler::admitted(request_id) {
+                if inherited_scheduler_id.is_none()
+                    && !cfg!(feature = "eval-scheduler-start")
+                    && !crate::engine::scheduler::admitted(request_id)
+                {
                     return Err(Error::NotPorted("internal scheduler registration"));
                 }
                 if callbacks.len() != 1 {

@@ -86,7 +86,10 @@ pub fn handle_completion(
     if start.run_id.is_empty() && start.attempt <= 0 {
         return Err(ServiceError::failed_precondition("start not dispatched"));
     }
-    let serial=!closed && start.manual && manual::tracked(start.overlap_policy) && active::pending(&ctx.as_context(),root).is_ok();
+    let serial = !closed
+        && start.manual
+        && manual::tracked(start.overlap_policy)
+        && active::pending(&ctx.as_context(), root).is_ok();
     let workflow_id = start.workflow_id.clone();
     let outcome = completion
         .outcome
@@ -227,8 +230,12 @@ pub fn handle_completion(
             next.desired_time = completion.close_time;
         }
     } else if serial {
-        if let Some(next)=i.buffered_starts.iter_mut().find(|b|b.attempt<=0 && manual::tracked(b.overlap_policy)){
-            next.desired_time=completion.close_time;
+        if let Some(next) = i
+            .buffered_starts
+            .iter_mut()
+            .find(|b| b.attempt <= 0 && manual::tracked(b.overlap_policy))
+        {
+            next.desired_time = completion.close_time;
         }
     } else if !automatic && !settled(i) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
@@ -244,8 +251,8 @@ pub fn handle_completion(
         i.buffered_starts.drain(first..end);
     }
     if serial {
-        manual::select(ctx,root,inv)?;
-        retry::add_tasks(ctx,inv)?;
+        manual::select(ctx, root, inv)?;
+        retry::add_tasks(ctx, inv)?;
     }
     log(ctx, inv, format!("recording completed action: {id}"))?;
     if closed {

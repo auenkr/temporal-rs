@@ -47,7 +47,10 @@ impl SideEffectTaskHandler for Execute {
             );
         }
         let starts = &i.buffered_starts;
-        Ok((starts.len() == 1 || starts.iter().all(|b|waiting(b) || (b.manual && manual::tracked(b.overlap_policy))))
+        Ok((starts.len() == 1
+            || starts
+                .iter()
+                .all(|b| waiting(b) || (b.manual && manual::tracked(b.overlap_policy))))
             && starts
                 .iter()
                 .any(|b| retry::eligible(i, b) && b.completed.is_some() == b.has_callback))
@@ -436,9 +439,16 @@ pub(super) fn pending<'a>(
     let supported = |b: &BufferedStart| {
         if b.manual {
             if manual::tracked(b.overlap_policy) {
-                return schedule.state.as_ref().is_some_and(|v|v.paused) && manual::valid(s,b)
-                    && if b.run_id.is_empty() { b.attempt>=-1 && b.start_time.is_none() && !b.has_callback && b.completed.is_none() }
-                       else {b.attempt>0 && b.start_time.is_some() && b.has_callback};
+                return schedule.state.as_ref().is_some_and(|v| v.paused)
+                    && manual::valid(s, b)
+                    && if b.run_id.is_empty() {
+                        b.attempt >= -1
+                            && b.start_time.is_none()
+                            && !b.has_callback
+                            && b.completed.is_none()
+                    } else {
+                        b.attempt > 0 && b.start_time.is_some() && b.has_callback
+                    };
             }
             return waiting(b) && manual::valid(s, b);
         }
@@ -464,7 +474,11 @@ pub(super) fn pending<'a>(
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
-        || i.buffered_starts.iter().filter(|b|manual::tracked(b.overlap_policy)&&b.attempt>0&&b.completed.is_none()).count()>1
+        || i.buffered_starts
+            .iter()
+            .filter(|b| manual::tracked(b.overlap_policy) && b.attempt > 0 && b.completed.is_none())
+            .count()
+            > 1
         || !i.buffered_starts.iter().all(supported)
     {
         return Err(invalid());
@@ -484,19 +498,34 @@ pub fn requests(
         _ => Tweakables::default().max_actions_per_execution as usize,
     };
     let ready = starts.iter().filter(|b| retry::eligible(i, b)).take(limit);
-    ready.map(|b| dispatch_request(ctx, root,b)).collect()
+    ready.map(|b| dispatch_request(ctx, root, b)).collect()
 }
 
-pub(super) fn dispatch_request(ctx:&Context<'_>,root:Handle<Scheduler>, b:&BufferedStart)->Result<StartWorkflowExecutionRequest,ServiceError>{
-    let s=ctx.data(root)?;
-    if !manual::tracked(b.overlap_policy){return request(s,b)}
-    if !manual::valid(s,b) || b.attempt<=0 || !b.run_id.is_empty() {return Err(invalid())}
-    let reference=crate::component_ref::ComponentRef::root(ctx.execution_key().clone(),archetype());
-    let mut r=start_request(s,b,reference.serialize()).map_err(|e|ServiceError::internal(e.to_string()))?;
-    r.workflow_id_reuse_policy=temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
-    if let Some(last)=ctx.data_field(root,completion::LAST)? {
-        r.last_completion_result=last.success.clone().filter(|p|p!=&Default::default()).map(|p|temporal_proto::temporal::api::common::v1::Payloads{payloads:vec![p]});
-        r.continued_failure=last.failure.clone();
+pub(super) fn dispatch_request(
+    ctx: &Context<'_>,
+    root: Handle<Scheduler>,
+    b: &BufferedStart,
+) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    let s = ctx.data(root)?;
+    if !manual::tracked(b.overlap_policy) {
+        return request(s, b);
+    }
+    if !manual::valid(s, b) || b.attempt <= 0 || !b.run_id.is_empty() {
+        return Err(invalid());
+    }
+    let reference =
+        crate::component_ref::ComponentRef::root(ctx.execution_key().clone(), archetype());
+    let mut r = start_request(s, b, reference.serialize())
+        .map_err(|e| ServiceError::internal(e.to_string()))?;
+    r.workflow_id_reuse_policy =
+        temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
+    if let Some(last) = ctx.data_field(root, completion::LAST)? {
+        r.last_completion_result = last
+            .success
+            .clone()
+            .filter(|p| p != &Default::default())
+            .map(|p| temporal_proto::temporal::api::common::v1::Payloads { payloads: vec![p] });
+        r.continued_failure = last.failure.clone();
     }
     Ok(r)
 }

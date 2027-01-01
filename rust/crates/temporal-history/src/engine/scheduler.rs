@@ -388,19 +388,32 @@ impl WorkflowApi {
         shard.assert_ownership().await?;
         // Authorize only the normalized request reconstructed from this live transfer.
         // A different History process cannot consume a local authorization.
-        let _permits=attempts.iter().filter(|(_,r)|!r.completion_callbacks.is_empty()).map(|(_,r)|{
-            let mut request=r.clone();
-            use temporal_proto::temporal::api::enums::v1::{WorkflowIdConflictPolicy,TaskQueueKind};
-            request.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::Fail);
-            request.task_queue.as_mut().ok_or_else(||Error::invalid_argument("missing scheduler queue"))?.kind=TaskQueueKind::Normal as i32;
-            self.prepare_start(&request.namespace.clone(),&mut request)?;
-            Permit::issue(api::StartWorkflowExecutionRequest{
-                namespace_id:task.workflow_key.namespace_id.clone(),
-                continued_failure:request.continued_failure.take(),last_completion_result:request.last_completion_result.take(),
-                start_request:Some(request),attempt:1,
-                first_workflow_task_backoff:Some(Default::default()),..Default::default()
+        let _permits = attempts
+            .iter()
+            .filter(|(_, r)| !r.completion_callbacks.is_empty())
+            .map(|(_, r)| {
+                let mut request = r.clone();
+                use temporal_proto::temporal::api::enums::v1::{
+                    TaskQueueKind, WorkflowIdConflictPolicy,
+                };
+                request.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::Fail);
+                request
+                    .task_queue
+                    .as_mut()
+                    .ok_or_else(|| Error::invalid_argument("missing scheduler queue"))?
+                    .kind = TaskQueueKind::Normal as i32;
+                self.prepare_start(&request.namespace.clone(), &mut request)?;
+                Permit::issue(api::StartWorkflowExecutionRequest {
+                    namespace_id: task.workflow_key.namespace_id.clone(),
+                    continued_failure: request.continued_failure.take(),
+                    last_completion_result: request.last_completion_result.take(),
+                    start_request: Some(request),
+                    attempt: 1,
+                    first_workflow_task_backoff: Some(Default::default()),
+                    ..Default::default()
+                })
             })
-        }).collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         let calls: Vec<_> = attempts
             .into_iter()
             .map(|(attempt, request)| {
@@ -1088,31 +1101,43 @@ fn stale_rejection_is_one_log_record() {
 
 // Short-lived, single-use, exact-envelope admission. The guard removes unused
 // decisions on cancellation as well as on normal RPC completion.
-static IN_FLIGHT:std::sync::Mutex<std::collections::BTreeMap<String,Option<api::StartWorkflowExecutionRequest>>>=std::sync::Mutex::new(std::collections::BTreeMap::new());
+static IN_FLIGHT: std::sync::Mutex<
+    std::collections::BTreeMap<String, Option<api::StartWorkflowExecutionRequest>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 struct Permit(String);
 impl Permit {
-    fn issue(input:api::StartWorkflowExecutionRequest)->Result<Self>{
-        let id=input.start_request.as_ref().unwrap().request_id.clone();
-        let mut map=IN_FLIGHT.lock().unwrap();
-        if map.contains_key(&id){return Err(Error::unavailable("scheduler transfer in progress"))}
-        map.insert(id.clone(),Some(input));
+    fn issue(input: api::StartWorkflowExecutionRequest) -> Result<Self> {
+        let id = input.start_request.as_ref().unwrap().request_id.clone();
+        let mut map = IN_FLIGHT.lock().unwrap();
+        if map.contains_key(&id) {
+            return Err(Error::unavailable("scheduler transfer in progress"));
+        }
+        map.insert(id.clone(), Some(input));
         Ok(Self(id))
     }
 }
 impl Drop for Permit {
-    fn drop(&mut self){IN_FLIGHT.lock().unwrap().remove(&self.0);}
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
 }
 
 tokio::task_local! {pub(super) static REGISTRATION: String;}
-pub(super) fn claim(input:&api::StartWorkflowExecutionRequest)->Option<String>{
-    let r=input.start_request.as_ref()?;
-    if r.completion_callbacks.is_empty(){return None}
-    let mut map=IN_FLIGHT.lock().unwrap();
-    let slot=map.get_mut(&r.request_id)?;
-    if slot.as_ref()!=Some(input){return None}
+pub(super) fn claim(input: &api::StartWorkflowExecutionRequest) -> Option<String> {
+    let r = input.start_request.as_ref()?;
+    if r.completion_callbacks.is_empty() {
+        return None;
+    }
+    let mut map = IN_FLIGHT.lock().unwrap();
+    let slot = map.get_mut(&r.request_id)?;
+    if slot.as_ref() != Some(input) {
+        return None;
+    }
     slot.take();
     Some(r.request_id.clone())
 }
-pub(crate) fn admitted(id:&str)->bool{
-    REGISTRATION.try_with(|current|current==id).unwrap_or(false)
+pub(crate) fn admitted(id: &str) -> bool {
+    REGISTRATION
+        .try_with(|current| current == id)
+        .unwrap_or(false)
 }

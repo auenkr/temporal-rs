@@ -627,11 +627,15 @@ impl WorkflowApi {
         let run_id = Uuid::new_v4().to_string();
         let mut previous = None;
         let mut initial_branch = None;
-        let permit=super::scheduler::claim(&input);
+        let permit = super::scheduler::claim(&input);
         let mut response = loop {
-            let mut state = if let Some(id)=&permit {
-                super::scheduler::REGISTRATION.sync_scope(id.clone(),||self.new_run(&shard,&namespace,&input,&run_id,None))?
-            }else{self.new_run(&shard,&namespace,&input,&run_id,None)?};
+            let mut state = if let Some(id) = &permit {
+                super::scheduler::REGISTRATION.sync_scope(id.clone(), || {
+                    self.new_run(&shard, &namespace, &input, &run_id, None)
+                })?
+            } else {
+                self.new_run(&shard, &namespace, &input, &run_id, None)?
+            };
             if let Some(token) = initial_branch.take() {
                 state.set_current_branch_token(token)?;
             } else {

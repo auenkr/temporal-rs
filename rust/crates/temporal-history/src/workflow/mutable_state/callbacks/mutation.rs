@@ -317,8 +317,11 @@ impl MutableState {
                 let inherited = self.inherited_scheduler_id(&state.request_id, &nexus.header);
                 // A Go or Rust manual start persists the registration under
                 // the workflow start request ID. Never admit a token on shape alone.
-                let started = self.execution_state().request_ids.get(&state.request_id)
-                    .is_some_and(|r|r.event_type==EventType::WorkflowExecutionStarted as i32)
+                let started = self
+                    .execution_state()
+                    .request_ids
+                    .get(&state.request_id)
+                    .is_some_and(|r| r.event_type == EventType::WorkflowExecutionStarted as i32)
                     && temporal_chasm::scheduler::manual_request_id(&state.request_id);
                 if !started && !attached && !enabled && inherited.is_none() {
                     return Err(unsupported());
