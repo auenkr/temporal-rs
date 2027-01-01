@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import threading
 import time
+import traceback
 
 if os.environ.get('GITHUB_ACTIONS') != 'true':
     raise SystemExit('disposable runner only')
@@ -536,14 +537,23 @@ def live_case(first, second):
     es('/' + indexes[0], {'mappings': {'properties': {
         **base, 'EvalRoute': {'type': 'keyword'}, 'EvalCount': {'type': 'long'}}}})
     es('/' + indexes[1], {'mappings': {'properties': {**base, 'EvalCount': {'type': 'keyword'}}}}, port=19202)
-    row = sql(db, "SELECT encode(data,'hex') FROM cluster_metadata_info WHERE cluster_name='active'")
-    assert row
+    config = dual_config(db, indexes)
+    # The first server on a database stores the metadata row of its cluster.
+    query = "SELECT encode(data,'hex') FROM cluster_metadata_info WHERE cluster_name='active'"
+    with (results / f'{db}-bootstrap.log').open('w') as log:
+        with services(config, log, 'matching') as proc:
+            deadline = time.monotonic() + 45
+            while not (row := sql(db, query)):
+                assert time.monotonic() < deadline and proc.poll() is None, log.name
+                time.sleep(.2)
+            time.sleep(5)
+    row = sql(db, query)
+    sql(db, 'TRUNCATE cluster_membership')
     row = helper('attributes', row, indexes[0], 'EvalRoute=Keyword,EvalCount=Int')
     row = helper('attributes', row, indexes[1], 'EvalCount=Keyword')
     sql(db, f"UPDATE cluster_metadata_info SET data=decode('{row}','hex') WHERE cluster_name='active'")
     for i, index in enumerate(indexes):
         assert 'Keyword01' not in field_types(index, 19200 + 2*i)
-    config = dual_config(db, indexes)
     dynamic = tmp / 'single-dynamic.yaml'
     settings = json.loads(dynamic.read_text())
     settings['system.secondaryVisibilityWritingMode'] = [{'value': 'off'}]
@@ -984,11 +994,23 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
             dual_case('rust', 'go', 0)
             dual_case('go', 'go', 1, inline=True)
             dual_case('rust', 'rust', 1, inline=True)
-            live = [live_case('go', 'rust'), live_case('rust', 'go')]
+            # These groups share no state. Report every failure of a run, and fail it.
+            broken = []
+
+            def attempt(case, *args):
+                try:
+                    return case(*args)
+                except Exception:
+                    traceback.print_exc()
+                    broken.append((case.__name__, args))
+                    routes[19214].update(dual=False, target=None, down=None)
+
+            live = [attempt(live_case, *pair) for pair in [('go', 'rust'), ('rust', 'go')]]
+            closed = [attempt(matching_handoff, first, second, completer) for completer in ('go', 'rust')
+                      for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]]
+            assert not broken, broken
             assert live[0] == live[1], live
             print('Live writing mode and divergent mapping parity', live[0])
-            closed = [matching_handoff(first, second, completer) for completer in ('go', 'rust')
-                      for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]]
             assert all(rows == closed[0] for rows in closed), closed
             print('Completion of polled workflow tasks by both History languages', closed[0])
         go = compare('go')

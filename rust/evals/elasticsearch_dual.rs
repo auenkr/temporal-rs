@@ -68,8 +68,8 @@ async fn live_writing_mode() {
     let request = DeleteWorkflowExecutionRequest::default();
     println!();
     for mode in ["unset", "dual", "on", "bogus", "dual", "off", "on"] {
-        let _setting =
-            (mode != "unset").then(|| client.override_value("system.secondaryVisibilityWritingMode", mode));
+        let _setting = (mode != "unset")
+            .then(|| client.override_value("system.secondaryVisibilityWritingMode", mode));
         let before = (m.primary.calls(), m.secondary.calls());
         dual.delete_workflow_execution(&request).await.unwrap();
         println!(
@@ -131,11 +131,16 @@ async fn shadow_deadlines() {
             .await
             .unwrap();
         let main = start.elapsed() < Duration::from_millis(300);
-        let early = timeout(Duration::from_millis(300), events.recv()).await.is_ok();
+        let early = timeout(Duration::from_millis(300), events.recv())
+            .await
+            .is_ok();
         if close {
             m.dual.close().await;
         }
-        let end = timeout(Duration::from_secs(4), events.recv()).await.unwrap().unwrap();
+        let end = timeout(Duration::from_secs(4), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
         // In units of 600 ms, to leave room for a slow runner.
         let units = start.elapsed().as_millis() / 600;
         println!("shadow-case {name} main={main} early={early} end={end} units={units}");

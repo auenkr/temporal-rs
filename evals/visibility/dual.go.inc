@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync/atomic"
 	"go.temporal.io/api/serviceerror"
+	"sync/atomic"
 	"testing"
 	"time"
 

@@ -88,8 +88,7 @@ pub fn scope<F: Future>(
     future: F,
 ) -> impl Future<Output = F::Output> {
     let headers = headers.into();
-    let deadline =
-        deadline().or_else(|| Instant::now().checked_add(grpc_timeout(&headers)?));
+    let deadline = deadline().or_else(|| Instant::now().checked_add(grpc_timeout(&headers)?));
     DEADLINE.scope(deadline, CURRENT.scope(headers, future))
 }
 
