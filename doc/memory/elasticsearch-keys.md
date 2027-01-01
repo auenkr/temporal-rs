@@ -224,3 +224,5 @@ The disposable companion injects one retryable error on the first attempt to del
 ### Lost AddTasks response
 
 The disposable worker substitutes a retryable error for the first successful AddTasks result. It saves the submitted blob and blocks the matching retry before dispatch until the next sequential History owner verifies the original running job and both DLQ entries. The original owner must exit cleanly with a committed audit row and a real-time Elasticsearch hit before the gate opens. Count worker calls independently of committed rows, bulk creates and updates, distinct execution IDs and final restart writes. This models loss at the activity boundary after a successful RPC, without a network proxy or changes to production services.
+
+Run 53080515896 stopped in the earlier Rust→Go control before response-loss coverage. The final Rust restart discovered stopped companion ports and timed out during membership bootstrap. Keep the same companion process alive through the final History restart in active-job cases. Leave membership rows, ownership checks and timeouts intact.

@@ -386,7 +386,8 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
             assert es(f'/{index}/_doc/{neighbor}') == peer
             if depth:
                 assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
-    trace.append(run(first, index, 'settled', (0, 0), db))
+        # Keep bootstrap members reachable through the final ownership check.
+        trace.append(run(first, index, 'settled', (0, 0), db))
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()

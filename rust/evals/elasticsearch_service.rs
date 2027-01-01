@@ -520,10 +520,16 @@ async fn service(settled: bool, outage: bool) {
         .await
         .unwrap();
         assert!(status.success());
-        let expected = if std::env::var_os("LOSE_ADD").is_some() && std::env::var("PARTIAL_START").as_deref()==Ok("1") {2} else {1};
+        let expected = if std::env::var_os("LOSE_ADD").is_some()
+            && std::env::var("PARTIAL_START").as_deref() == Ok("1")
+        {
+            2
+        } else {
+            1
+        };
         let version = eventually("redriven visibility submission", async || {
             let versions = target.versions.lock().unwrap();
-            (versions.len()>=expected).then(|| *versions.iter().max().unwrap())
+            (versions.len() >= expected).then(|| *versions.iter().max().unwrap())
         })
         .await;
         checkpoint(&db, version).await;
