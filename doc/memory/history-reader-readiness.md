@@ -1120,3 +1120,31 @@ final success required the durable minimum beyond SyncHSM and the same 13
 passive events. Go controls used zero shard update intervals; Rust retained
 normal timing. The LOW History intentionally repeats the latest batch, not
 a second cancellation. This tests source migration, not receiver bootstrap.
+
+## Graceful sender interchange between LOW History and SyncHSM
+
+Focused Actions `53071128938` (`6b137cb10`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap`) passed Go→Rust and Rust→Go on both
+2→4 and 4→2. Matching stayed up. Pinned Go registered and replicated a
+loopback completion callback with `history.enableCHASMCallbacks=false`;
+Rust does not support initial legacy callback registration. For Rust→Go,
+Rust took over at the pending cancellation restart before generating the
+migration. Wait for both directions' ACKs before registration: in run
+`53068227190` the reverse reader was ready before the forward sender opened.
+Zero shard update intervals are fixture-only. No remote bootstrap changes.
+
+The relay delivered natural LOW History 3145736 and withheld SyncHSM
+3145737 and its later LOW watermarks. HIGH advanced independently. After
+SIGTERM and successful Wait, before launching the other binary, durable
+overall/high/low remained `[3145737,3145738,3145737]`. Range 3→4 resumed
+at SyncHSM, not History. All four reached `[4194304,4194304,4194304]` and
+retained aggregate ACK 4194304 on another reconnect, one ordinary HIGH,
+one LOW History replay, one forwarded SyncHSM and exactly 13 matching events.
+
+Go rebuild assigns a local request ID (`53066975064`); compare decoded
+`callbacks.Callback/1-1-0` across databases excluding only that ID. Wire
+children must match the source including request ID with transition count
+sanitized to 1 (`workflow.SanitizeStateMachineNode`). After reconnect the
+passive database tree must match its own original bytes including local ID,
+STANDBY state and zero attempts. This proves nonempty equal-state replay,
+not application of a newer callback transition or callback dispatch.
