@@ -154,7 +154,9 @@ func (b *reconnectBatch) afterWave(ctx context.Context, wave int, pending map[st
 			fmt.Printf("cleanup wave=%d original_rows=%d pending=%d first_pending=%d last_id=%d\n", wave, old, len(pending), first, b.cleanup.lastID)
 			if wave == refillWave {
 				b.cleanup.oldCount = old
-				return b.checkAck(ctx, "refill", 1, first)
+				// SQL CreateTasks locks the lease but returns UpdatedMetadata=false.
+				// Require durable progress at graceful stop, not on append.
+				return b.checkAck(ctx, "refill", 0, first)
 			}
 			return b.checkAck(ctx, "wave", 0, first)
 		}
