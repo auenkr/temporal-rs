@@ -55,6 +55,51 @@ func (r cassandraSignalRow) contains(id string) bool {
 	return false
 }
 
+// After an outage, wait until Frontend and Matching are heard of again. New
+// processes of Go and Rust look for a cluster only among the hosts that wrote a
+// heartbeat in the last 20 seconds. Heartbeats are up to 15 seconds apart and
+// fail without a quorum, so a replacement can start a ring of its own.
+func cassandraHeartbeats(t *testing.T, ctx context.Context) {
+	t.Helper()
+	cluster := gocql.NewCluster("172.29.48.11")
+	cluster.Keyspace = "global_active"
+	cluster.Consistency = gocql.LocalQuorum
+	cluster.NumConns = 1
+	db, err := cluster.CreateSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	since := time.Now()
+	logged := false
+	err = awaitRestore(ctx, "survivors heard of again", func(attempt context.Context) error {
+		latest := map[int16]time.Time{}
+		rows := db.Query(`SELECT rpc_port,last_heartbeat FROM cluster_membership WHERE membership_partition=0`).WithContext(attempt).Iter()
+		var port int16
+		var at time.Time
+		for rows.Scan(&port, &at) {
+			if at.After(latest[port]) {
+				latest[port] = at
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		frontend, matching := latest[6933], latest[6935]
+		if !logged {
+			logged = true
+			t.Logf("heartbeats after the outage: Frontend %v ago, Matching %v ago", since.Sub(frontend), since.Sub(matching))
+		}
+		if !frontend.After(since) || !matching.After(since) {
+			return fmt.Errorf("last heartbeats: Frontend %v, Matching %v", frontend, matching)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Return a check to run on the replacement before completing the held token.
 func cassandraLiveCut(t *testing.T, ctx context.Context, c *restoreCluster, signal *wf.SignalWorkflowExecutionRequest) func() {
 	t.Helper()

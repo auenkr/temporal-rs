@@ -131,6 +131,9 @@ func TestCassandraHistoryCertification(t *testing.T) {
 			check(ring.Run())
 		}
 	}
+	if os.Getenv("HISTORY_RF3") == "true" {
+		cassandraHeartbeats(t, ctx)
+	}
 	c.peers[1] = launch(goBin, "history-go", "history")
 	check(c.swap(ctx, rust, "frontend-rust"))
 	replay()
@@ -146,6 +149,9 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	token = poll()
 	before = history(7)
 	replay = cut(finish)
+	if live {
+		cassandraHeartbeats(t, ctx)
+	}
 	check(stopRestoreServer(c.peers[0]))
 	c.peers[0] = nil
 	c.peers[0] = launch(goBin, "matching-go", "matching")
