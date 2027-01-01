@@ -189,7 +189,12 @@ impl ExecutionStore for Executions {
         let s = &r.new_workflow_snapshot;
         let mut writes = Writes::default();
         let run = namespace(&s.run_id)?;
-        let k = key(r.shard_id, &s.namespace_id, &s.workflow_id, current_id(r.archetype_id))?;
+        let k = key(
+            r.shard_id,
+            &s.namespace_id,
+            &s.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         match r.mode {
             CreateWorkflowMode::BrandNew => {
                 writes.current(k, run, &s.execution_state, s.last_write_version, None, None)?
@@ -221,7 +226,12 @@ impl ExecutionStore for Executions {
         let m = &r.update_workflow_mutation;
         let run = namespace(&m.run_id)?;
         let mut writes = Writes::default();
-        let k = key(r.shard_id, &m.namespace_id, &m.workflow_id, current_id(r.archetype_id))?;
+        let k = key(
+            r.shard_id,
+            &m.namespace_id,
+            &m.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         if r.mode == UpdateWorkflowMode::BypassCurrent {
             match self.current_row(k.clone()).await {
                 Ok(c) if c.run_id == m.run_id => {
@@ -277,7 +287,12 @@ impl ExecutionStore for Executions {
         r: &ConflictResolveWorkflowExecutionRequest,
     ) -> Result<()> {
         let s = &r.reset_workflow_snapshot;
-        let k = key(r.shard_id, &s.namespace_id, &s.workflow_id, current_id(r.archetype_id))?;
+        let k = key(
+            r.shard_id,
+            &s.namespace_id,
+            &s.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         let mut writes = Writes::default();
         writes.replace(r.shard_id, s, &self.0)?;
         if let Some(m) = &r.current_workflow_mutation {
@@ -355,7 +370,12 @@ impl ExecutionStore for Executions {
         Ok(())
     }
     async fn delete_current_workflow_execution(&self, r: &WorkflowKeyRequest) -> Result<()> {
-        let mut k = key(r.shard_id, &r.namespace_id, &r.workflow_id, current_id(r.archetype_id))?;
+        let mut k = key(
+            r.shard_id,
+            &r.namespace_id,
+            &r.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         k.push(uuid(&r.run_id)?);
         self.0
             .query_unpaged(
@@ -370,8 +390,13 @@ impl ExecutionStore for Executions {
         &self,
         r: &WorkflowKeyRequest,
     ) -> Result<GetCurrentExecutionResponse> {
-        self.current_row(key(r.shard_id, &r.namespace_id, &r.workflow_id, current_id(r.archetype_id))?)
-            .await
+        self.current_row(key(
+            r.shard_id,
+            &r.namespace_id,
+            &r.workflow_id,
+            current_id(r.archetype_id),
+        )?)
+        .await
     }
     async fn get_workflow_execution(
         &self,
