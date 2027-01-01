@@ -597,3 +597,43 @@ cover arbitrary layouts or create a consistent snapshot. A concurrent change
 between pages, GETs or owner startup can invalidate the result. Keep ownership
 and writes quiescent, discard partial results and repeat from the first page
 after any change. Stock Go does not enforce this eval or its refusal decision.
+
+## Task-derived inventory and reused workflow IDs
+
+[Focused Actions run 53095471863](https://github.com/auenkr/temporal-rs/actions/runs/53095471863)
+at c3ef7c84e passed all 31 sequential cases and the Rust policy test. This
+supersedes the fixed manifest in `rust_go_inventory`. The single-run
+`preflight` control retains its known layout.
+
+Read category 5 SQL rows across shards one at a time in primary-key order,
+checking the window total and terminal page. Decode ArchivalTaskInfo and
+validate encoding, task type and row ID. Scope by namespace and derive the
+generation prefix from workflow ID, run ID and close version. Fetch each
+exact run with SkipArchival before stopping History. Require an execution
+on that shard with the matching identity and next event ID, contiguous live
+events and matching termination version. Rescan after graceful exit and
+require the same task set and protobuf contents. Do not require the old run
+to be current. A live successor reused the earlier workflow ID in this run.
+
+Follow one-key LIST pages to completion, require every pending run before
+GET, then check consecutive parts, headers, all ordered events and the last
+marker against those live histories. Never infer coverage from LIST alone.
+The ten refusal paths include a missing entire run, an interrupted task scan
+and missing live evidence. Both workflows remained intact on refusal. After
+repair both readers returned ten original events across two archived runs,
+resumed both multipart cursors and read the new successor live. The captured
+old task failed exact-run validation after cleanup even though one physical
+row remained. A physical row alone cannot establish pending work. Refuse
+ambiguous evidence rather than silently excluding it or using a newer run.
+
+Run 53092835162 exposed a fixture fault leaking from LIST into GET. Keep
+LIST omissions separate from body faults and assert the refusal reason.
+
+Limits include a disposable PostgreSQL schema, a single namespace, Proto3
+archive tasks, path-safe IDs, terminated unbranched histories and small
+part counts in lexical numeric order. Unexpected generations, empty evidence
+or unsupported layouts fail closed. This does not discover a workflow absent
+from both task scans, establish queue acknowledgement, or provide atomic
+SQL and storage snapshots. OFFSET pages can race concurrent writes. Quiesce
+owners and storage through handoff, repeat on change, and retain independent
+trusted evidence. Stock Go does not enforce the eval.
