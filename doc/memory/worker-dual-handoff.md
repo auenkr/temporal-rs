@@ -115,3 +115,40 @@ Pacing alone cannot fence a live source. The external admission gate and
 cooperating launcher are assumptions. This test covers a delayed successful
 reply with durable attribution. It does not establish safety for discarded
 replies, missing durable data or unfenced production traffic.
+
+## Original cancellation success permanently discarded
+
+Set `lose_reply=true` to enable the live and delayed-exit controls together
+with reply loss. All three manual inputs default to false. This mode uses the
+same external admission gate and 0.072 operations per second as the live test.
+After History accepts the held request with both stores offline, the isolated
+Frontend records `lost` and returns `Unavailable`. It never delivers the
+original success. A later RPC can obtain its own response. The gate permits
+only the same namespace, workflow, run, deterministic request ID, identity
+and reason through the closed boundary after an explicit retry permit.
+Other targets remain fenced until the launcher authorizes the successor.
+
+[Focused run 53092195263](https://github.com/auenkr/temporal-rs/actions/runs/53092195263)
+passed four jobs at `cdc3348be72fca64df8f81f03be7ec7e83928db3`. The final
+follow-up restores manual dispatch. Both restoration orders exercised both
+Go → Rust → Go and Rust → Go → Rust. Each of four Go and four Rust source
+cases recorded exactly one matching retry at the Frontend. This is an RPC
+count. It does not identify which client retry layer issued the request.
+
+* All eight admitted keys matched the lost success, retry and exact stopped
+  run. The handoff guard independently checked the persisted History winner.
+  Rust also required the original unconfirmed intent and matching confirmed
+  winner. Go targets had no Rust intent.
+* Acquisition and recovery remained denied with the live source and again
+  after reap until explicit PID resolution. All eight release replays returned
+  `already-released` without changing successor ownership.
+* Each job retained 11 unique target pairs and request IDs, checkpoints four
+  and eight, one cancellation event per selected run, two exclusions and
+  11/11 credits on attempt three. SQL showed 11 canceled and three completed
+  executions. See `claims.log`, `lost`, `retry-*`, `summary.txt`, `journal.txt`
+  and `sql-*.txt` in the four `dual-*` artifacts.
+
+This covers losing the original success with intact History and eventual
+retry connectivity. It does not cover losing every subsequent response,
+erased History or absent external admission control. No runtime change was
+needed.
