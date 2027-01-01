@@ -221,8 +221,8 @@ impl Receiver {
         let mut blocked: Option<(String, String, Error)> = None;
         let mut deadline = tokio::time::Instant::now();
         loop {
-            if blocked.is_some() && tokio::time::Instant::now() >= deadline {
-                return Err(blocked.unwrap().2);
+            if let Some((_, _, error)) = &blocked && tokio::time::Instant::now() >= deadline {
+                return Err(error.clone());
             }
             let message = tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if blocked.is_some() => {
