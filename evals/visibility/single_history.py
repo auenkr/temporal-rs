@@ -36,6 +36,16 @@ class Hold:
         self.rejected = []
 
 
+class Cut:
+    """Closes the connections of the bulk requests to one store until it is restored.
+
+    The store never sees them, or applies them if `deliver` is set and only the response is lost."""
+    def __init__(self, deliver=False):
+        self.deliver = deliver
+        self.count = 0
+        self.restored = threading.Event()
+
+
 def bulk_actions(body):
     """The operation and target of every action in a bulk request."""
     actions = []
@@ -84,7 +94,13 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
         hold = (route or {}).get('holds', {}).get(port) if operation == '_bulk' else None
-        if hold:
+        cut = isinstance(hold, Cut) and not hold.restored.is_set()
+        if cut:
+            hold.count += 1
+            if not hold.deliver:
+                self.close_connection = True
+                return
+        if isinstance(hold, Hold):
             # Shorter than the 30 s that both servers wait for an acknowledgement.
             late = hold.released.is_set()
             hold.arrived.set()
@@ -132,6 +148,9 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 for op in json.loads(decoded)['items']:
                     item = next(iter(op.values()))
                     items.append((item['_id'], item['status'], item.get('error', {}).get('type')))
+            if cut:
+                self.close_connection = True
+                return
             self.send_response(res.status)
             for name, value in res.getheaders():
                 if name.lower() not in omit:

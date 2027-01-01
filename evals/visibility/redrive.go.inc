@@ -72,6 +72,15 @@ func main() {
 	case "refresh":
 		refresh(os.Args[2:])
 		return
+	case "start":
+		startWorkflow(os.Args[2], os.Args[3], os.Args[4])
+		return
+	case "finish", "delete", "purge", "refreshed":
+		changeWorkflow(os.Args[1], os.Args[2])
+		return
+	case "listed":
+		listed(os.Args[2:])
+		return
 	case "dlq", "redrive":
 		visibilityDLQ(os.Args[1] == "redrive")
 		return
@@ -971,4 +980,78 @@ func publicRedelivery(path string) {
 	for _, event := range events.History.Events {
 		fmt.Println(event.EventId, event.EventType)
 	}
+}
+
+// Start a workflow with both custom attributes and print its document ID.
+func startWorkflow(id, value, count string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	number, err := strconv.ParseInt(count, 10, 64)
+	check(err)
+	reply, err := client.StartWorkflowExecution(ctx, &frontend.StartWorkflowExecutionRequest{
+		Namespace: "local", WorkflowId: id, WorkflowType: &api.WorkflowType{Name: "visibility-eval"},
+		TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
+		Identity:  "visibility-eval", RequestId: "visibility-start-" + id,
+		SearchAttributes: &api.SearchAttributes{IndexedFields: map[string]*api.Payload{
+			"EvalRoute": sadefs.MustEncodeValue(value, enum.INDEXED_VALUE_TYPE_KEYWORD),
+			"EvalCount": sadefs.MustEncodeValue(number, enum.INDEXED_VALUE_TYPE_INT),
+		}},
+	})
+	check(err)
+	fmt.Println(id + "~" + reply.RunId)
+}
+
+// Terminate or delete one workflow through the public API, delete it with all its records through the
+// AdminService, or try to refresh its tasks.
+func changeWorkflow(action, doc string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	wid, run, _ := strings.Cut(doc, "~")
+	execution := &api.WorkflowExecution{WorkflowId: wid, RunId: run}
+	conn := dial("7233")
+	defer conn.Close()
+	operators := admin.NewAdminServiceClient(conn)
+	switch action {
+	case "finish":
+		_, err := client.TerminateWorkflowExecution(ctx, &frontend.TerminateWorkflowExecutionRequest{Namespace: "local", WorkflowExecution: execution, Reason: "closed by the fixture", Identity: "visibility-eval"})
+		check(err)
+	case "delete":
+		_, err := client.DeleteWorkflowExecution(ctx, &frontend.DeleteWorkflowExecutionRequest{Namespace: "local", WorkflowExecution: execution})
+		check(err)
+	case "purge":
+		reply, err := operators.DeleteWorkflowExecution(ctx, &admin.DeleteWorkflowExecutionRequest{Namespace: "local", Execution: execution})
+		check(err)
+		fmt.Printf("purge %s warnings=%d\n", wid, len(reply.Warnings))
+	case "refreshed":
+		_, err := operators.RefreshWorkflowTasks(ctx, &admin.RefreshWorkflowTasksRequest{NamespaceId: localID, Execution: execution})
+		fmt.Printf("refresh %s code=%s\n", wid, status.Code(err))
+	}
+}
+
+// What the current read store answers for some workflow IDs.
+func listed(ids []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	query := "WorkflowId IN ('" + strings.Join(ids, "', '") + "')"
+	page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: query, PageSize: 50})
+	check(err)
+	var rows []string
+	for _, row := range page.Executions {
+		fields := row.GetSearchAttributes().GetIndexedFields()
+		rows = append(rows, fmt.Sprintf("%s %s closed=%t events=%d route=%s count=%s", row.Execution.WorkflowId, row.Status, row.CloseTime != nil, row.HistoryLength, fields["EvalRoute"].GetData(), fields["EvalCount"].GetData()))
+	}
+	sort.Strings(rows)
+	for _, state := range []string{"Running", "Terminated"} {
+		time.Sleep(300 * time.Millisecond)
+		total, err := client.CountWorkflowExecutions(ctx, &frontend.CountWorkflowExecutionsRequest{Namespace: "local", Query: query + " AND ExecutionStatus = '" + state + "'"})
+		check(err)
+		rows = append(rows, fmt.Sprintf("%s=%d", state, total.Count))
+	}
+	fmt.Println(strings.Join(rows, "\n"))
 }
