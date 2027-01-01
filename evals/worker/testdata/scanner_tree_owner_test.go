@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	hist "go.temporal.io/api/history/v1"
 	p "go.temporal.io/server/api/persistence/v1"
@@ -21,7 +22,6 @@ import (
 	"os"
 	"testing"
 	"time"
-	"github.com/stretchr/testify/assert"
 )
 
 const scannerTreeSchema = `
@@ -153,7 +153,7 @@ func treeFixture(t *testing.T, ctx context.Context, db *pgx.Conn, fork, late boo
 			require.NoError(t, db.QueryRow(ctx, `SELECT ARRAY(SELECT node_id FROM
  (TABLE expected_node EXCEPT TABLE history_node) d WHERE tree_id=$1 AND
  ((branch_id=$2 AND node_id=4) OR (branch_id=$3 AND node_id IN (5,6))) ORDER BY node_id)`, tree[:], root[:], target[:]).Scan(&missing))
-			t.Logf("stage=%s inherited_missing=%v",stage,missing)
+			t.Logf("stage=%s inherited_missing=%v", stage, missing)
 			require.Equal(t, delta, len(missing))
 		}
 		assert.Zero(t, delta)
