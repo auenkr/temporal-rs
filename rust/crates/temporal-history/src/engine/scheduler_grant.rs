@@ -1,6 +1,6 @@
 //! One irreversible dispatch decision per isolated History fixture.
 mod history;
-pub(super) use history::adopt;
+pub(super) use history::{adopt, reject_unmatched};
 pub(crate) mod owner;
 mod postgres;
 use super::*;
@@ -77,10 +77,9 @@ impl WorkflowApi {
         &self,
         key: &WorkflowKey,
         mut request: StartWorkflowExecutionRequest,
-        source_version: i64,
+        (source_version, source_range): (i64, i64),
         transfer_id: i64,
         transfer: &crate::tasks::Chasm,
-        source_range: i64,
         existing: Option<&str>,
     ) -> Result<()> {
         if !key.workflow_id.starts_with(PREFIX)

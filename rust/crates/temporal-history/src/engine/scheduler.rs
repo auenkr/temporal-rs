@@ -716,7 +716,10 @@ impl WorkflowApi {
                     let existing = if super::scheduler_grant::adopting() {
                         bound.task_queue.as_mut().ok_or_else(|| Error::invalid_argument("missing scheduler queue"))?.kind =
                             temporal_proto::temporal::api::enums::v1::TaskQueueKind::Normal as i32;
-                        Some(super::scheduler_grant::adopt(shard.as_ref(), &key.namespace_id, &mut bound).await?)
+                        let cases = super::scheduler_grant::reject_unmatched(shard.as_ref(), &key.namespace_id, &bound).await?;
+                        let run = super::scheduler_grant::adopt(shard.as_ref(), &key.namespace_id, &mut bound).await?;
+                        scheduler_marker!("scheduler adoption checked {} {} {}", bound.request_id, run, cases);
+                        Some(run)
                     } else {
                         None
                     };
@@ -739,7 +742,7 @@ impl WorkflowApi {
                             ),
                         ] {
                             if self
-                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c, source_range, existing.as_deref())
+                                .issue_scheduler_grant(key, bound.clone(), (snapshot, source_range), transfer, c, existing.as_deref())
                                 .await
                                 .is_ok()
                             {
@@ -752,7 +755,7 @@ impl WorkflowApi {
                             task.task_id
                         );
                     }
-                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c, source_range, existing.as_deref())
+                    self.issue_scheduler_grant(key, bound.clone(), (version, source_range), task.task_id, c, existing.as_deref())
                         .await?;
                     let mut altered = bound.clone();
                     altered.input = None;
@@ -766,6 +769,31 @@ impl WorkflowApi {
                         _ => {
                             return Err(Error::internal("scheduler grant negative control failed"));
                         }
+                    }
+                    if existing.is_some() {
+                        // The receiver must refuse creation as well, even
+                        // while a live decision exists for the real target.
+                        let mut missing = bound.clone();
+                        missing.workflow_id.push_str("-missing");
+                        let mut replaced = bound.clone();
+                        replaced.request_id.push_str("-other");
+                        replaced.completion_callbacks = vec![temporal_chasm::nexus::generate_callback(
+                            root.serialize(),
+                            &replaced.request_id,
+                            true,
+                        )];
+                        for (probe, message) in [
+                            (missing, "scheduler grant mismatch"),
+                            (replaced, "scheduler registration mismatch"),
+                        ] {
+                            match frontend.start_workflow_execution(tonic::Request::new(probe)).await {
+                                Err(err)
+                                    if err.code() == tonic::Code::InvalidArgument
+                                        && err.message() == message => {}
+                                _ => return Err(Error::internal("unmatched scheduler target accepted")),
+                            }
+                        }
+                        scheduler_marker!("scheduler adoption refused {} 2", bound.request_id);
                     }
                     if !super::scheduler_grant::recovering() {
                         scheduler_marker!(

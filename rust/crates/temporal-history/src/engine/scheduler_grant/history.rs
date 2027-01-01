@@ -99,6 +99,55 @@ pub(in crate::engine) async fn adopt(
     Ok(lookup.run_id)
 }
 
+// Run before every adoption. Each altered expectation must fail against the
+// persisted Go target, and none may create or select another run.
+pub(in crate::engine) async fn reject_unmatched(
+    shard: &dyn ShardContext,
+    namespace: &str,
+    request: &StartWorkflowExecutionRequest,
+) -> Result<usize> {
+    let failed = |name: &str| Error::internal(format!("scheduler adoption accepted {name}"));
+    let mut missing = request.clone();
+    missing.workflow_id.push_str("-missing");
+    if !matches!(
+        adopt(shard, namespace, &mut missing).await,
+        Err(Error::Persistence(
+            temporal_persistence::PersistenceError::NotFound(_)
+        ))
+    ) {
+        return Err(failed("missing target"));
+    }
+    let edits: [(&str, fn(&mut StartWorkflowExecutionRequest)); 7] = [
+        ("request", |r| r.request_id.push_str("-other")),
+        ("type", |r| r.workflow_type = None),
+        ("queue", |r| r.task_queue = None),
+        ("input", |r| r.input = None),
+        ("retry", |r| {
+            r.retry_policy = match r.retry_policy.take() {
+                Some(_) => None,
+                None => Some(Default::default()),
+            }
+        }),
+        ("timeout", |r| {
+            r.workflow_run_timeout = Some(prost_types::Duration {
+                seconds: 12_345,
+                nanos: 0,
+            })
+        }),
+        ("callback", |r| r.completion_callbacks.clear()),
+    ];
+    for (name, edit) in edits {
+        let mut altered = request.clone();
+        edit(&mut altered);
+        if !matches!(adopt(shard, namespace, &mut altered).await,
+            Err(Error::Service(err)) if err.to_string().contains("unmatched scheduler target"))
+        {
+            return Err(failed(name));
+        }
+    }
+    Ok(edits.len() + 1)
+}
+
 pub(super) async fn receipt(
     shard: &dyn ShardContext,
     target: &WorkflowKey,

@@ -212,6 +212,14 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
              END { exit (rejected != 1 || created != 1-native || adopted+0 != native+0 || replay != 2 + committed ||
                          length(ids) != 1 || length(runs) != 1) }'
     fi
+    if [[ ${SCHEDULER_GO_TARGET:-} == 1 ]]; then
+      # The issuing and recovering processes each check the persisted Go run
+      # and refuse missing or mismatched targets before continuing.
+      grep -rh '^scheduler adoption ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-adoption.txt" |
+        awk '$3 == "checked" { if (NF != 6 || $6 != 8) bad=1; checked++; ids[$4]++; runs[$5]++ }
+             $3 == "refused" { if (NF != 5 || $5 != 2) bad=1; refused++; ids[$4]++ }
+             END { exit (bad || checked < 2 || refused != 2 || length(ids) != 1 || length(runs) != 1) }'
+    fi
     # Both Rust owners must send from a fresh record and reject the same
     # transfer after committing backoff. Log files may arrive out of order.
     grep -rh 'scheduler source ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-source.txt" |
