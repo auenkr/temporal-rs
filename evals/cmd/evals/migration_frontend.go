@@ -38,6 +38,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 		rows  []migrationTarget
 		token []byte
 	}
+	inflight := os.Getenv("MIGRATION_INFLIGHT") == "true"
 	ties := os.Getenv("MIGRATION_TIES") == "true"
 	var first page
 	var baseline []migrationTarget
@@ -47,9 +48,9 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	for phase, impl := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if phase > 0 {
 			roles := []string{"frontend"}
-			if os.Getenv("MIGRATION_HISTORY") == "true" {
+			if inflight || os.Getenv("MIGRATION_HISTORY") == "true" {
 				roles = []string{"history", "frontend"}
-				if os.Getenv("MIGRATION_MATCHING") == "true" {
+				if inflight || os.Getenv("MIGRATION_MATCHING") == "true" {
 					roles = []string{"matching", "history", "frontend"}
 				}
 				if impl == cluster.Go {
@@ -117,6 +118,17 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := wait(query, 0); err != nil {
 				return err
 			}
+		}
+		if inflight {
+			if err := conn.Close(); err != nil {
+				return err
+			}
+			if err := inflightMigrationPhase(ctx, c, ns, impl, phase); err != nil {
+				return err
+			}
+			continue
+		}
+		if phase == 0 {
 			if os.Getenv("MIGRATION_COMPLETED") == "true" {
 				if err := completedMigrationSeeds(ctx, c, ns, expected); err != nil {
 					return err
@@ -576,4 +588,39 @@ func completedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string,
 		return err
 	}
 	return json.Unmarshal(data, &expected)
+}
+
+// Each process exits before the next owner is allowed to poll its private queue.
+func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl string, phase int) error {
+	dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	binary := os.Getenv("GO_SERVER")
+	if impl == cluster.Rust {
+		binary = os.Getenv("NAMESPACE_FRONTEND")
+	}
+	want, err := os.Stat(binary)
+	if err != nil {
+		return err
+	}
+	pids := c.PIDs()
+	for _, role := range []string{"frontend", "history", "matching"} {
+		actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pids[role]))
+		if err != nil || !os.SameFile(want, actual) {
+			return fmt.Errorf("unexpected %s %s pid %d", impl, role, pids[role])
+		}
+	}
+	fmt.Printf("Inflight owner=%s frontend=%d history=%d matching=%d\n", impl, pids["frontend"], pids["history"], pids["matching"])
+	stages := [][]string{{"control", "pause-go-rust"}, {"finish-go-rust", "pause-rust-go"}, {"finish-rust-go"}}
+	for _, stage := range stages[phase] {
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
+		out, err := cmd.CombinedOutput()
+		fmt.Print(string(out))
+		if err != nil {
+			return fmt.Errorf("inflight %s: %w", stage, err)
+		}
+	}
+	return nil
 }

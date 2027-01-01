@@ -2,9 +2,12 @@ package migration
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"strings"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -20,6 +23,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
@@ -368,7 +372,8 @@ func completedMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) 
 
 func TestCompletedMigrationSeeds(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-	require.Equal(t, "true", os.Getenv("MIGRATION_COMPLETED"))
+	inflight := os.Getenv("MIGRATION_INFLIGHT") == "true"
+	require.True(t, inflight || os.Getenv("MIGRATION_COMPLETED") == "true")
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
 	require.Equal(t, "temporal_visibility_business_ids", os.Getenv("VISIBILITY_DBNAME"))
 	ns, writer, dir := os.Getenv("SEED_NAMESPACE"), os.Getenv("SEED_WRITER"), os.Getenv("LIST_CAPTURE_DIR")
@@ -380,6 +385,17 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		kind, ids = "MigrationSeed", []int{5, 1, 4, 2, 0, 3}
 	}
 	queue := ns + "-completed-" + writer
+	stage := os.Getenv("SEED_STAGE")
+	pause, finish := false, false
+	if inflight {
+		require.Contains(t, []string{"control", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
+		pause, finish = strings.HasPrefix(stage, "pause-"), strings.HasPrefix(stage, "finish-")
+		direction := strings.TrimPrefix(strings.TrimPrefix(stage, "pause-"), "finish-")
+		queue = ns + "-" + direction
+		kind, ids = "MigrationSeed", []int{map[string]int{"control": 6, "go-rust": 0, "rust-go": 1}[direction]}
+		worker.SetStickyWorkflowCacheSize(0)
+	}
+	prefix := filepath.Join(dir, queue)
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	var mu sync.Mutex
@@ -390,7 +406,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		deliveries[key]++
 	}
 	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns, Identity: queue}
-	matching := os.Getenv("MIGRATION_MATCHING") == "true"
+	matching := inflight || os.Getenv("MIGRATION_MATCHING") == "true"
 	if matching {
 		observe := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
 			if err := invoke(ctx, method, req, reply, cc, options...); err != nil {
@@ -413,7 +429,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	cli, err := client.DialContext(ctx, opts)
 	require.NoError(t, err)
 	defer cli.Close()
-	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true})
+	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true, LocalActivityWorkerOnly: pause})
 	w.RegisterWorkflowWithOptions(completedMigrationSeed, workflow.RegisterOptions{Name: kind})
 	w.RegisterActivityWithOptions(func(ctx context.Context, input []byte) ([]byte, error) {
 		if matching {
@@ -430,8 +446,39 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	input := []byte("seed\x00\xff" + ns)
 	for _, n := range ids {
 		id := fmt.Sprintf("migration-%d", n)
-		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 2 * time.Minute}, kind, input)
-		require.NoError(t, err)
+		var run client.WorkflowRun
+		if finish {
+			raw, err := os.ReadFile(prefix + ".run")
+			require.NoError(t, err)
+			require.NotEmpty(t, raw)
+			run = cli.GetWorkflow(ctx, id, string(raw))
+		} else {
+			run, err = cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 2 * time.Minute}, kind, input)
+			require.NoError(t, err)
+		}
+		if pause {
+			it := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var before historypb.History
+			for len(before.Events) < 5 {
+				require.True(t, it.HasNext())
+				event, err := it.Next()
+				require.NoError(t, err)
+				before.Events = append(before.Events, event)
+			}
+			scheduled := before.Events[4].GetActivityTaskScheduledEventAttributes()
+			require.Equal(t, queue, scheduled.GetTaskQueue().GetName())
+			stop()
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, map[string]int{fmt.Sprintf("workflow/%s/%d", run.GetRunID(), before.Events[2].EventId): 1}, deliveries)
+			waitForMigrationTask(t, ctx, queue, id, run.GetRunID(), before.Events[4].EventId)
+			data, err := proto.Marshal(&before)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(prefix+".before.pb", data, 0600))
+			require.NoError(t, os.WriteFile(prefix+".run", []byte(run.GetRunID()), 0600))
+			t.Logf("Migration durable pause %s id=%s run=%s scheduled=%d deliveries=0", stage, id, run.GetRunID(), before.Events[4].EventId)
+			return
+		}
 		var result []byte
 		require.NoError(t, run.Get(ctx, &result))
 		require.Equal(t, append([]byte("completed:result:activity:"), input...), result)
@@ -447,6 +494,13 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		}
 		e := h.Events
 		require.Len(t, e, 11)
+		if finish {
+			data, err := os.ReadFile(prefix + ".before.pb")
+			require.NoError(t, err)
+			var before historypb.History
+			require.NoError(t, proto.Unmarshal(data, &before))
+			require.True(t, proto.Equal(&before, &historypb.History{Events: e[:5]}), "scheduled history changed")
+		}
 		start := e[0].GetWorkflowExecutionStartedEventAttributes()
 		require.Equal(t, id, start.GetWorkflowId())
 		require.Equal(t, run.GetRunID(), start.GetOriginalExecutionRunId())
@@ -464,7 +518,9 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		completed := e[10].GetWorkflowExecutionCompletedEventAttributes()
 		for _, index := range []int{2, 8} {
 			require.NotNil(t, e[index].GetWorkflowTaskStartedEventAttributes())
-			wantDeliveries[fmt.Sprintf("workflow/%s/%d", run.GetRunID(), e[index].EventId)] = 1
+			if !finish || index == 8 {
+				wantDeliveries[fmt.Sprintf("workflow/%s/%d", run.GetRunID(), e[index].EventId)] = 1
+			}
 		}
 		for _, key := range []string{"activity/", "execute/"} {
 			wantDeliveries[key+run.GetRunID()+"/"+scheduled.GetActivityId()] = 1
@@ -479,7 +535,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		data, err := json.Marshal(semantic)
 		require.NoError(t, err)
 		path := filepath.Join(dir, "go-completed-control.json")
-		if writer == "go" {
+		if writer == "go" && !finish {
 			require.NoError(t, os.WriteFile(path, data, 0600))
 		} else {
 			control, err := os.ReadFile(path)
@@ -487,7 +543,11 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			require.JSONEq(t, string(control), string(data))
 			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&h)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "rust-writer-"+run.GetRunID()+".pb"), raw, 0600))
+			file := filepath.Join(dir, "rust-writer-"+run.GetRunID()+".pb")
+			if finish {
+				file = prefix + ".after.pb"
+			}
+			require.NoError(t, os.WriteFile(file, raw, 0600))
 		}
 		t.Logf("Migration completed writer verified writer=%s id=%s run=%s events=%d", writer, id, run.GetRunID(), len(e))
 	}
@@ -496,11 +556,54 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		require.Equal(t, wantDeliveries, deliveries)
-		t.Logf("Migration deliveries verified writer=%s workflow_tasks=%d activity_tasks=%d executions=%d", writer, 2*len(ids), len(ids), len(ids))
+		t.Logf("Migration deliveries verified writer=%s stage=%s workflow_tasks=%d activity_tasks=%d executions=%d", writer, stage, len(deliveries)-2*len(ids), len(ids), len(ids))
 	}
-	if writer == "rust" {
+	if writer == "rust" && !inflight {
 		data, err := json.Marshal(runs)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "completed.json"), data, 0600))
 	}
+}
+
+// Read the private queue only. A scheduled event alone does not prove Matching
+// has persisted the activity before the service processes are replaced.
+func waitForMigrationTask(t *testing.T, ctx context.Context, queue, id, run string, event int64) {
+	t.Helper()
+	require.Equal(t, "temporal_business_ids", os.Getenv("DBNAME"))
+	key := hex.EncodeToString([]byte(queue))
+	for deadline := time.Now().Add(25 * time.Second); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
+		var cmd *exec.Cmd
+		var selectRows string
+		switch os.Getenv("SQL_PORT") {
+		case "33306":
+			selectRows = "SELECT HEX(data) FROM %s WHERE LOCATE(UNHEX('" + key + "'),task_queue_id)>0"
+			cmd = exec.CommandContext(ctx, "mysql", "--no-defaults", "-N", "-B", "-h", "127.0.0.1", "-P", "33306", "-u", "root", "temporal_business_ids")
+			cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+		case "5432":
+			selectRows = "SELECT encode(data,'hex') FROM %s WHERE position(decode('" + key + "','hex') in task_queue_id)>0"
+			cmd = exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", "temporal", "temporal_business_ids")
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		default:
+			t.Fatal("unexpected SQL port")
+		}
+		cmd.Stdin = strings.NewReader(fmt.Sprintf(selectRows+" UNION ALL "+selectRows+";\n", "tasks", "tasks_v2"))
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		matches := 0
+		for _, row := range strings.Fields(string(out)) {
+			data, err := hex.DecodeString(row)
+			require.NoError(t, err)
+			var task persistencespb.AllocatedTaskInfo
+			require.NoError(t, proto.Unmarshal(data, &task))
+			info := task.GetData()
+			if info.GetWorkflowId() == id && info.GetRunId() == run && info.GetScheduledEventId() == event {
+				matches++
+			}
+		}
+		if matches > 0 {
+			require.Equal(t, 1, matches)
+			return
+		}
+	}
+	t.Fatalf("missing durable activity %s/%s event %d", id, run, event)
 }
