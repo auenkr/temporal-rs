@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -12,6 +13,7 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -86,13 +88,22 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			identities["worker-1-0"], identities["worker-1-1"] = true, true
 		}
 		var tokens [][]byte
+		cut, refresh := queueBatch/2, -1
 		for i := 0; i <= queueBatch; i++ {
-			if i%(queueBatch/2) == 0 || replacements != nil && i == queueBatch/2+2 {
-				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities)
-				if err != nil {
+			if i == 0 || i == cut || i == refresh || i == queueBatch {
+				canAdvance := replacements != nil && (i == cut && cut < queueBatch/2+3 || i == refresh && refresh < cut+5)
+				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities, canAdvance)
+				if errors.Is(err, errPendingAck) {
+					if i == cut {
+						cut++
+					} else {
+						refresh++
+					}
+				} else if err != nil {
 					return fmt.Errorf("phase=%d: %w", phase, err)
 				}
-				if replacements != nil && i == queueBatch/2 {
+				if replacements != nil && i == cut {
+					refresh = cut + 2
 					next := replacements[phase]
 					if err := c.SwapMatching(ctx, next); err != nil {
 						return err
@@ -103,7 +114,7 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 						}
 					}
 					clear(identities)
-					after, err := awaitMultipart(ctx, ns, next, queue.Name, apis, kind, int64(len(pending)), identities)
+					after, err := awaitMultipart(ctx, ns, next, queue.Name, apis, kind, int64(len(pending)), identities, false)
 					if err != nil || before != after {
 						return fmt.Errorf("phase=%d %s to %s hints=%v then %v: %v", phase, owner, next, before, after, err)
 					}
@@ -116,7 +127,7 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			}
 			api := apis[i%2]
 			identity := fmt.Sprintf("worker-%d-%d", kind, i%2)
-			if replacements != nil && i >= queueBatch/2 {
+			if refresh >= 0 {
 				identity += "-fresh"
 			}
 			identities[identity] = true
@@ -164,12 +175,24 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			}
 		}
 	}
+	for id, run := range runs {
+		ex := &common.WorkflowExecution{WorkflowId: id, RunId: run}
+		if err := verifyDrainedHistory(ctx, ns, ex, apis); err != nil {
+			return fmt.Errorf("final history %s: %w", run, err)
+		}
+	}
+	fmt.Printf("Drained histories runs=%d frontends=%d\n", len(runs), len(apis))
 	return nil
 }
 
-func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool) ([2]int64, error) {
+// FIFO acknowledgement only advances through a contiguous prefix. A paused
+// queue can need another delivery before its estimate catches up.
+var errPendingAck = errors.New("partial backlog still above pending count")
+
+func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool, canAdvance bool) ([2]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	start := time.Now()
 	for {
 		var views [2]queueSnapshot
 		for i, api := range apis {
@@ -180,6 +203,11 @@ func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.Workf
 			views[i] = s
 		}
 		a, b := views[0], views[1]
+		if canAdvance && time.Since(start) >= 6*time.Second && a.legacy > n && a.legacy < queueBatch &&
+			a.matches(a.legacy, identities) && b.matches(a.legacy, identities) && a.hints == b.hints {
+			fmt.Printf("Partial backlog awaiting acknowledgement pending=%d hints=%v\n", n, a.hints)
+			return a.hints, errPendingAck
+		}
 		if a.matches(n, identities) && b.matches(n, identities) && a.hints == b.hints && maps.Equal(a.local[0], b.local[0]) && maps.Equal(a.local[1], b.local[1]) {
 			fmt.Printf("Multipart matching=%s type=%d expected=%d go=%+v rust=%+v\n", owner, kind, n, a, b)
 			return a.hints, nil
@@ -190,4 +218,50 @@ func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.Workf
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+func verifyDrainedHistory(ctx context.Context, ns string, ex *common.WorkflowExecution, apis []wf.WorkflowServiceClient) error {
+	want := []enums.EventType{
+		enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, enums.EVENT_TYPE_ACTIVITY_TASK_STARTED, enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+		enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+	}
+	var first *wf.GetWorkflowExecutionHistoryResponse
+	for peer, api := range apis {
+		res, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: ex})
+		if err != nil {
+			return err
+		}
+		events := res.GetHistory().GetEvents()
+		if len(events) != len(want) || len(res.NextPageToken) != 0 {
+			return fmt.Errorf("peer %d expected one page of %d events, got %d", peer, len(want), len(events))
+		}
+		for i, event := range events {
+			if event.GetEventId() != int64(i+1) || event.GetEventType() != want[i] {
+				return fmt.Errorf("peer %d unexpected event at %d: %v", peer, i, event)
+			}
+		}
+		for _, i := range []int{2, 8} {
+			started := events[i].GetWorkflowTaskStartedEventAttributes()
+			done := events[i+1].GetWorkflowTaskCompletedEventAttributes()
+			if started.GetScheduledEventId() != int64(i) || done.GetScheduledEventId() != int64(i) || done.GetStartedEventId() != int64(i+1) {
+				return fmt.Errorf("peer %d broken workflow task links at %d", peer, i+1)
+			}
+		}
+		scheduled := events[4].GetActivityTaskScheduledEventAttributes()
+		started := events[5].GetActivityTaskStartedEventAttributes()
+		done := events[6].GetActivityTaskCompletedEventAttributes()
+		if scheduled.GetActivityId() != "probe" || scheduled.GetWorkflowTaskCompletedEventId() != 4 ||
+			started.GetScheduledEventId() != 5 || started.GetAttempt() != 1 || done.GetScheduledEventId() != 5 || done.GetStartedEventId() != 6 ||
+			events[10].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 10 {
+			return fmt.Errorf("peer %d broken activity or close event links", peer)
+		}
+		if first != nil && !proto.Equal(first.History, res.History) {
+			return fmt.Errorf("Frontend histories differ")
+		}
+		first = res
+	}
+	return nil
 }

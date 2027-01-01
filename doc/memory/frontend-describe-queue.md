@@ -162,3 +162,40 @@ ID. Activity tokens acquired before replacement also completed afterward.
 No service changes were needed. This checks observed delivery under graceful
 sequential ownership. It does not establish exactly-once execution under
 crashes, overlapping owners, or lost completion replies.
+
+## Rust History and final event checks
+
+[Run 53072377892](https://github.com/auenkr/temporal-rs/actions/runs/53072377892)
+passed `a2b13968e` with driver `2216e022d` on `wip/jan01-check-history-drain`.
+The two isolated mid-drain jobs selected pinned Go and Rust History through
+CHASM_RUST_HISTORY. Both rechecked History and Frontend processes at exit.
+Each included Go → Go, Go → Rust, Rust → Rust and Rust → Go for initial
+workflow, activity and final workflow tasks. Each of 24 sequential handoffs
+kept the same per-partition counts across shutdown. Poller history cleared,
+then reflected only the fresh identities. Both listeners agreed on all 120
+paired snapshots. Each of 192 runs delivered three first-attempt tasks, 576
+in total. Both Frontends returned equal history protobufs for each run.
+Check all 11 event types and consecutive IDs, the two workflow task chains,
+the probe activity and its links, and the close link to event 10. Separate
+History jobs use the same assertions on independent runs.
+
+A stationary partial backlog need not match the number of pending runs.
+[Run 53069369763](https://github.com/auenkr/temporal-rs/actions/runs/53069369763)
+saw 14 for 12 pending with Rust History and Rust Matching. Pacing polls by
+100 ms still yielded 11 for 10 pending with Rust History and Go Matching in
+[run 53071122397](https://github.com/auenkr/temporal-rs/actions/runs/53071122397).
+Go priTaskReader.ackTaskLocked and Rust FifoReader::ack_in_memory advance
+through a contiguous acknowledged prefix. This can explain an overestimate,
+but the logs did not establish the cause. No runtime change was justified.
+
+Removed pacing. After six seconds of observation, if both listeners agree
+on the partition hints, both aggregates equal their sum, identities match,
+and the sum is above pending but below the original total, allow one more
+verified delivery and remeasure. Allow at most three such advances at each
+partial checkpoint. Keep a 30-second limit per sample loop. Require exact
+counts at every accepted snapshot, with no advance between before and after
+restart or at full drain. Only one checkpoint moved in the passing matrix.
+With Rust History and Go → Go, hints 9/5 for 12 pending became 9/2 for 11
+after another delivery. Both sides retained 9/2 across replacement. The
+other 23 swaps occurred with 12 pending. The test does not guarantee exact
+approximate counts at every paused position or under crash recovery.

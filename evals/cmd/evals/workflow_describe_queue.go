@@ -30,6 +30,7 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 		for _, replacements := range [][]string{
 			{cluster.Go, cluster.Go, cluster.Go},
 			{cluster.Rust, cluster.Go, cluster.Rust},
+			{cluster.Rust, cluster.Rust, cluster.Rust},
 			{cluster.Go, cluster.Rust, cluster.Go},
 		} {
 			if err := multipartQueue(ctx, ns, owner, goAPI, rustAPI, c, replacements); err != nil {
