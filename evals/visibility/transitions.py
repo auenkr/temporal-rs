@@ -1,15 +1,20 @@
 """Changes under running History owners: writing modes during held bulk writes, search attribute
-registrations, internal errors with a DLQ, and workflow tasks through the public Frontend.
+registrations, internal errors with a DLQ, and workflow tasks through the public Frontend. Also the
+concurrent first start of two services, without History.
 
 Every case runs for pinned Go alone, both mixed orders and Rust alone. One owner follows the other on
 the same rows, and the traces must be equal."""
 from contextlib import contextmanager
 import http.server
 import json
+import os
+import signal
+import subprocess
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 import single_history as base
 from single_history import Hold, clone, documents, es, failures, field_types, helper, mapping, neighbor, sql, state
@@ -316,11 +321,101 @@ def public_case(edge, first, second):
     return trace
 
 
+@contextmanager
+def metadata_locked(db):
+    """Servers can read the metadata table, but wait before they write it. Yields the release."""
+    holder = subprocess.Popen(['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-U', 'postgres', '-d', db],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              env=dict(os.environ, PGPASSWORD='disposable'))
+
+    def release():
+        if holder.poll() is None:
+            holder.communicate('COMMIT;\n', timeout=15)
+        assert holder.returncode == 0, holder.returncode
+    try:
+        holder.stdin.write("BEGIN; LOCK TABLE cluster_metadata_info IN EXCLUSIVE MODE; SELECT 'locked';\n")
+        holder.stdin.flush()
+        assert holder.stdout.readline().strip() == 'locked'
+        yield release
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+
+
+def bootstrap_case(first, second):
+    """Two services find no metadata row. `first` creates it before `second` can write its own.
+
+    The second one in Go exits, and works after a restart. In Rust it goes on like that restart."""
+    db = f'bootstrap_{first}_{second}'
+    _, config = prepare(db)
+    other = base.tmp / 'transition-bootstrap.yaml'
+    text = config.read_text().replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001')
+    assert text.count('numHistoryShards: 1') == 1
+    other.write_text(text.replace('numHistoryShards: 1', 'numHistoryShards: 2'))
+    mismatch = 'mismatches persisted cluster metadata'
+
+    def until(condition, *procs):
+        deadline = time.monotonic() + 60
+        while not condition():
+            assert time.monotonic() < deadline and all(proc.poll() is None for proc in procs), db
+            time.sleep(.1)
+
+    def waiting(count):
+        return lambda: int(sql(db, """SELECT count(DISTINCT l.pid) FROM pg_locks l WHERE NOT l.granted
+            AND l.relation='cluster_metadata_info'::regclass
+            AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())""")) == count
+
+    def row():
+        return sql(db, "SELECT version, encode(data,'hex') FROM cluster_metadata_info")
+
+    def joined():
+        return sql(db, 'SELECT count(DISTINCT role) FROM cluster_membership') == '2'
+
+    assert not row()
+    path = base.results / f'{db}-second-{second}.log'
+    with (base.results / f'{db}-first-{first}.log').open('w') as log, path.open('w') as second_log:
+        with metadata_locked(db) as release, base.services(config, log, 'frontend', rust=first == 'rust') as winner:
+            until(waiting(1), winner)
+            exited = False
+            try:
+                with base.services(other, second_log, 'matching', rust=second == 'rust') as loser:
+                    until(waiting(2), winner, loser)
+                    loser.send_signal(signal.SIGSTOP)
+                    try:
+                        release()
+                        until(row, winner)
+                        created = row()
+                    finally:
+                        loser.send_signal(signal.SIGCONT)
+                    if second == 'go':
+                        assert loser.wait(60) != 0
+                        exited = True
+                    else:
+                        until(joined, winner, loser)
+            except AssertionError:
+                # The exit status of a server that lost in Go.
+                if not exited:
+                    raise
+            answer = path.read_text()
+            print(db, 'the second server', 'exited' if exited else 'continued', flush=True)
+            if exited:
+                assert 'Failed to apply cluster metadata.' in answer and mismatch not in answer, path
+                with (base.results / f'{db}-restarted-{second}.log').open('w') as restarted_log:
+                    with base.services(other, restarted_log, 'matching') as restarted:
+                        until(joined, winner, restarted)
+                answer = Path(restarted_log.name).read_text()
+            assert mismatch in answer and 'persistence.numHistoryShards' in answer, path
+            assert winner.poll() is None and row() == created, db
+    return [('version', created.split('|')[0]), 'both services joined one cluster', 'other shard count reported']
+
+
 def main():
     global route
     cases = {
         'inflight': [(inflight_case, pair) for pair in PAIRS],
         'registration': [(registration_case, pair) for pair in PAIRS],
+        'bootstrap': [(bootstrap_case, pair) for pair in PAIRS],
         'public': [(public_case, (edge, *pair)) for pair in PAIRS for edge in ('go', 'rust')],
     }[sys.argv[1]]
     answers, broken = {}, []
