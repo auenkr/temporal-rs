@@ -222,15 +222,28 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 	return r.waitAll(ctx, standby, true)
 }
 
+// Interleave the separate-shard control after the first blocked-pair probe.
+func probeLane(index int) int {
+	if index == 1 {
+		return 1
+	}
+	return 0
+}
+
 // Prepare closed workflows while the source is active. Their ordinary HIGH
 // history is withheld, and no LOW import is requested until both swaps finish.
 func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluster) error {
 	b := r.bootstrap
+	count := 2
+	if os.Getenv("RAW_LOW_BACKLOG") == "true" {
+		count = 9
+	}
+	r.probes = make([]*rawBootstrap, count)
 	for i := range r.probes {
 		req := smokeStartRequest(b.name)
 		for {
 			req.WorkflowId = "outage-progress-" + uuid.NewString()
-			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(i) {
+			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(probeLane(i)) {
 				break
 			}
 		}
@@ -278,14 +291,19 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			source.terminal.unsafe.Store(true)
 			return fmt.Errorf("unsafe independent progress blocked=%d low=%d persisted=%d", blocked, r.maxLow.Load(), samples[0].persisted)
 		}
-		samePending := false
+		sameVisible := 0
+		lastSame := r.task.Load()
 		for i, probe := range r.probes {
+			lane := probeLane(i)
 			var id int64
 			if observed, ok := r.probeIDs.Load(probe.run.RunId); ok {
 				event := observed.(*rawReport)
 				id = event.ID
-				if event.Shard != i+1 || id <= 0 || (i == 0 && id <= r.task.Load()) {
+				if event.Shard != lane+1 || id <= 0 || (lane == 0 && id <= lastSame) {
 					return fmt.Errorf("unexpected independent task pair=%d id=%d", event.Shard, id)
+				}
+				if lane == 0 {
+					lastSame = id
 				}
 			}
 			rows, err := probe.rows(call)
@@ -296,21 +314,22 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			if visible {
 				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
 				if err != nil || !proto.Equal(got, probe.want) || id == 0 {
-					return fmt.Errorf("independent current history pair=%d id=%d: %v", i+1, id, err)
+					return fmt.Errorf("independent current history pair=%d id=%d: %v", lane+1, id, err)
+				}
+				if lane == 0 {
+					sameVisible++
 				}
 			}
-			s := samples[i]
-			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, i+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
-			if held && i == 0 && !visible {
-				// Still sample the healthy pair on this pass.
-				samePending = true
-			}
-			if (!held || i == 1) && (!visible || !s.ready(id)) {
-				return fmt.Errorf("waiting for independent pair %d", i+1)
+			s := samples[lane]
+			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, lane+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
+			if (!held || lane == 1) && (!visible || !s.ready(id)) {
+				return fmt.Errorf("waiting for independent pair %d", lane+1)
 			}
 		}
-		if samePending {
-			return fmt.Errorf("unrelated same-shard workflow still blocked")
+		elapsed := time.Since(started)
+		fmt.Printf("LOW backlog held=%t visible=%d/%d elapsedMs=%d blocked=%d last=%d persisted=%d other=%d\n", held, sameVisible, len(r.probes)-1, elapsed.Milliseconds(), blocked, lastSame, samples[0].persisted, samples[1].persisted)
+		if sameVisible != len(r.probes)-1 {
+			return fmt.Errorf("same-shard progress %d/%d", sameVisible, len(r.probes)-1)
 		}
 		if held && time.Since(started) < 8*time.Second {
 			return fmt.Errorf("observing same-shard progress")

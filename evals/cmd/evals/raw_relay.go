@@ -170,7 +170,7 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
-	probes    [2]*rawBootstrap
+	probes    []*rawBootstrap
 	probeIDs  sync.Map
 	senderPID int
 	sender    string
