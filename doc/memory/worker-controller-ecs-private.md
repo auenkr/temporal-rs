@@ -1,4 +1,5 @@
 # Private Temporal activity delivery to the Rust loopback adapter
+For scheduled Go and mixed replacements see the [follow-up matrix](worker-controller-ecs-mixed.md). The results below describe the initial Rust-only run.
 
 The [Go driver](../../evals/worker/testdata/controller_ecs_private_test.go)
 starts the pinned Go server's `temporaltest` cluster with ephemeral SQLite,
