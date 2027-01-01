@@ -1,10 +1,12 @@
 name: Planned Matching deployment transition
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
         type: choice
-        options: [ramp, promotion]
+        options: [rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      TRANSITION_SCOPE: ${{ inputs.scope || 'ramp' }}
+      TRANSITION_SCOPE: ${{ inputs.scope || 'rollback' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -71,7 +73,15 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == ramp ]]; then
+            if [[ "$TRANSITION_SCOPE" == rollback ]]; then
+              test "$(wc -l < "$RESULTS/trace")" = 118
+              test "$(grep -c 'activity run=' "$RESULTS/live.log")" = 118
+              test "$(grep -c 'stage=0 ramp=75.0 pinned=false .*worker=private-green' "$RESULTS/trace")" = 12
+              for stage in {1..6}; do
+                test "$(grep -c "stage=$stage ramp=0.0 pinned=false .*worker=private-blue" "$RESULTS/trace")" = 16
+                test "$(grep -c "stage=$stage ramp=0.0 pinned=true .*worker=private-green" "$RESULTS/trace")" = 1
+              done
+            elif [[ "$TRANSITION_SCOPE" == ramp ]]; then
               test "$(wc -l < "$RESULTS/trace")" = 70
               for build in blue green; do
                 test "$(grep -c "pinned=true .*worker=private-$build" "$RESULTS/trace")" = 3
