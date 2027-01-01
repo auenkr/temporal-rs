@@ -1164,7 +1164,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
 	timeout := scenarioTimeout
-	if scenario.Name == "scheduler_transfer_retry" && os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "timeout" {
+	if scenario.Name == "scheduler_transfer_retry" && strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout") {
 		timeout = 5 * time.Minute
 	}
 	if scenario.Name == "scheduler_transfer_limit" || scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" || scenario.Name == "scheduler_timer_allow_all" || scenario.Name == "scheduler_delivery_retry" || scenario.Name == "scheduler_delivery_lost_ack" || scenario.Name == "scheduler_delivery_terminal" || scenario.Name == "scheduler_delivery_repeated" {
