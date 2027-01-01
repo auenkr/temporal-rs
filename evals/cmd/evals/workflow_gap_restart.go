@@ -23,7 +23,7 @@ import (
 
 // The isolated runner routes writes and the first public poll to child 1.
 // Subsequent polls go to the root to receive the forwarded head of the FIFO.
-func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string, goAPI, rustAPI wf.WorkflowServiceClient) error {
+func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string, goAPI, rustAPI wf.WorkflowServiceClient, swapHistory func() error) error {
 	db, err := workflowEvalDB(ctx)
 	if err != nil {
 		return err
@@ -38,6 +38,9 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	expiry := activity && os.Getenv("EVALS_ACTIVITY_GAP_EXPIRY") == "true"
 	canceled := activity && os.Getenv("EVALS_ACTIVITY_GAP_CANCEL") == "true"
 	startedCancel := activity && os.Getenv("EVALS_ACTIVITY_GAP_STARTED_CANCEL") == "true"
+	if swapHistory != nil && !startedCancel {
+		return fmt.Errorf("History handoff requires started cancellation")
+	}
 	if canceled && expiry || startedCancel && (expiry || canceled) {
 		return fmt.Errorf("choose one activity gap outcome")
 	}
@@ -96,6 +99,9 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 			return err
 		}
 		fmt.Printf("Gap durable %s to %s stage=%s ids=%v lease=%d ack=%d count=%d rows=%d\n", owner, next, stage, ids, current, info.AckLevel, info.ApproximateBacklogCount, rows)
+		if swapHistory != nil && lease != 0 && current != lease {
+			return fmt.Errorf("fixed Matching lease changed from %d to %d", lease, current)
+		}
 		if info.TaskType != kind || len(info.Subqueues) == 0 || info.Subqueues[0].AckLevel != info.AckLevel || info.AckLevel < ack || current < lease || stage == "reloaded" && current <= lease || gap && (info.AckLevel >= ids[0] || rows != 2) {
 			return fmt.Errorf("unexpected child checkpoint at %s", stage)
 		}
@@ -180,7 +186,13 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 					return err
 				}
 			}
-			if expiry {
+			if swapHistory != nil {
+				if err := swapHistory(); err != nil {
+					return err
+				}
+				identities["local"] = true
+				stage = "history"
+			} else if expiry {
 				pid := c.PIDs()["matching"]
 				if err := c.StopService("matching"); err != nil {
 					return err
@@ -226,6 +238,10 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 			return err
 		}
 	}
+	rootPollers := map[string]bool{"root": true}
+	if swapHistory != nil {
+		rootPollers["local"] = true
+	}
 	var head []byte
 	if startedCancel {
 		if err := heartbeat(true); err != nil {
@@ -236,6 +252,15 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 	}
 	if !expiry && !canceled {
+		if swapHistory != nil {
+			// Age the stable reader past the default deletion interval before
+			// closing the gap, without polling away the queued neighbor.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(17 * time.Second):
+			}
+		}
 		head, err = poll(0, "root")
 		if err != nil {
 			return err
@@ -265,7 +290,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err := emptyPoll(8 * time.Second); err != nil {
 		return err
 	}
-	if _, err := awaitMultipart(ctx, ns, next, q.Name, apis, kind, 0, map[string]bool{"root": true}, false); err != nil {
+	if _, err := awaitMultipart(ctx, ns, next, q.Name, apis, kind, 0, rootPollers, false); err != nil {
 		return err
 	}
 	if expiry || canceled {
@@ -279,10 +304,14 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	complete := func(i int, token []byte) error {
 		if startedCancel && i == 1 {
 			req := &wf.RespondActivityTaskCanceledRequest{Namespace: ns, TaskToken: token, Identity: "local", Details: payloads.EncodeString("gap-stopped")}
-			if _, err := rustAPI.RespondActivityTaskCanceled(ctx, req); err != nil {
+			finish, replay := rustAPI, goAPI
+			if swapHistory != nil && os.Getenv("CHASM_RUST_HISTORY") != "true" {
+				finish, replay = goAPI, rustAPI
+			}
+			if _, err := finish.RespondActivityTaskCanceled(ctx, req); err != nil {
 				return err
 			}
-			if _, err := goAPI.RespondActivityTaskCanceled(ctx, req); status.Code(err) != codes.NotFound {
+			if _, err := replay.RespondActivityTaskCanceled(ctx, req); status.Code(err) != codes.NotFound {
 				return fmt.Errorf("replayed cancellation: %v", err)
 			}
 			return gapWorkflowTask(ctx, goAPI, ns, workflowQueues[i], runs[i], nil, 14, false)
@@ -361,21 +390,23 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 		return nil
 	}
-	if err := replace("flushed", owner); err != nil {
-		return err
-	}
-	if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, map[string]bool{}, false); err != nil {
-		return err
-	}
-	if err := durable("empty", false); err != nil {
-		return err
+	if swapHistory == nil {
+		if err := replace("flushed", owner); err != nil {
+			return err
+		}
+		if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, map[string]bool{}, false); err != nil {
+			return err
+		}
+		if err := durable("empty", false); err != nil {
+			return err
+		}
 	}
 	// Let the reader age beyond the default deletion interval while checking
 	// for old work. No worker is waiting when the fresh write is submitted.
 	if err := emptyPoll(17 * time.Second); err != nil {
 		return err
 	}
-	if err := enqueue(2, owner, 1, map[string]bool{"root": true}); err != nil {
+	if err := enqueue(2, owner, 1, rootPollers); err != nil {
 		return err
 	}
 	if err := durable("fresh", false); err != nil {
@@ -391,13 +422,18 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err := emptyPoll(8 * time.Second); err != nil {
 		return err
 	}
-	if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, map[string]bool{"root": true}, false); err != nil {
+	if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 0, rootPollers, false); err != nil {
 		return err
 	}
 	for i := range runs {
 		if err := checkHistory(i); err != nil {
 			return err
 		}
+	}
+	if swapHistory != nil {
+		return awaitRestoreFor(ctx, 90*time.Second, "Gap stable Matching cleanup", func(context.Context) error {
+			return durable("final", false)
+		})
 	}
 	if err := replace("final", next); err != nil {
 		return err

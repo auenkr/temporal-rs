@@ -98,6 +98,57 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		return err
 	}
 	if held && os.Getenv("EVALS_DESCRIBE_QUEUE") == "true" {
+		if os.Getenv("EVALS_GAP_HISTORY") == "true" {
+			matching := os.Getenv("EVALS_FIXED_MATCHING")
+			if matching != cluster.Go && matching != cluster.Rust {
+				return fmt.Errorf("invalid fixed Matching %q", matching)
+			}
+			binary := os.Getenv("GO_SERVER")
+			if matching == cluster.Rust {
+				binary = os.Getenv("NAMESPACE_FRONTEND")
+			}
+			expected, err := os.Stat(binary)
+			if err != nil {
+				return err
+			}
+			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pids["matching"]))
+			if err != nil || !os.SameFile(actual, expected) {
+				return fmt.Errorf("unexpected Matching process %v: %v", pids, err)
+			}
+			rustConn, err := grpc.NewClient("passthrough:///"+signalRustAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+			if err != nil {
+				return err
+			}
+			defer rustConn.Close()
+			peer := cluster.Rust
+			if history == cluster.Rust {
+				peer = cluster.Go
+			}
+			for _, next := range []string{history, peer, peer, history} {
+				previous := history
+				swap := func() error {
+					if err := c.SwapHistory(ctx, next); err != nil {
+						return err
+					}
+					after := c.PIDs()
+					for role, pid := range pids {
+						if after[role] == 0 || (role == "history") != (after[role] != pid) {
+							return fmt.Errorf("unexpected process change: %v -> %v", pids, after)
+						}
+					}
+					pids["history"], history = after["history"], next
+					return verify()
+				}
+				if err := gapRestart(ctx, c, ns, matching, matching, api, wf.NewWorkflowServiceClient(rustConn), swap); err != nil {
+					return fmt.Errorf("History %s to %s: %w", previous, next, err)
+				}
+				if c.PIDs()["matching"] != pids["matching"] {
+					return fmt.Errorf("Matching changed during History handoff")
+				}
+				fmt.Printf("Gap History %s to %s matching=%s pid=%d rustCompletion=%s\n", previous, next, matching, pids["matching"], os.Getenv("CHASM_RUST_HISTORY"))
+			}
+			return verify()
+		}
 		if err := describeQueueModes(ctx, ns, api, c); err != nil {
 			return err
 		}
