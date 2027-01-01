@@ -239,8 +239,8 @@ impl Writes {
         if check {
             self.check_new = Some(run);
         }
-        if self.expected_run.is_none() {
-            self.expected_run = Some((run, s.db_record_version.wrapping_sub(1), s.condition));
+        if self.expected_runs.is_empty() {
+            self.expected_runs.insert(run,(s.db_record_version.wrapping_sub(1), s.condition));
         }
         let k = key(id, &s.namespace_id, &s.workflow_id, run)?;
         let mut args = k.clone();
@@ -292,7 +292,7 @@ impl Writes {
         };
         args.extend_from_slice(&k);
         let prev = m.db_record_version.wrapping_sub(1);
-        self.expected_run = Some((run, prev, m.condition));
+        self.expected_runs.insert(run,(prev, m.condition));
         let (column, expected) = if m.db_record_version == 0 {
             ("next_event_id", m.condition)
         } else {
@@ -419,9 +419,7 @@ impl Writes {
             .map(|(id, n)| {
                 Ok((
                     id.clone(),
-                    n.cassandra_blob
-                        .clone()
-                        .ok_or_else(|| unsupported("split CHASM node"))?,
+                    temporal_persistence::serialization::pack_chasm_node(n)?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -448,6 +446,43 @@ impl Writes {
                 args,
             );
         }
+        Ok(())
+    }
+}
+
+// Full snapshots replace every collection. Binding an empty map also removes
+// entries left by a previous owner without reading the old keys.
+impl Writes {
+    pub(super) fn replace(&mut self, id:i32,s:&WorkflowSnapshot,session:&Session)->Result<()> {
+        let row=WorkflowMutation{
+            namespace_id:s.namespace_id.clone(),workflow_id:s.workflow_id.clone(),run_id:s.run_id.clone(),
+            execution_info:s.execution_info.clone(),execution_state:s.execution_state.clone(),
+            next_event_id:s.next_event_id,db_record_version:s.db_record_version,condition:s.condition,
+            checksum:s.checksum.clone(),clear_buffered_events:true,..Default::default()
+        };
+        self.mutate(id,&row,session)?;
+        let k=key(id,&s.namespace_id,&s.workflow_id,namespace(&s.run_id)?)?;
+        let mut args=Vec::new();
+        fn add<K>(args:&mut Vec<CqlValue>,map:&BTreeMap<K,DataBlob>,key:fn(&K)->CqlValue)->Result<()> {
+            let encoding=map.values().next().map(|b|b.encoding_type).unwrap_or_default();
+            if map.values().any(|b|b.encoding_type!=encoding){return Err(PersistenceError::InvalidArgument("mixed Cassandra map encodings".into()))}
+            args.push(CqlValue::Map(map.iter().map(|(k,b)|(key(k),Blob(b.data.clone()))).collect()));
+            args.push(Text(encoding.as_str().into()));
+            Ok(())
+        }
+        add(&mut args,&s.activity_infos,|n|BigInt(*n))?;
+        add(&mut args,&s.timer_infos,|n|Text(n.clone()))?;
+        add(&mut args,&s.child_execution_infos,|n|BigInt(*n))?;
+        add(&mut args,&s.request_cancel_infos,|n|BigInt(*n))?;
+        add(&mut args,&s.signal_infos,|n|BigInt(*n))?;
+        let nodes=s.chasm_nodes.iter().map(|(p,n)|Ok((p.clone(),serialization::pack_chasm_node(n)?))).collect::<Result<BTreeMap<_,_>>>()?;
+        add(&mut args,&nodes,|n|Text(n.clone()))?;
+        args.push(CqlValue::Set(s.signal_requested_ids.iter().map(|s|uuid(s)).collect::<Result<_>>()?));
+        args.extend(k);
+        self.push(format!("UPDATE executions SET activity_map=?,activity_map_encoding=?,timer_map=?,timer_map_encoding=?,\
+            child_executions_map=?,child_executions_map_encoding=?,request_cancel_map=?,request_cancel_map_encoding=?,\
+            signal_map=?,signal_map_encoding=?,chasm_node_map=?,chasm_node_map_encoding=?,signal_requested=? WHERE {KEY}"),args);
+        self.tasks(id,&s.tasks);
         Ok(())
     }
 }

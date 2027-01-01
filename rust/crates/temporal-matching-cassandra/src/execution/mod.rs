@@ -57,7 +57,7 @@ struct Writes {
     args: Vec<Vec<CqlValue>>,
     expected_current: Option<Uuid>,
     check_new: Option<Uuid>,
-    expected_run: Option<(Uuid, i64, i64)>,
+    expected_runs: BTreeMap<Uuid, (i64, i64)>,
 }
 impl Writes {
     fn push(&mut self, sql: impl Into<String>, values: Vec<CqlValue>) {
@@ -123,8 +123,7 @@ impl Writes {
                     run_id: id.to_string(),
                     status: fields.state().unwrap_or_default().status,
                 });
-            } else if let Some((run, version, next)) = self.expected_run
-                && *id == run
+            } else if let Some(&(version, next)) = self.expected_runs.get(id)
             {
                 let db_record_version = fields.number("db_record_version");
                 let next_event_id = fields.number("next_event_id");
@@ -271,14 +270,45 @@ impl ExecutionStore for Executions {
         check()?;
         writes.commit(self, r.shard_id, r.range_id).await
     }
-    async fn conflict_resolve_workflow_execution(
-        &self,
-        _: &ConflictResolveWorkflowExecutionRequest,
-    ) -> Result<()> {
-        Err(unsupported("conflict resolution"))
+    async fn conflict_resolve_workflow_execution(&self,r:&ConflictResolveWorkflowExecutionRequest)->Result<()>{
+        workflow(r.archetype_id)?;
+        let s=&r.reset_workflow_snapshot;
+        let k=key(r.shard_id,&s.namespace_id,&s.workflow_id,CURRENT)?;
+        let mut writes=Writes::default();
+        writes.replace(r.shard_id,s,&self.0)?;
+        if let Some(m)=&r.current_workflow_mutation{
+            if m.namespace_id!=s.namespace_id || m.workflow_id!=s.workflow_id || m.run_id==s.run_id || r.mode==ConflictResolveWorkflowMode::BypassCurrent{
+                return Err(PersistenceError::InvalidPersistenceRequest("invalid current mutation for reset".into()));
+            }
+            writes.mutate(r.shard_id,m,&self.0)?;
+        }
+        if let Some(new)=&r.new_workflow_snapshot{
+            if new.namespace_id!=s.namespace_id || new.workflow_id!=s.workflow_id {return Err(unsupported("cross-workflow reset"))}
+            writes.insert(r.shard_id,new,false)?;
+        }
+        let target=r.new_workflow_snapshot.as_ref().unwrap_or(s);
+        if r.mode==ConflictResolveWorkflowMode::UpdateCurrent{
+            let old=r.current_workflow_mutation.as_ref().map_or(&s.run_id,|m|&m.run_id);
+            writes.current(k.clone(),namespace(&target.run_id)?,&target.execution_state,target.last_write_version,Some(namespace(old)?),None)?;
+        }
+        self.append(&r.current_workflow_new_events).await?;
+        self.append(&r.reset_workflow_new_events).await?;
+        self.append(&r.new_workflow_new_events).await?;
+        // Go checks bypass after history has been durably appended.
+        if r.mode==ConflictResolveWorkflowMode::BypassCurrent{
+            match self.current_row(k).await{
+                Ok(c) if c.run_id==s.run_id=>return Err(PersistenceError::CurrentWorkflowConditionFailed(Box::new(CurrentWorkflowConditionFailed{msg:"cannot bypass current run".into(),..Default::default()}))),
+                Ok(_)|Err(PersistenceError::NotFound(_))=>(),
+                Err(e)=>return Err(e),
+            }
+        }
+        writes.commit(self,r.shard_id,r.range_id).await
     }
-    async fn set_workflow_execution(&self, _: &SetWorkflowExecutionRequest) -> Result<()> {
-        Err(unsupported("set workflow execution"))
+    async fn set_workflow_execution(&self,r:&SetWorkflowExecutionRequest)->Result<()>{
+        workflow(r.archetype_id)?;
+        let mut writes=Writes::default();
+        writes.replace(r.shard_id,&r.set_workflow_snapshot,&self.0)?;
+        writes.commit(self,r.shard_id,r.range_id).await
     }
     async fn delete_workflow_execution(&self, r: &WorkflowKeyRequest) -> Result<()> {
         workflow(r.archetype_id)?;

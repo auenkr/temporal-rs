@@ -165,11 +165,65 @@ func TestExecutionHandoff(t *testing.T) {
 	require.EqualValues(t, 17, scheduled.Tasks[0].Key.TaskID)
 	require.EqualValues(t, 1700000000123, scheduled.Tasks[0].Key.FireTime.UnixMilli())
 	require.Equal(t, payload(17).Data, scheduled.Tasks[0].Blob.Data)
+ const e="55555555-5555-4555-8555-555555555555"
+ packed,err:=ser.ChasmNodeToBlob(&pb.ChasmNode{Metadata:&pb.ChasmNodeMetadata{},Data:payload(21)})
+ require.NoError(t,err)
+ node:=map[string]p.InternalChasmNode{"go":{CassandraBlob:packed}}
+ s:=&pb.WorkflowExecutionState{RunId:d,State:enums.WORKFLOW_EXECUTION_STATE_RUNNING,Status:enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
+ data,err:=ser.WorkflowExecutionStateToBlob(s)
+ require.NoError(t,err)
+ opaque:=&commonpb.DataBlob{EncodingType:enumspb.ENCODING_TYPE_PROTO3,Data:[]byte{0xf8,0x07,1}}
+ m:=map[int64]*commonpb.DataBlob{9:opaque}
+ snap:=p.InternalWorkflowSnapshot{NamespaceID:ns,WorkflowID:wf,RunID:d,ExecutionInfo:info,ExecutionInfoBlob:ib,ExecutionState:s,ExecutionStateBlob:data,DBRecordVersion:2,NextEventID:2,LastWriteVersion:6,Tasks:work(1),TimerInfos:map[string]*commonpb.DataBlob{"old":opaque},ActivityInfos:m,ChildExecutionInfos:m,SignalInfos:m,RequestCancelInfos:m,ChasmNodes:node,SignalRequestedIDs:map[string]struct{}{a:{}},Checksum:payload(1)}
+ set:=&p.InternalSetWorkflowExecutionRequest{ShardID:51,RangeID:7,ArchetypeID:chasm.WorkflowArchetypeID,SetWorkflowSnapshot:snap}
+ require.NoError(t,store.SetWorkflowExecution(ctx,set))
+ require.ErrorAs(t,store.SetWorkflowExecution(ctx,set),new(*p.WorkflowConditionFailedError))
+ run("replace")
+ checkTasks(2)
+ verifyNode:=func(id,path string,version int64,n byte){
+ r,err:=get(id)
+ require.NoError(t,err)
+ require.Equal(t,version,r.DBRecordVersion)
+ require.Len(t,r.State.ChasmNodes,1)
+ value,err:=ser.ChasmNodeFromBlob(r.State.ChasmNodes[path].CassandraBlob)
+ require.NoError(t,err)
+ require.NotNil(t,value.Metadata)
+ require.Equal(t,payload(n).Data,value.Data.Data)
+ require.Empty(t,r.State.TimerInfos)
+ require.Empty(t,r.State.ActivityInfos)
+ require.Empty(t,r.State.SignalRequestedIDs)
+ }
+ verifyNode(d,"rust",3,22)
+ closedBlob,err:=ser.WorkflowExecutionStateToBlob(closed)
+ require.NoError(t,err)
+ reset:=p.InternalWorkflowSnapshot{NamespaceID:ns,WorkflowID:wf,RunID:c,ExecutionInfo:info,ExecutionInfoBlob:ib,ExecutionState:closed,ExecutionStateBlob:closedBlob,DBRecordVersion:3,NextEventID:3,Tasks:work(3),ChasmNodes:node,Checksum:payload(3)}
+ resolve:=&p.InternalConflictResolveWorkflowExecutionRequest{ShardID:51,RangeID:6,Mode:p.ConflictResolveWorkflowModeBypassCurrent,ArchetypeID:chasm.WorkflowArchetypeID,ResetWorkflowSnapshot:reset}
+ require.ErrorAs(t,store.ConflictResolveWorkflowExecution(ctx,resolve),new(*p.ShardOwnershipLostError))
+ checkTasks(2)
+ resolve.RangeID=7
+ require.NoError(t,store.ConflictResolveWorkflowExecution(ctx,resolve))
+ require.ErrorAs(t,store.ConflictResolveWorkflowExecution(ctx,resolve),new(*p.WorkflowConditionFailedError))
+ checkTasks(3)
+ run("resolve")
+ checkTasks(7)
+ verifyNode(d,"changed",4,23)
+ history(c,4)
+ history(d,2)
+ history(e,1)
+ current,err=store.GetCurrentExecution(ctx,cur)
+ require.NoError(t,err)
+ require.Equal(t,e,current.RunID)
+ for runID,version:=range map[string]int64{c:5,e:1}{
+ row,err:=get(runID)
+ require.NoError(t,err)
+ require.Equal(t,version,row.DBRecordVersion)
+ require.Empty(t,row.State.ChasmNodes)
+ }
 	run("finish")
 	scheduled, err = store.GetHistoryTasks(ctx, timers)
 	require.NoError(t, err)
 	require.Empty(t, scheduled.Tasks)
-	for _, id := range []string{a, b, c, d} {
+	for _, id := range []string{a, b, c, d, e} {
 		_, err = get(id)
 		require.ErrorAs(t, err, new(*serviceerror.NotFound))
 		history(id, 0)
