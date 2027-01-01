@@ -57,7 +57,7 @@ impl BulkTransport for Target {
                 .iter()
                 .filter(|r| {
                     std::env::var_os("ADMIN_MERGE").is_none()
-                        || r.id.starts_with("wf~")
+                        || r.id.starts_with("wf~") || r.id.starts_with("other~")
                         || r.id.starts_with("123~")
                 })
                 .map(|r| r.version),
@@ -336,6 +336,7 @@ async fn service(settled: bool, outage: bool) {
         (false, true) => "mapping_dlq",
         (false, false) => "history_eval",
     });
+    let partial = database.starts_with("partial_");
     let mut cfg = config(database);
     temporal_common::log::init(&cfg.log).unwrap();
     // PostgreSQL stores the membership port in a signed SMALLINT.
@@ -408,7 +409,7 @@ async fn service(settled: bool, outage: bool) {
         .get(&Category::VISIBILITY.id)
         .map(|s| convert::key_from_proto(s.exclusive_reader_high_watermark.as_ref()).task_id);
     if !settled && redrive.is_none() {
-        assert_eq!(starts.len(), if outage || mapping { 2 } else { 1 });
+        assert_eq!(starts.len(), if partial { 3 } else if outage || mapping { 2 } else { 1 });
         println!(
             "PostgreSQL tasks={:?}",
             starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
@@ -552,8 +553,11 @@ async fn service(settled: bool, outage: bool) {
             good.task_id, bad.task_id
         );
     } else if dlq && !settled {
-        checkpoint(&db, starts[0].task_id).await;
-        assert_eq!(*target.versions.lock().unwrap(), vec![starts[0].task_id; 2]);
+        checkpoint(&db, starts.iter().map(|t| t.task_id).max().unwrap()).await;
+        let versions = target.versions.lock().unwrap();
+        for task in &starts {
+            assert_eq!(versions.iter().filter(|&&id| id==task.task_id).count(), if task.workflow_key.workflow_id=="123" {1} else {2});
+        }
         println!("mapping DLQ checkpoint after two attempts");
     } else if outage {
         eventually("secondary retry", async || {
@@ -564,7 +568,7 @@ async fn service(settled: bool, outage: bool) {
                 .then_some(())
         })
         .await;
-        assert_eq!(pending(&db).await.len(), 2);
+        assert_eq!(pending(&db).await.len(), starts.len());
     } else if let Some(old) = old.filter(|_| settled) {
         let high = checkpoint(&db, old).await;
         println!("settled visibility restored={old} advanced={high} deliveries=0");
@@ -590,8 +594,8 @@ async fn service(settled: bool, outage: bool) {
     assert!(controller.shard_ids().is_empty());
     assert!(!shard.is_valid());
     if outage {
-        assert_eq!(pending(&db).await.len(), 2);
-        println!("secondary unavailable, both tasks retained after retry and shutdown");
+        assert_eq!(pending(&db).await.len(), starts.len());
+        println!("secondary unavailable, all tasks retained after retry and shutdown");
         return;
     }
     let versions = target.versions.lock().unwrap();
