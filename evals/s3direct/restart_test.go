@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -757,6 +758,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 				}
 			}
 			t.Logf("%s transient %s gaps %v", first, method, gaps)
+			// Individual retries can be immediate under full jitter. Flag a
+			// sustained return to the SDK's short windows across all parts.
+			if slices.Max(gaps) <= 250*time.Millisecond {
+				t.Errorf("%s transient %s retries all within 250ms", first, method)
+			}
 		}
 	}
 	t.Logf("read %d archived events after deletion, PUTs %v, recovery PUTs %d", len(live.Events), puts, len(puts)-len(committed))
