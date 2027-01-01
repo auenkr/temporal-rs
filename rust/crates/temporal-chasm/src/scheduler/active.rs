@@ -249,7 +249,10 @@ pub(super) fn buffered_start(
         actual_time: at,
         desired_time: at,
         manual: backfill_id.is_some(),
-        request_id: format!("sched-{source}-{}", Uuid::new_v5(&Uuid::nil(), key.as_bytes())),
+        request_id: format!(
+            "sched-{source}-{}",
+            Uuid::new_v5(&Uuid::nil(), key.as_bytes())
+        ),
         workflow_id: format!(
             "{}-{}",
             target.workflow_id,

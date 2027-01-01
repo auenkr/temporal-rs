@@ -84,7 +84,9 @@ divergences, including a feature-gated PatchSchedule dispatch site.
 passed the 22 cases on both owners after the five fixes.
 [Run 53154498908](chasm-method-evidence.md) retained all 22 successes and
 tested nine methods across graceful Go → Rust → Go and Rust → Go → Rust
-History replacement. The ledger retains the earlier evidence and distinguishes static handler locations from observed
+History replacement. [Manual actions 53158151494](chasm-manual-actions.md)
+added paused policy edits and bounded manual schedule actions across both
+orders while retaining the original 22-method comparison. The ledger retains the earlier evidence and distinguishes static handler locations from observed
 behavior. All 342 rows now have citations. This does not establish combined parity.
 
 ## Worker subsystem matrix

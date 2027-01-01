@@ -8,8 +8,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"time"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	e "go.temporal.io/api/enums/v1"
@@ -24,17 +24,23 @@ import (
 // Verify the recent-action identities against the actual executions, including
 // all runs for each synthetic schedule prefix, not just the current pointers.
 func manualTargets(ctx context.Context, ns, id string, expected map[string]string) error {
- rows,err:=executionRows(ctx,ns,id+"-target-","",`SELECT workflow_id, encode(run_id,'hex') FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND starts_with(workflow_id,:'wid');`)
- if err!=nil{return err}
- found:=map[string]string{}
- for _,line:=range strings.Split(rows,"\n"){
-  wid,hex,ok:=strings.Cut(line," ")
-  rid,err:=uuid.Parse(hex)
-  if !ok||err!=nil||found[wid]!=""{return fmt.Errorf("unexpected target row %q",line)}
-  found[wid]=rid.String()
- }
- if !maps.Equal(found,expected){return fmt.Errorf("expected targets %v found %v",expected,found)}
- return nil
+	rows, err := executionRows(ctx, ns, id+"-target-", "", `SELECT workflow_id, encode(run_id,'hex') FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND starts_with(workflow_id,:'wid');`)
+	if err != nil {
+		return err
+	}
+	found := map[string]string{}
+	for _, line := range strings.Split(rows, "\n") {
+		wid, hex, ok := strings.Cut(line, " ")
+		rid, err := uuid.Parse(hex)
+		if !ok || err != nil || found[wid] != "" {
+			return fmt.Errorf("unexpected target row %q", line)
+		}
+		found[wid] = rid.String()
+	}
+	if !maps.Equal(found, expected) {
+		return fmt.Errorf("expected targets %v found %v", expected, found)
+	}
+	return nil
 }
 
 // Keep manual schedule traffic separate from the existing handoff call counts.
@@ -60,8 +66,8 @@ func (p *methodProbe) manualCase(original string) crossCase {
 		return &s.UpdateScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.UpdateScheduleRequest{Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(), ConflictToken: binary.LittleEndian.AppendUint64(nil, token), Schedule: sch}}
 	}
 	toSkip, toBuffer, toAllow := edit(2, skip), edit(4, buffer), edit(5, allow)
-	bulkID:=uuid.NewString()
-	bulkPatch:=&s.PatchScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.PatchScheduleRequest{Namespace:ns,ScheduleId:bulkID,RequestId:uuid.NewString(),Patch:&schedule.SchedulePatch{Pause:"batch",BackfillRequest:[]*schedule.BackfillRequest{span(at(12),at(18))}}}}
+	bulkID := uuid.NewString()
+	bulkPatch := &s.PatchScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.PatchScheduleRequest{Namespace: ns, ScheduleId: bulkID, RequestId: uuid.NewString(), Patch: &schedule.SchedulePatch{Pause: "batch", BackfillRequest: []*schedule.BackfillRequest{span(at(12), at(18))}}}}
 	var bulkSaved map[string]string
 	var bulkRun string
 	var run string
@@ -82,27 +88,43 @@ func (p *methodProbe) manualCase(original string) crossCase {
 		defer func() { p.trace = old; f.Close() }()
 		c := s.NewSchedulerServiceClient(p.conn)
 		// Seven matching hours exceed the default five starts per transfer.
-		if phase=="seed"{
-			sch:=probeSchedule(bulkID)
-			sch.Action.GetStartWorkflow().TaskQueue.Name=bulkID
-			if _,err:=c.CreateSchedule(ctx,&s.CreateScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.CreateScheduleRequest{Namespace:ns,ScheduleId:bulkID,RequestId:uuid.NewString(),Schedule:sch}});err!=nil{return err}
-		}
-		if _,err:=c.PatchSchedule(ctx,bulkPatch);err!=nil{return err}
-		if err:=eventually(ctx,20*time.Second,func()error{
-			rid,root,err:=schedulerRoot(ctx,p.ns,bulkID,true)
-			if err!=nil||rid==""||bulkRun!=""&&bulkRun!=rid||root.GetConflictToken()!=2||root.GetInfo().GetActionCount()!=7||len(root.GetInfo().GetRecentActions())!=7||!root.GetSchedule().GetState().GetPaused(){return fmt.Errorf("bulk root %v %v",root,err)}
-			targets:=map[string]string{}
-			for _,action:=range root.Info.RecentActions{
-				target:=action.GetStartWorkflowResult()
-				targets[target.GetWorkflowId()]=target.GetRunId()
+		if phase == "seed" {
+			sch := probeSchedule(bulkID)
+			sch.Action.GetStartWorkflow().TaskQueue.Name = bulkID
+			if _, err := c.CreateSchedule(ctx, &s.CreateScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.CreateScheduleRequest{Namespace: ns, ScheduleId: bulkID, RequestId: uuid.NewString(), Schedule: sch}}); err != nil {
+				return err
 			}
-			for n:=12;n<=18;n++{if targets[bulkID+"-target-"+at(n).Format(time.RFC3339)]==""{return fmt.Errorf("missing bulk hour %d",n)}}
-			if bulkSaved!=nil&&!maps.Equal(targets,bulkSaved){return fmt.Errorf("bulk replay changed targets")}
-			if err:=manualTargets(ctx,p.ns,bulkID,targets);err!=nil{return err}
-			bulkRun,bulkSaved=rid,targets
+		}
+		if _, err := c.PatchSchedule(ctx, bulkPatch); err != nil {
+			return err
+		}
+		if err := eventually(ctx, 20*time.Second, func() error {
+			rid, root, err := schedulerRoot(ctx, p.ns, bulkID, true)
+			if err != nil || rid == "" || bulkRun != "" && bulkRun != rid || root.GetConflictToken() != 2 || root.GetInfo().GetActionCount() != 7 || len(root.GetInfo().GetRecentActions()) != 7 || !root.GetSchedule().GetState().GetPaused() {
+				return fmt.Errorf("bulk root %v %v", root, err)
+			}
+			targets := map[string]string{}
+			for _, action := range root.Info.RecentActions {
+				target := action.GetStartWorkflowResult()
+				targets[target.GetWorkflowId()] = target.GetRunId()
+			}
+			for n := 12; n <= 18; n++ {
+				if targets[bulkID+"-target-"+at(n).Format(time.RFC3339)] == "" {
+					return fmt.Errorf("missing bulk hour %d", n)
+				}
+			}
+			if bulkSaved != nil && !maps.Equal(targets, bulkSaved) {
+				return fmt.Errorf("bulk replay changed targets")
+			}
+			if err := manualTargets(ctx, p.ns, bulkID, targets); err != nil {
+				return err
+			}
+			bulkRun, bulkSaved = rid, targets
 			return nil
-		});err!=nil{return err}
-		fmt.Printf("BULK %s %s actions=7 run=%s\n",p.owner,phase,bulkRun)
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("BULK %s %s actions=7 run=%s\n", p.owner, phase, bulkRun)
 		check := func(token int64, count int, policy e.ScheduleOverlapPolicy) error {
 			var current map[string]string
 			err := eventually(ctx, 20*time.Second, func() error {
@@ -123,7 +145,9 @@ func (p *methodProbe) manualCase(original string) crossCase {
 					}
 					current[wid] = result.GetRunId()
 				}
-				if err:=manualTargets(ctx,p.ns,id,current);err!=nil{return err}
+				if err := manualTargets(ctx, p.ns, id, current); err != nil {
+					return err
+				}
 				for wid, rid := range saved {
 					if current[wid] != rid {
 						return fmt.Errorf("changed target %s", wid)

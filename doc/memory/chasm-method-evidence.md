@@ -5,6 +5,15 @@ The original follow-up covers the 22 rows without a prior citation in the
 `52050a59d6000f02494306739e541dd0c78eb695` and the Go submodule is
 `6f1263af4e13f70502187053004d4680d582e043`.
 
+## Manual scheduler follow-up
+
+[53158151494](chasm-manual-actions.md) reran the strict 22 methods and
+the existing handoffs with a separate four-method scheduler comparison.
+It exercised immediate triggers, bounded inclusive backfills and overlap
+policy edits on paused schedules. Each handoff order preserved nine main
+targets and seven independent backfill targets. The exact scope and limits
+are in the [manual action report](chasm-manual-actions.md).
+
 ## Sequential History ownership changes
 
 [Run 53153256181](https://github.com/auenkr/temporal-rs/actions/runs/53153256181)

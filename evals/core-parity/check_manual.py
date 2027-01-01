@@ -27,3 +27,27 @@ for first in ("go", "rust"):
         assert Counter(c["method"].removeprefix(prefix) for c in rows) == want
         assert [(c["method"].removeprefix(prefix), c["code"], c["message"]) for c in rows if c["code"] != "OK"] == errors[phase]
         print(first, phase, owner, len(rows))
+
+    # Compare durable checkpoints separately from RPC statuses. The scenario
+    # emits them only after checking the scheduler root and every target row.
+    checkpoints = {
+        "seed": [(2, 3, "AllowAll"), (3, 3, "Skip")],
+        "takeover": [(3, 3, "Skip"), (3, 3, "Skip"), (4, 7, "Skip"), (5, 7, "BufferOne")],
+        "return": [(5, 7, "BufferOne"), (6, 7, "AllowAll"), (6, 7, "AllowAll"), (7, 9, "AllowAll")],
+    }
+    observed = []
+    runs = {}
+    for line in (root / f"{first}.trace").read_text().splitlines():
+        if line.startswith(("BULK ", "MANUAL ")):
+            marker, run = line.rsplit(" run=", 1)
+            kind = marker.split()[0]
+            assert len(run) == 32 and runs.setdefault(kind, run) == run
+            observed.append(marker)
+    assert len(set(runs.values())) == 2
+    expected = []
+    for phase, checks in checkpoints.items():
+        language, = {c["owner"] for c in cross if c["phase"] == phase}
+        expected.append(f"BULK {language} {phase} actions=7")
+        for token, actions, policy in checks:
+            expected.append(f"MANUAL {language} {phase} token={token} actions={actions} policy={policy}")
+    assert observed == expected, (observed, expected)
