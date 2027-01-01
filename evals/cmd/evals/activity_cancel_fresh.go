@@ -156,6 +156,32 @@ func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFix
 	})
 }
 
+func (low *cancelLow) waitForCutover(ctx context.Context, budget time.Duration, generation int64, middle *[3]int64) (bool, error) {
+	wait, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	started := time.Now()
+	fresh := low.migration.Load()
+	boundary := fresh.hsm.Load().SourceTaskId
+	for {
+		current, ids, err := reverseLanes(wait)
+		if err != nil || current != generation || ids[1] < middle[1] || ids[2] < middle[2] || ids[2] > boundary ||
+			low.forwarded.Load() != boundary || low.invalid.Load() || low.replaySeq.Load() != 2 {
+			return false, fmt.Errorf("unsafe cutover checkpoint %d:%v -> %d:%v target=%d: %v", generation, *middle, current, ids, boundary, err)
+		}
+		*middle = ids
+		if ids[2] == boundary && ids[1] > boundary && wait.Err() == nil {
+			fmt.Printf("planned cutover ready epoch=%d checkpoint=%v elapsed=%v\n", current, ids, time.Since(started))
+			return true, nil
+		}
+		select {
+		case <-wait.Done():
+			fmt.Printf("planned cutover blocked epoch=%d checkpoint=%v target=%d budget=%v\n", current, ids, boundary, budget)
+			return false, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
 type freshSenderWork struct {
 	workflow string
 	task     atomic.Int64

@@ -472,6 +472,21 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 			if err := low.startMigration(ctx, fixture, owner, passive, held, advanced, generation, &middle); err != nil {
 				return err
 			}
+			if bufferedLow() && os.Getenv("CANCEL_PLANNED") == "true" {
+				if ready, err := low.waitForCutover(ctx, time.Second, generation, &middle); err != nil || ready {
+					return fmt.Errorf("expected blocked preflush cutover, ready=%t: %v", ready, err)
+				}
+				if ready, err := low.waitForCutover(ctx, 45*time.Second, generation, &middle); err != nil || !ready {
+					return fmt.Errorf("planned cutover not ready at %v: %v", middle, err)
+				}
+				after, err := fixture.callbackTree(ctx, passive)
+				if err != nil || !proto.Equal(after, low.passive) {
+					return fmt.Errorf("passive callback changed before cutover: %v", err)
+				}
+				if err := fixture.checkCanceledHistory(ctx, passive); err != nil {
+					return err
+				}
+			}
 		}
 		if err := stopRestoreServer(peer); err != nil {
 			return err
