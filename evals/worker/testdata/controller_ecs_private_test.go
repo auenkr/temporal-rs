@@ -154,7 +154,9 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 			}
 			check(run, 1, false)
 		}
-		if mode=="upgrade-journal"{journalUpgrade(t,ctx,addr,env,query,work)}else if strings.HasPrefix(mode, "upgrade-") {
+		if mode == "upgrade-journal" {
+			journalUpgrade(t, ctx, addr, env, query, work)
+		} else if strings.HasPrefix(mode, "upgrade-") {
 			upgradeSupervisor(t, ctx, addr, env, query, mode, work)
 		} else if mode == "shutdown" {
 			shutdownBoundaries(t, ctx, root, addr, env, query, cluster, work)

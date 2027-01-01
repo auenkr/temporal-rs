@@ -9,9 +9,9 @@ async fn supervise_cutover() {
     local.try_lock().unwrap();
     let owner = uuid::Uuid::new_v4().to_string();
     let mut db = connect(addr).await.unwrap();
-    match tokio::time::timeout(Duration::from_secs(3),initialize_receipts(&mut db)).await {
+    match tokio::time::timeout(Duration::from_secs(3), initialize_receipts(&mut db)).await {
         Ok(Ok(())) => (),
-        Ok(Err(sqlx::Error::Protocol(reason))) if reason=="unexpected receipt table" => {
+        Ok(Err(sqlx::Error::Protocol(reason))) if reason == "unexpected receipt table" => {
             println!("supervisor=incompatible");
             return;
         }
@@ -234,8 +234,10 @@ async fn initialize_receipts(db: &mut PgConnection) -> Result<(), sqlx::Error> {
         return Err(sqlx::Error::Protocol("unexpected receipt table".into()));
     }
     // Test barrier after transactional DDL and validation, before commit.
-    if std::env::var_os("INIT_BARRIER").is_some(){
-        sqlx::query("SELECT pg_advisory_xact_lock(127129, 2)").execute(&mut *tx).await?;
+    if std::env::var_os("INIT_BARRIER").is_some() {
+        sqlx::query("SELECT pg_advisory_xact_lock(127129, 2)")
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await
 }
