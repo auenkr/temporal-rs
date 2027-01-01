@@ -20,7 +20,7 @@ import (
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
- "go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -41,17 +41,20 @@ func TestPlannedTransition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
-	heartbeat:=os.Getenv("TRANSITION_SCOPE")=="heartbeat"
- pickup := heartbeat || os.Getenv("TRANSITION_SCOPE") == "start-to-close"
-	executionLimit:=25*time.Second
- const heartbeatLimit=20*time.Second
- prior:=enums.TIMEOUT_TYPE_START_TO_CLOSE
- if heartbeat {executionLimit=90*time.Second;prior=enums.TIMEOUT_TYPE_HEARTBEAT}
- checkpoint:=func(id string)string{return "green/"+id+"/chunk-17"}
- saved:=func(details *common.Payloads,id string)bool{
- var progress string
- return len(details.GetPayloads())==1 && converter.GetDefaultDataConverter().FromPayloads(details,&progress)==nil && progress==checkpoint(id)
- }
+	heartbeat := os.Getenv("TRANSITION_SCOPE") == "heartbeat"
+	pickup := heartbeat || os.Getenv("TRANSITION_SCOPE") == "start-to-close"
+	executionLimit := 25 * time.Second
+	const heartbeatLimit = 20 * time.Second
+	prior := enums.TIMEOUT_TYPE_START_TO_CLOSE
+	if heartbeat {
+		executionLimit = 90 * time.Second
+		prior = enums.TIMEOUT_TYPE_HEARTBEAT
+	}
+	checkpoint := func(id string) string { return "green/" + id + "/chunk-17" }
+	saved := func(details *common.Payloads, id string) bool {
+		var progress string
+		return len(details.GetPayloads()) == 1 && converter.GetDefaultDataConverter().FromPayloads(details, &progress) == nil && progress == checkpoint(id)
+	}
 	startExpiry := os.Getenv("TRANSITION_SCOPE") == "queued-start-timeout"
 	const startLimit = 20 * time.Second
 	expiry := startExpiry || os.Getenv("TRANSITION_SCOPE") == "queued-expiry"
@@ -113,13 +116,18 @@ func TestPlannedTransition(t *testing.T) {
 					observed[id] = append(observed[id], fmt.Sprintf("%s/%d", identity, info.Attempt))
 				}
 				mu.Unlock()
-				if heartbeat && build=="green" {
- if info.Attempt==1 {activity.RecordHeartbeat(ctx,checkpoint(id));return "",activity.ErrResultPending}
- var progress string
- if !activity.HasHeartbeatDetails(ctx)||activity.GetHeartbeatDetails(ctx,&progress)!=nil||progress!=checkpoint(id){return "",fmt.Errorf("missing or wrong checkpoint on retry %s",id)}
- t.Logf("green retry restored run=%s progress=%s",id,progress)
- }
- if retry && build == "green" && info.Attempt == 1 {
+				if heartbeat && build == "green" {
+					if info.Attempt == 1 {
+						activity.RecordHeartbeat(ctx, checkpoint(id))
+						return "", activity.ErrResultPending
+					}
+					var progress string
+					if !activity.HasHeartbeatDetails(ctx) || activity.GetHeartbeatDetails(ctx, &progress) != nil || progress != checkpoint(id) {
+						return "", fmt.Errorf("missing or wrong checkpoint on retry %s", id)
+					}
+					t.Logf("green retry restored run=%s progress=%s", id, progress)
+				}
+				if retry && build == "green" && info.Attempt == 1 {
 					if pickup {
 						return "", activity.ErrResultPending
 					}
@@ -136,7 +144,9 @@ func TestPlannedTransition(t *testing.T) {
 			if retry {
 				if pickup {
 					options.StartToCloseTimeout = executionLimit
- if heartbeat {options.HeartbeatTimeout=heartbeatLimit}
+					if heartbeat {
+						options.HeartbeatTimeout = heartbeatLimit
+					}
 				}
 				options.WaitForCancellation = paired && !expiry
 				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
@@ -274,7 +284,9 @@ func TestPlannedTransition(t *testing.T) {
 				if pickup {
 					a := event.GetActivityTaskScheduledEventAttributes()
 					require.Equal(t, executionLimit, a.GetStartToCloseTimeout().AsDuration())
- if heartbeat {require.Equal(t,heartbeatLimit,a.GetHeartbeatTimeout().AsDuration())}
+					if heartbeat {
+						require.Equal(t, heartbeatLimit, a.GetHeartbeatTimeout().AsDuration())
+					}
 					require.Equal(t, activityDeadline, a.GetScheduleToCloseTimeout().AsDuration())
 					require.EqualValues(t, 2, a.GetRetryPolicy().GetMaximumAttempts())
 				}
@@ -288,8 +300,10 @@ func TestPlannedTransition(t *testing.T) {
 					require.Equal(t, scheduleID, a.GetScheduledEventId())
 				}
 				if pickup && want == 2 {
-					require.Equal(t,prior,a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
- if heartbeat {require.Nil(t,a.GetLastFailure().GetTimeoutFailureInfo().GetLastHeartbeatDetails())}
+					require.Equal(t, prior, a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+					if heartbeat {
+						require.Nil(t, a.GetLastFailure().GetTimeoutFailureInfo().GetLastHeartbeatDetails())
+					}
 					require.Nil(t, a.GetLastFailure().GetCause())
 				} else if want == 2 {
 					require.Equal(t, cause, a.GetLastFailure().GetApplicationFailureInfo().GetType())
@@ -446,12 +460,18 @@ func TestPlannedTransition(t *testing.T) {
 							return false
 						}
 						if heartbeat {
- if a.GetLastHeartbeatTime()==nil||!saved(a.GetHeartbeatDetails(),run.GetRunID()){return false}
- beat:=a.GetLastHeartbeatTime().AsTime()
- if lastBeat.IsZero(){lastBeat=beat}
- if !lastBeat.Equal(beat)||!time.Now().Before(beat.Add(heartbeatLimit)){return false}
- }
- if firstStart.IsZero() {
+							if a.GetLastHeartbeatTime() == nil || !saved(a.GetHeartbeatDetails(), run.GetRunID()) {
+								return false
+							}
+							beat := a.GetLastHeartbeatTime().AsTime()
+							if lastBeat.IsZero() {
+								lastBeat = beat
+							}
+							if !lastBeat.Equal(beat) || !time.Now().Before(beat.Add(heartbeatLimit)) {
+								return false
+							}
+						}
+						if firstStart.IsZero() {
 							firstStart = a.GetLastStartedTime().AsTime()
 						}
 						return firstStart.Equal(a.GetLastStartedTime().AsTime()) && time.Now().Before(firstStart.Add(executionLimit))
@@ -481,12 +501,14 @@ func TestPlannedTransition(t *testing.T) {
 						return false
 					}
 					if pickup {
-						deadline:=firstStart.Add(executionLimit)
- if heartbeat {
- if !saved(a.GetHeartbeatDetails(),run.GetRunID())||!lastBeat.Equal(a.GetLastHeartbeatTime().AsTime())||!a.GetLastAttemptCompleteTime().AsTime().Before(deadline){return false}
- deadline=lastBeat.Add(heartbeatLimit)
- }
- if a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType()!=prior || time.Now().Before(deadline.Add(-time.Millisecond)) {
+						deadline := firstStart.Add(executionLimit)
+						if heartbeat {
+							if !saved(a.GetHeartbeatDetails(), run.GetRunID()) || !lastBeat.Equal(a.GetLastHeartbeatTime().AsTime()) || !a.GetLastAttemptCompleteTime().AsTime().Before(deadline) {
+								return false
+							}
+							deadline = lastBeat.Add(heartbeatLimit)
+						}
+						if a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != prior || time.Now().Before(deadline.Add(-time.Millisecond)) {
 							return false
 						}
 					} else if a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
@@ -555,9 +577,11 @@ func TestPlannedTransition(t *testing.T) {
 					require.NoError(t, e)
 					require.Empty(t, d.PendingActivities)
 					require.Never(t, func() bool { return attempts(run) != 2 }, 3*time.Second, 100*time.Millisecond)
-					reason:="START_TO_CLOSE"
- if heartbeat {reason="HEARTBEAT restored=chunk-17"}
- _, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d prior=%s drained=1\n", phase, run.GetID(), actual, attempts(run),reason)
+					reason := "START_TO_CLOSE"
+					if heartbeat {
+						reason = "HEARTBEAT restored=chunk-17"
+					}
+					_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d prior=%s drained=1\n", phase, run.GetID(), actual, attempts(run), reason)
 					require.NoError(t, err)
 					continue
 				}
