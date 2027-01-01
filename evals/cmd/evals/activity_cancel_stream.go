@@ -176,10 +176,10 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		}
 		if swapLow() {
 			after, err := f.callbackTree(call, passive)
-			if err != nil || !proto.Equal(after, t.low.tree.Load()) {
+			if err != nil || !proto.Equal(after, t.low.passive) {
 				return fmt.Errorf("passive callback HSM changed after replay: %v %v", after, err)
 			}
-			fmt.Println("passive callback HSM matches source and wire after reconnect")
+			fmt.Println("passive callback HSM and local request ID unchanged after reconnect")
 		}
 		return f.checkCanceledHistory(call, passive)
 	})

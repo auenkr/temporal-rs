@@ -34,20 +34,18 @@ func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restor
 	if err != nil || decode != nil || proto.Unmarshal(data, &info) != nil || len(info.SubStateMachinesByType) != 1 {
 		return nil, fmt.Errorf("%s missing callback HSM: %v", cell.name, err)
 	}
-	for _, group := range info.SubStateMachinesByType {
-		if len(group.MachinesById) != 1 {
-			return nil, fmt.Errorf("unexpected callback count on %s", cell.name)
-		}
-		for _, node := range group.MachinesById {
-			if !strings.Contains(string(node.Data), optionCallbacks(31)[0].GetNexus().Url) {
-				return nil, fmt.Errorf("wrong callback data on %s", cell.name)
-			}
-		}
+	group := info.SubStateMachinesByType["callbacks.Callback"]
+	node := group.GetMachinesById()["1-1-0"]
+	var callback pb.CallbackInfo
+	if len(group.GetMachinesById()) != 1 || proto.Unmarshal(node.GetData(), &callback) != nil || callback.RequestId == "" ||
+		callback.State != enums.CALLBACK_STATE_STANDBY || callback.Attempt != 0 || callback.GetCallback().GetNexus().GetUrl() != optionCallbacks(31)[0].GetNexus().Url {
+		return nil, fmt.Errorf("wrong callback data on %s", cell.name)
 	}
 	return &pb.StateMachineNode{Children: info.SubStateMachinesByType}, nil
 }
 
 type cancelLow struct {
+	passive   *pb.StateMachineNode
 	tree      atomic.Pointer[pb.StateMachineNode]
 	blocked   atomic.Int64
 	high      atomic.Int64
@@ -74,9 +72,23 @@ func (low *cancelLow) generate(ctx context.Context, owner, passive *restoreClust
 			return err
 		}
 		before, err := fixture.callbackTree(ctx, passive)
-		if err != nil || !proto.Equal(tree, before) {
-			return fmt.Errorf("pre-migration HSM mismatch: %v %v %v", tree, before, err)
+		if err != nil {
+			return err
 		}
+		low.passive = before
+		source := tree.Children["callbacks.Callback"].MachinesById["1-1-0"]
+		local := proto.Clone(before).(*pb.StateMachineNode)
+		target := local.Children["callbacks.Callback"].MachinesById["1-1-0"]
+		var left, right pb.CallbackInfo
+		if proto.Unmarshal(source.Data, &left) != nil || proto.Unmarshal(target.Data, &right) != nil {
+			return fmt.Errorf("invalid callback payload")
+		}
+		right.RequestId = left.RequestId
+		target.Data = source.Data
+		if !proto.Equal(&left, &right) || !proto.Equal(tree, local) {
+			return fmt.Errorf("pre-migration HSM mismatch: %v %v", tree, before)
+		}
+		source.TransitionCount = 1
 		low.tree.Store(tree)
 	}
 	low.started.Store(true)

@@ -296,7 +296,11 @@ func (f *continuityFixture) restartCancelOwner(ctx context.Context, owner *resto
 		return err
 	}
 	owner.peers[index] = nil
-	next, err := owner.launch(ctx, prior.Path, "canceled-restart", "history")
+	binary := prior.Path
+	if swapLow() && os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
+		binary = os.Getenv("RUST_SERVER")
+	}
+	next, err := owner.launch(ctx, binary, "canceled-restart", "history")
 	if err != nil {
 		return err
 	}
