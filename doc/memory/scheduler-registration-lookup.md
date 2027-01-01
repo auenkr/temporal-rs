@@ -244,6 +244,32 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Trusted completion after lease transfer
+
+Focused `scheduler_claim_committed` [run 53059138033](https://github.com/auenkr/temporal-rs/actions/runs/53059138033)
+on `ffc10b98c` passed pinned Go and mixed History. The existing completion RPC
+does not establish which target run closed. In the instrumented PostgreSQL
+fixture, History publishes the exact completion from its validated physical
+callback task and loaded workflow key after releasing the target lease. The
+resumed decision binds namespace, target workflow/run, action request and
+the original callback (including scheduler ID and scheduler run). The receiver
+matches the receipt and checks the buffered start under the scheduler lease.
+Caller-supplied operation tokens do not establish target identity.
+
+After lease transfer 38488 → 39190, an early RPC carrying the correct target
+run but no receipt was rejected without changing the action. The publisher
+rejected a different target run before publishing `sched-auto-b339738f-2736-5378-a49f-1b4a8acf785f`
+for `fede17ed-06e2-4624-8649-c68968f181c0`. Rust → Go → Rust → Go accepted
+exact duplicates, retaining one completion with its original payload and
+close time. Rust rejected stale action IDs and conflicting late results with
+InvalidArgument; pinned Go acknowledged late conflicts without changing state.
+These outcomes agree on persisted state, not on RPC status.
+
+This tests delayed redelivery, not a delayed first delivery. Only the selected
+Rust fixture trusts the isolated database writer. Go does not consult the
+receipt. This is not runtime sender authentication, multi-tenant authorization
+or production registration; production defaults remain unchanged.
+
 ## Competing database claims and expired confirmation
 
 Focused [run 53055639427](https://github.com/auenkr/temporal-rs/actions/runs/53055639427)
