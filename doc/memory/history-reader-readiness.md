@@ -1167,3 +1167,41 @@ tree including its local request ID and zero attempts. All 13 events matched;
 range 3→4 converged to 4194304 on all scopes and another reconnect retained
 that durable minimum. This is at-least-once delivery with idempotent equal-state
 processing, not evidence of exactly-once transport or a new callback transition.
+
+## HIGH ACK loss while LOW drains
+
+Focused Actions `53075694724` (`ea753a6d2`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-high`) passed Go→Rust and Rust→Go on
+2→4 and 4→2. Pinned Go processed HIGH cancellation 3145735. The relay
+retained the last real HIGH ACK and timestamp, capping the aggregate but
+forwarding LOW normally. LOW History and SyncHSM drained before graceful
+shutdown. Durable overall/high/low was `[2097152,2097152,3145738]` in all
+four cases. The replacement replayed just HIGH, once, with protobuf-equal
+History attributes. Neither LOW task repeated. After another reconnect the
+aggregate ACK and durable minimum were 4194304. All 13 events and the
+passive callback tree, including local request ID and zero attempts, matched
+before replacement and after replay. No runtime change was needed.
+
+Setup finding from `53074360830`: on 2→4, the sibling 1→3 ACK can change
+the shard during the warm missing-reader fault, failing the exact restore
+CAS before the replay experiment. This mode pauses same-source sibling
+ACKs during that fault only and resumes them after successful restoration;
+it does not weaken the CAS, required-reader rejection or sibling checks.
+
+## Simultaneous HIGH and LOW ACK loss after processing
+
+Focused Actions `53077681760` (`ddc0a0f0f`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-both`) passed Go→Rust and Rust→Go on
+both 2→4 and 4→2. The relay observed pinned Go's two processing watermarks
+independently, withholding HIGH cancellation and LOW SyncHSM ACK progress
+while allowing the intervening LOW History ACK through. After graceful
+shutdown all four durable overall/high/low positions were
+`[2097152,2097152,3145737]`.
+
+Both replacement implementations sent LOW SyncHSM 3145737 first, then
+HIGH cancellation 3145735. This is observed wire order, not a total-order
+guarantee across lanes. Each replay matched its original attributes once;
+acknowledged LOW History 3145736 never repeated. Passive history matched
+all 13 events, and the callback tree retained its local request ID and zero
+attempts before replacement and after reconnect. Aggregate ACK and durable
+minimum converged to 4194304. No production changes were necessary.

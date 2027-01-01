@@ -214,6 +214,9 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 			if (trace.mode == "durable" || trace.bootstrap != nil) && (cursorErr != nil || cursor <= 0) {
 				return fmt.Errorf("missing pre-restart checkpoint: %d %v", cursor, cursorErr)
 			}
+			if unackedHigh() && os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
+				trace.bootstrap.pauseSibling.Store(true)
+			}
 			trace.hold.Store(true)
 			if _, err := trace.disconnect(); err != nil {
 				return err

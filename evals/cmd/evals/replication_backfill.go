@@ -377,6 +377,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		fmt.Printf("commit stream opened %d\n", stream)
 	}
 	unacked := trace != nil && !sibling && unackedHSM()
+	holdHigh := trace != nil && !sibling && unackedHigh()
 	go func() {
 		defer cancel()
 		var previous *replicationspb.ReplicationState
@@ -392,6 +393,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					bootstrap.firstAck(sourceShard, targetShard)
 					<-ctx.Done()
 					return
+				}
+				if sibling && firstShard && trace.bootstrap.pauseSibling.Load() {
+					continue
+				}
+				if holdHigh && trace.low.holdHighAck(state) {
+					continue
 				}
 				if unacked && trace.low.holdAck(state, previous) {
 					continue

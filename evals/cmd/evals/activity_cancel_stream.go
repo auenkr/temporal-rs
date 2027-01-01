@@ -102,6 +102,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		}); err != nil {
 			return err
 		}
+		if unackedHigh() {
+			t.bootstrap.pauseSibling.Store(false)
+		}
 	} else if t.mode != "ready" {
 		close(t.release)
 	}
@@ -171,7 +174,11 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		if err != nil {
 			return err
 		}
-		if delivered != 1 || len(h.Events) != 13 || (durable && (readerErr != nil || next <= cutoff)) {
+		wantHigh := 1
+		if unackedHigh() {
+			wantHigh = 2
+		}
+		if delivered != wantHigh || len(h.Events) != 13 || (durable && (readerErr != nil || next <= cutoff)) {
 			return fmt.Errorf("cancel recovery incomplete task=%d durable=%d readerErr=%v delivered=%d passive=%d", task, next, readerErr, delivered, len(h.Events))
 		}
 		if swapLow() {

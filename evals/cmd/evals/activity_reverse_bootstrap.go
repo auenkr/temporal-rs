@@ -16,6 +16,7 @@ import (
 )
 
 type reverseBootstrap struct {
+	pauseSibling  atomic.Bool
 	mapped        sync.Map
 	wrongShard    atomic.Bool
 	first, denied chan struct{}

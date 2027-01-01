@@ -29,6 +29,10 @@ func unackedHSM() bool {
 	return swapLow() && os.Getenv("CANCEL_UNACKED") == "true"
 }
 
+func unackedHigh() bool {
+	return swapLow() && os.Getenv("CANCEL_HIGH_UNACKED") == "true"
+}
+
 func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restoreCluster) (*pb.StateMachineNode, error) {
 	id := uuid.MustParse(fixture.inflight.execution.RunId)
 	db := &workerCluster{restoreCluster: cell}
@@ -49,8 +53,12 @@ func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restor
 }
 
 type cancelLow struct {
+	priorHigh atomic.Pointer[replication.ReplicationState]
+	firstHigh atomic.Pointer[replication.HistoryTaskAttributes]
 	forwarded atomic.Int64
-	processed atomic.Int64
+	highAck   atomic.Int64
+	lowAck    atomic.Int64
+	replaySeq atomic.Int32
 	firstHSM  atomic.Pointer[replication.SyncHSMAttributes]
 	passive   *pb.StateMachineNode
 	tree      atomic.Pointer[pb.StateMachineNode]
@@ -144,6 +152,33 @@ func (low *cancelLow) generate(ctx context.Context, owner, passive *restoreClust
 	return nil
 }
 
+func (low *cancelLow) holdHighAck(state *replication.SyncReplicationState) bool {
+	high := state.GetHighPriorityState()
+	if high == nil || low.restarted.Load() {
+		return false
+	}
+	task := low.high.Load()
+	if task == 0 || high.InclusiveLowWatermark <= task {
+		low.priorHigh.Store(high)
+		return false
+	}
+	prior := low.priorHigh.Load()
+	if prior == nil || prior.InclusiveLowWatermark <= 0 || prior.InclusiveLowWatermark > task || low.firstHigh.Load() == nil {
+		low.invalid.Store(true)
+		return true
+	}
+	if low.highAck.CompareAndSwap(0, high.InclusiveLowWatermark) {
+		fmt.Printf("processed HIGH=%d receiver HIGH=%d held at %d LOW=%d\n", task, high.InclusiveLowWatermark, prior.InclusiveLowWatermark, state.GetLowPriorityState().GetInclusiveLowWatermark())
+	}
+	high.InclusiveLowWatermark = prior.InclusiveLowWatermark
+	high.InclusiveLowWatermarkTime = prior.InclusiveLowWatermarkTime
+	if state.InclusiveLowWatermark > high.InclusiveLowWatermark {
+		state.InclusiveLowWatermark = high.InclusiveLowWatermark
+		state.InclusiveLowWatermarkTime = high.InclusiveLowWatermarkTime
+	}
+	return false
+}
+
 func (low *cancelLow) holdAck(state *replication.SyncReplicationState, previous *replication.ReplicationState) bool {
 	boundary := low.blocked.Load()
 	next := state.GetLowPriorityState().GetInclusiveLowWatermark()
@@ -154,7 +189,7 @@ func (low *cancelLow) holdAck(state *replication.SyncReplicationState, previous 
 		low.invalid.Store(true)
 		return true
 	}
-	if low.processed.CompareAndSwap(0, next) {
+	if low.lowAck.CompareAndSwap(0, next) {
 		fmt.Printf("processed SyncHSM=%d receiver LOW=%d held at %d HIGH=%d\n", boundary, next, boundary, state.GetHighPriorityState().GetInclusiveLowWatermark())
 	}
 	state.LowPriorityState.InclusiveLowWatermark = boundary
@@ -172,8 +207,19 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 	}
 	for index, task := range batch.GetReplicationTasks() {
 		if task.SourceTaskId == low.high.Load() {
-			if batch.Priority != enums.TASK_PRIORITY_HIGH || task.Priority != enums.TASK_PRIORITY_HIGH || low.restarted.Load() {
+			if batch.Priority != enums.TASK_PRIORITY_HIGH || task.Priority != enums.TASK_PRIORITY_HIGH || (low.restarted.Load() && !unackedHigh()) {
 				low.invalid.Store(true)
+			}
+			if unackedHigh() {
+				history := task.GetHistoryTaskAttributes()
+				if low.restarted.Load() {
+					fmt.Printf("sender replay #%d HIGH History task=%d\n", low.replaySeq.Add(1), task.SourceTaskId)
+					if !proto.Equal(history, low.firstHigh.Load()) || !low.resumed.CompareAndSwap(false, true) {
+						low.invalid.Store(true)
+					}
+				} else if history == nil || !low.firstHigh.CompareAndSwap(nil, history) {
+					low.invalid.Store(true)
+				}
 			}
 			continue
 		}
@@ -188,6 +234,12 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 				root := task.GetSyncHsmAttributes().GetStateMachineNode()
 				if !proto.Equal(low.tree.Load(), &pb.StateMachineNode{Children: root.GetChildren()}) {
 					low.invalid.Store(true)
+				}
+				if unackedHigh() && !unackedHSM() {
+					if low.restarted.Load() || low.hsmCount.Add(1) != 1 {
+						low.invalid.Store(true)
+					}
+					continue
 				}
 				if !low.restarted.Load() {
 					low.blocked.Store(task.SourceTaskId)
@@ -206,6 +258,9 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 				}
 			}
 			if low.restarted.Load() && task.SourceTaskId == low.hsm.Load() {
+				if unackedHSM() {
+					fmt.Printf("sender replay #%d LOW SyncHSM task=%d\n", low.replaySeq.Add(1), task.SourceTaskId)
+				}
 				low.hsmCount.Add(1)
 			}
 			continue
@@ -253,20 +308,23 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 	id := low.task.Load()
 	var split [3]int64
 	var epoch int64
-	if err := awaitRestoreFor(ctx, 45*time.Second, "high advanced while low payload withheld", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, 45*time.Second, "independent tiered checkpoint before replacement", func(call context.Context) error {
 		var err error
 		epoch, split, err = reverseLanes(call)
-		ready := split[2] <= id
-		if swapLow() {
-			ready = split[2] == low.hsm.Load() && low.blocked.Load() == split[2]
-			if unackedHSM() {
-				ready = ready && low.processed.Load() > split[2]
-			}
+		highReady := split[1] > low.hsm.Load()
+		if unackedHigh() {
+			highReady = split[1] == low.priorHigh.Load().GetInclusiveLowWatermark() && split[1] <= low.high.Load() && low.highAck.Load() > low.high.Load()
 		}
-		if err != nil || !low.held.Load() || low.invalid.Load() || split[1] <= low.hsm.Load() || !ready {
+		lowReady := split[2] <= id
+		if unackedHigh() && !unackedHSM() {
+			lowReady = split[2] > low.hsm.Load() && low.hsmCount.Load() == 1
+		} else if swapLow() {
+			lowReady = split[2] == low.hsm.Load() && low.blocked.Load() == split[2] && (!unackedHSM() || low.lowAck.Load() > split[2])
+		}
+		if err != nil || !low.held.Load() || low.invalid.Load() || !highReady || !lowReady {
 			return fmt.Errorf("waiting for split %v task=%d held=%t invalid=%t: %v", split, id, low.held.Load(), low.invalid.Load(), err)
 		}
-		if unackedHSM() {
+		if unackedHSM() || unackedHigh() {
 			after, err := fixture.callbackTree(call, passive)
 			if err != nil || !proto.Equal(after, low.passive) {
 				return fmt.Errorf("passive callback changed before replacement: %v", err)
@@ -299,7 +357,7 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 			return err
 		}
 		current, ids, err := reverseLanes(ctx)
-		if err != nil || current != epoch || ids[1] < split[1] || ids[2] != split[2] {
+		if err != nil || current != epoch || ids[1] < split[1] || ids[2] != split[2] || (unackedHigh() && ids[1] != split[1]) {
 			return fmt.Errorf("checkpoint changed at shutdown %d:%v -> %d:%v: %v", epoch, split, current, ids, err)
 		}
 		split = ids
@@ -321,11 +379,17 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		}
 		fmt.Printf("%s Rust history pid=%d migration sender\n", owner.name, rust.Process.Pid)
 	}
-	return awaitRestoreFor(ctx, 30*time.Second, "low payload resumed from durable split", func(call context.Context) error {
+	return awaitRestoreFor(ctx, 30*time.Second, "payload resumed from durable split", func(call context.Context) error {
 		current, ids, err := reverseLanes(call)
 		resumed := low.resumed.Load()
 		if swapLow() {
 			resumed = low.hsmCount.Load() == 1 && ids[2] > low.hsm.Load()
+			if unackedHigh() {
+				resumed = resumed && low.resumed.Load() && ids[1] > low.hsm.Load()
+				if unackedHSM() {
+					resumed = resumed && low.replaySeq.Load() == 2
+				}
+			}
 		}
 		if err != nil || current <= epoch || ids[1] < split[1] || ids[2] < split[2] || !resumed || low.invalid.Load() {
 			return fmt.Errorf("resume %d:%v expected after %d:%v resumed=%t invalid=%t: %v", current, ids, epoch, split, low.resumed.Load(), low.invalid.Load(), err)
