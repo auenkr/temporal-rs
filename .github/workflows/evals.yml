@@ -310,8 +310,9 @@ jobs:
           test "${{ inputs.matching_scale_crash }}" != true
           test "${{ inputs.matching_trace }}" != true
           echo MATCHING_POLL_METRICS=true >> "$GITHUB_ENV"
-          if [[ "$EVALS_SCENARIO" == matching_eviction && ( "$ITERATIONS" == 4 || "$ITERATIONS" == 3 ) ]]; then
+          if [[ "$EVALS_SCENARIO" == matching_eviction && ( "$ITERATIONS" == 2 || "$ITERATIONS" == 4 || "$ITERATIONS" == 3 ) ]]; then
             echo MATCHING_RECONNECT_TRIAL=1 >> "$GITHUB_ENV"
+            if [[ "$ITERATIONS" == 2 ]]; then echo MATCHING_RECONNECT_BACKLOG=true >> "$GITHUB_ENV"; fi
             if [[ "$ITERATIONS" == 3 ]]; then echo MATCHING_RECONNECT_DIRECT=true >> "$GITHUB_ENV"; fi
           fi
           echo DYNAMIC_CONFIG=config/matching-poll-metrics.yaml >> "$GITHUB_ENV"
