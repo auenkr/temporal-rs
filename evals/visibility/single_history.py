@@ -98,7 +98,7 @@ def go_owner(db, index, phase, log, previous, expected):
     settings = {'history.shardFirstUpdateInterval': '0s', 'history.shardUpdateMinInterval': '0s',
                 'history.visibilityProcessorUpdateAckInterval': '100ms',
                 'worker.ESProcessorFlushInterval': '250ms', 'worker.ESProcessorBulkActions': 2}
-    if db.endswith('_dlq'):
+    if db.endswith('_dlq') or phase == 'dlq':
         settings['history.TaskDLQUnexpectedErrorAttempts'] = 2
     dynamic.write_text(json.dumps({key: [{'value': value}] for key, value in settings.items()}))
     config = tmp / 'single.yaml'
@@ -113,10 +113,17 @@ def go_owner(db, index, phase, log, previous, expected):
     proc = subprocess.Popen([tmp / 'visibility-go-server', '--config-file', config, '--allow-no-auth',
                              'start', '--service', 'history'], stdout=log, stderr=subprocess.STDOUT)
     try:
+        redriven = False
         deadline = time.monotonic() + 75
         while time.monotonic() < deadline:
             assert proc.poll() is None, f'Go History exited, see {log.name}'
             owner, pending, dlq = state(db)
+            if phase == 'redrive' and owner > previous and not redriven:
+                assert (pending, dlq) == (0, 1) and not items
+                subprocess.run([tmp / 'visibility-redrive', bad_version, bad.split('~')[1]],
+                               stdout=log, stderr=subprocess.STDOUT, check=True, timeout=25)
+                redriven = True
+                continue
             if owner > previous and (pending, dlq) == expected and (phase != 'reject' or len(items) >= 3):
                 # Allow further queue scans, including after a settled restart.
                 time.sleep(1.5)
@@ -136,15 +143,20 @@ def go_owner(db, index, phase, log, previous, expected):
     assert proc.returncode == 0, (proc.returncode, log.name)
 
 
-def run(language, index, phase, expected):
-    db = 'single_' + language + ('_dlq' if phase.startswith('dlq') else '')
+def run(language, index, phase, expected, handoff=None):
+    db = handoff or 'single_' + language + ('_dlq' if phase.startswith('dlq') else '')
     before = state(db)[0]
     items.clear()
-    with (results / f'single-{language}-{phase}.log').open('w') as log:
+    label = f'{handoff}-{language}' if handoff else f'single-{language}'
+    with (results / f'{label}-{phase}.log').open('w') as log:
         if language == 'go':
             go_owner(db, index, phase, log, before, expected)
         else:
             env = dict(os.environ, SINGLE_HISTORY='1', RUST_MIN_STACK='16777216')
+            if handoff:
+                env['HANDOFF_DB'] = handoff
+            if phase == 'redrive':
+                env.update(REDRIVE_TASK=bad_version, REDRIVE_RUN=bad.split('~')[1])
             if phase == 'reject':
                 env['MAPPING_REJECT'] = '1'
             if phase.startswith('dlq'):
@@ -154,11 +166,11 @@ def run(language, index, phase, expected):
                             'elasticsearch_service::' + test, '--', '--exact', '--nocapture'],
                            cwd='rust', env=env, stdout=log, stderr=subprocess.STDOUT, timeout=100, check=True)
     owner, pending, dlq = state(db)
-    print(language, phase, before, owner, pending, dlq, items)
+    print(label, phase, before, owner, pending, dlq, items)
     assert owner > before and (pending, dlq) == expected
     if phase.endswith('settled'):
         assert not items
-    elif phase == 'repair':
+    elif phase in ('repair', 'redrive'):
         assert items == [(bad, 201, None)]
     else:
         peer = (good, 201, None)
@@ -194,6 +206,30 @@ def compare(language):
     return trace
 
 
+def replace_owner(first, second):
+    # One clone before the first owner. No restore, membership reset, or database
+    # edits between processes. run() waits for a successful exit on every path.
+    db = f'handoff_{first}_{second}'
+    index = 'temporal_visibility_v1_eval_' + db
+    clone('history_eval', db)
+    sql(db, 'TRUNCATE cluster_membership')
+    es('/' + index, {'mappings': mapping(False)})
+    trace = [run(first, index, 'reject', (1, 0), db)]
+    peer = es(f'/{index}/_doc/{good}')
+    assert str(peer['_version']) == good_version
+    trace.append(run(second, index, 'dlq', (0, 1), db))
+    trace.append(run(first, index, 'dlq-settled', (0, 1), db))
+    es('/' + index + '/_mapping', mapping(True))
+    trace.append(run(first, index, 'redrive', (0, 0), db))
+    repaired = es(f'/{index}/_doc/{bad}')
+    assert repaired['_version'] > int(bad_version)
+    assert repaired['_source']['VisibilityTaskKey'] == f"1~{repaired['_version']}"
+    trace.append(run(second, index, 'settled', (0, 0), db))
+    assert es(f'/{index}/_doc/{good}') == peer
+    assert es(f'/{index}/_doc/{bad}') == repaired
+    return trace
+
+
 good_version, bad_version = (results / 'pending.ids').read_text().splitlines()
 good, bad = sql('visibility_eval', "SELECT workflow_id || '~' || trim(run_id) FROM executions_visibility ORDER BY _version").splitlines()
 with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder:
@@ -203,5 +239,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         rust = compare('rust')
         assert go == rust
         print('Single-store History restart parity', go)
+        go_rust = replace_owner('go', 'rust')
+        rust_go = replace_owner('rust', 'go')
+        assert go_rust == rust_go
+        print('Bidirectional History handoff parity', go_rust)
     finally:
         recorder.shutdown()

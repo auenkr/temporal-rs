@@ -322,18 +322,24 @@ async fn service(settled: bool, outage: bool) {
     let mapping = std::env::var_os("MAPPING_REJECT").is_some();
     let dlq = std::env::var_os("MAPPING_DLQ").is_some();
     let single = std::env::var_os("SINGLE_HISTORY").is_some();
-    let database = match (single, dlq) {
+    let redrive = std::env::var_os("REDRIVE_TASK");
+    let handoff = std::env::var("HANDOFF_DB").ok();
+    let database = handoff.as_deref().unwrap_or(match (single, dlq) {
         (true, true) => "single_rust_dlq",
         (true, false) => "single_rust",
         (false, true) => "mapping_dlq",
         (false, false) => "history_eval",
-    };
+    });
     let mut cfg = config(database);
     temporal_common::log::init(&cfg.log).unwrap();
     // PostgreSQL stores the membership port in a signed SMALLINT.
     let history = cfg.services.get_mut("history").unwrap();
     history.rpc.grpc_port = 17234;
     history.rpc.membership_port = 16934;
+    if handoff.is_some() {
+        history.rpc.grpc_port = 7234;
+        history.rpc.membership_port = 6934;
+    }
     cfg.persistence.num_history_shards = 1;
     cfg.persistence.data_stores.get_mut("db").unwrap().sql = Some(Sql {
         plugin_name: "postgres12".into(),
@@ -359,7 +365,7 @@ async fn service(settled: bool, outage: bool) {
                 elasticsearch: Some(temporal_config::elasticsearch::Config {
                     indices: [(
                         "visibility".into(),
-                        "temporal_visibility_v1_eval_single_rust".into(),
+                        format!("temporal_visibility_v1_eval_{}",handoff.as_deref().unwrap_or("single_rust")),
                     )]
                     .into(),
                     ..Default::default()
@@ -380,7 +386,7 @@ async fn service(settled: bool, outage: bool) {
         .queue_states
         .get(&Category::VISIBILITY.id)
         .map(|s| convert::key_from_proto(s.exclusive_reader_high_watermark.as_ref()).task_id);
-    if !settled {
+    if !settled && redrive.is_none() {
         assert_eq!(starts.len(), if outage || mapping { 2 } else { 1 });
         println!(
             "PostgreSQL tasks={:?}",
@@ -462,7 +468,17 @@ async fn service(settled: bool, outage: bool) {
     .unwrap();
     let shard = controller.shard(1).unwrap();
     assert!(shard.range_id() > saved.range_id);
-    if mapping {
+    if let Some(id) = redrive {
+        assert!(target.versions.lock().unwrap().is_empty());
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("visibility-redrive"))
+                .arg(id).arg(std::env::var("REDRIVE_RUN").unwrap()).status().unwrap()
+        }).await.unwrap();
+        assert!(status.success());
+        let version = eventually("redriven visibility submission", async || target.versions.lock().unwrap().first().copied()).await;
+        checkpoint(&db,version).await;
+        assert_eq!(target.versions.lock().unwrap().len(),1);
+    } else if mapping {
         let bad = starts
             .iter()
             .find(|t| t.workflow_key.workflow_id == "wf")
