@@ -168,7 +168,10 @@ impl MutableState {
         cfg!(feature = "eval-scheduler-chain")
             && std::env::var("EVALS_CLAIM_COMMITTED").as_deref() == Ok("1")
             && std::env::var("EVALS_CLAIM_POSTGRES").as_deref() == Ok("1")
-            && self.execution_info().workflow_id.starts_with("chain-reverse-retry-grant-")
+            && self
+                .execution_info()
+                .workflow_id
+                .starts_with("chain-reverse-retry-grant-")
     }
 
     // A retry gets a new registration key, but the scheduler still identifies

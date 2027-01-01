@@ -221,7 +221,9 @@ impl Receiver {
         let mut blocked: Option<(String, String, Error)> = None;
         let mut deadline = tokio::time::Instant::now();
         loop {
-            if let Some((_, _, error)) = &blocked && tokio::time::Instant::now() >= deadline {
+            if let Some((_, _, error)) = &blocked
+                && tokio::time::Instant::now() >= deadline
+            {
                 return Err(error.clone());
             }
             let message = tokio::select! {
@@ -329,20 +331,23 @@ impl Receiver {
                             continue;
                         }
                     }
-                    let result = Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
-                        namespace_id: raw.namespace_id.clone(),
-                        workflow_state: snapshot.workflow_state,
-                        remote_cluster: remote.to_owned(),
-                        is_force_replication: snapshot.is_force_replication,
-                        is_close_transfer_task_acked: snapshot.is_close_transfer_task_acked,
-                    }))
-                    .await;
+                    let result =
+                        Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
+                            namespace_id: raw.namespace_id.clone(),
+                            workflow_state: snapshot.workflow_state,
+                            remote_cluster: remote.to_owned(),
+                            is_force_replication: snapshot.is_force_replication,
+                            is_close_transfer_task_acked: snapshot.is_close_transfer_task_acked,
+                        }))
+                        .await;
                     if let Err(error) = result {
-                        if delayed && blocked.is_none()
+                        if delayed
+                            && blocked.is_none()
                             && matches!(&error, Error::Service(status) if status.code() == tonic::Code::Unavailable)
                         {
                             deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                            blocked = Some((raw.namespace_id.clone(), raw.workflow_id.clone(), error));
+                            blocked =
+                                Some((raw.namespace_id.clone(), raw.workflow_id.clone(), error));
                             continue;
                         }
                         return Err(error);
