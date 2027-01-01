@@ -127,7 +127,7 @@ jobs:
       fail-fast: false
       matrix:
         writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || '["go"]') }}
-        history: [rust]
+        history: [go, rust]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -170,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 3021f329d5e2c73f5f6192b7fbf11513bfa302fe
+          ref: a2b13968e1df7a1dc9f16f27e501a51d8209ece4
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
