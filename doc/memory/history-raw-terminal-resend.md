@@ -518,3 +518,36 @@ Every receiver returned exact source history, Completed status, next event
 Two direct duplicate deliveries left persisted rows unchanged, including
 after reuse of the workflow ID by a newer current run. Stale coverage was
 rejected and all four mapped readers covered their targets on reconnect.
+
+## Delayed LOW bootstrap after a retryable activity failure
+
+[Focused Actions run 53068192464](https://github.com/auenkr/temporal-rs/actions/runs/53068192464)
+passed all eight isolated cases at `447808271` against Go `6f1263af4`.
+Use the `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-{2to4,4to2}`
+manual choices. The first mode exercises both senders with a Go receiver.
+The other two exercise Go and Rust senders respectively with a Rust receiver.
+The first-attempt fixture remains the default for activity runs.
+
+The worker failed attempt one with a retryable `TransientBootstrap` application
+failure. A second poll returned the same activity and binary input with a new
+token and attempt two. Both implementations folded the first failure into
+`ActivityTaskStarted.last_failure` at event 6, preserving message, source,
+type and binary details. There was no standalone activity failure event.
+Rust accepts this second start only with a matching schedule, a policy allowing
+another attempt and a retryable application failure. Ownership and linkage
+checks remain in force. Later attempts and timeout failures remain outside
+this bootstrap case.
+
+| Sender → receiver | 2→4 target / first ready LOW | 4→2 target / first ready LOW |
+| --- | --- | --- |
+| Go → Go | 3145794 / 3145811 | 3145818 / 3145827 |
+| Rust → Go | 3145828 / 3145845 | 3145814 / 3145827 |
+| Go → Rust | 4194358 / 4194374 | 4194358 / 4194367 |
+| Rust → Rust | 3145830 / 3145857 | 3145828 / 3145837 |
+
+Every case recorded `bootstrap-retry-worker` on attempt two. Schedule 5,
+start 6, activity result 7 and workflow result 11 survived exact history
+comparison, including binary payloads. Receivers returned Completed, next ID
+12 and no pending activities. Replaying the snapshot before and after workflow
+ID reuse preserved the old history, newer current run and persisted row
+versions. All eight regained readiness after reconnect.
