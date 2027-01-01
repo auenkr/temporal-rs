@@ -14,4 +14,4 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-${{ matrix.direction }}
+      fixture: raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-rust-${{ matrix.direction }}

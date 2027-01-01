@@ -112,6 +112,10 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 	if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
 		owners = []string{"rust", "go", "rust"}
 		sources = []string{"go", "rust", "go"}
+		if os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true" {
+			owners = append(owners, "go")
+			sources = append(sources, "rust")
+		}
 	}
 	var previous int64
 	for i, owner := range owners {
