@@ -1067,3 +1067,29 @@ the valid row delivered high task 3145735 once, with 13 events and ACK
 3145736 across another reconnect. Final success required the durable minimum
 past the task. These equal-shard jobs did not exercise a low-priority payload
 or a combined unequal-shard/tiered topology.
+
+## Tiered mapped low History delivery across sender loss
+
+[53063698235](https://github.com/auenkr/temporal-rs/actions/runs/53063698235)
+at `b12623e73` passed both `probe=rollback`, `cancellation_stream=tiered-mapped`
+jobs (Rust History → pinned Go, 2→4 and 4→2, stable Rust Matching). The
+existing runtime policy handled the combination without service changes.
+All four mapped readers had `[1,1,1]` before the first ACK. Removing the
+low scope on 1→1 blocked cold acquisition and warm reconnect with the
+immediate cancellation pending; exact row restoration allowed recovery.
+
+The isolated eval selected LOW by CAS-changing only the priority of the
+stored cancellation HistoryV2 task 3145735 (events 11–13) before opening
+the stream. This is not evidence that normal cancellations default to LOW.
+Rust read and converted the real task; the relay checked LOW on the frame,
+task and raw task info. It withheld the first low payload and later low
+watermarks crossing it, leaving high frames and Go ACKs unmodified. No
+fixture admission gate, synthetic split cursor or injected ACK was used.
+
+Both jobs persisted `[3145730,3145736,3145730]` with passive history still
+at 10. After killing and reaping the sender, range 3→4 preserved that split.
+The replacement emitted the low payload again; only this transmission
+reached Go. A further reconnect showed aggregate ACK 4194304, one delivery,
+13 exact events and no sibling History deliveries. Final success required
+the durable minimum beyond the task, not just high-lane progress. Payload
+traffic was on 1→1; the other mappings checked initialization and isolation.
