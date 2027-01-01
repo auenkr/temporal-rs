@@ -80,6 +80,24 @@ func runRawRelay(args []string) error {
 		}
 		close(releaseEvent)
 		if os.Getenv("RAW_TAIL_FIRST") == "true" && args[1] == "reverse" {
+			if os.Getenv("RAW_SWAP_RECEIVER") == "true" {
+				for {
+					if _, err := io.ReadFull(os.Stdin, release[:]); err != nil {
+						return
+					}
+					switch release[0] {
+					case 2:
+						close(rootRelease)
+					case 3:
+						close(midRelease)
+					case 4:
+						relay.middleRestored.Store(true)
+					case 5:
+						relay.replaced.Store(true)
+						report(rawReport{Kind: "swap-ready"})
+					}
+				}
+			}
 			restore := func() bool {
 				if _, err := io.ReadFull(os.Stdin, release[:]); err != nil || release[0] != 4 {
 					return false
@@ -159,6 +177,8 @@ type rawProcess struct {
 	recovered atomic.Pointer[rawReport]
 	tailID    atomic.Int64
 	maxLow    atomic.Int64
+	swapReady atomic.Bool
+	redeliver sync.Map
 	other     [3]reverseLane
 	targets   [4]int64
 	prior     *reverseStream
@@ -260,6 +280,11 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
+			case "swap-ready":
+				r.failed.Store(nil)
+				r.swapReady.Store(true)
+			case "replacement-task":
+				r.redeliver.Store(event.ID, &event)
 			case "middle-unavailable":
 				r.failed.Store(&event)
 			case "middle-restored":

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -218,6 +219,11 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 	if err != nil || (!early && !s.fresh) || low <= 0 || low > target || s.ack > target || s.persisted > target {
 		return fmt.Errorf("middle outage advanced blocked LOW target=%d low=%d sample=%+v: %v", target, low, s, err)
 	}
+	if os.Getenv("RAW_SWAP_RECEIVER") == "true" {
+		if err := r.swapDuringOutage(ctx, standby, early, target, s.persisted); err != nil {
+			return err
+		}
+	}
 	if _, err := r.input.Write([]byte{4}); err != nil {
 		return err
 	}
@@ -229,4 +235,100 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 		fmt.Printf("bootstrap middle outage early=%t end=%d failures=%d target=%d maxLow=%d persisted=%d restored=true\n", early, failure.ID, recovered.ID, target, low, s.persisted)
 		return nil
 	})
+}
+
+func (r *rawProcess) releasePredecessors(ctx context.Context) error {
+	if err := r.bootstrap.verifyFirst(ctx, false); err != nil {
+		return err
+	}
+	if _, err := r.input.Write([]byte{2}); err != nil {
+		return err
+	}
+	if r.bootstrap.middle != nil {
+		if err := r.bootstrap.verifyFirst(ctx, true); err != nil {
+			return err
+		}
+		_, err := r.input.Write([]byte{3})
+		return err
+	}
+	return nil
+}
+
+func (r *rawProcess) swapDuringOutage(ctx context.Context, standby *restoreCluster, early bool, target, before int64) error {
+	b := r.bootstrap
+	from, to := "go", "go"
+	if early {
+		from = "rust"
+	}
+	if os.Getenv("RAW_SWAP_TO_RUST") == "true" {
+		to = "rust"
+	}
+	old := b.receiver.peers[0]
+	if _, err := verifiedExecutable(old.Process.Pid, from); err != nil {
+		return err
+	}
+	if err := stopRestoreServer(old); err != nil {
+		return fmt.Errorf("graceful outage shutdown: %w", err)
+	}
+	b.receiver.peers[0] = nil
+	stopped, err := r.sample(ctx, standby, nil)
+	if err != nil || before <= 0 || stopped.persisted < before || stopped.persisted > target || r.maxLow.Load() > target {
+		return fmt.Errorf("unsafe stopped receiver before=%d stopped=%d target=%d: %v", before, stopped.persisted, target, err)
+	}
+	if _, err := r.input.Write([]byte{5}); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "outage receiver stopped", func(context.Context) error {
+		if !r.swapReady.Load() || r.live.Load() != nil {
+			return fmt.Errorf("waiting for previous stream to close")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	next, err := b.receiver.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), "outage-receiver", "history")
+	if err != nil {
+		return err
+	}
+	b.receiver.peers[0] = next
+	if _, err := verifiedExecutable(next.Process.Pid, to); err != nil || next.Process.Pid == old.Process.Pid {
+		return fmt.Errorf("wrong replacement History: %v", err)
+	}
+	fmt.Printf("bootstrap swap %s->%s pid=%d->%d before=%d stopped=%d blocked=%d\n", from, to, old.Process.Pid, next.Process.Pid, before, stopped.persisted, target)
+	if err := awaitRestore(ctx, "automatic LOW redelivery", func(context.Context) error {
+		if _, ok := r.redeliver.Load(target); !ok {
+			return fmt.Errorf("waiting for original task %d", target)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if early && to == "go" {
+		if err := r.releasePredecessors(ctx); err != nil {
+			return err
+		}
+		target = r.task.Load()
+	}
+	if err := awaitRestore(ctx, "replacement blocked on middle", func(context.Context) error {
+		failure := r.failed.Load()
+		if _, ok := r.redeliver.Load(target); !ok || failure == nil || failure.Run != b.middle.run.RunId {
+			return fmt.Errorf("waiting for replacement middle request and task %d", target)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if early && to == "rust" {
+		if err := b.absent(ctx); err != nil {
+			return err
+		}
+	} else if err := b.verifyFirst(ctx, true); err != nil {
+		return err
+	}
+	after, err := r.sample(ctx, standby, r.live.Load())
+	if err != nil || after.persisted < stopped.persisted || after.persisted > target || r.maxLow.Load() > target {
+		return fmt.Errorf("unsafe replacement persisted=%d target=%d low=%d: %v", after.persisted, target, r.maxLow.Load(), err)
+	}
+	fmt.Printf("bootstrap automatic replacement %s->%s blocked=%d persisted=%d maxLow=%d sourceStillUnavailable=true\n", from, to, target, after.persisted, r.maxLow.Load())
+	return nil
 }
