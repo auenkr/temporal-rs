@@ -457,3 +457,30 @@ There is no pinned Go writer GET timing target. The archived Frontend GET
 override remains separate. On upgrades recheck the operation trace and
 three-attempt boundary without asserting jitter samples. Coverage is limited
 to direct recovery on fake S3, excluding heartbeat resume and stream errors.
+
+## Valid history part with conflicting event content
+
+[Focused run 53080975568](https://github.com/auenkr/temporal-rs/actions/runs/53080975568)
+at f474de2cb passed the shared-client test and 27 sequential cases. In four
+`conflict` cases, stop the first writer after the final object is stored but
+before confirmation. Save the verified bytes and re-encode only event 7's
+termination reason from `restart` to `fixture-conflict` in loopback S3.
+Decode against a separate clone of live history to prove the header, event
+IDs, versions and all other fields still match. Keep the SQL retention gate.
+
+* Go → Go and Rust → Go used HEAD only. Pinned Go 6f1263af4 attempted
+  retention while the conflicting bytes were present. After allowing cleanup
+  in the disposable database, both Frontends returned the altered event as
+  archived. A successful read or matching header cannot prove source fidelity.
+* Go → Rust and Rust → Rust repeated HEAD and GET for all three parts. After
+  at least two passes, SkipArchival still returned all seven original events,
+  the same task joined both execution rows and retention had never been
+  attempted. After fixture repair, Rust reverified and cleanup completed.
+
+The fixture alone restored the saved part before Rust cleanup or after both
+readers observed Go cleanup. No service attempted a recovery PUT. All four
+returned the original seven events in 4/2/1 pages and exchanged both version
+11 cursors in both directions after restoration. This is manual repair from
+known-good bytes, not automatic reconstruction. Preserve Rust's body check.
+If pinned Go adds verification, revisit the control expectation. This test
+covers a synthetic conflict before direct recovery, not later storage damage.
