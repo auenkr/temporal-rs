@@ -151,7 +151,7 @@ pub async fn run(ctx: &Context, mut params: ReclaimResourcesParams) -> WorkflowR
         // current cursor for both commands before advancing the visibility scan.
         let page = ctx.execute_activity(
             ActivityOptions {
-                task_queue: "temporal-sys-delete-namespace-activity-tq".into(),
+                task_queue: super::reclaim::activity_queue(ctx),
                 disable_eager_execution: true,
                 start_to_close: Duration::from_hours(1),
                 heartbeat: Duration::from_secs(10),

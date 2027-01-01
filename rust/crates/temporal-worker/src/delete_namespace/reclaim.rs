@@ -17,6 +17,16 @@ pub const DELETE_EXECUTIONS: &str = "temporal-sys-delete-executions-workflow";
 pub const UPDATE_DELAY: &str = "update_namespace_delete_delay";
 const ACTIVITY_QUEUE: &str = "temporal-sys-delete-namespace-activity-tq";
 
+pub(super) fn activity_queue(_ctx: &Context) -> String {
+    #[cfg(feature = "delete-namespace-eval")]
+    if let Some(name) = _ctx.info().task_queue.strip_prefix("evals-reclaim-evals-")
+        && uuid::Uuid::parse_str(name).is_ok()
+    {
+        return _ctx.info().task_queue;
+    }
+    ACTIVITY_QUEUE.into()
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ReclaimResourcesResult {
@@ -140,7 +150,7 @@ async fn delete_executions(
     let counts: Counts = decode(result.as_ref())?;
     ctx.execute_activity(
         ActivityOptions {
-            task_queue: ACTIVITY_QUEUE.into(),
+            task_queue: activity_queue(ctx),
             start_to_close: Duration::from_secs(30),
             schedule_to_close: Duration::from_hours(10),
             retry_policy: Some(RetryPolicy {

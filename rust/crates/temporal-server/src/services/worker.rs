@@ -6,6 +6,8 @@ mod build_id_scan;
 mod executions_scan;
 #[cfg(not(feature = "worker-batch"))]
 mod isolated;
+#[cfg(feature = "eval-live-reclaim")]
+mod live_reclaim;
 #[cfg(feature = "worker-batch")]
 pub mod restore_visibility;
 mod scanner_target;
@@ -81,6 +83,10 @@ fn admin_batch_limiter(
 /// without this the worker does not start.
 #[cfg(feature = "worker-batch")]
 pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
+    #[cfg(feature = "eval-live-reclaim")]
+    if env(live_reclaim::SCOPE).is_some() {
+        return true;
+    }
     env(BATCH_NAMESPACE).is_some_and(|name| !name.is_empty())
         || env(GLOBAL_NAMESPACE).is_some_and(|name| !name.is_empty())
         || env(REPLICATION).is_some_and(|value| value == "true")
@@ -89,6 +95,10 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    #[cfg(feature = "eval-live-reclaim")]
+    if let Some(scope) = std::env::var_os(live_reclaim::SCOPE) {
+        return live_reclaim::build(shared, scope.to_str().ok_or("invalid reclaim scope")?).await;
+    }
     if [BATCH_NAMESPACES, BATCH_NAMESPACE_ID]
         .iter()
         .any(|key| std::env::var_os(key).is_some())
