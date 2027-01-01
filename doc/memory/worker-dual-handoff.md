@@ -39,3 +39,37 @@ This covers cooperating processes with admission held through launch and
 intact durable stores. It does not prove safety under lost data, uncoordinated
 pollers, a live source during failure or automatic failover. The runtime and
 its defaults are unchanged.
+
+## Delayed source exit
+
+Select `delay_source_exit=true` in the manual workflow to keep the original
+Worker alive through both restarts. The default remains the post-reap test
+above. [Run 53087201433](https://github.com/auenkr/temporal-rs/actions/runs/53087201433)
+passed all four jobs at `523851e426044e013938a831dfcd0e8da2195d12` with the
+option forced on by a temporary branch trigger. The final change restores
+manual dispatch and exposes the option.
+
+The disposable launcher sends SIGSTOP to its own Worker at four and eight
+cancellations. The fixture checks Linux stopped state, parent PID and process
+start time. It models the external launcher's registration by recording the
+actual PID as pending under the current owner and epoch in the disposable
+admission row. No provider claim masks that fence. This does not exercise the
+supervisor's own child spawn and registration path.
+
+Across both restoration orders and both language sequences, each of eight
+cutovers challenged recovery and acquisition twice with both stores back and
+the same suspended child present. Both remained denied. The journal snapshot
+was unchanged and no replacement appeared. The launcher then killed and
+reaped that exact child and verified the kernel wait status. Recovery and
+acquisition were still denied until explicit resolution of the matching
+owner, epoch and PID. Clearing the pending PID alone left acquisition denied.
+Explicit recovery, new admission, replay of the old release, full batch guard
+and a fresh ownership check preceded replacement. The launcher serialized
+all starts after confirmed exit.
+
+All eight replays returned `already-released` with successor state unchanged.
+Each job had three distinct receipts, checkpoints 4 and 8, 11/11 on attempt
+three, two exclusions and SQL totals of 11 canceled and three completed.
+See `claims.log`, `summary.txt` and `sql-*.txt` in each `dual-*` artifact.
+This covers a suspended process. A source still dispatching work or an
+untrusted launcher remains outside the evidence. No runtime changes were made.
