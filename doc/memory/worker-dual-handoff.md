@@ -152,3 +152,39 @@ This covers losing the original success with intact History and eventual
 retry connectivity. It does not cover losing every subsequent response,
 erased History or absent external admission control. No runtime change was
 needed.
+
+## Bounded loss of all cancellation replies
+
+Enable only `loss_window` on the manual workflow to imply the three earlier
+fault controls. All default to false. The disposable Frontend substitutes
+Unavailable for the original History success and every exact retry result
+(including errors) admitted over the next three seconds while both stores
+are down. Later retries wait for restoration and permission. Each cutover
+requires a real retry, matching `attempt-retry-*` and `discarded-retry-*`
+keys and no checkpoint during the window.
+
+[First run](https://github.com/auenkr/temporal-rs/actions/runs/53093971334)
+reached both handovers but all four observers timed out at 10/11 visible.
+Only this mode extends the outer count observation from 180 to 220 seconds.
+Pacing, nested waits and terminal requirements remain unchanged.
+
+[Focused run](https://github.com/auenkr/temporal-rs/actions/runs/53096175811)
+on `0e521176ec647e7212d709955f5f59a5d3a21f8a` passed Go → Rust → Go
+and Rust → Go → Rust with claims first and journal first. The branch push
+selected the fault settings directly. Manual controls were restored afterward.
+
+* Across eight cutovers the fixture suppressed eight original successes and
+  sixteen retry results. Each Go source retried three times inside the window
+  and once through the restoration gate. Each Rust source retried once inside
+  and needed no later cancellation RPC. Exact-run History winners matched
+  the deterministic request IDs and Rust confirmed its original intents.
+* Each claims.log recorded two fenced handovers and three distinct releases.
+  Recovery remained denied until confirmed exit and explicit PID resolution.
+  Successor launch still required fresh ownership and the batch evidence guard.
+* All four summary.txt files showed checkpoints 4 and 8, attempt 3, 11/11
+  reported and two controls. Each selected run had one cancellation effect.
+  SQL verified 14 histories, 11 canceled and three completed per job.
+
+History remained available in these isolated loopback fixtures. Permanent
+loss of History evidence and autonomous takeover are outside this result.
+No production change was required.
