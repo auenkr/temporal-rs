@@ -244,6 +244,32 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Continue-as-new receipt chains
+
+Focused `scheduler_claim_continue` [run 53075454493](https://github.com/auenkr/temporal-rs/actions/runs/53075454493)
+on `6d59eb5b5` passed pinned Go and mixed History. Go issued two real
+continue-as-new transitions in each comparison. After mixed lease transfer
+43748 → 44500 the chain was `b6557155-66a6-46bd-9098-68fc10cb2b17` →
+`22e82f68-bce4-4a75-9a00-19e552cb894d` → `bc28bfea-aeac-4ddb-bc2d-451763322dcd`.
+The first two callbacks remained standby with zero attempts. The original
+action stayed pending without a result, including during an early completion
+probe while the final run was open. Rust closed the final run. Go takeover,
+Rust restart and final Go Describe preserved one result against the original
+action and first run. Nine successful evidence reads each covered 75 events
+(65 + 5 + 5) on shard 1 in six pages.
+
+Go carries the registration forward with a new local callback request ID.
+The opt-in reader checks the original action token in each start, the first
+run, each predecessor, the continued-as-new event and mutable-state successor,
+and the final task run. Separate Rust restarts suppressed a forward link and
+substituted a stale predecessor in memory; both exact replays failed without
+changing the result. These probes do not corrupt stored history.
+
+At most 16 distinct runs share 1,024 events, 65 pages and 8 MiB. Each must
+have a single non-reset history branch. This verifies reading Go-created
+continuations, not creating them in Rust, following retries or enabling
+production registration.
+
 ## Failed, canceled and timed-out history receipts
 
 Focused `scheduler_claim_outcomes` [run 53070911187](https://github.com/auenkr/temporal-rs/actions/runs/53070911187)
