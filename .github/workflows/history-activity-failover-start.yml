@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return, tiered-swap-return-fresh, tiered-swap-return-low]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return, tiered-swap-return-fresh, tiered-swap-return-low, tiered-swap-partial]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -104,13 +104,14 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && (startsWith(inputs.cancellation_stream, 'tiered-swap') || inputs.cancellation_stream == 'tiered-mapped' || inputs.cancellation_stream == 'tiered-2-4' || inputs.cancellation_stream == 'tiered-4-2') && '["matching_matching","matching_both"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-swap-partial' && '["go_control","matching_matching","matching_both"]'
+            || inputs.probe == 'rollback' && (startsWith(inputs.cancellation_stream, 'tiered-swap') || inputs.cancellation_stream == 'tiered-mapped' || inputs.cancellation_stream == 'tiered-2-4' || inputs.cancellation_stream == 'tiered-4-2') && '["matching_matching","matching_both"]'
             || inputs.probe == 'rollback' && (inputs.cancellation_stream == 'runtime-rust' || startsWith(inputs.cancellation_stream, 'mapped') || startsWith(inputs.cancellation_stream, 'tiered')) && '["matching_both"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
-        remaining: ${{ fromJSON(inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap-return') && '["high","low"]' || '[""]') }}
+        remaining: ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-swap-partial' && '["low"]' || inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap-return') && '["high","low"]' || '[""]') }}
         recovery: >-
           ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'mapped' && '["mapped-2-4","mapped-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered' && '["tiered-missing","tiered-inconsistent"]'
@@ -145,7 +146,9 @@ jobs:
       CANCEL_SWAP: ${{ inputs.probe == 'rollback' && startsWith(inputs.cancellation_stream, 'tiered-swap') }}
       CANCEL_REMAINING: ${{ matrix.remaining }}
       CANCEL_FRESH: ${{ inputs.cancellation_stream == 'tiered-swap-return-fresh' }}
-      CANCEL_FRESH_LOW: ${{ inputs.cancellation_stream == 'tiered-swap-return-low' }}
+      CANCEL_FRESH_LOW: ${{ inputs.cancellation_stream == 'tiered-swap-return-low' || inputs.cancellation_stream == 'tiered-swap-partial' }}
+      CANCEL_PARTIAL: ${{ inputs.cancellation_stream == 'tiered-swap-partial' }}
+      CANCEL_GO_CONTROL: ${{ matrix.peers == 'go_control' }}
       CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
       CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
       CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}
@@ -161,7 +164,7 @@ jobs:
       READER_QUEUED_SWAP: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_STAMP: ${{ matrix.stamp }}
       MATCHING_PARTITIONS: ${{ inputs.partitions }}
-      RESTORE_RUST_PEERS: ${{ matrix.peers }}
+      RESTORE_RUST_PEERS: ${{ matrix.peers == 'go_control' && 'matching_matching' || matrix.peers }}
       RESULTS: ${{ github.workspace }}/results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -238,6 +241,7 @@ jobs:
           esac
           if [[ "$CANCEL_SWAP" == true ]]; then
             pair=matching_both
+            if [[ "$CANCEL_GO_CONTROL" == true ]]; then pair=matching_matching; fi
             grep -F 'passive callback HSM and local request ID unchanged after reconnect' "$RESULTS/control.log"
           fi
           for service in history matching; do

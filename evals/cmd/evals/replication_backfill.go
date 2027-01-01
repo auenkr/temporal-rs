@@ -534,13 +534,33 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if trace.low.withhold(batch) {
 				continue
 			}
-			if unacked && trace.low.blocked.Load() != 0 && !trace.low.restarted.Load() {
-				for trace.low.forwarded.Load() < trace.low.blocked.Load() {
+			var waitFor int64
+			if unacked && !trace.low.restarted.Load() {
+				waitFor = trace.low.blocked.Load()
+			}
+			if fresh := trace.low.migration.Load(); partialLow() && fresh != nil && !trace.low.returned.Load() {
+				for _, task := range batch.GetReplicationTasks() {
+					if task.GetSyncHsmAttributes() != nil {
+						if len(batch.ReplicationTasks) != 1 {
+							return fmt.Errorf("indivisible LOW SyncHSM batch at %d", task.SourceTaskId)
+						}
+						waitFor = task.SourceTaskId
+					}
+				}
+			}
+			if waitFor != 0 {
+				for trace.low.forwarded.Load() < waitFor {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
 					case <-time.After(20 * time.Millisecond):
 					}
+				}
+				if partialLow() && trace.low.forwarded.Load() != waitFor {
+					return fmt.Errorf("no exact LOW receiver ACK at %d", waitFor)
+				}
+				if partialLow() {
+					fmt.Printf("confirmed receiver LOW ACK=%d before SyncHSM delivery\n", waitFor)
 				}
 			}
 			if err := down.SendMsg(resp); err != nil {

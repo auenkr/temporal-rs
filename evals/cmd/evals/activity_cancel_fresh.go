@@ -18,6 +18,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func partialLow() bool {
+	return swapLow() && os.Getenv("CANCEL_PARTIAL") == "true"
+}
+
 type freshMigration struct {
 	history   atomic.Pointer[replication.ReplicationTask]
 	hsm       atomic.Pointer[replication.ReplicationTask]
@@ -30,6 +34,14 @@ func (fresh *freshMigration) observe(low *cancelLow, batch *replication.Workflow
 		return false
 	}
 	returned := low.returned.Load()
+	if returned && partialLow() {
+		prior := fresh.hsm.Load()
+		if prior == nil || task.SourceTaskId != prior.SourceTaskId || !proto.Equal(task.GetSyncHsmAttributes(), prior.GetSyncHsmAttributes()) || !fresh.replays.CompareAndSwap(0, 1) {
+			return false
+		}
+		fmt.Printf("sender replay #%d fresh LOW SyncHSM task=%d\n", low.replaySeq.Add(1), task.SourceTaskId)
+		return true
+	}
 	if returned && (os.Getenv("CANCEL_REMAINING") != "low" || low.hsmCount.Load() != 1) {
 		return false
 	}
@@ -59,7 +71,11 @@ func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFix
 	}
 	return awaitRestoreFor(ctx, 45*time.Second, "fresh LOW migration processed before return", func(call context.Context) error {
 		current, ids, err := reverseLanes(call)
-		if err != nil || current != generation || ids[held] != middle[held] || ids[advanced] <= source.hsm.Load() ||
+		boundary := middle[held]
+		if partialLow() {
+			boundary = source.hsm.Load()
+		}
+		if err != nil || current != generation || ids[held] != boundary || ids[advanced] <= source.hsm.Load() ||
 			fresh.processed.Load() <= source.hsm.Load() || fresh.history.Load().GetSourceTaskId() != source.task.Load() ||
 			fresh.hsm.Load().GetSourceTaskId() != source.hsm.Load() || low.invalid.Load() {
 			return fmt.Errorf("fresh LOW history=%d HSM=%d receiver=%d positions=%v invalid=%t: %v", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), ids, low.invalid.Load(), err)

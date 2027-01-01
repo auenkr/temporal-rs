@@ -200,6 +200,16 @@ func (low *cancelLow) holdAck(state *replication.SyncReplicationState, previous 
 	next := state.GetLowPriorityState().GetInclusiveLowWatermark()
 	if fresh := low.migration.Load(); fresh != nil {
 		fresh.processed.Store(next)
+		if partialLow() && !low.returned.Load() && fresh.history.Load() != nil {
+			historyID := fresh.history.Load().SourceTaskId
+			if next > historyID && (fresh.hsm.Load() == nil || next <= fresh.hsm.Load().SourceTaskId) {
+				low.priorLow.Store(state.LowPriorityState)
+				return false
+			}
+			if low.priorLow.Load().GetInclusiveLowWatermark() > historyID {
+				boundary = low.priorLow.Load().InclusiveLowWatermark
+			}
+		}
 	}
 	if boundary == 0 || next <= boundary || !low.holding("low") {
 		return false
@@ -390,7 +400,11 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		if os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
 			from, to = to, from
 		}
-		if prior.Path != from || from == to {
+		control := partialLow() && os.Getenv("CANCEL_GO_CONTROL") == "true"
+		if control {
+			from, to = os.Getenv("GO_SERVER"), os.Getenv("GO_SERVER")
+		}
+		if prior.Path != from || (!control && from == to) {
 			return fmt.Errorf("unexpected sender %s for %s -> %s", prior.Path, from, to)
 		}
 		binary = to
@@ -413,7 +427,7 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		return err
 	}
 	owner.peers[index] = peer
-	if swapLow() {
+	if swapLow() && os.Getenv("CANCEL_GO_CONTROL") != "true" {
 		rust := peer
 		if prior.Path == os.Getenv("RUST_SERVER") {
 			rust = prior
@@ -470,7 +484,7 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		epoch, split = current, ids
 		if remaining == "high" {
 			low.resumed.Store(false)
-		} else {
+		} else if !partialLow() {
 			low.hsmCount.Store(0)
 		}
 		low.returned.Store(true)
