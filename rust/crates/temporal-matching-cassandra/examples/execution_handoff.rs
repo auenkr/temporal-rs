@@ -15,8 +15,14 @@ const A: &str = "11111111-1111-4111-8111-111111111111";
 const B: &str = "22222222-2222-4222-8222-222222222222";
 const C: &str = "33333333-3333-4333-8333-333333333333";
 const D: &str = "44444444-4444-4444-8444-444444444444";
-const E_RUN:&str="55555555-5555-4555-8555-555555555555";
-fn split_node(n:u8)->ChasmNode{ChasmNode{metadata:DataBlob::proto3(Vec::new()),data:Some(payload(n)),cassandra_blob:None}}
+const E_RUN: &str = "55555555-5555-4555-8555-555555555555";
+fn split_node(n: u8) -> ChasmNode {
+    ChasmNode {
+        metadata: DataBlob::proto3(Vec::new()),
+        data: Some(payload(n)),
+        cassandra_blob: None,
+    }
+}
 fn key(run: &str) -> WorkflowKeyRequest {
     WorkflowKeyRequest {
         shard_id: 51,
@@ -172,75 +178,148 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..queue.clone()
     };
     match std::env::args().nth(1).unwrap().as_str() {
-        "replace"=>{
-            use temporal_persistence::manager::{Calls,ExecutionManager,ExecutionOptions};
-            let manager=ExecutionManager::new(store.clone(),Calls::default(),ExecutionOptions::default());
-            let go=manager.get_workflow_execution(&key(D)).await?;
-            assert_eq!(go.state.chasm_nodes["go"].data,Some(payload(21)));
-            let old=store.get_workflow_execution(&key(D)).await?;
-            assert_eq!(old.state.timer_infos.len(),1);
-            assert_eq!(old.state.signal_requested_ids,vec![A.to_string()]);
-            let mut snapshot=create(D).new_workflow_snapshot;
-            snapshot.db_record_version=3;
-            snapshot.tasks=tasks(2);
-            snapshot.chasm_nodes.insert("rust".into(),split_node(22));
-            let mut req=SetWorkflowExecutionRequest{shard_id:51,range_id:6,archetype_id:workflow_archetype_id(),set_workflow_snapshot:snapshot};
-            assert!(matches!(store.set_workflow_execution(&req).await,Err(E::ShardOwnershipLost{..})));
-            assert_eq!(store.get_workflow_execution(&key(D)).await?,old);
-            req.range_id=7;
+        "replace" => {
+            use temporal_persistence::manager::{Calls, ExecutionManager, ExecutionOptions};
+            let manager =
+                ExecutionManager::new(store.clone(), Calls::default(), ExecutionOptions::default());
+            let go = manager.get_workflow_execution(&key(D)).await?;
+            assert_eq!(go.state.chasm_nodes["go"].data, Some(payload(21)));
+            let old = store.get_workflow_execution(&key(D)).await?;
+            assert_eq!(old.state.timer_infos.len(), 1);
+            assert_eq!(old.state.signal_requested_ids, vec![A.to_string()]);
+            let mut snapshot = create(D).new_workflow_snapshot;
+            snapshot.db_record_version = 3;
+            snapshot.tasks = tasks(2);
+            snapshot.chasm_nodes.insert("rust".into(), split_node(22));
+            let mut req = SetWorkflowExecutionRequest {
+                shard_id: 51,
+                range_id: 6,
+                archetype_id: workflow_archetype_id(),
+                set_workflow_snapshot: snapshot,
+            };
+            assert!(matches!(
+                store.set_workflow_execution(&req).await,
+                Err(E::ShardOwnershipLost { .. })
+            ));
+            assert_eq!(store.get_workflow_execution(&key(D)).await?, old);
+            req.range_id = 7;
             store.set_workflow_execution(&req).await?;
-            assert!(matches!(store.set_workflow_execution(&req).await,Err(E::WorkflowConditionFailed{..})));
-            let s=store.get_workflow_execution(&key(D)).await?.state;
-            assert!(s.activity_infos.is_empty() && s.child_execution_infos.is_empty() && s.timer_infos.is_empty() && s.request_cancel_infos.is_empty() && s.signal_infos.is_empty() && s.signal_requested_ids.is_empty());
-            assert_eq!(s.chasm_nodes.len(),1);
-            assert_eq!(manager.get_workflow_execution(&key(D)).await?.state.chasm_nodes["rust"].data,Some(payload(22)));
+            assert!(matches!(
+                store.set_workflow_execution(&req).await,
+                Err(E::WorkflowConditionFailed { .. })
+            ));
+            let s = store.get_workflow_execution(&key(D)).await?.state;
+            assert!(
+                s.activity_infos.is_empty()
+                    && s.child_execution_infos.is_empty()
+                    && s.timer_infos.is_empty()
+                    && s.request_cancel_infos.is_empty()
+                    && s.signal_infos.is_empty()
+                    && s.signal_requested_ids.is_empty()
+            );
+            assert_eq!(s.chasm_nodes.len(), 1);
+            assert_eq!(
+                manager
+                    .get_workflow_execution(&key(D))
+                    .await?
+                    .state
+                    .chasm_nodes["rust"]
+                    .data,
+                Some(payload(22))
+            );
         }
-        "resolve"=>{
-            let old=store.get_workflow_execution(&key(C)).await?;
-            assert_eq!(old.db_record_version,3);
-            assert_eq!(old.state.chasm_nodes.len(),1);
-            let current=store.get_workflow_execution(&key(D)).await?;
-            let mut reset=create(C).new_workflow_snapshot;
-            reset.db_record_version=4;
-            reset.next_event_id=4;
-            reset.execution_state=state(C,true);
-            reset.tasks=tasks(4);
-            let mut req=ConflictResolveWorkflowExecutionRequest{shard_id:51,range_id:7,archetype_id:workflow_archetype_id(),mode:ConflictResolveWorkflowMode::BypassCurrent,reset_workflow_snapshot:reset,reset_workflow_new_events:vec![event(C,3)],current_workflow_mutation:None,current_workflow_new_events:vec![],new_workflow_snapshot:None,new_workflow_new_events:vec![]};
-            let mut bad=req.clone();
-            bad.reset_workflow_snapshot.run_id=D.into();
-            bad.reset_workflow_snapshot.execution_state=state(D,true);
+        "resolve" => {
+            let old = store.get_workflow_execution(&key(C)).await?;
+            assert_eq!(old.db_record_version, 3);
+            assert_eq!(old.state.chasm_nodes.len(), 1);
+            let current = store.get_workflow_execution(&key(D)).await?;
+            let mut reset = create(C).new_workflow_snapshot;
+            reset.db_record_version = 4;
+            reset.next_event_id = 4;
+            reset.execution_state = state(C, true);
+            reset.tasks = tasks(4);
+            let mut req = ConflictResolveWorkflowExecutionRequest {
+                shard_id: 51,
+                range_id: 7,
+                archetype_id: workflow_archetype_id(),
+                mode: ConflictResolveWorkflowMode::BypassCurrent,
+                reset_workflow_snapshot: reset,
+                reset_workflow_new_events: vec![event(C, 3)],
+                current_workflow_mutation: None,
+                current_workflow_new_events: vec![],
+                new_workflow_snapshot: None,
+                new_workflow_new_events: vec![],
+            };
+            let mut bad = req.clone();
+            bad.reset_workflow_snapshot.run_id = D.into();
+            bad.reset_workflow_snapshot.execution_state = state(D, true);
             bad.reset_workflow_new_events.clear();
-            assert!(matches!(store.conflict_resolve_workflow_execution(&bad).await,Err(E::CurrentWorkflowConditionFailed(_))));
+            assert!(matches!(
+                store.conflict_resolve_workflow_execution(&bad).await,
+                Err(E::CurrentWorkflowConditionFailed(_))
+            ));
             store.conflict_resolve_workflow_execution(&req).await?;
-            assert_eq!(store.get_current_execution(&key(C)).await?.run_id,D);
-            let base=store.get_workflow_execution(&key(C)).await?;
+            assert_eq!(store.get_current_execution(&key(C)).await?.run_id, D);
+            let base = store.get_workflow_execution(&key(C)).await?;
             assert!(base.state.chasm_nodes.is_empty());
-            req.mode=ConflictResolveWorkflowMode::UpdateCurrent;
-            req.reset_workflow_snapshot.db_record_version=5;
-            req.reset_workflow_snapshot.tasks=tasks(5);
-            req.reset_workflow_snapshot.next_event_id=5;
-            req.reset_workflow_new_events=vec![event(C,4)];
-            let mut m=WorkflowMutation{namespace_id:NS.into(),workflow_id:"handoff".into(),run_id:D.into(),execution_state:state(D,true),execution_info:info(),db_record_version:5,next_event_id:3,checksum:Some(payload(6)),tasks:tasks(6),..Default::default()};
+            req.mode = ConflictResolveWorkflowMode::UpdateCurrent;
+            req.reset_workflow_snapshot.db_record_version = 5;
+            req.reset_workflow_snapshot.tasks = tasks(5);
+            req.reset_workflow_snapshot.next_event_id = 5;
+            req.reset_workflow_new_events = vec![event(C, 4)];
+            let mut m = WorkflowMutation {
+                namespace_id: NS.into(),
+                workflow_id: "handoff".into(),
+                run_id: D.into(),
+                execution_state: state(D, true),
+                execution_info: info(),
+                db_record_version: 5,
+                next_event_id: 3,
+                checksum: Some(payload(6)),
+                tasks: tasks(6),
+                ..Default::default()
+            };
             m.delete_chasm_nodes.insert("rust".into());
-            m.upsert_chasm_nodes.insert("changed".into(),split_node(23));
-            req.current_workflow_mutation=Some(m);
-            req.current_workflow_new_events=vec![event(D,2)];
-            let mut new=create(E_RUN).new_workflow_snapshot;
-            new.tasks=tasks(7);
-            req.new_workflow_snapshot=Some(new);
-            req.new_workflow_new_events=vec![event(E_RUN,1)];
-            let result=store.conflict_resolve_workflow_execution(&req).await;
-            assert!(matches!(result,Err(E::WorkflowConditionFailed{db_record_version:3,..})),"{result:?}");
-            assert_eq!(store.get_workflow_execution(&key(C)).await?,base);
-            assert_eq!(store.get_workflow_execution(&key(D)).await?,current);
-            assert!(matches!(store.get_workflow_execution(&key(E_RUN)).await,Err(E::NotFound(_))));
-            assert_eq!(store.get_current_execution(&key(C)).await?.run_id,D);
-            assert_eq!(store.get_history_tasks(&queue).await?.tasks.len(),4);
-            for (id,n) in [(C,4),(D,2),(E_RUN,1)]{assert_eq!(store.read_history_branch(&read(id)).await?.nodes.len(),n);}
-            req.current_workflow_mutation.as_mut().unwrap().db_record_version=4;
+            m.upsert_chasm_nodes
+                .insert("changed".into(), split_node(23));
+            req.current_workflow_mutation = Some(m);
+            req.current_workflow_new_events = vec![event(D, 2)];
+            let mut new = create(E_RUN).new_workflow_snapshot;
+            new.tasks = tasks(7);
+            req.new_workflow_snapshot = Some(new);
+            req.new_workflow_new_events = vec![event(E_RUN, 1)];
+            let result = store.conflict_resolve_workflow_execution(&req).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(E::WorkflowConditionFailed {
+                        db_record_version: 3,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+            assert_eq!(store.get_workflow_execution(&key(C)).await?, base);
+            assert_eq!(store.get_workflow_execution(&key(D)).await?, current);
+            assert!(matches!(
+                store.get_workflow_execution(&key(E_RUN)).await,
+                Err(E::NotFound(_))
+            ));
+            assert_eq!(store.get_current_execution(&key(C)).await?.run_id, D);
+            assert_eq!(store.get_history_tasks(&queue).await?.tasks.len(), 4);
+            for (id, n) in [(C, 4), (D, 2), (E_RUN, 1)] {
+                assert_eq!(store.read_history_branch(&read(id)).await?.nodes.len(), n);
+            }
+            req.current_workflow_mutation
+                .as_mut()
+                .unwrap()
+                .db_record_version = 4;
             store.conflict_resolve_workflow_execution(&req).await?;
-            assert!(matches!(store.conflict_resolve_workflow_execution(&req).await,Err(E::CurrentWorkflowConditionFailed(_))));
-            assert_eq!(store.get_current_execution(&key(C)).await?.run_id,E_RUN);
+            assert!(matches!(
+                store.conflict_resolve_workflow_execution(&req).await,
+                Err(E::CurrentWorkflowConditionFailed(_))
+            ));
+            assert_eq!(store.get_current_execution(&key(C)).await?.run_id, E_RUN);
         }
         "update" => {
             assert_eq!(store.get_current_execution(&key(A)).await?.run_id, A);
@@ -434,7 +513,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await?;
             assert!(store.get_history_tasks(&timers).await?.tasks.is_empty());
-            store.range_complete_history_tasks(&RangeCompleteHistoryTasksRequest{shard_id:51,task_category:Category::TRANSFER,inclusive_min_task_key:Key::immediate(1),exclusive_max_task_key:Key::immediate(20),batch_size:0}).await?;
+            store
+                .range_complete_history_tasks(&RangeCompleteHistoryTasksRequest {
+                    shard_id: 51,
+                    task_category: Category::TRANSFER,
+                    inclusive_min_task_key: Key::immediate(1),
+                    exclusive_max_task_key: Key::immediate(20),
+                    batch_size: 0,
+                })
+                .await?;
             for run in [C, D, E_RUN] {
                 store.delete_current_workflow_execution(&key(run)).await?;
                 store.delete_workflow_execution(&key(run)).await?;

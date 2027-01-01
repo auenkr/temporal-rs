@@ -80,3 +80,29 @@ Rust resumed C's history with a one-node page, completed the timer and
 removed the remaining runs and branches. Go confirmed that the four
 runs, current pointer, history nodes, transfers and timer were gone and
 that the shard still belonged to range 7.
+
+## Snapshot replacement and conflict resolution follow-up
+
+[Actions 53154112888](https://github.com/auenkr/temporal-rs/actions/runs/53154112888)
+passed on af3e35f89f3bdac43312fdc3d9e13f7d97654502, with runner formatting
+subsequently applied. This supersedes the SetWorkflowExecution, conflict
+resolution and packed CHASM limitations above for workflow archetypes.
+Canonical nested protobuf metadata bytes travel unchanged inside the
+packed node. The manager can now read the packed Go representation.
+This does not implement separate CHASM archetype keys or service logic.
+
+Go set current D with all collections populated. Rust rejected a stale
+range, replaced D at the right version, rejected replay and checked the
+omitted collections disappeared. Go read back the packed replacement.
+Go and Rust each reset non-current C with bypass, preserving D. Bypass
+checks current separately as Go does. It cannot guarantee serialization
+against an unrelated concurrent pointer change. The multi-run request
+used C as reset, D as current mutation and E as new. With stale D the
+LWT left both stored states, four tasks and the pointer intact and E
+absent. Independently appended nodes were visible on all three branches.
+Retry at the valid D version published all three state changes, including
+the CHASM deletion and upsert. Replay rejected the changed pointer.
+Go verified the new pointer, versions, task IDs and payloads 1 through 7,
+history transaction IDs and bytes on C/D/E, and subsequent cleanup.
+The shard and original execution comparisons also passed. The Rust-only
+reset signal publication extension remains unsupported.
