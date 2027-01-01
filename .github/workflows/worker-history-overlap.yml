@@ -1,0 +1,137 @@
+name: Overlapping cancellation inside History
+on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [.github/workflows/worker-history-overlap.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [client-first, worker-first]
+        owner: [gggr, grgr]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      OWNER_ARM: ${{ matrix.owner }}
+      JOURNAL_CASE: ${{ matrix.scenario }}
+      CANARY_BATCH_MEMBERSHIP: 'true'
+      CANARY_BATCH_ALIGNED: 'true'
+      CANARY_BATCH_RESTART: 'true'
+      CANARY_BATCH_SWAP: 'true'
+      CANARY_BATCH_CANCEL: 'true'
+      CANARY_BATCH_QUERY: 'true'
+      CANARY_BATCH_CHAIN: 'true'
+      CANARY_BATCH_CAP: 'true'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Load the pinned membership producer in the disposable checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7ec1c1064260a16b06fd24b270baa607c7ca771c
+          path: producer
+          sparse-checkout: evals
+          persist-credentials: false
+      - name: Install the disposable Worker and History probes
+        run: |
+          python3 evals/worker/testdata/worker_journal.py
+          python3 evals/worker/testdata/history_overlap.py
+          mv evals "$RUNNER_TEMP/current-evals"
+          mv producer/evals evals
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -w evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          gofmt -d evals/cmd/check-canary-sql/*.go >> results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          git -C go diff --exit-code
+          CGO_ENABLED=0 go -C go build -overlay="$RUNNER_TEMP/owner.json" -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --check --edition 2024 evals/batch_journal.rs
+          cargo build --locked -p temporal-server --features worker-batch
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Restart the Rust Worker and rendezvous inside the History owner
+        shell: bash
+        run: |
+          hostname > "$RESULTS/hostname.txt"
+          failed=0
+          for arm in "$OWNER_ARM"; do
+            echo "::group::batch $arm"
+            sha256sum -c results/binaries.sha256
+            bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
+            export PGPASSWORD=temporal
+            journal="$RUNNER_TEMP/current-evals/worker/testdata"
+            psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d "canary_$arm" -f "$journal/journal.sql"
+            (cd evals && ../bin/canary-cluster "$arm") || failed=1
+            psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d "canary_$arm" -f "$journal/journal_export.sql" > results/journal.txt
+            cat results/journal.txt
+            DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
+              bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Compare batch ownership and target outcomes
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          failed=0
+          python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt" || failed=1
+          counts='executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3'
+          for arm in "$OWNER_ARM"; do
+            grep -Fx "$arm SQL verified $counts" "$RESULTS/sql-$arm.txt" || failed=1
+          done
+          test ! -s "$RESULTS/format.patch"
+          exit "$failed"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: owner-${{ matrix.owner }}-${{ matrix.scenario }}
+          path: results
+          if-no-files-found: error
+          retention-days: 7
