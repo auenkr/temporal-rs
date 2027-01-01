@@ -126,3 +126,4 @@ jobs:
         run: |
           cargo test --locked -p temporal-worker --test reclaim_public -- --ignored --nocapture
           rustfmt --edition 2024 --check crates/temporal-worker/tests/reclaim_public.rs
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/replay.rs
