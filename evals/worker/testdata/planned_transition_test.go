@@ -20,6 +20,7 @@ import (
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -34,14 +35,37 @@ import (
 func TestPlannedTransition(t *testing.T) {
 	kind := os.Getenv("GLOBAL_KIND")
 	require.Contains(t, []string{"go", "rust"}, kind)
-	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + kind, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + kind} {
+	swapHistory := os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
+	historyMatrix := swapHistory || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history"
+	historyKind, dbSuffix := "go", kind
+	if historyMatrix {
+		historyKind = os.Getenv("PLANNED_HISTORY")
+		require.Contains(t, []string{"go", "rust"}, historyKind)
+		dbSuffix = historyKind + "_" + kind
+	}
+	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + dbSuffix, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + dbSuffix} {
 		require.Equal(t, want, os.Getenv(k))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
-	pickup := os.Getenv("TRANSITION_SCOPE") == "start-to-close"
-	const executionLimit = 25 * time.Second
+	heartbeat := historyMatrix || os.Getenv("TRANSITION_SCOPE") == "heartbeat"
+	pickup := heartbeat || os.Getenv("TRANSITION_SCOPE") == "start-to-close"
+	executionLimit := 25 * time.Second
+	heartbeatLimit := 20 * time.Second
+	if swapHistory {
+		heartbeatLimit = 45 * time.Second
+	}
+	prior := enums.TIMEOUT_TYPE_START_TO_CLOSE
+	if heartbeat {
+		executionLimit = 90 * time.Second
+		prior = enums.TIMEOUT_TYPE_HEARTBEAT
+	}
+	checkpoint := func(id string) string { return "green/" + id + "/chunk-17" }
+	saved := func(details *common.Payloads, id string) bool {
+		var progress string
+		return len(details.GetPayloads()) == 1 && converter.GetDefaultDataConverter().FromPayloads(details, &progress) == nil && progress == checkpoint(id)
+	}
 	startExpiry := os.Getenv("TRANSITION_SCOPE") == "queued-start-timeout"
 	const startLimit = 20 * time.Second
 	expiry := startExpiry || os.Getenv("TRANSITION_SCOPE") == "queued-expiry"
@@ -52,9 +76,34 @@ func TestPlannedTransition(t *testing.T) {
 	}
 	env, err := serverEnvironment()
 	require.NoError(t, err)
-	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": "go", "frontend": "go", "worker": "go"}, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
+	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": historyKind, "frontend": "go", "worker": "go"}, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
 	require.NoError(t, err)
 	defer c.Kill()
+	historyPID := c.PIDs()["history"]
+	matchingPID := c.PIDs()["matching"]
+	verifyHistory := func() {
+		if !historyMatrix {
+			return
+		}
+		if swapHistory {
+			require.Equal(t, matchingPID, c.PIDs()["matching"])
+			actual, e := os.Stat(fmt.Sprintf("/proc/%d/exe", matchingPID))
+			require.NoError(t, e)
+			expected, e := os.Stat(os.Getenv(strings.ToUpper(kind) + "_SERVER"))
+			require.NoError(t, e)
+			require.True(t, os.SameFile(actual, expected))
+			t.Logf("fixed matching=%s pid=%d", kind, matchingPID)
+		}
+		require.Positive(t, historyPID)
+		require.Equal(t, historyPID, c.PIDs()["history"])
+		actual, e := os.Stat(fmt.Sprintf("/proc/%d/exe", historyPID))
+		require.NoError(t, e)
+		expected, e := os.Stat(os.Getenv(strings.ToUpper(historyKind) + "_SERVER"))
+		require.NoError(t, e)
+		require.True(t, os.SameFile(actual, expected))
+		t.Logf("verified history=%s pid=%d initialMatching=%s", historyKind, historyPID, kind)
+	}
+	verifyHistory()
 	ns := "evals-planned-" + uuid.NewString()
 	q := "private-" + uuid.NewString()
 	const fleet = "planned-fleet"
@@ -103,6 +152,17 @@ func TestPlannedTransition(t *testing.T) {
 					observed[id] = append(observed[id], fmt.Sprintf("%s/%d", identity, info.Attempt))
 				}
 				mu.Unlock()
+				if heartbeat && build == "green" {
+					if info.Attempt == 1 {
+						activity.RecordHeartbeat(ctx, checkpoint(id))
+						return "", activity.ErrResultPending
+					}
+					var progress string
+					if !activity.HasHeartbeatDetails(ctx) || activity.GetHeartbeatDetails(ctx, &progress) != nil || progress != checkpoint(id) {
+						return "", fmt.Errorf("missing or wrong checkpoint on retry %s", id)
+					}
+					t.Logf("green retry restored run=%s progress=%s", id, progress)
+				}
 				if retry && build == "green" && info.Attempt == 1 {
 					if pickup {
 						return "", activity.ErrResultPending
@@ -120,6 +180,9 @@ func TestPlannedTransition(t *testing.T) {
 			if retry {
 				if pickup {
 					options.StartToCloseTimeout = executionLimit
+					if heartbeat {
+						options.HeartbeatTimeout = heartbeatLimit
+					}
 				}
 				options.WaitForCancellation = paired && !expiry
 				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
@@ -257,6 +320,9 @@ func TestPlannedTransition(t *testing.T) {
 				if pickup {
 					a := event.GetActivityTaskScheduledEventAttributes()
 					require.Equal(t, executionLimit, a.GetStartToCloseTimeout().AsDuration())
+					if heartbeat {
+						require.Equal(t, heartbeatLimit, a.GetHeartbeatTimeout().AsDuration())
+					}
 					require.Equal(t, activityDeadline, a.GetScheduleToCloseTimeout().AsDuration())
 					require.EqualValues(t, 2, a.GetRetryPolicy().GetMaximumAttempts())
 				}
@@ -270,7 +336,10 @@ func TestPlannedTransition(t *testing.T) {
 					require.Equal(t, scheduleID, a.GetScheduledEventId())
 				}
 				if pickup && want == 2 {
-					require.Equal(t, enums.TIMEOUT_TYPE_START_TO_CLOSE, a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+					require.Equal(t, prior, a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+					if heartbeat {
+						require.Nil(t, a.GetLastFailure().GetTimeoutFailureInfo().GetLastHeartbeatDetails())
+					}
 					require.Nil(t, a.GetLastFailure().GetCause())
 				} else if want == 2 {
 					require.Equal(t, cause, a.GetLastFailure().GetApplicationFailureInfo().GetType())
@@ -414,7 +483,7 @@ func TestPlannedTransition(t *testing.T) {
 				setRoute(target, 0)
 				run := held[phase]
 				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
-				var due, firstStart time.Time
+				var due, firstStart, lastBeat time.Time
 				if pickup {
 					running := func() bool {
 						d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
@@ -426,16 +495,46 @@ func TestPlannedTransition(t *testing.T) {
 						if a.GetState() != enums.PENDING_ACTIVITY_STATE_STARTED || a.GetAttempt() != 1 || a.GetLastWorkerIdentity() != "private-green" || a.GetLastStartedTime() == nil || v.GetBehavior() != enums.VERSIONING_BEHAVIOR_PINNED || v.GetDeploymentVersion().GetBuildId() != "green" {
 							return false
 						}
+						if heartbeat {
+							if a.GetLastHeartbeatTime() == nil || !saved(a.GetHeartbeatDetails(), run.GetRunID()) {
+								return false
+							}
+							beat := a.GetLastHeartbeatTime().AsTime()
+							if lastBeat.IsZero() {
+								lastBeat = beat
+							}
+							if !lastBeat.Equal(beat) || !time.Now().Before(beat.Add(heartbeatLimit)) {
+								return false
+							}
+						}
 						if firstStart.IsZero() {
 							firstStart = a.GetLastStartedTime().AsTime()
 						}
 						return firstStart.Equal(a.GetLastStartedTime().AsTime()) && time.Now().Before(firstStart.Add(executionLimit))
 					}
 					require.Eventually(t, running, 15*time.Second, 100*time.Millisecond, "green attempt one picked up")
-					owner = map[string]string{"go": "rust", "rust": "go"}[owner]
-					require.NoError(t, c.SwapMatching(ctx, owner))
+					if swapHistory {
+						oldPID := historyPID
+						require.NoError(t, c.StopService("history"))
+						_, exitErr := os.Stat(fmt.Sprintf("/proc/%d", oldPID))
+						require.True(t, os.IsNotExist(exitErr), "old History PID %d still present", oldPID)
+						t.Logf("phase=%d clean History exit impl=%s pid=%d checkpoint=%s", phase, historyKind, oldPID, checkpoint(run.GetRunID()))
+						historyKind = map[string]string{"go": "rust", "rust": "go"}[historyKind]
+						require.NoError(t, c.StartStoppedHistory(ctx, historyKind))
+						historyPID = c.PIDs()["history"]
+						require.NotEqual(t, oldPID, historyPID)
+					} else {
+						owner = map[string]string{"go": "rust", "rust": "go"}[owner]
+						require.NoError(t, c.SwapMatching(ctx, owner))
+					}
 					verifyRoute(target, 0)
-					require.True(t, running())
+					verifyHistory()
+					if swapHistory {
+						require.Eventually(t, running, 10*time.Second, 100*time.Millisecond, "same checkpoint before heartbeat deadline")
+						t.Logf("phase=%d restored live checkpoint=%s history=%s heartbeat=%s", phase, checkpoint(run.GetRunID()), historyKind, lastBeat)
+					} else {
+						require.True(t, running())
+					}
 					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-running-%d", phase), 0, 75))
 					expected[blue.GetRunID()] = []string{"private-blue/1"}
 					record(phase*2+1, 0, blue, "blue", false)
@@ -456,7 +555,14 @@ func TestPlannedTransition(t *testing.T) {
 						return false
 					}
 					if pickup {
-						if a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_START_TO_CLOSE || time.Now().Before(firstStart.Add(executionLimit-time.Millisecond)) {
+						deadline := firstStart.Add(executionLimit)
+						if heartbeat {
+							if !saved(a.GetHeartbeatDetails(), run.GetRunID()) || !lastBeat.Equal(a.GetLastHeartbeatTime().AsTime()) || !a.GetLastAttemptCompleteTime().AsTime().Before(deadline) {
+								return false
+							}
+							deadline = lastBeat.Add(heartbeatLimit)
+						}
+						if a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != prior || time.Now().Before(deadline.Add(-time.Millisecond)) {
 							return false
 						}
 					} else if a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
@@ -525,7 +631,11 @@ func TestPlannedTransition(t *testing.T) {
 					require.NoError(t, e)
 					require.Empty(t, d.PendingActivities)
 					require.Never(t, func() bool { return attempts(run) != 2 }, 3*time.Second, 100*time.Millisecond)
-					_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d prior=START_TO_CLOSE drained=1\n", phase, run.GetID(), actual, attempts(run))
+					reason := "START_TO_CLOSE"
+					if heartbeat {
+						reason = "HEARTBEAT restored=chunk-17"
+					}
+					_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d prior=%s drained=1\n", phase, run.GetID(), actual, attempts(run), reason)
 					require.NoError(t, err)
 					continue
 				}
@@ -747,6 +857,7 @@ func TestPlannedTransition(t *testing.T) {
 				require.NoError(t, err)
 			}
 			stopGreen()
+			verifyHistory()
 			mu.Lock()
 			defer mu.Unlock()
 			if paired {

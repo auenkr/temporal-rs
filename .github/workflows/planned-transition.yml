@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
+        options: [heartbeat-history-swap, heartbeat-history, heartbeat, start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
@@ -65,16 +65,35 @@ jobs:
         working-directory: evals
         run: |
           root="$RESULTS"
-          for kind in go rust; do
-            export GLOBAL_KIND="$kind" RESULTS="$root/$kind"
-            export DBNAME="temporal_planned_$kind" VISIBILITY_DBNAME="temporal_visibility_planned_$kind"
+          cases=(go rust)
+          if [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
+            cases=(rust_go rust_rust go_go go_rust)
+          fi
+          for arm in "${cases[@]}"; do
+            export PLANNED_HISTORY="${arm%%_*}" GLOBAL_KIND="${arm##*_}" RESULTS="$root/$arm"
+            export DBNAME="temporal_planned_$arm" VISIBILITY_DBNAME="temporal_visibility_planned_$arm"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == start-to-close ]]; then
+            if [[ "$TRANSITION_SCOPE" == heartbeat-history* || "$TRANSITION_SCOPE" == heartbeat || "$TRANSITION_SCOPE" == start-to-close ]]; then
               test "$(wc -l < "$RESULTS/trace")" = 6
               test "$(grep -c 'blue completed during attempt one' "$RESULTS/live.log")" = 2
-              test "$(grep -c 'worker=private-green calls=2 prior=START_TO_CLOSE drained=1' "$RESULTS/trace")" = 2
+              if [[ "$TRANSITION_SCOPE" == heartbeat-history-swap ]]; then
+                test "$(grep -c "fixed matching=$GLOBAL_KIND pid=" "$RESULTS/live.log")" = 4
+                test "$(grep -c 'clean History exit impl=' "$RESULTS/live.log")" = 2
+                test "$(grep -c 'restored live checkpoint=' "$RESULTS/live.log")" = 2
+                for impl in go rust; do
+                  test "$(grep -c "history takeover impl=$impl pid=" "$RESULTS/live.log")" = 1
+                done
+              elif [[ "$TRANSITION_SCOPE" == heartbeat-history ]]; then
+                test "$(grep -c "verified history=$PLANNED_HISTORY pid=" "$RESULTS/live.log")" = 4
+              fi
+              if [[ "$TRANSITION_SCOPE" == heartbeat-history* || "$TRANSITION_SCOPE" == heartbeat ]]; then
+                test "$(grep -c 'green retry restored run=' "$RESULTS/live.log")" = 2
+                test "$(grep -c 'worker=private-green calls=2 prior=HEARTBEAT restored=chunk-17 drained=1' "$RESULTS/trace")" = 2
+              else
+                test "$(grep -c 'worker=private-green calls=2 prior=START_TO_CLOSE drained=1' "$RESULTS/trace")" = 2
+              fi
               test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
             elif [[ "$TRANSITION_SCOPE" == queued-expiry || "$TRANSITION_SCOPE" == queued-start-timeout ]]; then
               if [[ "$TRANSITION_SCOPE" == queued-start-timeout ]]; then
@@ -124,7 +143,13 @@ jobs:
               test "$(wc -l < "$RESULTS/trace")" = 3
             fi
           done
-          diff -u "$root/go/trace" "$root/rust/trace"
+          if [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
+            for arm in go_rust rust_go rust_rust; do
+              diff -u "$root/go_go/trace" "$root/$arm/trace"
+            done
+          else
+            diff -u "$root/go/trace" "$root/rust/trace"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
