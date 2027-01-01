@@ -30,6 +30,9 @@ func EvalECS(ctx workflow.Context, service string, size int) error {
 	return workflow.ExecuteActivity(ctx, "UpdateWorkerSetSize", req).Get(ctx, nil)
 }
 
+func TestPlannedCutover(t *testing.T){
+ for _,mode:=range []string{"clean","unresolved"}{t.Run(mode,func(t *testing.T){privateECS(t,"ecs","ecs",false,mode)})}
+}
 func TestPrivateECS(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, to string
@@ -41,10 +44,10 @@ func TestPrivateECS(t *testing.T) {
 		{"go-go", "go", "go", false}, {"go-rust", "go", "ecs", false},
 		{"single-go-go", "go", "go", true}, {"single-go-rust", "go", "ecs", true},
 	} {
-		t.Run(tc.name, func(t *testing.T) { privateECS(t, tc.from, tc.to, tc.single) })
+		t.Run(tc.name, func(t *testing.T) { privateECS(t, tc.from, tc.to, tc.single, "") })
 	}
 }
-func privateECS(t *testing.T, from, to string, single bool) {
+func privateECS(t *testing.T, from, to string, single bool, mode string) {
 	ts := temporaltest.NewServer(temporaltest.WithT(t))
 	c := ts.GetDefaultClient()
 	ts.NewWorker("ecs-driver", func(r worker.Registry) { r.RegisterWorkflow(EvalECS) })
@@ -67,7 +70,9 @@ func privateECS(t *testing.T, from, to string, single bool) {
 	addr, _, closeBridge := claimBridge(t, root, 0, false)
 	defer closeBridge()
 	s := &service{t: t, delay: true, desired: 7}
-	server := httptest.NewServer(s)
+	lock:=root+"/dispatch.lock"
+ if mode!=""{require.NoError(t,os.WriteFile(lock,nil,0600));s.confirmFirst=mode=="clean"}
+ server := httptest.NewServer(s)
 	defer server.Close()
 	start := func(identity string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::private_poll", "--nocapture")
@@ -82,7 +87,8 @@ func privateECS(t *testing.T, from, to string, single bool) {
 		if !goPoll || strings.HasPrefix(identity, "go-wrapped-") {
 			cmd.Env = append(cmd.Env, "PG_CLAIMS="+addr)
 		}
-		if goPoll && single {
+		if !goPoll && mode!=""{cmd.Env=append(cmd.Env,"CUTOVER_LOCK="+lock)}
+ if goPoll && single {
 			cmd.Env = append(cmd.Env, "AWS_MAX_ATTEMPTS=1")
 		}
 		var log bytes.Buffer
@@ -128,7 +134,21 @@ func privateECS(t *testing.T, from, to string, single bool) {
 		}
 		require.Equal(t, 1, starts)
 	}
-	first := start(from + "-first")
+	if mode=="clean"{
+ old:=start("ecs-replacement")
+ check(schedule("confirmed","example",7),1,false)
+ require.Equal(t,"0",query("SELECT count(*) FROM eval_ecs_claims"))
+ readiness(t,ctx,addr,lock,"busy")
+ require.NoError(t,old.Process.Kill());require.Error(t,old.Wait())
+ cluster("stop-cutover");readiness(t,ctx,addr,lock,"unavailable");cluster("restart-cutover")
+ release:=readiness(t,ctx,addr,lock,"ready");defer release()
+ readiness(t,ctx,addr,lock,"busy")
+ to="go";stock:=start("go-replacement");defer func(){stock.Process.Kill();stock.Wait()}()
+ check(schedule("subsequent","example",4),1,false);check(schedule("other","independent",2),1,false)
+ require.Equal(t,"0",query("SELECT count(*) FROM eval_ecs_claims"))
+ s.mu.Lock();defer s.mu.Unlock();require.Equal(t,[]int{7,4},s.writes);require.Equal(t,[]int{2},s.independent);require.Zero(t,s.reads);t.Logf("confirmed cutover writes=%v independent=%v",s.writes,s.independent);return
+ }
+ first := start(from + "-first")
 	original := schedule("original", "example", 7)
 	require.Error(t, first.Wait())
 	require.Equal(t, 86, first.ProcessState.ExitCode())
@@ -148,7 +168,7 @@ func privateECS(t *testing.T, from, to string, single bool) {
 		require.Empty(t, before)
 	}
 	replacement := start(to + "-replacement")
-	defer func() { replacement.Process.Kill(); replacement.Wait() }()
+	defer func() { if replacement.ProcessState==nil {replacement.Process.Kill(); replacement.Wait()} }()
 	blocked := from != "go" && to != "go"
 	check(original, 2, blocked)
 	if !blocked {
@@ -172,6 +192,10 @@ func privateECS(t *testing.T, from, to string, single bool) {
 		check(schedule("after-drain", "example", 4), 1, true)
 	}
 	check(schedule("again", "independent", 2), 1, false)
+ if mode=="unresolved"{
+ require.NoError(t,replacement.Process.Kill());require.Error(t,replacement.Wait())
+ readiness(t,ctx,addr,lock,"blocked");cluster("stop-cutover");readiness(t,ctx,addr,lock,"unavailable");cluster("restart-cutover");readiness(t,ctx,addr,lock,"blocked")
+ }
 	require.Equal(t, before, query(state))
 	s.mu.Lock()
 	defer s.mu.Unlock()

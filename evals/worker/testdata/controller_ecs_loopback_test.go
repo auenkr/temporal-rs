@@ -35,6 +35,7 @@ type service struct {
 	mu                      sync.Mutex
 	t                       *testing.T
 	delay                   bool
+    confirmFirst bool
 	desired, pending, reads int
 	writes                  []int
 	independent             []int
@@ -65,7 +66,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writes = append(s.writes, int(size))
 		s.t.Logf("wire write=%d size=%d sdk=%q", len(s.writes), int(size), r.Header.Get("Amz-Sdk-Request"))
-		if len(s.writes) == 1 {
+		if len(s.writes) == 1 && !s.confirmFirst {
 			if s.delay {
 				s.pending = int(size)
 			} else {

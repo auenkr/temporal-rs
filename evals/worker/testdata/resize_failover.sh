@@ -65,6 +65,14 @@ case "$1" in
   promote-claims)
     promote_checked "$(cat current)" "$(cat stopped-claims)" "$claims"
     rm stopped-claims ;;
+  stop-cutover)
+    check_sync 0
+    pg_ctl -D d0 -m fast -w stop
+    [[ ! -S s0/.s.PGSQL.5432 ]] ;;
+  restart-cutover)
+    pg_ctl -D d0 -l "$PWD/postgres-0.log" -o "-k $PWD/s0 -c listen_addresses='' -c synchronous_commit=remote_apply -c fsync=on" -w start
+    for i in {1..150}; do if check_sync 0; then break; fi; sleep .1; done
+    check_sync 0 ;;
   cleanup)
     for dir in d[0-9]*; do
       if [[ -f $dir/postmaster.pid ]]; then pg_ctl -D "$dir" -m fast -w stop; fi
