@@ -37,7 +37,8 @@ func TestPlannedTransition(t *testing.T) {
 	kind := os.Getenv("GLOBAL_KIND")
 	require.Contains(t, []string{"go", "rust"}, kind)
 	combined := os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-combined"
-	controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
+	probeRetry := combined && os.Getenv("PLANNED_UNDRAINED") == "true"
+ controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
 	swapHistory := combined || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
 	historyMatrix := swapHistory || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history"
 	historyKind, dbSuffix := "go", kind
@@ -48,6 +49,7 @@ func TestPlannedTransition(t *testing.T) {
 		if controlArm {
 			require.Equal(t, "go_go", dbSuffix)
 			dbSuffix = "control"
+ if probeRetry && os.Getenv("PLANNED_REPEAT")=="true" {dbSuffix="control_repeat"}
 		}
 	}
 	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + dbSuffix, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + dbSuffix} {
@@ -157,7 +159,8 @@ func TestPlannedTransition(t *testing.T) {
 	if outage {
 		activityDeadline = 3 * time.Minute
 	}
-	launch := func(build string, workflowOnly bool) worker.Worker {
+	deadlines := map[string]time.Time{}
+ launch := func(build string, workflowOnly bool) worker.Worker {
 		identity := "private-" + build
 		w := worker.New(cli, q, worker.Options{Identity: identity, LocalActivityWorkerOnly: workflowOnly || !rollback, DisableEagerActivities: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: fleet, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
 		if rollback && !workflowOnly {
@@ -166,6 +169,7 @@ func TestPlannedTransition(t *testing.T) {
 				info := activity.GetInfo(ctx)
 				id := info.WorkflowExecution.RunID
 				calls[id]++
+ if probeRetry && build=="green" { t.Logf("SDK run=%s attempt=%d started=%d entered=%d",id,info.Attempt,info.StartedTime.UnixNano(),time.Now().UnixNano()) }
 				if retry {
 					observed[id] = append(observed[id], fmt.Sprintf("%s/%d", identity, info.Attempt))
 				}
@@ -356,6 +360,11 @@ func TestPlannedTransition(t *testing.T) {
 			}
 			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 				started++
+ if deadline,ok:=deadlines[run.GetRunID()]; ok {
+ at:=event.GetEventTime().AsTime()
+ t.Logf("START run=%s schedule=%d attempt=%d due=%d history=%d offset=%s",run.GetRunID(),a.GetScheduledEventId(),a.GetAttempt(),deadline.UnixNano(),at.UnixNano(),at.Sub(deadline))
+ if at.Before(deadline){t.Errorf("early activity run=%s by %s",run.GetRunID(),deadline.Sub(at))}
+ }
 				require.Equal(t, result, a.GetIdentity())
 				require.EqualValues(t, want, a.GetAttempt())
 				if pickup {
@@ -517,8 +526,16 @@ func TestPlannedTransition(t *testing.T) {
 				companion := delayed[phase]
 				var retryDue, beat time.Time
 				var retrySchedule int64
+ snapshotTransfer:=func(stage string){
+ if !probeRetry{return}
+ rows,e:=db.Query(ctx,`SELECT task_id,data FROM transfer_tasks WHERE position(convert_to($1::text,'UTF8') IN data)>0`,companion.GetRunID());require.NoError(t,e);defer rows.Close()
+ var ids []int64
+ for rows.Next(){var raw []byte;var id int64;require.NoError(t,rows.Scan(&id,&raw));var task persistence.TransferTaskInfo;require.NoError(t,proto.Unmarshal(raw,&task));if task.GetTaskType()!=serverenum.TASK_TYPE_TRANSFER_ACTIVITY_TASK{continue};require.Equal(t,companion.GetRunID(),task.GetRunId());require.Equal(t,desc.NamespaceInfo.Id,task.GetNamespaceId());require.Equal(t,companion.GetID(),task.GetWorkflowId());require.Equal(t,retrySchedule,task.GetScheduledEventId());require.Equal(t,id,task.GetTaskId());require.Zero(t,task.GetStamp());ids=append(ids,id)}
+ require.NoError(t,rows.Err());t.Logf("TRANSFER run=%s stage=%s at=%d schedule=%d ids=%v stamp=0",companion.GetRunID(),stage,time.Now().UnixNano(),retrySchedule,ids)
+ }
+ companionStarted:=func()bool{return probeRetry && attempts(companion)==2}
 				verifyBackoff := func() {
-					if !combined {
+					if !combined || companionStarted() {
 						return
 					}
 					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(companion)})
@@ -566,7 +583,8 @@ func TestPlannedTransition(t *testing.T) {
 						return true
 					}, 25*time.Second, 150*time.Millisecond, "confirmed heartbeat then scheduled retry")
 					verifyBackoff()
-					// A restart can replay the stamp-zero original transfer during backoff.
+					if probeRetry {deadlines[companion.GetRunID()]=retryDue;snapshotTransfer("scheduled")} else {
+ // A restart can replay the stamp-zero original transfer during backoff.
 					// Wait for the normal transfer checkpoint without changing service settings.
 					until := time.Now().Add(45 * time.Second)
 					for {
@@ -580,6 +598,7 @@ func TestPlannedTransition(t *testing.T) {
 					}
 					verifyBackoff()
 					t.Logf("original transfers drained before handoff run=%s", companion.GetRunID())
+ }
 				}
 				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
 				var due, firstStart, lastBeat time.Time
@@ -631,7 +650,9 @@ func TestPlannedTransition(t *testing.T) {
 							if controlArm {
 								next = "go"
 							}
-							require.NoError(t, c.StopService(service))
+							snapshotTransfer("before-"+service)
+ require.NoError(t, c.StopService(service))
+ snapshotTransfer("exit-"+service)
 							_, exitErr := os.Stat(fmt.Sprintf("/proc/%d", oldPID))
 							require.True(t, os.IsNotExist(exitErr), "old %s PID %d still present", service, oldPID)
 							if service == "history" {
@@ -646,7 +667,8 @@ func TestPlannedTransition(t *testing.T) {
 								require.NoError(t, c.StartMatchingReplacement(ctx, next, oldPID))
 								matchingPID = c.PIDs()[service]
 							}
-							require.NotEqual(t, oldPID, c.PIDs()[service])
+							snapshotTransfer("ready-"+service)
+ require.NotEqual(t, oldPID, c.PIDs()[service])
 							t.Logf("phase=%d step=%d service=%s from=%s to=%s old=%d new=%d", phase, index, service, previous, next, oldPID, c.PIDs()[service])
 						} else {
 							owner = map[string]string{"go": "rust", "rust": "go"}[owner]
@@ -731,7 +753,9 @@ func TestPlannedTransition(t *testing.T) {
 				}
 				require.Eventually(t, func() bool { return pending(true) }, retryWait, 100*time.Millisecond, "scheduled retry")
 				stopGreen()
-				require.True(t, pending(true))
+ recoveredEarly:=companionStarted()
+ if probeRetry {deadlines[run.GetRunID()]=due;durableBackoff(ctx,t,db,desc.NamespaceInfo.Id,run,due,lastBeat,checkpoint(run.GetRunID()));require.True(t,due.Before(retryDue));if recoveredEarly {finish(companion,"green",enums.VERSIONING_BEHAVIOR_PINNED,2)}}
+ require.True(t, pending(true))
 				verifyBackoff()
 				if pickup {
 					h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
@@ -771,13 +795,13 @@ func TestPlannedTransition(t *testing.T) {
 					record(stage, 0, blue, "blue", false)
 					require.True(t, pending(false))
 					require.Contains(t, rows(), run.GetRunID())
-					if combined {
+					if combined && !recoveredEarly {
 						require.Equal(t, 1, attempts(companion))
 						verifyBackoff()
 					}
 					greenWorker = launch("green", false)
 					actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
-					if combined {
+					if combined && !recoveredEarly {
 						// Let the first ack drain before the second delivery. A second ack
 						// inside the cleanup interval need not start a new range deletion.
 						stopGreen()
@@ -1275,6 +1299,7 @@ func durableBackoff(ctx context.Context, t *testing.T, db *pgx.Conn, ns string, 
 			continue
 		}
 		count++
+ t.Logf("TIMER run=%s schedule=%d id=%d stamp=%d due=%d visibility=%d",run.GetRunID(),schedule,timer.GetTaskId(),timer.GetStamp(),due.UnixNano(),timer.GetVisibilityTime().AsTime().UnixNano())
 		require.Equal(t, ns, timer.GetNamespaceId())
 		require.Equal(t, run.GetID(), timer.GetWorkflowId())
 		require.Equal(t, schedule, timer.GetEventId())
