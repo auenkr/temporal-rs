@@ -155,7 +155,10 @@ pub struct ShardImpl {
     metrics_started: std::sync::Once,
 }
 
-fn reader_policy(id: i32, services: &ShardServices) -> std::result::Result<Option<(i64, bool)>, &'static str> {
+fn reader_policy(
+    id: i32,
+    services: &ShardServices,
+) -> std::result::Result<Option<(i64, bool)>, &'static str> {
     let Some(value) = std::env::var_os("TEMPORAL_HISTORY_REQUIRED_READER") else {
         return Ok(None);
     };
@@ -453,7 +456,11 @@ impl ShardImpl {
         });
         trim_shard_info(info, &clusters, separate_flag);
         if let Some((id, reader)) = required {
-            info.queue_states.entry(Category::REPLICATION.id).or_default().reader_states.insert(id, reader);
+            info.queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default()
+                .reader_states
+                .insert(id, reader);
         }
     }
 
@@ -496,7 +503,11 @@ impl ShardImpl {
         let policy = self.reader_policy.map_err(Error::invalid_argument)?;
         let initial = policy.filter(|(_, new)| *new).map(|(reader, _)| {
             let mut info = ShardInfo::default();
-            info.queue_states.entry(Category::REPLICATION.id).or_default().reader_states.insert(reader, crate::handler::replication_checkpoint(1));
+            info.queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default()
+                .reader_states
+                .insert(reader, crate::handler::replication_checkpoint(1));
             info
         });
         let load = self
@@ -507,16 +518,10 @@ impl ShardImpl {
             tracing::error!(shard_id = self.id, %error, "Failed to load shard");
         })?;
         if let Some((reader, _)) = policy {
-            let state = info.queue_states.get(&Category::REPLICATION.id)
-                .and_then(|queue| queue.reader_states.get(&reader))
-                .ok_or_else(|| Error::unavailable("missing required replication reader"))?;
-            let next = state.scopes.first().and_then(|scope| scope.range.as_ref())
-                .and_then(|range| range.inclusive_min.as_ref()).map_or(0, |key| key.task_id);
-            if next <= 0 || *state != crate::handler::replication_checkpoint(next)
-                || next > (info.range_id + 1) << self.services.config.range_size_bits
-            {
-                return Err(Error::unavailable("invalid required replication reader"));
-            }
+            let limit = info.range_id.checked_add(1)
+                .and_then(|range| range.checked_mul(1_i64 << self.services.config.range_size_bits))
+                .ok_or_else(|| Error::unavailable("invalid reader range"))?;
+            super::required_cursor(&info, reader, limit)?;
         }
         *ownership_changed = info.owner != self.owner;
         self.trim(&mut info);

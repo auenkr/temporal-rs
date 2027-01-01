@@ -70,6 +70,26 @@ pub use util::{
 };
 
 use crate::error::{Error, Result};
+
+pub(crate) fn required_cursor(
+    info: &temporal_proto::temporal::server::api::persistence::v1::ShardInfo,
+    reader: i64,
+    limit: i64,
+) -> Result<i64> {
+    let state = info
+        .queue_states
+        .get(&Category::REPLICATION.id)
+        .and_then(|queue| queue.reader_states.get(&reader))
+        .ok_or_else(|| Error::unavailable("missing required replication reader"))?;
+    let next = state.scopes.first()
+        .and_then(|scope| scope.range.as_ref())
+        .and_then(|range| range.inclusive_min.as_ref())
+        .map_or(0, |key| key.task_id);
+    if !(1..=limit).contains(&next) || *state != crate::handler::replication_checkpoint(next) {
+        return Err(Error::unavailable("invalid required replication reader"));
+    }
+    Ok(next)
+}
 use crate::events::EventCache;
 use crate::tasks::{
     Category, CategoryRegistry, DeleteStage, Key, Task, WorkflowKey, serialization,

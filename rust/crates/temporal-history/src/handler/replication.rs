@@ -157,15 +157,33 @@ impl HistoryHandler {
         if shard.required_reader() == Some(reader)
             && (tiered.get() || target_count != services.config.shard_count)
         {
-            return Err(Status::failed_precondition("required reader needs equal single-lane shards"));
+            return Err(Status::failed_precondition(
+                "required reader needs equal single-lane shards",
+            ));
         }
         let positions = match reader_position(shard.as_ref(), reader).map_err(|e| self.status(e))? {
             Some(positions) => positions,
             None if shard.required_reader() == Some(reader) => {
-                return Err(Status::failed_precondition("missing required replication reader"));
+                return Err(Status::failed_precondition(
+                    "missing required replication reader",
+                ));
             }
             None => [end(shard.as_ref()); 3],
         };
+        if shard.required_reader() == Some(reader) {
+            let durable = services
+                .shard_manager
+                .get_or_create_shard(server.shard_id, None)
+                .await
+                .map_err(|e| self.status(e.into()))?;
+            if durable.range_id != shard.range_id() || durable.owner != shard.owner() {
+                return Err(Status::unavailable("required reader ownership changed"));
+            }
+            crate::shard::required_cursor(&durable, reader, positions[0]).map_err(|error| {
+                tracing::error!(reader, %error, "Rejected unsafe replication reconnect");
+                Status::failed_precondition("unsafe required replication checkpoint")
+            })?;
+        }
         let lanes = if tiered.get() {
             vec![
                 Lane::new(TaskPriority::High, positions[1]),

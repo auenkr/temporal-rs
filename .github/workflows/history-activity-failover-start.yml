@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -104,7 +104,8 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'runtime-rust' && '["matching_both"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
@@ -136,7 +137,7 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
-      CANCEL_STREAM: ${{ matrix.recovery }}
+      CANCEL_STREAM: ${{ matrix.recovery == 'runtime-rust' && 'runtime' || matrix.recovery }}
       RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && (inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}

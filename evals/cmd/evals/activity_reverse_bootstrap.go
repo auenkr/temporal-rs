@@ -23,7 +23,7 @@ type reverseBootstrap struct {
 	missing       atomic.Bool
 }
 
-func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string) error {
+func withoutReverseReader(ctx context.Context, probe func() error) error {
 	const read = "SELECT encode(data,'hex') FROM shards WHERE shard_id=1"
 	original, err := standbyHeartbeatSQL(ctx, read)
 	if err != nil {
@@ -50,6 +50,13 @@ func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string)
 	if err := swap(original, missing); err != nil {
 		return err
 	}
+	if err := probe(); err != nil {
+		return err
+	}
+	return swap(missing, original)
+}
+
+func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string) error {
 	peer, err := c.launch(ctx, binary, "reader-loss", "history")
 	if err != nil {
 		return err
@@ -64,10 +71,7 @@ func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string)
 	if stopErr := killUpdateReceiver(peer); stopErr != nil {
 		return stopErr
 	}
-	if err != nil {
-		return err
-	}
-	return swap(missing, original)
+	return err
 }
 
 func (b *reverseBootstrap) admit(ctx context.Context) error {
@@ -123,7 +127,9 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 		if next, err := reverseReaderNext(ctx); err != nil || next != 1 {
 			return fmt.Errorf("expected durable initial reader before first ACK: %d %v", next, err)
 		}
-		if err := owner.rejectMissingReader(ctx, prior.Path); err != nil {
+		if err := withoutReverseReader(ctx, func() error {
+			return owner.rejectMissingReader(ctx, prior.Path)
+		}); err != nil {
 			return err
 		}
 	} else {

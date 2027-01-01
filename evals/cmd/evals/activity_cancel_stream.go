@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,7 +77,26 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 	if t.mode == "bootstrap" {
 		t.bootstrap.missing.Store(true)
 	}
-	if t.mode != "ready" {
+	if t.mode == "runtime" && os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
+		if err := withoutReverseReader(ctx, func() error {
+			close(t.release)
+			return awaitRestoreFor(ctx, 20*time.Second, "Rust rejected warm reconnect with terminal backlog", func(call context.Context) error {
+				log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "standby-canceled-restart.log"))
+				if err != nil || !strings.Contains(string(log), "Rejected unsafe replication reconnect") {
+					return fmt.Errorf("waiting for warm rejection: %v", err)
+				}
+				h, err := fullLocalHistory(call, passive.workflow, f.name, run)
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				if err != nil || len(h.GetEvents()) != 10 || t.ack > task || len(t.deliveries) != 0 {
+					return fmt.Errorf("unexpected progress during checkpoint loss: %v", err)
+				}
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+	} else if t.mode != "ready" {
 		close(t.release)
 	}
 	if t.mode == "bootstrap" {

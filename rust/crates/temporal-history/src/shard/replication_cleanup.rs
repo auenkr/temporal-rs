@@ -97,12 +97,7 @@ impl ShardImpl {
         }
         let clusters = metadata.all_cluster_info();
         let high = if let Some(reader) = self.required_reader() {
-            let cursor = durable.queue_states.get(&Category::REPLICATION.id)
-                .and_then(|queue| queue.reader_states.get(&reader))
-                .and_then(|state| state.scopes.first())
-                .and_then(|scope| scope.range.as_ref())
-                .and_then(|range| range.inclusive_min.as_ref());
-            high.min(cursor.map_or(0, |key| key.task_id))
+            high.min(super::required_cursor(&durable, reader, i64::MAX - 1)?)
         } else {
             high
         };
