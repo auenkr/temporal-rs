@@ -156,10 +156,11 @@ async fn factory(
                 .await
                 .map_err(|error| error.to_string())?,
         ),
-        MainStore::Cassandra(settings) => Arc::new(CassandraFactory::new(
+        MainStore::Cassandra(settings) => Arc::new(CassandraFactory::with_cluster(
             temporal_matching_cassandra::connect(settings)
                 .await
                 .map_err(|error| error.to_string())?,
+            cluster,
         )),
     };
     let metrics = interceptor.metrics.clone();
