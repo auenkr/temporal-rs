@@ -1205,3 +1205,20 @@ acknowledged LOW History 3145736 never repeated. Passive history matched
 all 13 events, and the callback tree retained its local request ID and zero
 attempts before replacement and after reconnect. Aggregate ACK and durable
 minimum converged to 4194304. No production changes were necessary.
+
+## Selective ACK between two graceful replacements
+
+Focused Actions `53079261307` (`7d855062f`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-return`) passed all eight Go→Rust→Go and
+Rust→Go→Rust combinations on 2→4 and 4→2 with either lane remaining.
+Both first replays had to match their original attributes, in either order.
+The relay retained one lane's prior ACK across the first replacement and
+observed processing on that lane before stopping the intermediate sender.
+
+With HIGH still pending, durable overall/high/low after the second stop was
+`[2097152,2097152,4194304]`; only HIGH History 3145735 replayed on return.
+With LOW still pending it was `[3145737,4194304,3145737]`; only LOW SyncHSM
+3145737 replayed on return. LOW History 3145736 never repeated. The passive
+callback tree including local request ID and zero attempts, and all 13 events,
+matched before each replacement and after reconnect. All eight aggregate
+ACKs and durable minima reached 5242880. No runtime divergence observed.
