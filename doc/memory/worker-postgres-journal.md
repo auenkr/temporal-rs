@@ -100,3 +100,35 @@ three completed executions. The strict stock comparison remains unchanged.
 These are ordered first-writer cases during a restart, with a real separate
 public client. They do not test simultaneous writes between the Worker's
 preflight and dispatch or multiple active Worker owners.
+
+## Competing inside the replacement's ownership check and dispatch
+
+[Both dispatch orders passed at 77c64a380](https://github.com/auenkr/temporal-rs/actions/runs/53058451827).
+These two cases start the competing client after the replacement starts.
+The held fourth target is fixed by the source barrier. On attempt two the
+Worker reads an empty cancellation ID, commits its intent, then publishes
+`unowned`. The Go client in the launcher acknowledges readiness. The
+PostgreSQL trace gates dispatch and records both request IDs. Each arm waits
+for the first cancellation to close before the second request, ensuring
+reproducible ordering with two successful RPCs. The Worker rereads persisted
+History state after both calls. No sleep determines the winner.
+
+| Order after readiness | Persisted owner | Public successes | Public failures |
+| --- | --- | ---: | ---: |
+| Client OK, Worker OK | Competing client | 10 | 1 |
+| Worker OK, client OK | Batch Worker | 11 | 0 |
+
+In the client-first case the earlier intent is valid but loses. The prototype
+now persists a post-dispatch denial with the expected and actual IDs and
+leaves the intent unconfirmed. The checker independently recomputes both
+UUIDs, checks all seven trace stages in order, and binds the history event's
+identity and cause to the winner. Both arms verified 2/11 saved, three
+visible at the kill, one recovered target, exactly one cancellation event
+per selected run, two untouched exclusions and all fourteen SQL records
+in each of the four checked categories.
+
+The clients run concurrently across the check and reconciliation window.
+The barriers deliberately order RPC completion, so this does not measure
+two in-flight writes inside History or overlapping Worker pollers. The
+manual workflow retains the three earlier cases alongside these two. Only
+the new orders ran in this follow-up. Stock controls remain separate.
