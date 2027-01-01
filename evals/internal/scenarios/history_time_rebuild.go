@@ -58,7 +58,7 @@ func (w *HistoryTimeWrites) writeClockOptions(ctx context.Context, e *Env) error
 				return fmt.Errorf("config %s %s: %w", wid, session, err)
 			}
 			if config != nil {
-				r, err := svc.PollWorkflowExecutionTimeSkipping(ctx, &wf.PollWorkflowExecutionTimeSkippingRequest{Namespace: e.Namespace, WorkflowExecution: ex, FastForwardId: session})
+				r, err := svc.PollWorkflowExecutionTimeSkipping(ctx, &wf.PollWorkflowExecutionTimeSkippingRequest{Namespace: e.Namespace, WorkflowExecution: &common.WorkflowExecution{WorkflowId: wid}, FastForwardId: session})
 				if err != nil || !r.GetFastForwardInfo().GetHasCompleted() {
 					return fmt.Errorf("config %s %s: %v %v", wid, session, r, err)
 				}
