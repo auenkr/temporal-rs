@@ -317,3 +317,29 @@ as returned by the API, without comparing physical SQL blob encodings.
 Each backend produced six identical capture files in tied visibility order
 with no duplicate targets. No Rust discrepancy surfaced. The workflow
 uses private queues and file capture only. No replication delivery occurs.
+
+## Rust Matching alongside Rust Frontend and History
+
+At `f0daa9911`, run `migration_mysql_matching_completed_history_ties` and
+`migration_postgres_matching_completed_history_ties` sequentially. The worker
+uses private namespace-specific queues. After the Go control worker exits,
+replace Matching, History and Frontend in that order, checking executable
+identity before polling. After Rust seed completion, restore Go in reverse
+order. Repeat those sequential replacements during the interrupted listings.
+
+| Backend | Actions | Rust writer Frontend / History / Matching PIDs | Matching recovery Go → Rust → Go |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53061486096](https://github.com/auenkr/temporal-rs/actions/runs/53061486096) | 7880 / 7813 / 7798 | 8000 → 8171 → 8466 |
+| PostgreSQL 17.5 | [53062230174](https://github.com/auenkr/temporal-rs/actions/runs/53062230174) | 7744 / 7624 / 7609 | 7934 → 8218 → 8669 |
+
+On each backend, Go SDK interceptors counted nonempty poll replies by run
+and workflow task started event ID or activity ID. The activity handler
+counted invocations independently. After worker shutdown the exact expected
+map matched, with two workflow tasks, one activity delivery and one execution
+per run for the Go control and all six Rust seeds. The 11-event sequence
+and four binary payloads matched Go. All 18 recovered histories per store
+matched the Rust originals, and all six ordered capture files per store
+were identical. No Rust discrepancy surfaced. Delivery counts cover the
+seed workers' polling lifetime. The listing probe separately expects the
+intentional page-two timeout and retry. No shared polling or replication
+delivery was used.
