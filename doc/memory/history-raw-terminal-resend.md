@@ -924,3 +924,40 @@ adjacent failures and policies. The late middle requires the stored root and
 its named completed owner. Both late writes bypass current. These results
 require readable source histories, a single owner and the tested delivery
 order. Concurrent owners and longer chains remain outside this coverage.
+
+## Transient middle history outage during newest, oldest, middle delivery
+
+The opt-in `-tail-first-three-outage-` cases return gRPC Unavailable only for
+raw V2 reads of the captured middle run. Restore access after a failed read,
+receiver row checks and a sample of the blocked reader. Require a successful
+nonempty source response before continuing. No task or watermark is synthesized.
+
+[First matrix](https://github.com/auenkr/temporal-rs/actions/runs/53085048652)
+`c8c4f3278` passed all four Go receivers. Go first requested the middle run
+when applying its own frame (exclusive end 6). The newest stayed current,
+the oldest matched exactly and the middle remained absent. Each job observed
+two unavailable responses before recovery. The four Rust jobs exposed a
+fixture assumption that the stream had to stay live. Rust stopped before
+acknowledging the newest task while looking up its predecessor (end 0).
+The durable cursor never passed that task and all three runs were absent.
+
+[Rust receiver rerun](https://github.com/auenkr/temporal-rs/actions/runs/53085830087)
+`30942b885` passed all four. Preserve the maximum observed LOW across stream
+changes, since the live acknowledgement resets on disconnect. Check the
+original run and task IDs on redelivery. Replacement streams may coalesce
+frames, so gate bounded import reads separately from unbounded ancestry reads.
+Each job observed one unavailable response and all three original task IDs
+on a replacement stream. No production Rust change was required.
+
+| Sender → receiver | 2→4 blocked / final target / reconnect LOW | 4→2 blocked / final target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145883 / 3145883 / 3145910 | 3145909 / 3145909 / 3145922 |
+| Rust → Go | 3145855 / 3145855 / 3145872 | 3145839 / 3145839 / 3145848 |
+| Go → Rust | 4194401 / 4194403 / 4194430 | 4194401 / 4194403 / 4194412 |
+| Rust → Rust | 3145837 / 3145839 / 3145866 | 3145873 / 3145875 / 3145894 |
+
+All eight recovered exact 11/5/5-event histories and links, drained pending
+work and preserved current ownership through duplicate replay before and after
+ID reuse. Stale streams failed readiness and fresh streams covered the final
+target. These isolated sequential-owner cases cover transient Unavailable,
+not permanent history loss or concurrent owners.
