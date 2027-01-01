@@ -38,14 +38,15 @@ import (
 )
 
 func TestS3DirectRestart(t *testing.T) {
-	final := os.Getenv("ARCHIVE_MODE") == "final"
+	outage := os.Getenv("ARCHIVE_MODE") == "outage"
+	final := os.Getenv("ARCHIVE_MODE") == "final" || outage
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
 	heldIndex := 1
 	if final {
 		heldIndex = 2
-		db += "_final"
+		db += "_" + os.Getenv("ARCHIVE_MODE")
 	} else if failback {
 		db += "_failback"
 	} else if global {
@@ -86,6 +87,7 @@ func TestS3DirectRestart(t *testing.T) {
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	var trace, puts []string
+	unavailable, failures := false, 0
 	held := make(chan struct{})
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/fixture/")
@@ -107,6 +109,13 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		index := filepath.Base(key)
 		mu.Lock()
+		if unavailable && index == "2" && (r.Method == "HEAD" || r.Method == "GET") {
+			trace = append(trace, r.Method+index+"-503")
+			failures++
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		trace = append(trace, r.Method+index)
 		body, exists := objects[key]
 		if r.Method == "PUT" {
@@ -392,7 +401,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatalf("object %d never committed", heldIndex)
 	}
 	firstPID := servers.PIDs()["history"]
-	check(servers.CrashService("history"))
+	if outage {
+		check(servers.StopService("history"))
+	} else {
+		check(servers.CrashService("history"))
+	}
 	if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
 		t.Fatal("lost execution, changed task or scheduled retention before publication")
 	}
@@ -446,13 +459,32 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if boundary != wantBoundary {
 		t.Fatalf("unexpected crash boundary %s", boundary)
 	}
-	t.Logf("task %s survived %s crash with execution and no retention attempt", task, first)
+	t.Logf("task %s survived %s shutdown with execution and no retention attempt", task, first)
+	mu.Lock()
+	unavailable = outage
+	mu.Unlock()
 	impl["history"] = second
 	check(servers.StartService(ctx, "history"))
 	if servers.PIDs()["history"] == firstPID {
 		t.Fatal("archival writer was not replaced")
 	}
 	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
+	if outage {
+		wait("repeated final object verification failures", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return failures >= 2
+		})
+		primary, archived, err := read(true)
+		check(err)
+		if archived || !proto.Equal(primary, live) || sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
+			t.Fatal("primary history or task changed, or retention attempted during S3 outage")
+		}
+		mu.Lock()
+		unavailable = false
+		t.Logf("restoring final object after %d failures with task %s and seven live events intact", failures, task)
+		mu.Unlock()
+	}
 	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
 	if sql(pending) != task {
 		t.Fatal("execution or task lost before retention transaction could commit")
@@ -473,7 +505,15 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if !final {
 		want += " PUT2"
 	}
-	if !strings.HasPrefix(retry, boundary+" "+want) {
+	if outage {
+		// SDK retries can resume at HEAD2 or restart verification from part 0.
+		before, _, _ := strings.Cut(want, "HEAD2")
+		failed := boundary + " " + before + "HEAD2-503 "
+		restored, found := strings.CutPrefix(retry, failed)
+		if !found || !strings.Contains(restored+" ", strings.TrimPrefix(want, before)+" ") {
+			t.Fatalf("missing final verification after restoration %s", retry)
+		}
+	} else if !strings.HasPrefix(retry, boundary+" "+want) {
 		t.Fatalf("unexpected direct retry %s", retry)
 	}
 	pages := verify(parts)
