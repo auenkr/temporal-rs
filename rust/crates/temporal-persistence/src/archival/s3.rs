@@ -205,7 +205,7 @@ impl<'a> Bucket<'a> {
             // Go heartbeats carry no source fingerprint. Skip only the HEAD,
             // never the full comparison against the source below.
             let stored: Option<HistoryBlob> = if saved.is_some() {
-                match self.download(&key).await {
+                match self.download(&key, None).await {
                     Ok(data) => Some(decode_archive(&data)?),
                     Err(e)
                         if matches!(e.kind(), temporal_common::error::ErrorKind::NotFound(_)) =>
@@ -224,7 +224,7 @@ impl<'a> Bucket<'a> {
                     .customize()
                     .config_override(history_retry_override());
                 match head.send().await {
-                    Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
+                    Ok(_) => Some(decode_archive(&self.download(&key, None).await?)?),
                     Err(error) => {
                         if !error.as_service_error().is_some_and(|e| e.is_not_found()) {
                             return Err(ServiceError::unavailable("S3 history metadata failed"));
@@ -281,6 +281,8 @@ impl<'a> Bucket<'a> {
                     .bucket(&self.name)
                     .key(key)
                     .body(encode_archive(&blob)?.into())
+                    .customize()
+                    .config_override(history_retry_override())
                     .send()
                     .await
                     .map_err(|_| ServiceError::unavailable("S3 history upload failed"))?;
@@ -410,24 +412,26 @@ impl<'a> Bucket<'a> {
             })
     }
 
-    async fn download(&self, key: &str) -> Result<Vec<u8>, ServiceError> {
-        let result = self
-            .client
-            .get_object()
-            .bucket(&self.name)
-            .key(key)
-            .send()
-            .await
-            .map_err(|error| {
-                if error
-                    .as_service_error()
-                    .is_some_and(|error| error.is_no_such_key())
-                {
-                    ServiceError::not_found(MISSING)
-                } else {
-                    ServiceError::unavailable("S3 archive download failed")
-                }
-            })?;
+    async fn download(
+        &self,
+        key: &str,
+        config: Option<aws_sdk_s3::config::Builder>,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let request = self.client.get_object().bucket(&self.name).key(key);
+        let result = match config {
+            Some(config) => request.customize().config_override(config).send().await,
+            None => request.send().await,
+        }
+        .map_err(|error| {
+            if error
+                .as_service_error()
+                .is_some_and(|error| error.is_no_such_key())
+            {
+                ServiceError::not_found(MISSING)
+            } else {
+                ServiceError::unavailable("S3 archive download failed")
+            }
+        })?;
         Ok(result
             .body
             .collect()
@@ -499,7 +503,8 @@ impl<'a> Bucket<'a> {
                 "{prefix}{}/{}",
                 token.close_failover_version, token.batch_idx
             );
-            let blob: HistoryBlob = decode_archive(&self.download(&key).await?)?;
+            let data = self.download(&key, Some(history_retry_override())).await?;
+            let blob: HistoryBlob = decode_archive(&data)?;
             let header = blob
                 .header
                 .ok_or_else(|| ServiceError::internal("missing S3 history header"))?;
@@ -584,7 +589,7 @@ impl<'a> Bucket<'a> {
                     continue;
                 }
                 let data = self
-                    .download(key)
+                    .download(key, None)
                     .await
                     .map_err(|_| ServiceError::unavailable("S3 visibility download failed"))?;
                 let record: VisibilityRecord = decode_archive(&data)?;
