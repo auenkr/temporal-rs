@@ -215,8 +215,19 @@ impl Receiver {
         // Go's sender monitors incoming status even when no batch arrives.
         // Only repeat the last successfully sent, fully committed lane state.
         let mut committed: Option<StreamWorkflowReplicationMessagesRequest> = None;
+        // A transient delayed LOW failure must pin the ACK, but an unrelated
+        // closed workflow can still commit. Bound the lookahead and reconnect
+        // for normal redelivery from the last committed cursor.
+        let mut blocked: Option<(String, String, Error)> = None;
+        let mut deadline = tokio::time::Instant::now();
         loop {
+            if blocked.is_some() && tokio::time::Instant::now() >= deadline {
+                return Err(blocked.unwrap().2);
+            }
             let message = tokio::select! {
+                _ = tokio::time::sleep_until(deadline), if blocked.is_some() => {
+                    return Err(blocked.unwrap().2);
+                }
                 message = call.responses.next() => message,
                 _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
                     if !shard.is_valid() {
@@ -246,6 +257,11 @@ impl Receiver {
                 .map(|t| t.source_task_id)
                 .min();
             for task in batch.replication_tasks {
+                if let Some((_, _, error)) = &blocked
+                    && !matches!(&task.attributes, Some(SyncWorkflowStateTaskAttributes(_)))
+                {
+                    return Err(error.clone());
+                }
                 if source_count != self.shards {
                     let (namespace, workflow) = match &task.attributes {
                         Some(HistoryTaskAttributes(h)) => (&h.namespace_id, &h.workflow_id),
@@ -302,18 +318,39 @@ impl Receiver {
                     {
                         return Err(Error::NotPorted("unsupported snapshot namespace ownership"));
                     }
-                    Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
+                    if let Some((namespace, workflow, error)) = &blocked {
+                        if !delayed || raw.namespace_id != *namespace {
+                            return Err(error.clone());
+                        }
+                        if raw.workflow_id == *workflow {
+                            continue;
+                        }
+                    }
+                    let result = Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
                         namespace_id: raw.namespace_id.clone(),
                         workflow_state: snapshot.workflow_state,
                         remote_cluster: remote.to_owned(),
                         is_force_replication: snapshot.is_force_replication,
                         is_close_transfer_task_acked: snapshot.is_close_transfer_task_acked,
                     }))
-                    .await?;
+                    .await;
+                    if let Err(error) = result {
+                        if delayed && blocked.is_none()
+                            && matches!(&error, Error::Service(status) if status.code() == tonic::Code::Unavailable)
+                        {
+                            deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                            blocked = Some((raw.namespace_id.clone(), raw.workflow_id.clone(), error));
+                            continue;
+                        }
+                        return Err(error);
+                    }
                     tracing::info!(
                         task_id = task.source_task_id,
                         "applied LOW workflow snapshot"
                     );
+                    if let Some((_, _, error)) = blocked.take() {
+                        return Err(error);
+                    }
                     continue;
                 }
                 if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
@@ -475,6 +512,9 @@ impl Receiver {
             // Do not advertise a watermark until every write in its batch has committed.
             if !shard.is_valid() {
                 return Err(Error::unavailable("replication shard closed"));
+            }
+            if blocked.is_some() {
+                continue;
             }
             if let Some(state) = ack {
                 let request = StreamWorkflowReplicationMessagesRequest {

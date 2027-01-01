@@ -805,7 +805,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: namespace-frontend-logs${{ inputs.fixture && format('-{0}', inputs.fixture) || '' }}${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}${{ matrix.promotion != 'default' && format('-{0}', matrix.promotion) || '' }}
+          name: ${{ contains(inputs.fixture, '-first-progress-') && 'progress' || 'namespace-frontend-logs' }}${{ inputs.fixture && format('-{0}', inputs.fixture) || '' }}${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}${{ matrix.promotion != 'default' && format('-{0}', matrix.promotion) || '' }}
           path: results/namespace-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.global_restore && inputs.frontend_bootstrap

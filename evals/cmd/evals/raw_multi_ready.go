@@ -278,6 +278,7 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			source.terminal.unsafe.Store(true)
 			return fmt.Errorf("unsafe independent progress blocked=%d low=%d persisted=%d", blocked, r.maxLow.Load(), samples[0].persisted)
 		}
+		samePending := false
 		for i, probe := range r.probes {
 			var id int64
 			if observed, ok := r.probeIDs.Load(probe.run.RunId); ok {
@@ -300,9 +301,16 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			}
 			s := samples[i]
 			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, i+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
+			if held && i == 0 && !visible {
+				// Still sample the healthy pair on this pass.
+				samePending = true
+			}
 			if (!held || i == 1) && (!visible || !s.ready(id)) {
 				return fmt.Errorf("waiting for independent pair %d", i+1)
 			}
+		}
+		if samePending {
+			return fmt.Errorf("unrelated same-shard workflow still blocked")
 		}
 		if held && time.Since(started) < 8*time.Second {
 			return fmt.Errorf("observing same-shard progress")
