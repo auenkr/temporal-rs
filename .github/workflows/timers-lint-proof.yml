@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 31f6247b9027fd6056c8a085261dcc5041706621
+          ref: 6daab8ffb4bd5f86fafc8c099e736ecf5458eb20
           persist-credentials: false
           submodules: true
       - run: rustup toolchain install --no-self-update
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 31f6247b9027fd6056c8a085261dcc5041706621
+          ref: 6daab8ffb4bd5f86fafc8c099e736ecf5458eb20
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
