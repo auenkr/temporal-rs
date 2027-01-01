@@ -30,6 +30,8 @@ type memberBalancer struct {
 	run    string
 	next   atomic.Uint64
 	loss   atomic.Pointer[memberLoss]
+	sdk    atomic.Pointer[sdkLoss]
+	addr   string
 }
 
 func newMemberBalancer(ns string) (*memberBalancer, func(), error) {
@@ -37,7 +39,7 @@ func newMemberBalancer(ns string) (*memberBalancer, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	b := &memberBalancer{start: smokeStartRequest(ns)}
+	b := &memberBalancer{start: smokeStartRequest(ns), addr: listener.Addr().String()}
 	b.start.WorkflowExecutionTimeout.Seconds = 300
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
@@ -52,6 +54,11 @@ func newMemberBalancer(ns string) (*memberBalancer, func(), error) {
 			}
 			proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: targets[i]})
 			proxy.Transport = transport
+			if f := b.sdk.Load(); f != nil && r.URL.Path == f.path {
+				b.routed[i].Add(1)
+				f.forward(w, r, i, proxy)
+				return
+			}
 			if fault := b.loss.Swap(nil); fault != nil {
 				fault.interrupt(w, r, i, proxy, &b.routed[i])
 				return
