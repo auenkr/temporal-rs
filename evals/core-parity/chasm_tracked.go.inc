@@ -3,6 +3,7 @@ package scenarios
 import (
 "context"
 "encoding/json"
+"encoding/hex"
 "fmt"
 "os"
 "path/filepath"
@@ -55,11 +56,13 @@ func(p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy,total,hours in
  if _,err:=c.CreateSchedule(ctx,&s.CreateScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.CreateScheduleRequest{Namespace:ns,ScheduleId:id,RequestId:uuid.NewString(),Schedule:sch}});err!=nil{return err}
  }
  if _,err:=c.PatchSchedule(ctx,patch);err!=nil{return err}
+ expected:=hours
+ if hours>1000 && phase=="seed"{expected=450}
  check:=func()error{
  count:=min(done+1,total)
  err:=eventually(ctx,15*time.Second,func()error{
  rid,root,err:=schedulerRoot(ctx,p.ns,id,true)
- if err!=nil||rid==""||run!=""&&rid!=run||root.GetConflictToken()!=2||root.GetInfo().GetActionCount()!=int64(count)||root.GetInfo().GetOverlapSkipped()!=int64(hours-total){return fmt.Errorf("root %v %v",root,err)}
+ if err!=nil||rid==""||run!=""&&rid!=run||root.GetConflictToken()!=2||root.GetInfo().GetActionCount()!=int64(count)||root.GetInfo().GetOverlapSkipped()!=int64(expected-total){return fmt.Errorf("root %v %v",root,err)}
  _,inv,last,err:=schedulerCallbackRows(ctx,p.ns,id)
  if err!=nil||len(inv.GetBufferedStarts())!=total{return fmt.Errorf("invoker %v %v",inv,err)}
  if done>0 && string(last.GetSuccess().GetData())!=wid(done-1){return fmt.Errorf("last %v",last)}
@@ -80,12 +83,22 @@ func(p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy,total,hours in
  if err!=nil{return err}
  d,err:=c.DescribeSchedule(ctx,&s.DescribeScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.DescribeScheduleRequest{Namespace:ns,ScheduleId:id}})
  info:=d.GetFrontendResponse().GetInfo()
- if err!=nil||info.GetActionCount()!=int64(count)||info.GetOverlapSkipped()!=int64(hours-total)||info.GetBufferSize()!=int64(total-count)||len(info.GetRunningWorkflows())!=count-done||len(info.GetRecentActions())!=count{return fmt.Errorf("describe %v %v",info,err)}
+ if err!=nil||info.GetActionCount()!=int64(count)||info.GetOverlapSkipped()!=int64(expected-total)||info.GetBufferSize()!=int64(total-count)||len(info.GetRunningWorkflows())!=count-done||len(info.GetRecentActions())!=count{return fmt.Errorf("describe %v %v",info,err)}
  if count>done&&info.RunningWorkflows[0].RunId!=targets[wid(done)]{return fmt.Errorf("leader %v",info)}
  for j,a:=range info.RecentActions{status:=e.WORKFLOW_EXECUTION_STATUS_RUNNING;if j<done{status=e.WORKFLOW_EXECUTION_STATUS_COMPLETED};if a.GetStartWorkflowResult().GetWorkflowId()!=wid(j)||a.GetStartWorkflowResult().GetRunId()!=targets[wid(j)]||a.GetStartWorkflowStatus()!=status{return fmt.Errorf("recent %v",info)}}
  return nil
  }
  if err:=check();err!=nil{return err}
+ if hours>1000 {
+ raw,err:=executionRows(ctx,p.ns,id,"",`SELECT encode(data,'hex') FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND convert_from(chasm_path,'UTF8') ~ '^Backfillers#[a-f0-9-]+$';`)
+ if err!=nil{return err}
+ if phase=="seed"{
+ data,err:=hex.DecodeString(raw); if err!=nil{return err}
+ b:=&s.BackfillerState{}
+ if err:=proto.Unmarshal(data,b);err!=nil||b.Attempt!=1||b.TaskStamp!=2||!b.LastProcessedTime.AsTime().Equal(at(449))||b.BackfillId==""||!proto.Equal(b.GetBackfillRequest(),patch.FrontendRequest.Patch.BackfillRequest[0]){return fmt.Errorf("cursor %v %v",b,err)}
+ fmt.Printf("CURSOR %s run=%s id=%s attempt=1 stamp=2 consumed=450\n",p.owner,run,b.BackfillId)
+ }else if raw!=""{return fmt.Errorf("unfinished cursor %s",raw)}
+ }
  limit:=map[string]int{"seed":0,"takeover":1,"return":total}[phase]
  for done<limit{
  svc:=p.env.Client.WorkflowService()
@@ -110,5 +123,15 @@ func(p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy,total,hours in
  }
  fmt.Printf("TRACKED %s %s hours=%d retained=%d done=%d run=%s targets=%v\n",p.owner,phase,hours,total,done,run,targets)
  return nil
+ }
+}
+
+func(p *methodProbe) oversizedCase(original string)crossCase{
+ check:=p.trackedPolicy(e.SCHEDULE_OVERLAP_POLICY_SKIP,1,1001)
+ return func(ctx context.Context,phase string)error{
+ f,err:=os.OpenFile(filepath.Join(os.Getenv("RESULTS"),original+"-tracked.jsonl"),os.O_CREATE|os.O_APPEND|os.O_WRONLY,0600)
+ if err!=nil{return err}
+ old:=p.trace;p.trace=json.NewEncoder(f);defer func(){p.trace=old;f.Close()}()
+ return check(ctx,phase)
  }
 }

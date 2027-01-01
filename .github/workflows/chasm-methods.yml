@@ -68,7 +68,7 @@ jobs:
           cd rust
           rustup toolchain install --no-self-update
           mkdir -p ../results/formatted
-          for file in crates/temporal-chasm/src/scheduler/{active,manual,retry,completion,listing}.rs crates/temporal-history/src/{engine/{scheduler,start},workflow/mutable_state/chasm}.rs; do
+          for file in crates/temporal-chasm/src/scheduler.rs crates/temporal-chasm/src/scheduler/{backfill,active,manual,retry,completion,listing}.rs crates/temporal-history/src/{engine/{scheduler,start},workflow/mutable_state/{chasm,scheduler,callbacks/mutation}}.rs; do
             cp --parents "$file" ../results/formatted/
             rustfmt --edition 2024 --config skip_children=true "../results/formatted/$file"
           done
@@ -89,6 +89,7 @@ jobs:
           python3 core-parity/check_chasm.py ../results || failed=1
           python3 core-parity/check_cross.py ../results || failed=1
           python3 core-parity/check_manual.py ../results || failed=1
+          python3 core-parity/check_tracked.py ../results || failed=1
           exit "$failed"
       - name: Check standalone retry timers
         working-directory: rust

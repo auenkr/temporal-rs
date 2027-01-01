@@ -297,15 +297,13 @@ impl MutableState {
         };
         let mut due = None;
         for (name, node) in &self.chasm_nodes {
-            if name.starts_with("Backfillers#") {
-                return Err(Error::NotPorted("scheduler backfills"));
-            }
             let Some(Attributes::ComponentAttributes(component)) = &node.metadata.attributes else {
                 continue;
             };
             for task in &component.pure_tasks {
                 let at = time_value(task.scheduled_time.as_ref());
-                if !expected.contains(&(name.as_str(), task.type_id)) {
+                let range=!sentinel && task.type_id==id("scheduler.backfill") && name.strip_prefix("Backfillers#").is_some_and(|key|uuid::Uuid::parse_str(key).is_ok());
+                if !range && !expected.contains(&(name.as_str(), task.type_id)) {
                     // Go adds this one with the last action, before its start succeeds.
                     if name.is_empty() && task.type_id == id("scheduler.idle") && at > self.now() {
                         continue;
@@ -377,13 +375,6 @@ impl MutableState {
             {
                 return Err(Error::not_found("scheduler not found"));
             }
-        }
-        if self
-            .chasm_nodes
-            .keys()
-            .any(|path| path.starts_with("Backfillers#"))
-        {
-            return Err(Error::NotPorted("scheduler backfills"));
         }
         let nodes = self.chasm_nodes.clone();
         let mut backend = Backend {

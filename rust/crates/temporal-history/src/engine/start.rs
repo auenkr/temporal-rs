@@ -539,14 +539,7 @@ impl WorkflowApi {
             .as_mut()
             .ok_or_else(|| Error::invalid_argument("Missing start request."))?;
         self.prepare_start(namespace.name(), request)?;
-        let permit=super::scheduler::claim(&input);
-        super::scheduler::REGISTRATION.scope(permit,self.start_prepared(input)).await
-    }
-
-    async fn start_prepared(&self,input:api::StartWorkflowExecutionRequest)->Result<api::StartWorkflowExecutionResponse>{
-        let shard=self.shard()?;
-        let namespace=Self::active_namespace(&shard,&input.namespace_id).await?;
-        let request=input.start_request.as_ref().expect("prepared request");
+        let request = &*request;
         let workflow_id = request.workflow_id.clone();
         let request_id = request.request_id.clone();
         let on_conflict = request.on_conflict_options;
@@ -634,8 +627,11 @@ impl WorkflowApi {
         let run_id = Uuid::new_v4().to_string();
         let mut previous = None;
         let mut initial_branch = None;
+        let permit=super::scheduler::claim(&input);
         let mut response = loop {
-            let mut state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
+            let mut state = if let Some(id)=&permit {
+                super::scheduler::REGISTRATION.sync_scope(id.clone(),||self.new_run(&shard,&namespace,&input,&run_id,None))?
+            }else{self.new_run(&shard,&namespace,&input,&run_id,None)?};
             if let Some(token) = initial_branch.take() {
                 state.set_current_branch_token(token)?;
             } else {

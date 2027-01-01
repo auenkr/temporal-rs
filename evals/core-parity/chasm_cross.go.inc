@@ -43,6 +43,7 @@ func (p *methodProbe) crossOwners(ctx context.Context) error {
         {"tracked",p.trackedCase(original)},
 		{"manual", p.manualCase(original)},
 		{"schedule", p.crossSchedule()}, {"deleted", p.crossDeleted()}, {"paused", p.crossActivity("paused")}, {"delayed", p.crossActivity("delayed")}, {"running", p.crossActivity("running")},
+        {"oversized",p.oversizedCase(original)},
 	}
 	var failures []error
 	for i, phase := range []string{"seed", "takeover", "return"} {

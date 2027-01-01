@@ -395,7 +395,9 @@ impl WorkflowApi {
             request.task_queue.as_mut().ok_or_else(||Error::invalid_argument("missing scheduler queue"))?.kind=TaskQueueKind::Normal as i32;
             self.prepare_start(&request.namespace.clone(),&mut request)?;
             Permit::issue(api::StartWorkflowExecutionRequest{
-                namespace_id:task.workflow_key.namespace_id.clone(),start_request:Some(request),attempt:1,
+                namespace_id:task.workflow_key.namespace_id.clone(),
+                continued_failure:request.continued_failure.take(),last_completion_result:request.last_completion_result.take(),
+                start_request:Some(request),attempt:1,
                 first_workflow_task_backoff:Some(Default::default()),..Default::default()
             })
         }).collect::<Result<Vec<_>>>()?;
@@ -1101,7 +1103,7 @@ impl Drop for Permit {
     fn drop(&mut self){IN_FLIGHT.lock().unwrap().remove(&self.0);}
 }
 
-tokio::task_local! {pub(super) static REGISTRATION: Option<String>;}
+tokio::task_local! {pub(super) static REGISTRATION: String;}
 pub(super) fn claim(input:&api::StartWorkflowExecutionRequest)->Option<String>{
     let r=input.start_request.as_ref()?;
     if r.completion_callbacks.is_empty(){return None}
@@ -1112,5 +1114,5 @@ pub(super) fn claim(input:&api::StartWorkflowExecutionRequest)->Option<String>{
     Some(r.request_id.clone())
 }
 pub(crate) fn admitted(id:&str)->bool{
-    REGISTRATION.try_with(|current|current.as_deref()==Some(id)).unwrap_or(false)
+    REGISTRATION.try_with(|current|current==id).unwrap_or(false)
 }
