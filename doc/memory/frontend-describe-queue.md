@@ -328,3 +328,42 @@ after completing the fresh work. No stale token or execution appeared in
 the bounded probes, including the eight-second poll after fresh completion.
 This covers controlled routing and graceful replacement only. No runtime
 or default configuration change was indicated.
+
+## Activity FIFO gap, graceful handoff and fresh work
+
+[Run 53082539129](https://github.com/auenkr/temporal-rs/actions/runs/53082539129)
+passed candidate `7ec24149b` with driver `20e6ed322` on
+`wip/jan01-check-activity-gap`. Add EVALS_ACTIVITY_GAP=true to the gap
+restart fixture. Both pinned Go and Rust History jobs ran all four Matching
+pairings, returning to the original implementation after the first drain.
+Each of three workflows per case had its own normally routed workflow queue.
+Only the shared synthetic activity queue used the runner's child routing.
+Select the PostgreSQL child key with queue type byte 2 and check the stored
+allocation ID, workflow ID, run ID and scheduled event 5 before delivery.
+
+All eight cases produced the same observations. IDs 1 and 2 occupied child 1.
+ID 2 arrived first. Its token stayed live across replacement. Both Frontends
+reported 0/2 root/child hints and 2 in legacy and enhanced aggregates before
+and after replacement. The local identity disappeared on restart. After the
+blocking pickup and duplicate probe the public count reached zero, with only
+the root identity. Both tokens completed successfully. Each fresh write was
+ID 200001 and brought the public count from zero to one, then back to zero.
+
+| Stage | Lease | Durable ack | Stored count | Activity rows |
+| --- | --- | --- | --- | --- |
+| Gap before stop | 1 | 0 | 0 | 2 |
+| Reload and blocking pickup | 2 | 0 | 2 | 2 |
+| Public drain | 2 | 0 | 2 | 0 |
+| Graceful flush | 2 | 100000 | 0 | 0 |
+| Reopen | 3 | 100000 | 0 | 0 |
+| Fresh write | 3 | 100000 | 0 | 1 |
+| Final flush | 3 | 200001 | 0 | 0 |
+
+All 64 paired queue snapshots agreed. All 24 activities and 48 workflow
+tasks arrived on attempt one. Both listeners returned identical 11-event
+histories per run with contiguous IDs and correct scheduling, start,
+completion and close links. Original histories were rechecked after the fresh
+activity. No stale delivery appeared during the 8, 17 and 8 second deadline
+probes. This covers controlled placement and sequential graceful ownership.
+It makes no claim about sticky queues, crashes or unlimited observation.
+No service or production default changes were needed.
