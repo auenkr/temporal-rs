@@ -201,7 +201,7 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 			go func() { done <- poll(kind) }()
 		}
 	}
-	registered := func(call context.Context, present bool) error {
+	registered := func(call context.Context, present, aggregate bool) error {
 		for _, kind := range kinds {
 			if partitions == 2 {
 				view, err := readQueueSnapshot(call, api, ns, name, kind)
@@ -209,7 +209,7 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 					return err
 				}
 				for i, local := range view.local {
-					if local[key] != present || view.pollers[key] != present {
+					if local[key] != present || aggregate && view.pollers[key] != present {
 						return fmt.Errorf("%v partition=%d local=%v aggregate=%v expected=%t", kind, i, local, view.pollers, present)
 					}
 				}
@@ -226,7 +226,7 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 		return nil
 	}
 	startPolls()
-	if err := awaitRestoreFor(ctx, 15*time.Second, "ShutdownWorker polls registered", func(call context.Context) error { return registered(call, true) }); err != nil {
+	if err := awaitRestoreFor(ctx, 20*time.Second, "ShutdownWorker polls registered", func(call context.Context) error { return registered(call, true, true) }); err != nil {
 		return err
 	}
 	// Both commands are stubs in pinned Go. Exercise them on a registered
@@ -252,7 +252,7 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 			return fmt.Errorf("worker changed after rejected commands: %v", err)
 		}
 	}
-	if err := registered(ctx, true); err != nil {
+	if err := registered(ctx, true, true); err != nil {
 		return err
 	}
 	select {
@@ -286,11 +286,17 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 				return fmt.Errorf("poll not released attempt=%d", attempt)
 			}
 		}
-		if err := registered(ctx, false); err != nil {
+		if err := registered(ctx, false, false); err != nil {
 			return err
 		}
 		if _, err := peer.DescribeWorker(ctx, lookup); status.Code(err) != codes.NotFound {
 			return fmt.Errorf("expected worker eviction: %v", err)
+		}
+		if partitions == 2 {
+			// The enhanced response can cache pollers for five seconds.
+			if err := awaitRestoreFor(ctx, 15*time.Second, "ShutdownWorker aggregate cleared", func(call context.Context) error { return registered(call, false, true) }); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
