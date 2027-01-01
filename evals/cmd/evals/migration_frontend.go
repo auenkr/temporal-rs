@@ -654,6 +654,11 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 		if err != nil {
 			return fmt.Errorf("inflight %s: %w", stage, err)
 		}
+		if os.Getenv("MIGRATION_SQL_RESTART") == "true" {
+			if err := migrationSQLStep(ctx, "verify"); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -732,6 +737,11 @@ func crashMigrationHistory(ctx context.Context, c *cluster.Cluster, from, to str
 		return fmt.Errorf("History exit unconfirmed for pid %d: %v", old, err)
 	}
 	fmt.Printf("Migration History reaped impl=%s pid=%d\n", from, old)
+	if os.Getenv("MIGRATION_SQL_RESTART") == "true" {
+		if err := migrationSQLStep(ctx, "restart"); err != nil {
+			return err
+		}
+	}
 	if err := c.RecoverHistory(ctx, to); err != nil {
 		return err
 	}
@@ -746,4 +756,10 @@ func crashMigrationHistory(ctx context.Context, c *cluster.Cluster, from, to str
 	}
 	fmt.Printf("Migration History crash recovered %s->%s pid=%d->%d fixed=%v\n", from, to, old, after["history"], after)
 	return nil
+}
+
+func migrationSQLStep(ctx context.Context, action string) error {
+	cmd := exec.CommandContext(ctx, "python3", "scripts/migration-sql-restart.py", action)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
 }
