@@ -20,7 +20,8 @@ and requires access to DescribeMutableState, including the database result.
 Only non-admin workflow cancellations selected by a visibility query use
 the backend. Explicit targets, other operation types and admin batches keep
 the stock paths. A configured invalid or unavailable journal fails closed.
-Initial page access and page saves fail with a non-retryable activity error.
+Initial lookup and permanent save errors fail closed. A transient insert error
+uses the [page save checkpoint](worker-page-save-recovery.md).
 See [transient recovery](worker-transient-journal.md) for retries after target
 journal outages and during resumed page lookup. Unproven ownership still
 counts as a failed target. The journal has no silent fallback
@@ -30,7 +31,7 @@ to the stock closed-target success rule.
   workflow run of the batch, namespace ID, job ID, adjusted selector, page
   number, incoming cursor, selected execution pairs and outgoing cursor.
   Matching pages replay before visibility is consulted. An absent resumed
-  page fails closed even if a previous attempt died before saving that page.
+  page requires the exact failed-save checkpoint or the Worker fails closed.
 * A cancellation intent commits before dispatch. The Worker checks the
   namespace, workflow, run, cancellation flag and first request ID before
   and after dispatch. An accepted request with the wrong winner gets no

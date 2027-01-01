@@ -11,7 +11,8 @@ before deciding whether to dispatch. An empty History winner permits dispatch
 with the original deterministic request ID. A matching winner plus the intent
 permits confirmation without another dispatch. A foreign winner is denied.
 Permanent SQL errors and inconsistent or missing evidence still fail closed.
-Initial page access and page saves still fail closed on database errors.
+Initial lookup and permanent save errors fail closed. Transient selection
+inserts use [page save recovery](worker-page-save-recovery.md).
 A transient target journal error that exhausts the target budget now requests
 an activity retry. A transient resumed page lookup also requests a retry.
 The existing activity policy controls backoff. A persistent outage can keep
@@ -97,4 +98,4 @@ no Worker dispatch and no confirmed Worker intent. Its denial matched the
 foreign History winner. Each case retained two exclusions, 11 canceled
 histories and three completed histories. The test covers a fenced single
 Worker at the last target. It does not prove safety for arbitrary concurrent
-in-flight calls or a page save interrupted by an outage.
+in-flight calls. Interrupted page saves have separate focused coverage.
