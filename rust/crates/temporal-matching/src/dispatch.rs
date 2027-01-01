@@ -70,6 +70,7 @@ impl Engine {
         forward: Option<TaskForwardInfo>,
         call: CallContext,
     ) -> Result<String> {
+        let started = Instant::now();
         let now = crate::clock::unix_nanos(self.services.queues.time.as_ref());
         let timestamp = |n: i64| prost_types::Timestamp {
             seconds: n.div_euclid(1_000_000_000),
@@ -121,6 +122,18 @@ impl Engine {
             if offered.outcome == SyncMatchOutcome::Success
                 && !offered.error.as_ref().is_some_and(goes_to_backlog)
             {
+                // Go reports latency on each successful sync-match hop,
+                // including a claimed task dropped before History starts it.
+                let operation = if p.task_type() == TaskQueueType::Activity as i32 {
+                    defs::names::MATCHING_ADD_ACTIVITY_TASK_SCOPE
+                } else {
+                    defs::names::MATCHING_ADD_WORKFLOW_TASK_SCOPE
+                };
+                let mut scope = partition_tags(&p, &m.config);
+                scope.push(tags::operation(operation));
+                defs::SYNC_MATCH_LATENCY_PER_TASK_QUEUE
+                    .with(&queues.metrics.with_tags(&scope))
+                    .record(started.elapsed().into());
                 // The partition that got the task from history counts it.
                 if forward.is_none() {
                     let result = defs::names::TASK_ADD_RESULT_SYNC_MATCH;

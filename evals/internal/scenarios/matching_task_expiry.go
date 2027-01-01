@@ -175,6 +175,31 @@ func (p pollProbe) expiryKey() string {
 	return strings.ReplaceAll(p.ns, "-", "") + hex.EncodeToString([]byte(p.queue.Name)) + "02"
 }
 
+func (p pollProbe) expiryMatches(ctx context.Context, want uint64) error {
+	return eventually(ctx, 4*time.Second, func() error {
+		families, err := scrapePollMetrics(ctx, "root")
+		if err != nil {
+			return err
+		}
+		var count uint64
+		for _, sample := range families["syncmatch_latency"].GetMetric() {
+			tags := make(map[string]string)
+			for _, label := range sample.GetLabel() {
+				tags[label.GetName()] = label.GetValue()
+			}
+			if tags["namespace"] == strings.ReplaceAll(p.namespace, "-", "_") && tags["operation"] == "AddActivityTask" &&
+				tags["task_type"] == "Activity" && strings.ReplaceAll(tags["taskqueue"], "_", "-") == p.queue.Name {
+				count += sample.GetHistogram().GetSampleCount()
+			}
+		}
+		if count != want {
+			return fmt.Errorf("syncmatch_latency samples=%d want=%d", count, want)
+		}
+		fmt.Printf("expiry syncmatch_latency samples=%d\n", count)
+		return nil
+	})
+}
+
 func (p pollProbe) expiryAck(ctx context.Context) (int64, error) {
 	row, err := chainSQL(ctx, p.expiryKey(), `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`)
 	if err != nil {
@@ -286,6 +311,11 @@ func (e *Env) matchingTaskExpiry(ctx context.Context, ns, pair string, peer *clu
 				if _, _, _, err := p.expiryRows(ctx, nil); err != nil {
 					return err
 				}
+				// Four waiting polls plus the retry on zero. The expired task
+				// counts as claimed even though no receipt reaches the worker.
+				if err := p.expiryMatches(ctx, uint64(len(all)+1)); err != nil {
+					return err
+				}
 				continue
 			}
 			if err := a.schedule(ctx, p.queue); err != nil {
@@ -299,6 +329,9 @@ func (e *Env) matchingTaskExpiry(ctx context.Context, ns, pair string, peer *clu
 				return err
 			}
 		}
+	}
+	if err := p.expiryMatches(ctx, 5); err != nil {
+		return err
 	}
 	pid := peer.PIDs()["matching"]
 	if err := stop(); err != nil {
