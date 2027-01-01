@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -94,6 +95,15 @@ func (b *memberBalancer) observeUpdate(ctx context.Context, p *sdkPending, path 
 	}
 	if p.mode == "lost" && (err != nil || len(f.sides) != 2 || f.sides[1] == p.side) {
 		return nil, "", fmt.Errorf("lost reply retry routes %v: %v", f.sides, err)
+	}
+	if p.mode == "trailers" {
+		want := "*serviceerror.Internal"
+		if path == sdkPollPath {
+			want = "*internal.WorkflowUpdateServiceTimeoutOrCanceledError"
+		}
+		if len(f.sides) != 1 || fmt.Sprintf("%T", err) != want || !strings.Contains(err.Error(), "without sending trailers") {
+			return nil, "", fmt.Errorf("missing trailers routes %v expected %s got %T: %v", f.sides, want, err, err)
+		}
 	}
 	return f, fmt.Sprintf("%T", err), nil
 }

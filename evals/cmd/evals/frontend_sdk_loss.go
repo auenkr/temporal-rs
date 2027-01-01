@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -138,7 +139,7 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 		}
 	case *wf.PollWorkflowExecutionUpdateResponse:
 		run = s.GetUpdateRef().GetWorkflowExecution().GetRunId()
-		if s.GetUpdateRef().GetUpdateId() != id || s.GetOutcome().GetSuccess() == nil {
+		if s.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || s.GetUpdateRef().GetUpdateId() != id || s.GetOutcome().GetSuccess() == nil {
 			f.err = fmt.Errorf("missing completed update %v", s)
 		}
 	default:
