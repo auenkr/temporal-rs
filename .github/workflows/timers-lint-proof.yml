@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d30155d2d4c2262101ca5d05240518310bbd78b8
+          ref: 8be8b927ba229a628770e78a851cace3889e92a4
           persist-credentials: false
           submodules: true
       - run: rustup toolchain install --no-self-update
