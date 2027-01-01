@@ -321,3 +321,41 @@ six remaining and one external throughout. All fifteen histories matched
 within each job, including the separately identified replacement run.
 No mutating reader calls or additional Worker dispatches occurred. No Rust
 change was needed. The temporary push trigger was removed after verification.
+
+## Lost successful History response
+
+The manual `lost_history_page` input defaults off. It implies graceful
+History replacement and both Frontend handoffs on the oversized cuts.
+Select `rust_history` to begin with Rust, or leave it off to begin with Go.
+The journal cut and History response loss are independent faults. A lost
+journal acknowledgement concerns page selection. The later read fault
+concerns the original canceled target after workflow ID reuse.
+
+The synthetic SDK interceptor invokes the real fourth History page RPC into
+a private response object. Only a successful read sets the fault marker.
+It writes the returned events, original run ID, input token digest and
+presence of a further continuation to `lost.json` for offline comparison.
+The application gets UNAVAILABLE and no page. Automatic retries are blocked
+until the initiating reader exits. The replacement reader receives the
+three-page prefix and its input continuation. It never loads the lost page
+or its output token. This exercises loss after a successful RPC at the SDK
+boundary, without a network partition or service patch.
+
+The checker requires the lost page to contain the single cancellation
+request. It matches the lost input digest to the exported and imported
+token, the lost events to the corresponding original snapshot slice, and
+the entire reconstructed history to that snapshot. Contiguous IDs, exact
+page boundaries around the replay, token exhaustion and separate identities
+for original and replacement prevent skipped or double-counted evidence.
+The partial report uses only the prefix and stays unknown until recovery.
+
+[Focused run 53091491821](https://github.com/auenkr/temporal-rs/actions/runs/53091491821)
+passed four jobs at `738757d704854b469e8861d6c9c9b73f3a493121`. Both journal
+cuts covered both History directions with both Frontend directions. Each
+of eight lost responses contained events five and six, including the sole
+cancellation request at five. All retries reproduced those events exactly,
+with page ends `[2, 3, 4, 6, 7, 9, 9]`. Each interrupted report had three
+confirmed and one unknown. Recovery had four confirmed and zero unknown.
+Six remaining and one external stayed fixed. All fifteen histories matched
+within each job. No replacement run earned credit, no reader mutation or
+additional dispatch occurred, and no Rust parity fix was necessary.
