@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+    "encoding/base64"
+    "fmt"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -41,8 +43,16 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 	defer db.Close(ctx)
 	_, e = db.Exec(ctx, orphanSchema)
 	require.NoError(t, e)
+    treeMode:=os.Getenv("SCANNER_TREE")=="1"
+    if treeMode {_,e=db.Exec(ctx,scannerTreeSchema);require.NoError(t,e)}
+    for _,fork:=range []bool{false,true}{
+    if fork&&!treeMode{break}
 	for _, pair := range [][2]string{{"go", "go"}, {"go", "rust"}, {"rust", "go"}, {"rust", "rust"}} {
-		if !t.Run(pair[0]+"-to-"+pair[1], func(t *testing.T) {
+		if !t.Run(fmt.Sprintf("%s-to-%s-fork-%t",pair[0],pair[1],fork), func(t *testing.T) {
+            var token []byte
+            var prepare func()
+            var checkTree func(string)
+            if treeMode{token,prepare,checkTree=treeFixture(t,ctx,db,fork)}
 			_, e := db.Exec(ctx, "TRUNCATE inventory,frozen,receipts")
 			require.NoError(t, e)
 			_, e = db.Exec(ctx, `INSERT INTO inventory SELECT $1::text,i,CASE WHEN i=100 THEN 'orphan' ELSE 'live-'||i END FROM generate_series(0,101) i UNION ALL SELECT 'other',100,'orphan' UNION ALL SELECT 'other',101,'outside'`, ns)
@@ -50,6 +60,7 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 			_, e = db.Exec(ctx, "INSERT INTO frozen SELECT * FROM inventory")
 			require.NoError(t, e)
 			check := func(stage string, wantCalls int) {
+                if treeMode{checkTree(stage)}
 				var remaining, difference, calls, effects int
 				e := db.QueryRow(ctx, `WITH expected AS (SELECT * FROM frozen WHERE scope<>$1 OR id<>100)
  SELECT (SELECT count(*) FROM inventory),(SELECT count(*) FROM ((TABLE inventory EXCEPT TABLE expected) UNION ALL (TABLE expected EXCEPT TABLE inventory)) delta),(SELECT count(*) FROM receipts),(SELECT sum(affected) FROM receipts)`, ns).Scan(&remaining, &difference, &calls, &effects)
@@ -67,6 +78,7 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 					cmd = exec.CommandContext(ctx, os.Getenv("RUST_SCANNER"), "--ignored", "--exact", "global::isolation::scanner_age::transient_handoff", "--nocapture")
 				}
 				cmd.Env = append(os.Environ(), "SCANNER_HANDOFF_NAMESPACE="+ns, "SCANNER_ROLE="+role, "SCANNER_PHASE=cleanup", "SCANNER_DONE="+done, "SCANNER_START=0")
+                if treeMode{cmd.Env=append(cmd.Env,"SCANNER_BRANCH="+base64.StdEncoding.EncodeToString(token))}
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
 				require.NoError(t, cmd.Start())
@@ -96,15 +108,26 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 			}
 			require.Eventually(t, checkpoint, 25*time.Second, 100*time.Millisecond, "page one checkpoint")
 			require.NoError(t, os.WriteFile(gate+".release", nil, 0600))
+            if treeMode {
+                require.Eventually(t,func()bool{_,e:=os.Stat(gate+".deleting");return e==nil},5*time.Second,25*time.Millisecond)
+                prepare()
+                require.NoError(t,os.WriteFile(gate+".prepared",nil,0600))
+            }
 			require.Eventually(t, func() bool {
 				var n int
 				return db.QueryRow(ctx, "SELECT affected FROM receipts WHERE scope=$1 AND owner='sender'", ns).Scan(&n) == nil && n == 1
 			}, 5*time.Second, 50*time.Millisecond)
 			check("committed", 1)
 			require.True(t, checkpoint())
+            if treeMode{
+                require.NoError(t,os.WriteFile(gate,nil,0600))
+                require.NoError(t,sender.Wait())
+                t.Logf("graceful sender exit pid=%d",sender.Process.Pid)
+            }else{
 			require.NoError(t, sender.Process.Kill())
 			require.Error(t, sender.Wait())
 			require.Equal(t, -1, sender.ProcessState.ExitCode())
+            }
 			finish := func(role string, r client.WorkflowRun, want int, attempt int32) {
 				owner, done := launch(pair[1], role)
 				if r == nil {
@@ -132,7 +155,11 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 						require.Equal(t, scheduled, a.ScheduledEventId)
 						require.Equal(t, attempt, a.Attempt)
 						require.Equal(t, "scanner-"+pair[1], a.Identity)
-						if attempt == 2 {
+                        if attempt==2 && treeMode{
+                            f:=a.GetLastFailure();require.NotNil(t,f)
+                            require.True(t,f.GetTimeoutFailureInfo().GetTimeoutType()==enums.TIMEOUT_TYPE_HEARTBEAT || f.GetApplicationFailureInfo().GetType()=="wrapError" || f.GetMessage()=="scanner owner stopping","unexpected failure %v",f)
+                            t.Logf("retry cause=%q timeout=%v",f.GetMessage(),f.GetTimeoutFailureInfo().GetTimeoutType())
+                        }else if attempt == 2 {
 							require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
 						} else {
 							require.Nil(t, a.LastFailure)
@@ -156,4 +183,5 @@ func exerciseCleanup(t *testing.T, ctx context.Context, cli client.Client, ns, d
 			t.FailNow()
 		}
 	}
+    }
 }

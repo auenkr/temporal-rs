@@ -7,7 +7,7 @@ test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
 export RETENTION_DIR="$RUNNER_TEMP/retention" GO_SCANNER="$RUNNER_TEMP/history.test"
 mkdir -p "$RETENTION_DIR" bin
 (cd rust && rustup toolchain install --no-self-update)
-gofmt -w evals/worker/testdata/scanner_{transient,owner,cleanup_owner}_test.go
+gofmt -w evals/worker/testdata/scanner_{transient,owner,cleanup_owner,tree_owner}_test.go
 (cd rust && rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{global/isolation/scanner_age,scanner/history}.rs)
 (cd rust && rustfmt --edition 2024 crates/temporal-worker/src/global/isolation/scanner_age/cleanup.rs)
 git diff -- rust evals > "$RETENTION_DIR/format.patch"
@@ -43,14 +43,24 @@ go build -o "$GO_SERVER" ./cmd/server
 go build -o "$SQL_TOOL" ./cmd/tools/sql
 ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
 cd ../evals
-cp worker/testdata/scanner_{owner,cleanup_owner}_test.go cmd/evals/
+cp worker/testdata/scanner_{owner,cleanup_owner,tree_owner}_test.go cmd/evals/
 if [[ ${SCANNER_CLEANUP:-} == 1 ]]; then
     PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d postgres -X -v ON_ERROR_STOP=1 -c 'CREATE DATABASE temporal_scanner_orphans'
+fi
+cases=4
+if [[ ${SCANNER_TREE:-} == 1 ]]; then
+    [[ ${SCANNER_CLEANUP:-} == 1 ]]
+    "$SQL_TOOL" --db temporal_scanner_orphans setup-schema -v 0.0
+    "$SQL_TOOL" --db temporal_scanner_orphans update-schema -d "$PWD/../go/schema/postgresql/v12/temporal/versioned"
+    cases=8
 fi
 go test -mod=readonly -v -count=1 -timeout=5m -run '^TestIsolatedScannerOwners$' ./cmd/evals | tee "$RETENTION_DIR/live.log"
 if [[ ${SCANNER_CLEANUP:-} == 1 ]]; then
     for stage in committed receiver fresh; do
-        test "$(grep -c "cleanup stage=$stage " "$RETENTION_DIR/live.log")" = 4
+        test "$(grep -c "cleanup stage=$stage " "$RETENTION_DIR/live.log")" = "$cases"
+        if [[ ${SCANNER_TREE:-} == 1 ]]; then
+            test "$(grep -c "tree stage=$stage " "$RETENTION_DIR/live.log")" = "$cases"
+        fi
     done
 else
     test "$(grep -c 'recovered run=' "$RETENTION_DIR/live.log")" = 3

@@ -1,6 +1,16 @@
 package history
 
 import (
+    "encoding/base64"
+    "bytes"
+    "go.temporal.io/server/common/config"
+    "go.temporal.io/server/common/dynamicconfig"
+    "go.temporal.io/server/common/log"
+    "go.temporal.io/server/common/metrics"
+    "go.temporal.io/server/common/persistence/serialization"
+    store "go.temporal.io/server/common/persistence/sql"
+    _ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
+    "go.temporal.io/server/common/resolver"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -186,6 +196,7 @@ func (s *ScavengerTestSuite) TestLiveScannerOwner() {
 	s.Require().NoError(err)
 	defer cli.Close()
 	w := worker.New(cli, "temporal-sys-history-scanner-taskqueue-0", worker.Options{Identity: "scanner-go", MaxHeartbeatThrottleInterval: 200 * time.Millisecond})
+    stopped:=make(chan struct{})
 	w.RegisterActivityWithOptions(func(ctx context.Context) (ScavengerHeartbeatDetails, error) {
 		if role == "fresh" {
 			return s.scavenger.Run(ctx)
@@ -198,12 +209,21 @@ func (s *ScavengerTestSuite) TestLiveScannerOwner() {
 		}
 		// Publish the scanner's current snapshot while its third fetch is held.
 		// Test mode suppresses automatic per-row heartbeats.
-		go s.scavenger.Run(ctx)
+        scanCtx,end:=context.WithCancel(ctx)
+        defer end()
+        drained:=make(chan struct{})
+        go func(){defer close(drained);s.scavenger.Run(scanCtx)}()
 		for {
 			select {
 			case <-ctx.Done():
 				return ScavengerHeartbeatDetails{}, ctx.Err()
 			case <-time.After(100 * time.Millisecond):
+                if os.Getenv("SCANNER_TREE")=="1" {
+                    if _,e:=os.Stat(os.Getenv("SCANNER_DONE"));e==nil{
+                        end();<-drained;close(stopped)
+                        return ScavengerHeartbeatDetails{},activity.ErrResultPending
+                    }
+                }
 				s.scavenger.Lock()
 				snapshot := s.scavenger.hbd
 				s.scavenger.Unlock()
@@ -216,6 +236,10 @@ func (s *ScavengerTestSuite) TestLiveScannerOwner() {
 	s.Require().NoError(w.Start())
 	defer w.Stop()
 	s.Require().Eventually(func() bool { _, e := os.Stat(os.Getenv("SCANNER_DONE")); return e == nil }, 60*time.Second, 100*time.Millisecond)
+    if sender && os.Getenv("SCANNER_TREE")=="1" {
+        select{case <-stopped:case <-time.After(5*time.Second):s.T().Fatal("scanner did not drain")}
+        verify();return
+    }
 	s.Require().False(sender)
 	verify()
 	if !cleanup {
@@ -231,6 +255,12 @@ func (s *ScavengerTestSuite) cleanupInventory(ns, role string) func() {
 	s.Require().NoError(err)
 	retry := role == "receiver"
 	fresh := role == "fresh"
+    tree:=os.Getenv("SCANNER_TREE")=="1"
+    var token []byte
+    if tree{
+        s.scavenger.numShards=4
+        token,err=base64.StdEncoding.DecodeString(os.Getenv("SCANNER_BRANCH"));s.Require().NoError(err);s.Require().NotEmpty(token)
+    }
 	s.mockExecutionManager.EXPECT().GetAllHistoryTreeBranches(gomock.Any(), gomock.Any()).Times(map[bool]int{true: 1, false: 2}[retry]).DoAndReturn(func(ctx context.Context, req *persistence.GetAllHistoryTreeBranchesRequest) (*persistence.GetAllHistoryTreeBranchesResponse, error) {
 		second := len(req.NextPageToken) > 0
 		if second && string(req.NextPageToken) != "\x01" {
@@ -259,6 +289,9 @@ func (s *ScavengerTestSuite) cleanupInventory(ns, role string) func() {
 				return nil, e
 			}
 			resp.Branches = append(resp.Branches, persistence.HistoryBranchDetail{Info: fmt.Sprintf("ns:row-%d:run", id), ForkTime: timestamppb.New(time.Now().Add(-72 * time.Hour)), BranchInfo: &p.HistoryBranch{TreeId: ns, BranchId: fmt.Sprint(id)}})
+            if tree&&id==100{
+                if err:=proto.Unmarshal(token,resp.Branches[len(resp.Branches)-1].BranchInfo);err!=nil{return nil,err}
+            }
 		}
 		return resp, rows.Err()
 	})
@@ -278,7 +311,21 @@ func (s *ScavengerTestSuite) cleanupInventory(ns, role string) func() {
 	if !fresh {
 		s.mockExecutionManager.EXPECT().DeleteHistoryBranch(gomock.Any(), gomock.Any()).Times(1).DoAndReturn(func(ctx context.Context, req *persistence.DeleteHistoryBranchRequest) error {
 			var branch p.HistoryBranch
-			if proto.Unmarshal(req.BranchToken, &branch) != nil || branch.TreeId != ns || branch.BranchId != "100" {
+            if tree{
+                if !bytes.Equal(token,req.BranchToken){return fmt.Errorf("unexpected branch token")}
+                if role=="sender"{
+                    gate:=os.Getenv("SCANNER_DONE")
+                    if e:=os.WriteFile(gate+".deleting",nil,0600);e!=nil{return e}
+                    for{if _,e:=os.Stat(gate+".prepared");e==nil{break};time.Sleep(25*time.Millisecond)}
+                }
+                serializer:=serialization.NewSerializer()
+                factory:=store.NewFactory(config.SQL{PluginName:"postgres12",DatabaseName:"temporal_scanner_orphans",User:"temporal",Password:"temporal",ConnectAddr:"127.0.0.1:5432",ConnectProtocol:"tcp",MaxConns:4,MaxIdleConns:4},resolver.NewNoopResolver(),"active",log.NewNoopLogger(),metrics.NoopMetricsHandler,serializer)
+                defer factory.Close()
+                sql,e:=factory.NewExecutionStore();if e!=nil{return e}
+                manager:=persistence.NewExecutionManager(sql,serializer,nil,log.NewNoopLogger(),dynamicconfig.GetIntPropertyFn(4<<20),dynamicconfig.GetBoolPropertyFn(false))
+                defer manager.Close()
+                if e:=manager.DeleteHistoryBranch(ctx,req);e!=nil{return e}
+            }else if proto.Unmarshal(req.BranchToken, &branch) != nil || branch.TreeId != ns || branch.BranchId != "100" {
 				return fmt.Errorf("unexpected delete")
 			}
 			// Use a separate connection so a concurrent page read cannot share a pgx session.

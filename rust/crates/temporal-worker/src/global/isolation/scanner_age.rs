@@ -592,6 +592,7 @@ async fn live_scanner(namespace: String) {
         let mut seen = db.seen.lock().unwrap().clone();
         seen.sort_unstable();
         match role.as_str() {
+            "sender" if env::var("SCANNER_TREE").as_deref()==Ok("1") => assert!(seen.contains(&100)),
             "receiver" => assert_eq!(seen, [100, 101]),
             "fresh" => assert_eq!(seen, (0..100).chain([101]).collect::<Vec<_>>()),
             _ => panic!("sender must be interrupted"),

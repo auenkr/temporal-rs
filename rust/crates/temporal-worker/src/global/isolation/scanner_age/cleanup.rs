@@ -1,6 +1,32 @@
 //! Only the explicitly scoped, ignored Actions poller can construct this inventory.
 use super::*;
 use sqlx::PgPool;
+use base64::{Engine,engine::general_purpose::STANDARD};
+use temporal_persistence::{manager::{Calls,ExecutionManager,RetryPolicy},sql::SqlFactory,store::DataStoreFactory};
+
+fn target() -> Option<HistoryBranch>{
+    if std::env::var("SCANNER_TREE").as_deref()!=Ok("1"){return None;}
+    let token=STANDARD.decode(std::env::var("SCANNER_BRANCH").unwrap()).unwrap();
+    Some(HistoryBranch::decode(token.as_slice()).unwrap())
+}
+
+async fn remove_branch(req:&DeleteHistoryBranchRequest,sender:bool){
+    if sender{
+        let gate=std::env::var("SCANNER_DONE").unwrap();
+        std::fs::write(format!("{gate}.deleting"),[]).unwrap();
+        while !std::path::Path::new(&format!("{gate}.prepared")).exists(){
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    let sql=temporal_config::Sql{
+        plugin_name:"postgres12".into(),database_name:"temporal_scanner_orphans".into(),
+        user:"temporal".into(),password:"temporal".into(),connect_addr:"127.0.0.1:5432".into(),
+        connect_protocol:"tcp".into(),max_conns:4,max_idle_conns:4,..Default::default()
+    };
+    let factory=SqlFactory::new(&sql,"active").await.unwrap();
+    let manager=ExecutionManager::new(factory.new_execution_store().unwrap(),Calls::new(RetryPolicy::NEVER,None),Default::default());
+    manager.delete_history_branch(req).await.unwrap();
+}
 
 pub(super) struct Inventory {
     db: PgPool,
@@ -50,11 +76,11 @@ impl history::Branches for Inventory {
                 .map(|id| HistoryBranchDetail {
                     info: format!("ns:row-{id}:run"),
                     fork_time: Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(72))),
-                    branch_info: Some(HistoryBranch {
+                    branch_info: Some(if id==100 && let Some(branch)=target(){branch}else{HistoryBranch {
                         tree_id: self.namespace.clone(),
                         branch_id: id.to_string(),
                         ..Default::default()
-                    }),
+                    }}),
                 })
                 .collect(),
             next_page_token: if second { vec![] } else { vec![1] },
@@ -75,9 +101,14 @@ impl history::Branches for Inventory {
     }
     async fn delete(&self, req: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
         let branch = HistoryBranch::decode(req.branch_token.as_slice()).unwrap();
-        assert_eq!(branch.tree_id, self.namespace);
-        assert_eq!(branch.branch_id, "100");
         assert_ne!(self.role, "fresh");
+        if let Some(expected)=target(){
+            assert_eq!(branch,expected);
+            remove_branch(&req,self.role=="sender").await;
+        }else{
+            assert_eq!(branch.tree_id, self.namespace);
+            assert_eq!(branch.branch_id, "100");
+        }
         let changed = sqlx::query_scalar::<_, i32>("SELECT scan_delete($1,$2)")
             .bind(&self.namespace)
             .bind(&self.role)
