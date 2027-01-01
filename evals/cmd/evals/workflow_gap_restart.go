@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -36,7 +37,8 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	activity := os.Getenv("EVALS_ACTIVITY_GAP") == "true"
 	expiry := activity && os.Getenv("EVALS_ACTIVITY_GAP_EXPIRY") == "true"
 	canceled := activity && os.Getenv("EVALS_ACTIVITY_GAP_CANCEL") == "true"
-	if canceled && expiry {
+	startedCancel := activity && os.Getenv("EVALS_ACTIVITY_GAP_STARTED_CANCEL") == "true"
+	if canceled && expiry || startedCancel && (expiry || canceled) {
 		return fmt.Errorf("choose one activity gap outcome")
 	}
 	if activity {
@@ -137,12 +139,38 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err != nil {
 		return err
 	}
+	heartbeat := func(want bool) error {
+		for i, api := range apis {
+			res, err := api.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: ns, TaskToken: later, Identity: "local"})
+			if err != nil || res.GetCancelRequested() != want || res.GetActivityPaused() || res.GetActivityReset() {
+				return fmt.Errorf("frontend %d heartbeat want cancellation %t got %v: %v", i, want, res, err)
+			}
+		}
+		return nil
+	}
 	for _, stage := range []string{"before", "reloaded"} {
 		impl, identities := owner, map[string]bool{"local": true}
 		if stage == "reloaded" {
 			impl, identities = next, map[string]bool{}
-			if canceled {
-				if err := cancelGapHead(ctx, ns, runs[0], workflowQueues[0], apis); err != nil {
+			if canceled || startedCancel {
+				index := 0
+				if startedCancel {
+					index = 1
+					if err := heartbeat(false); err != nil {
+						return err
+					}
+				}
+				if err := requestGapCancel(ctx, ns, runs[index], workflowQueues[index], apis); err != nil {
+					return err
+				}
+				if startedCancel {
+					if err := heartbeat(true); err != nil {
+						return err
+					}
+					if err := gapCancelHistory(ctx, ns, runs[1], apis, 10); err != nil {
+						return err
+					}
+				} else if err := gapCancelHistory(ctx, ns, runs[0], apis, 12); err != nil {
 					return err
 				}
 				if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, 2, map[string]bool{"local": true}, false); err != nil {
@@ -199,6 +227,14 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 	}
 	var head []byte
+	if startedCancel {
+		if err := heartbeat(true); err != nil {
+			return err
+		}
+		if err := gapCancelHistory(ctx, ns, runs[1], apis, 10); err != nil {
+			return err
+		}
+	}
 	if !expiry && !canceled {
 		head, err = poll(0, "root")
 		if err != nil {
@@ -241,6 +277,16 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		return err
 	}
 	complete := func(i int, token []byte) error {
+		if startedCancel && i == 1 {
+			req := &wf.RespondActivityTaskCanceledRequest{Namespace: ns, TaskToken: token, Identity: "local", Details: payloads.EncodeString("gap-stopped")}
+			if _, err := rustAPI.RespondActivityTaskCanceled(ctx, req); err != nil {
+				return err
+			}
+			if _, err := goAPI.RespondActivityTaskCanceled(ctx, req); status.Code(err) != codes.NotFound {
+				return fmt.Errorf("replayed cancellation: %v", err)
+			}
+			return gapWorkflowTask(ctx, goAPI, ns, workflowQueues[i], runs[i], nil, 14, false)
+		}
 		if canceled && i == 0 {
 			return gapWorkflowTask(ctx, rustAPI, ns, workflowQueues[i], runs[i], nil, 13, false)
 		}
@@ -260,6 +306,9 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		return nil
 	}
 	checkHistory := func(i int) error {
+		if startedCancel && i == 1 {
+			return gapCancelHistory(ctx, ns, runs[i], apis, 16)
+		}
 		if canceled && i == 0 {
 			return gapCancelHistory(ctx, ns, runs[i], apis, 15)
 		}
@@ -422,7 +471,7 @@ func gapExpiryHistory(ctx context.Context, ns string, run *common.WorkflowExecut
 	return nil
 }
 
-func cancelGapHead(ctx context.Context, ns string, run *common.WorkflowExecution, queue *tq.TaskQueue, apis []wf.WorkflowServiceClient) error {
+func requestGapCancel(ctx context.Context, ns string, run *common.WorkflowExecution, queue *tq.TaskQueue, apis []wf.WorkflowServiceClient) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if _, err := apis[1].SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: run, SignalName: "cancel-head", RequestId: run.RunId}); err != nil {
@@ -436,7 +485,7 @@ func cancelGapHead(ctx context.Context, ns string, run *common.WorkflowExecution
 	if _, err := apis[1].RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, Identity: "gap-cancel", TaskToken: task.TaskToken, Commands: []*cmd.Command{command}}); err != nil {
 		return err
 	}
-	return gapCancelHistory(ctx, ns, run, apis, 12)
+	return nil
 }
 
 func gapCancelHistory(ctx context.Context, ns string, run *common.WorkflowExecution, apis []wf.WorkflowServiceClient, size int) error {
@@ -449,6 +498,9 @@ func gapCancelHistory(ctx context.Context, ns string, run *common.WorkflowExecut
 		enums.EVENT_TYPE_ACTIVITY_TASK_CANCELED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
 		enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
 		enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+	}
+	if size == 16 {
+		want = slices.Insert(want, 10, enums.EVENT_TYPE_ACTIVITY_TASK_STARTED)
 	}
 	var first *wf.GetWorkflowExecutionHistoryResponse
 	for _, api := range apis {
@@ -463,14 +515,28 @@ func gapCancelHistory(ctx context.Context, ns string, run *common.WorkflowExecut
 			}
 		}
 		r := events[9].GetActivityTaskCancelRequestedEventAttributes()
-		a := events[10].GetActivityTaskCanceledEventAttributes()
-		if events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != "probe" || events[5].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "cancel-head" || r.GetScheduledEventId() != 5 || r.GetWorkflowTaskCompletedEventId() != 9 || a.GetScheduledEventId() != 5 || a.GetStartedEventId() != 0 || a.GetLatestCancelRequestedEventId() != 10 || a.GetIdentity() != "gap-cancel" || !proto.Equal(a.GetDetails(), payloads.EncodeString("ACTIVITY_ID_NOT_STARTED")) {
-			return fmt.Errorf("unexpected activity cancellation %v %v", r, a)
-		}
-		if size == 15 && (events[12].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 12 || events[13].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 13 || events[14].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 14) {
-			return fmt.Errorf("unexpected completion links for %v", run)
+		if events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != "probe" || events[5].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "cancel-head" || r.GetScheduledEventId() != 5 || r.GetWorkflowTaskCompletedEventId() != 9 {
+			return fmt.Errorf("unexpected cancel request %v", r)
 		}
 		first = res
+		if size == 10 {
+			continue
+		}
+		started, identity, details := int64(0), "gap-cancel", "ACTIVITY_ID_NOT_STARTED"
+		if size == 16 {
+			s := events[10].GetActivityTaskStartedEventAttributes()
+			if s.GetScheduledEventId() != 5 || s.GetAttempt() != 1 || s.GetIdentity() != "local" {
+				return fmt.Errorf("unexpected activity start %v", s)
+			}
+			started, identity, details = 11, "local", "gap-stopped"
+		}
+		a := events[len(want)-5].GetActivityTaskCanceledEventAttributes()
+		if a.GetScheduledEventId() != 5 || a.GetStartedEventId() != started || a.GetLatestCancelRequestedEventId() != 10 || a.GetIdentity() != identity || !proto.Equal(a.GetDetails(), payloads.EncodeString(details)) {
+			return fmt.Errorf("unexpected activity cancellation %v %v", r, a)
+		}
+		if size == len(want) && (events[size-3].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != int64(size-3) || events[size-2].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != int64(size-2) || events[size-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != int64(size-1)) {
+			return fmt.Errorf("unexpected completion links for %v", run)
+		}
 	}
 	return nil
 }
