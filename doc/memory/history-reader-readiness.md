@@ -1301,3 +1301,26 @@ These duplicates were permitted, not lost work: fresh History had two
 deliveries total, passive history stayed at 13 events, callback state and
 local request ID were unchanged, and ACK and durable minimum reached
 5242880 after reconnect. No Go/Rust divergence or runtime fix was observed.
+
+## Distinguishing a sent ACK from a processed ACK
+
+`tiered-swap-partial-processed` (Actions 53091361486, `2edf7faf3`) passed
+the same six sender/layout cases. A successful relay send alone is not a
+processing barrier. Before generating the fresh pair, the relay gates the
+target reader: HIGH above 4194304 may pass only in a frame carrying LOW
+4194305 (fresh History + 1, checked against the actual SyncHSM ID). It
+does not advance either watermark. Other mapped readers remain independent.
+
+Pinned Go `replication/stream_sender.go` and Rust `handler/replication.rs`
+both update the queue reader before publishing HIGH minus one to remote
+reader info. The sender's live `GetReplicationStatus` reports the minimum
+across mapped readers. Thus seeing `AckedTaskId + 1` advance from 4194304
+to 4194306 proves the gated reader processed that partial LOW, even with
+a sibling. This is an ordering witness, not a direct LOW field in the RPC.
+
+After that observation, all six SQL reads still showed overall/HIGH/LOW
+`[3145737,4194304,3145737]`, unchanged after graceful exit. Original LOW
+SyncHSM and both fresh LOW tasks replayed; original HIGH did not replay
+again. Passive history and callback checks passed and the durable minimum
+and ACK reached 5242880 on reconnect. Processing did not imply durability
+with the fixture's 20s throttle. No server instrumentation was needed.
