@@ -15,6 +15,8 @@ def replace(path, before, after, suffix=''):
     if text.count(before) != 1:
         raise RuntimeError(f'unexpected pool instrumentation site {path}')
     text = text.replace(before, after) + suffix
+    if os.getenv("MIGRATION_SQL_HANDSHAKE") == "true":
+        text = text.replace('"early", "late", "reuse"', '"resume", "expire", "cancel"')
     if os.getenv("MIGRATION_SQL_MIXED") == "true":
         waves = ", ".join(json.dumps(f"wave{i}") for i in range(6))
         text = text.replace('"early", "late", "reuse"', waves)
@@ -65,7 +67,12 @@ func ProbeBranch(ctx context.Context, db *sqlx.DB) {
                     held = held[1:]
                 }
                 wait(base+".release")
-                for _, conn := range held { if err := conn.Close(); err != nil { panic(err) } }
+                for _, conn := range held {
+                    if round == "resume" || round == "expire" || round == "cancel" {
+                        err := conn.Raw(func(any) error { return driver.ErrBadConn })
+                        if err != driver.ErrBadConn { panic("expected retired SQL connection") }
+                    } else if err := conn.Close(); err != nil { panic(err) }
+                }
                 os.WriteFile(base+".done", nil, 0600)
             }
         }()
@@ -113,7 +120,9 @@ replace(rust / 'db.rs', site, site + r'''
                                     drop(held.pop().unwrap());
                                 }
                                 wait(format!("{base}.release")).await;
-                                drop(held);
+                                if matches!(round, "resume" | "expire" | "cancel") {
+                                    for conn in held { conn.close().await.unwrap(); }
+                                } else { drop(held); }
                                 std::fs::write(format!("{base}.done"), []).unwrap();
                             }
                         }};

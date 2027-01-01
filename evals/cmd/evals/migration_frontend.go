@@ -883,7 +883,11 @@ func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservati
 			}
 			return observations, nil
 		}
-		for i, round := range []string{"early", "late", "reuse"} {
+		rounds := []string{"early", "late", "reuse"}
+		if os.Getenv("MIGRATION_SQL_HANDSHAKE") == "true" {
+			rounds = handshakeRounds
+		}
+		for i, round := range rounds {
 			if err := poolRound(ctx, impl, round, client, &observations[i], nil, nil); err != nil {
 				return nil, err
 			}
@@ -1029,6 +1033,9 @@ func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServic
 	}
 	if err := wait(".held"); err != nil {
 		return err
+	}
+	if o != nil && os.Getenv("MIGRATION_SQL_HANDSHAKE") == "true" {
+		return handshakeStart(ctx, impl, round, client, o, signal, wait)
 	}
 	if wave != nil {
 		if err := contendPool(ctx, impl, round, client, wave, sent, signal, wait); err != nil {
