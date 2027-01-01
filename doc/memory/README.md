@@ -10,6 +10,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [membership.md](membership.md): TChannel and ringpop wire formats, SWIM rules, hash ring, Temporal labels
 - [common.md](common.md): configuration and common libraries, what is compared with Go, request headers
 - [persistence.md](persistence.md): store status by entity, differences from Go, how the stores are tested
+- [cassandra-startup.md](cassandra-startup.md): which services and settings start on Cassandra, lost replies, evidence and gaps
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
 - [m8-namespace-replication.md](m8-namespace-replication.md): consumer and executor of namespace replication tasks, DLQ, differences from Go
 - [searchattribute.md](searchattribute.md): names, types and values of search attributes, mappers, validator

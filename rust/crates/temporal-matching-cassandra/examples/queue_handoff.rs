@@ -53,11 +53,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let started = std::time::Instant::now();
             let err = q.range_delete_messages(3, "race", 4).await.unwrap_err();
             println!("CAS returned {err:?} in {:?}", started.elapsed());
-            assert!(matches!(err, E::Unavailable(_)));
+            assert!(matches!(err, E::Unavailable(_) | E::Timeout(_)));
             let started = std::time::Instant::now();
             let err = q.enqueue_message(3, "race", &blob(8)).await.unwrap_err();
             println!("enqueue returned {err:?} in {:?}", started.elapsed());
-            assert!(matches!(err, E::Unavailable(_)));
+            assert!(matches!(err, E::Unavailable(_) | E::Timeout(_)));
             assert!(started.elapsed().as_secs() < 15);
             fs::write(dir.join("failed"), [])?;
             let started = std::time::Instant::now();
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match writer.enqueue_message(3, "race", &blob(value)).await {
                             Ok(id) => return (id, value, retries),
                             Err(E::ConditionFailed(_)) => continue,
-                            Err(E::Unavailable(message)) if message.contains("Cas") => {
+                            Err(E::Timeout(message)) => {
                                 println!("uncertain writer {value}: {message}");
                                 return (-1, value, retries);
                             }

@@ -5,6 +5,12 @@ const NODE: &str = "INSERT INTO history_node (tree_id,branch_id,node_id,prev_txn
 fn branch(token: &[u8]) -> Result<HistoryBranch> {
     wire::decode(&DataBlob::proto3(token))
 }
+fn append_error(error: scylla::errors::ExecutionError) -> PersistenceError {
+    match driver_error(error) {
+        PersistenceError::Timeout(msg) => PersistenceError::AppendHistoryTimeout(msg),
+        other => other,
+    }
+}
 impl Executions {
     pub(super) async fn append_node(&self, r: &AppendHistoryNodesRequest) -> Result<()> {
         let tree = uuid(&r.branch_info.tree_id)?;
@@ -28,12 +34,12 @@ impl Executions {
             self.0
                 .batch(&batch, vec![args, node])
                 .await
-                .map_err(unavailable)?;
+                .map_err(append_error)?;
         } else {
             self.0
                 .query_unpaged(NODE, node)
                 .await
-                .map_err(unavailable)?;
+                .map_err(append_error)?;
         }
         Ok(())
     }
@@ -43,7 +49,7 @@ impl Executions {
                 "cannot append to ancestors' nodes".into(),
             ));
         }
-        self.0.query_unpaged("DELETE FROM history_node WHERE tree_id=? AND branch_id=? AND node_id=? AND txn_id=?",(namespace(&r.branch_info.tree_id)?,namespace(&r.branch_info.branch_id)?,r.node_id,r.transaction_id)).await.map_err(unavailable)?;
+        self.0.query_unpaged("DELETE FROM history_node WHERE tree_id=? AND branch_id=? AND node_id=? AND txn_id=?",(namespace(&r.branch_info.tree_id)?,namespace(&r.branch_info.branch_id)?,r.node_id,r.transaction_id)).await.map_err(driver_error)?;
         Ok(())
     }
     pub(super) async fn read_nodes(
@@ -100,7 +106,7 @@ impl Executions {
                 ),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     pub(super) async fn delete_branch(&self, r: &DeleteHistoryBranchRequest) -> Result<()> {
@@ -118,7 +124,7 @@ impl Executions {
                 BigInt(range.begin_node_id),
             ]);
         }
-        self.0.batch(&batch, args).await.map_err(unavailable)?;
+        self.0.batch(&batch, args).await.map_err(driver_error)?;
         Ok(())
     }
     pub(super) async fn tree(&self, token: &[u8]) -> Result<Vec<DataBlob>> {
@@ -129,7 +135,7 @@ impl Executions {
                 (namespace(&branch(token)?.tree_id)?,),
             )
             .await
-            .map_err(unavailable)?
+            .map_err(driver_error)?
             .into_rows_result()
             .map_err(unavailable)?;
         result

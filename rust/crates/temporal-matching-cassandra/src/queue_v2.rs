@@ -23,7 +23,7 @@ fn applied(result: QueryResult) -> Result<bool> {
 }
 impl Queues {
     async fn metadata(&self, kind: i32, name: &str) -> Result<(wire::Queue, i64, bool)> {
-        let rows=self.0.query_unpaged("SELECT metadata_payload,metadata_encoding,version FROM queues WHERE queue_type=? AND queue_name=?",(kind,name)).await.map_err(unavailable)?.into_rows_result().map_err(unavailable)?;
+        let rows=self.0.query_unpaged("SELECT metadata_payload,metadata_encoding,version FROM queues WHERE queue_type=? AND queue_name=?",(kind,name)).await.map_err(driver_error)?.into_rows_result().map_err(unavailable)?;
         let (data, encoding, version) = rows
             .maybe_first_row::<(Vec<u8>, String, i64)>()
             .map_err(unavailable)?
@@ -36,7 +36,7 @@ impl Queues {
         Ok((decode(data, &encoding)?, version, known))
     }
     async fn last(&self, kind: i32, name: &str) -> Result<Option<i64>> {
-        let rows=self.0.query_unpaged("SELECT message_id FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 ORDER BY message_id DESC LIMIT 1",(kind,name)).await.map_err(unavailable)?.into_rows_result().map_err(unavailable)?;
+        let rows=self.0.query_unpaged("SELECT message_id FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 ORDER BY message_id DESC LIMIT 1",(kind,name)).await.map_err(driver_error)?.into_rows_result().map_err(unavailable)?;
         Ok(rows
             .maybe_first_row::<(i64,)>()
             .map_err(unavailable)?
@@ -46,7 +46,7 @@ impl Queues {
 #[async_trait]
 impl QueueV2 for Queues {
     async fn create_queue(&self, kind: i32, name: &str) -> Result<()> {
-        let result=self.0.query_unpaged("INSERT INTO queues (queue_type,queue_name,metadata_payload,metadata_encoding,version) VALUES (?,?,?,'Proto3',0) IF NOT EXISTS",(kind,name,util::encode_queue(0))).await.map_err(unavailable)?;
+        let result=self.0.query_unpaged("INSERT INTO queues (queue_type,queue_name,metadata_payload,metadata_encoding,version) VALUES (?,?,?,'Proto3',0) IF NOT EXISTS",(kind,name,util::encode_queue(0))).await.map_err(driver_error)?;
         if !applied(result)? {
             return Err(PersistenceError::QueueAlreadyExists(format!(
                 "queue type {kind} and name {name}"
@@ -60,7 +60,7 @@ impl QueueV2 for Queues {
             .last(kind, name)
             .await?
             .map_or(0, |v| v.wrapping_add(1));
-        let result=self.0.query_unpaged("INSERT INTO queue_messages (queue_type,queue_name,queue_partition,message_id,message_payload,message_encoding) VALUES (?,?,0,?,?,?) IF NOT EXISTS",(kind,name,id,&b.data,b.encoding_type.as_str())).await.map_err(unavailable)?;
+        let result=self.0.query_unpaged("INSERT INTO queue_messages (queue_type,queue_name,queue_partition,message_id,message_payload,message_encoding) VALUES (?,?,0,?,?,?) IF NOT EXISTS",(kind,name,id,&b.data,b.encoding_type.as_str())).await.map_err(driver_error)?;
         if !applied(result)? {
             return Err(PersistenceError::ConditionFailed(
                 "conflict inserting queue message, likely due to concurrent writes".into(),
@@ -81,7 +81,7 @@ impl QueueV2 for Queues {
             ));
         }
         let min = util::min_message_id_to_read(kind, name, &page.next_page_token, &meta)?;
-        let rows=self.0.query_unpaged("SELECT message_id,message_payload,message_encoding FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 AND message_id>=? ORDER BY message_id ASC LIMIT ?",(kind,name,min,page.page_size)).await.map_err(unavailable)?.into_rows_result().map_err(unavailable)?;
+        let rows=self.0.query_unpaged("SELECT message_id,message_payload,message_encoding FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 AND message_id>=? ORDER BY message_id ASC LIMIT ?",(kind,name,min,page.page_size)).await.map_err(driver_error)?.into_rows_result().map_err(unavailable)?;
         let mut messages = vec![];
         for row in rows.rows::<(i64, Vec<u8>, String)>().map_err(unavailable)? {
             let (id, data, encoding) = row.map_err(unavailable)?;
@@ -119,7 +119,7 @@ impl QueueV2 for Queues {
         }
         // These are different partitions. A failed metadata CAS can follow
         // a committed range tombstone. Retrying the same range is safe.
-        self.0.query_unpaged("DELETE FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 AND message_id>=? AND message_id<=?",(kind,name,range.min_message_id,range.max_message_id)).await.map_err(unavailable)?;
+        self.0.query_unpaged("DELETE FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 AND message_id>=? AND message_id<=?",(kind,name,range.min_message_id,range.max_message_id)).await.map_err(driver_error)?;
         #[cfg(feature = "eval-queue-interrupt")]
         if kind == 3
             && name == "race"
@@ -136,7 +136,7 @@ impl QueueV2 for Queues {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        let result=self.0.query_unpaged("UPDATE queues SET metadata_payload=?,metadata_encoding='Proto3',version=? WHERE queue_type=? AND queue_name=? IF version=?",(util::encode_queue(range.new_min_message_id),version.wrapping_add(1),kind,name,version)).await.map_err(unavailable)?;
+        let result=self.0.query_unpaged("UPDATE queues SET metadata_payload=?,metadata_encoding='Proto3',version=? WHERE queue_type=? AND queue_name=? IF version=?",(util::encode_queue(range.new_min_message_id),version.wrapping_add(1),kind,name,version)).await.map_err(driver_error)?;
         if !applied(result)? {
             return Err(PersistenceError::ConditionFailed(
                 "conflict updating queue, likely due to concurrent writes".into(),

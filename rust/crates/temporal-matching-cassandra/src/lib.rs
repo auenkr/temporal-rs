@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use scylla::client::session::Session;
+use scylla::errors::{DbError, ExecutionError, PrepareError, RequestAttemptError};
 use scylla::response::query_result::QueryResult;
 use scylla::response::{PagingState, PagingStateResponse};
 use scylla::statement::batch::Batch;
@@ -25,6 +26,7 @@ use scylla::value::{CqlValue, Row};
 use temporal_persistence::store::TaskStore;
 use temporal_persistence::types::*;
 use temporal_persistence::{DataBlob, PersistenceError, Result, time};
+use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,43 @@ const PARTITION: &str = "namespace_id = ? AND task_queue_name = ? AND task_queue
 
 fn unavailable(error: impl std::fmt::Display) -> PersistenceError {
     PersistenceError::Unavailable(error.to_string())
+}
+
+/// Go's `gocql.ConvertError`. A timeout leaves the outcome of a write unknown.
+/// It must not look like an unavailable store, which the manager tries again:
+/// the second attempt could then report its own first write as a conflict.
+fn driver_error(error: ExecutionError) -> PersistenceError {
+    use PersistenceError::{ResourceExhausted, Timeout};
+    let attempt = match &error {
+        ExecutionError::LastAttemptError(attempt)
+        | ExecutionError::PrepareError(PrepareError::AllAttemptsFailed {
+            first_attempt: attempt,
+        }) => attempt,
+        ExecutionError::RequestTimeout(_) => return Timeout(error.to_string()),
+        _ => return unavailable(error),
+    };
+    let exhausted = |cause| ResourceExhausted {
+        cause,
+        scope: ResourceExhaustedScope::System,
+        msg: error.to_string(),
+    };
+    match attempt {
+        RequestAttemptError::ResponseTimeout(_)
+        | RequestAttemptError::DbError(DbError::WriteTimeout { .. }, _) => {
+            Timeout(error.to_string())
+        }
+        RequestAttemptError::DbError(DbError::Overloaded, _) => {
+            exhausted(ResourceExhaustedCause::SystemOverloaded)
+        }
+        RequestAttemptError::DbError(DbError::Invalid, reason)
+            if reason
+                .to_lowercase()
+                .contains("disk usage exceeds failure threshold") =>
+        {
+            exhausted(ResourceExhaustedCause::PersistenceStorageLimit)
+        }
+        _ => unavailable(error),
+    }
 }
 
 fn namespace(id: &str) -> Result<Uuid> {
@@ -113,7 +152,7 @@ impl CassandraQueues {
             .session
             .query_single_page(statement, args, state)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let token = match next {
             PagingStateResponse::HasMorePages { state } => state
                 .as_bytes_slice()
@@ -156,7 +195,7 @@ impl CassandraQueues {
             .session
             .batch(&batch, values)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         applied(result, operation, name)
     }
 }
@@ -190,7 +229,7 @@ impl TaskStore for CassandraQueues {
             .session
             .query_unpaged(query, args)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         applied(result, "CreateTaskQueue", &request.task_queue)
     }
 
@@ -209,7 +248,7 @@ impl TaskStore for CassandraQueues {
             .session
             .query_unpaged(query, args)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let rows = result.into_rows_result().map_err(unavailable)?;
         let (range_id, data, encoding) = rows
             .maybe_first_row::<(i64, Vec<u8>, String)>()
@@ -256,7 +295,7 @@ impl TaskStore for CassandraQueues {
             let args = (range, data, encoding, id, name, kind, prev);
             self.session.query_unpaged(query, args).await
         };
-        applied(result.map_err(unavailable)?, "UpdateTaskQueue", name)
+        applied(result.map_err(driver_error)?, "UpdateTaskQueue", name)
     }
 
     async fn delete_task_queue(&self, request: &DeleteTaskQueueRequest) -> Result<()> {
@@ -273,7 +312,7 @@ impl TaskStore for CassandraQueues {
             .session
             .query_unpaged(query, args)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         applied(result, "DeleteTaskQueue", &request.task_queue)
     }
 
@@ -457,7 +496,7 @@ impl TaskStore for CassandraQueues {
             self.session
                 .query_unpaged(query, args)
                 .await
-                .map_err(unavailable)?;
+                .map_err(driver_error)?;
         } else {
             let mut batch = Batch::default();
             batch.append_statement(Statement::new(query));
@@ -481,7 +520,7 @@ impl TaskStore for CassandraQueues {
             .session
             .query_unpaged(query, (namespace(id)?, name))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let (data, encoding, version) = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -542,7 +581,7 @@ impl TaskStore for CassandraQueues {
             .session
             .batch(&batch, values)
             .await
-            .map_err(unavailable)?
+            .map_err(driver_error)?
             .into_rows_result()
             .map_err(unavailable)?;
         let specs = rows.column_specs();
@@ -639,12 +678,99 @@ impl TaskStore for CassandraQueues {
                 (namespace(id)?, build),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(result
             .into_rows_result()
             .map_err(unavailable)?
             .first_row::<(i64,)>()
             .map_err(unavailable)?
             .0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scylla::errors::WriteType;
+    use scylla::statement::Consistency;
+    use std::time::Duration;
+
+    #[test]
+    fn driver_errors_convert_like_go() {
+        let db = |error, reason: &str| {
+            driver_error(ExecutionError::LastAttemptError(
+                RequestAttemptError::DbError(error, reason.into()),
+            ))
+        };
+        let timeout = db(
+            DbError::WriteTimeout {
+                consistency: Consistency::LocalSerial,
+                received: 1,
+                required: 2,
+                write_type: WriteType::Cas,
+            },
+            "coordinator",
+        );
+        assert!(
+            matches!(&timeout, PersistenceError::Timeout(msg) if msg.contains("coordinator")),
+            "{timeout:?}"
+        );
+        let lost = || RequestAttemptError::ResponseTimeout(Duration::from_secs(1));
+        for error in [
+            ExecutionError::LastAttemptError(lost()),
+            ExecutionError::PrepareError(PrepareError::AllAttemptsFailed {
+                first_attempt: lost(),
+            }),
+            ExecutionError::RequestTimeout(Duration::from_secs(1)),
+        ] {
+            let error = driver_error(error);
+            assert!(matches!(error, PersistenceError::Timeout(_)), "{error:?}");
+        }
+        let overloaded = db(DbError::Overloaded, "busy");
+        assert!(matches!(
+            overloaded,
+            PersistenceError::ResourceExhausted {
+                cause: ResourceExhaustedCause::SystemOverloaded,
+                scope: ResourceExhaustedScope::System,
+                ..
+            }
+        ));
+        let full = db(
+            DbError::Invalid,
+            "Guardrail violated: disk usage exceeds failure threshold",
+        );
+        assert!(matches!(
+            full,
+            PersistenceError::ResourceExhausted {
+                cause: ResourceExhaustedCause::PersistenceStorageLimit,
+                ..
+            }
+        ));
+        for error in [
+            db(DbError::Invalid, "bad query"),
+            db(
+                DbError::Unavailable {
+                    consistency: Consistency::LocalQuorum,
+                    required: 2,
+                    alive: 1,
+                },
+                "",
+            ),
+            db(
+                DbError::ReadTimeout {
+                    consistency: Consistency::LocalQuorum,
+                    received: 1,
+                    required: 2,
+                    data_present: false,
+                },
+                "",
+            ),
+            driver_error(ExecutionError::EmptyPlan),
+        ] {
+            assert!(
+                matches!(error, PersistenceError::Unavailable(_)),
+                "{error:?}"
+            );
+        }
     }
 }

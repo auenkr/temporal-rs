@@ -25,11 +25,13 @@ const VALUES: &str = "?,1,?,?,?,946684800000,-10";
 fn unsupported(op: &str) -> PersistenceError {
     PersistenceError::Unimplemented(format!("Cassandra {op}"))
 }
-fn workflow(id: ArchetypeId) -> Result<()> {
-    if id != 0 && id != workflow_archetype_id() {
-        return Err(unsupported("non-workflow archetype"));
+/// The run ID of the row that names the current run. Workflows share a fixed
+/// one; every other archetype has its own, as Go's `ArchetypeIDToUUID`.
+fn current_id(id: ArchetypeId) -> Uuid {
+    if id == 0 || id == workflow_archetype_id() {
+        return CURRENT;
     }
-    Ok(())
+    Uuid::from_u128(id.into())
 }
 fn uuid(id: &str) -> Result<CqlValue> {
     Ok(CqlValue::Uuid(namespace(id)?))
@@ -56,6 +58,8 @@ fn missing() -> PersistenceError {
 struct Writes {
     batch: Batch,
     args: Vec<Vec<CqlValue>>,
+    /// The row that names the current run, if this batch has a condition on it.
+    current_row: Option<Uuid>,
     expected_current: Option<Uuid>,
     check_new: Option<Uuid>,
     expected_runs: BTreeMap<Uuid, (i64, i64)>,
@@ -76,7 +80,7 @@ impl Writes {
         let rows =
             db.0.batch(&self.batch, self.args)
                 .await
-                .map_err(unavailable)?
+                .map_err(driver_error)?
                 .into_rows_result()
                 .map_err(unavailable)?;
         let specs = rows.column_specs();
@@ -100,7 +104,7 @@ impl Writes {
             let Some(CqlValue::Uuid(id)) = fields.get("run_id") else {
                 continue;
             };
-            if *id == CURRENT {
+            if self.current_row == Some(*id) {
                 if self.expected_current.map(CqlValue::Uuid).as_ref()
                     != fields.get("current_run_id")
                 {
@@ -182,11 +186,15 @@ impl ExecutionStore for Executions {
         r: &CreateWorkflowExecutionRequest,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        workflow(r.archetype_id)?;
         let s = &r.new_workflow_snapshot;
         let mut writes = Writes::default();
         let run = namespace(&s.run_id)?;
-        let k = key(r.shard_id, &s.namespace_id, &s.workflow_id, CURRENT)?;
+        let k = key(
+            r.shard_id,
+            &s.namespace_id,
+            &s.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         match r.mode {
             CreateWorkflowMode::BrandNew => {
                 writes.current(k, run, &s.execution_state, s.last_write_version, None, None)?
@@ -215,11 +223,15 @@ impl ExecutionStore for Executions {
         r: &UpdateWorkflowExecutionRequest,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        workflow(r.archetype_id)?;
         let m = &r.update_workflow_mutation;
         let run = namespace(&m.run_id)?;
         let mut writes = Writes::default();
-        let k = key(r.shard_id, &m.namespace_id, &m.workflow_id, CURRENT)?;
+        let k = key(
+            r.shard_id,
+            &m.namespace_id,
+            &m.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         if r.mode == UpdateWorkflowMode::BypassCurrent {
             match self.current_row(k.clone()).await {
                 Ok(c) if c.run_id == m.run_id => {
@@ -274,9 +286,13 @@ impl ExecutionStore for Executions {
         &self,
         r: &ConflictResolveWorkflowExecutionRequest,
     ) -> Result<()> {
-        workflow(r.archetype_id)?;
         let s = &r.reset_workflow_snapshot;
-        let k = key(r.shard_id, &s.namespace_id, &s.workflow_id, CURRENT)?;
+        let k = key(
+            r.shard_id,
+            &s.namespace_id,
+            &s.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         let mut writes = Writes::default();
         writes.replace(r.shard_id, s, &self.0)?;
         if let Some(m) = &r.current_workflow_mutation {
@@ -333,13 +349,11 @@ impl ExecutionStore for Executions {
         writes.commit(self, r.shard_id, r.range_id).await
     }
     async fn set_workflow_execution(&self, r: &SetWorkflowExecutionRequest) -> Result<()> {
-        workflow(r.archetype_id)?;
         let mut writes = Writes::default();
         writes.replace(r.shard_id, &r.set_workflow_snapshot, &self.0)?;
         writes.commit(self, r.shard_id, r.range_id).await
     }
     async fn delete_workflow_execution(&self, r: &WorkflowKeyRequest) -> Result<()> {
-        workflow(r.archetype_id)?;
         let run = namespace(&r.run_id)?;
         if run == CURRENT {
             return Err(PersistenceError::InvalidArgument(
@@ -352,12 +366,16 @@ impl ExecutionStore for Executions {
                 key(r.shard_id, &r.namespace_id, &r.workflow_id, run)?,
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn delete_current_workflow_execution(&self, r: &WorkflowKeyRequest) -> Result<()> {
-        workflow(r.archetype_id)?;
-        let mut k = key(r.shard_id, &r.namespace_id, &r.workflow_id, CURRENT)?;
+        let mut k = key(
+            r.shard_id,
+            &r.namespace_id,
+            &r.workflow_id,
+            current_id(r.archetype_id),
+        )?;
         k.push(uuid(&r.run_id)?);
         self.0
             .query_unpaged(
@@ -365,22 +383,25 @@ impl ExecutionStore for Executions {
                 k,
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn get_current_execution(
         &self,
         r: &WorkflowKeyRequest,
     ) -> Result<GetCurrentExecutionResponse> {
-        workflow(r.archetype_id)?;
-        self.current_row(key(r.shard_id, &r.namespace_id, &r.workflow_id, CURRENT)?)
-            .await
+        self.current_row(key(
+            r.shard_id,
+            &r.namespace_id,
+            &r.workflow_id,
+            current_id(r.archetype_id),
+        )?)
+        .await
     }
     async fn get_workflow_execution(
         &self,
         r: &WorkflowKeyRequest,
     ) -> Result<GetWorkflowExecutionResponse> {
-        workflow(r.archetype_id)?;
         self.get(r).await
     }
     async fn list_concrete_executions(
@@ -419,7 +440,7 @@ impl ExecutionStore for Executions {
     }
     async fn put_replication_task_to_dlq(&self, r: &PutReplicationTaskToDlqRequest) -> Result<()> {
         self.0.query_unpaged("INSERT INTO executions (shard_id,type,namespace_id,workflow_id,run_id,visibility_ts,task_id,replication,replication_encoding) VALUES (?,5,10000000-6000-f000-f000-000000000000,?,30000000-6000-f000-f000-000000000000,946684800000,?,?,?)",
-            (r.shard_id,&r.source_cluster_name,r.task_id,&r.task_info.data,r.task_info.encoding_type.as_str())).await.map_err(unavailable)?;
+            (r.shard_id,&r.source_cluster_name,r.task_id,&r.task_info.data,r.task_info.encoding_type.as_str())).await.map_err(driver_error)?;
         Ok(())
     }
     async fn get_replication_tasks_from_dlq(
@@ -462,7 +483,7 @@ impl ExecutionStore for Executions {
                 ),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn range_delete_replication_task_from_dlq(
@@ -481,7 +502,7 @@ impl ExecutionStore for Executions {
                 ),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn is_replication_dlq_empty(
@@ -500,7 +521,7 @@ impl ExecutionStore for Executions {
                 ),
             )
             .await
-            .map_err(unavailable)?
+            .map_err(driver_error)?
             .into_rows_result()
             .map_err(unavailable)?;
         Ok(rows.rows_num() == 0)
@@ -538,3 +559,18 @@ impl ExecutionStore for Executions {
     }
 }
 use mutable::Fields;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_rows_follow_go_archetype_ids() {
+        assert_eq!(current_id(0), CURRENT);
+        assert_eq!(current_id(workflow_archetype_id()), CURRENT);
+        assert_eq!(
+            current_id(0x0102_0304).to_string(),
+            "00000000-0000-0000-0000-000001020304"
+        );
+    }
+}
