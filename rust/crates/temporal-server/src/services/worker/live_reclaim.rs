@@ -152,10 +152,18 @@ impl Target {
             }
             batch.push(run);
         }
-        if !expected.is_empty() || !page.next_page_token.is_empty() {
+        // Go carries only successes forward. Never infer credit from absent rows.
+        let mut success = match value::first(ctx.info.heartbeat_details.as_ref()) {
+            None if ctx.info.attempt == 1 => 0,
+            Some(payload) if ctx.info.attempt > 1 => {
+                let prior: Value = value::from_json(Some(payload)).map_err(|_| denied())?;
+                prior["SuccessCount"].as_u64().ok_or_else(denied)?
+            }
+            _ => return Err(denied()),
+        };
+        if success != expected.len() as u64 || !page.next_page_token.is_empty() {
             return Err(denied());
         }
-        let mut success = 0;
         for run in batch {
             self.check(&self.tombstone, NamespaceState::Deleted).await?;
             self.history
@@ -167,7 +175,13 @@ impl Target {
                 .await
                 .map_err(transient)?;
             success += 1;
-            ctx.heartbeat(Some(value::single(value::json(&success))));
+            ctx.heartbeat(Some(value::single(value::json(&json!({
+                "SuccessCount": success, "ErrorCount": 0
+            })))));
+            if success == 1 && std::env::var("EVAL_RECLAIM_PAUSE").as_deref() == Ok("1") {
+                // The harness reaps this process after observing the persisted heartbeat.
+                std::future::pending::<()>().await;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         Ok(json!({"SuccessCount":success,"ErrorCount":0}))
