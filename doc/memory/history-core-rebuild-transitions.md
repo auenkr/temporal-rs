@@ -56,11 +56,55 @@ deadline, with count zero and next event ID 3. No new user timer appeared
 for the already fired timer. The fixture checks pending tasks at persistence
 time and does not wait 30 minutes for the fast-forward wake-up.
 
-Next compare inherited clock state on Continue-As-New, especially a target
-already reached at successor start. Keep the propagated-start guard until
-initial offset and count, ancestry, absolute target and successor task
-deadlines have been checked. Active clock configuration changes during
-replay and remote time-skipping recovery also remain outside this scope.
+## Inherited starts and configuration sessions
+
+Go `workflow/timeskipping.go` initializes inherited clocks with the prior
+offset, session count and absolute target. The workflow start event already
+has a virtual timestamp. Do not add the offset to that event again.
+The local administrative path uses the existing bounded start validation
+and rejects missing predecessor IDs, missing first-run IDs and self-links.
+The history is the source of ancestry, with no lookup of a retained parent.
+
+Go `MutableStateImpl.ApplyWorkflowExecutionOptionsUpdatedEvent` uses the
+explicit update bit. A nil config without the bit means no change. With
+the bit it removes a previous config and clears the fast-forward target.
+Replacing a target starts a new session at the current virtual time,
+including the elapsed skips from previous sessions. Reset the count, keep
+the initial and accumulated durations, and let subsequent recorded events
+advance the clock. Do not regenerate timers for superseded targets.
+
+[Run 53163751222](https://github.com/auenkr/temporal-rs/actions/runs/53163751222)
+at `b2e136f6f45bff941cb253c3ff71bf12f3857e10` confirmed that Go rejects
+a specific run ID on PollWorkflowExecutionTimeSkipping. Poll by workflow ID
+and keep explicit run IDs for history, SQL and repair.
+
+[Run 53165552308](https://github.com/auenkr/temporal-rs/actions/runs/53165552308)
+at `3d8da68c0` passed inherited replay on Rust but rejected a Go options
+transition. Go shares the config pointer between the event and state until
+commit, so a completed session can already be marked disabled in its options
+event. [Run 53166708615](https://github.com/auenkr/temporal-rs/actions/runs/53166708615)
+at `654d951f8` confirmed those event contents and passed replacement, then
+exposed a load guard rejecting cleared clocks. A local cleared session has
+no config or target, count zero, a retained duration and a stamp to invalidate
+the old wake-up. Keep the normal offset, namespace and ancestry checks.
+
+[Run 53167770195](https://github.com/auenkr/temporal-rs/actions/runs/53167770195)
+passed at `e000623ef36cdb0a1784230b0ab9735a73fef047` against Go
+`6f1263af4e13f70502187053004d4680d582e043`. Four Rust tests and 72
+repairs passed. Eight cases per writer, twice on each successive owner,
+covered both Go → Rust → Go and Rust → Go → Rust. Continue-As-New ended
+with three skips and retry with four, including the three-minute backoff.
+Successors retained their original absolute target and initial offset.
+Each predecessor produced only a deletion timer. Event sequences remained
+identical across both repairs and owner changes.
+
+The additional eight repairs used Go-written option histories on both
+owners. After workflow task completion 4, options 5 and skip 6 precede
+options 7. Replacement adds skip 8, count one. Clear ends at 7, count zero.
+Neither recreates a fast-forward wake-up. Rust live options writes remain
+guarded. Parent-child inheritance, unbounded clocks and remote recovery
+remain outside this implementation. A propagated target already overdue
+at rebuild with subsequent recorded skips was not exercised.
 
 ## Other boundaries
 
