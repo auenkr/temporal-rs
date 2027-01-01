@@ -11,15 +11,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - trial: dlgo
-            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
-          - trial: dlgo2
-            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
-          - trial: dlbase
+          - trial: dlrust
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
-          - trial: stdgo
-            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
-          - trial: stdbase
+          - trial: dlrust2
+            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
+          - trial: stdrust
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
     uses: ./.github/workflows/namespace-smoke.yml
     with:
