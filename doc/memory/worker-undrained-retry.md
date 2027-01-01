@@ -18,3 +18,21 @@ For example, control run `01a2cf68-c78f-7875-8b52-be835d511552` had SQL due `179
 The timing of the swap exposes real early starts in pinned Go as well as mixed services. The 8s heartbeat expires while the original transfer can still be replayed, and the default stamp remains zero during the 142s backoff. This agrees with [History retry eligibility](history-retry-deadline-parity.md). Keep the original [drained handoff](worker-planned-transition.md) for the independent recovery check. No Rust-specific fix or default change is supported.
 
 To reproduce on an isolated Actions runner, use the planned-transition build with `python3 evals/scripts/activity-dispatch.py instrument` before compilation in the disposable checkout. Run `bash scripts/planned-undrained.sh` from `evals/` in the verification step. Retain artifact upload on failure. The opt-in `PLANNED_UNDRAINED` flag skips only the pre-handoff drain in the combined scenario. The test records early completion and checks the final event against the SQL-confirmed deadline with a nonfatal error so the unrelated retry and next phase can finish.
+
+## Verifying the corrected runner at 7f35908a40fe951c0b307ee1346a42199ed11e3d
+
+Two independent public Actions jobs used unchanged eval and Rust trees. Both temporary triggers were removed immediately. The negative ran once on its disposable branch with an explicit commit marker. Neither workflow retains push activation.
+
+* [Undrained 53087720994](https://github.com/auenkr/temporal-rs/actions/runs/53087720994) at `1708fd1c5d9ff3c2d9b41eeb68721ee7d12654dc` **failed as intended**. The shell trace shows `failed=1` after each test pipeline through `tee`. Every arm still produced four start records and eight routing rows. All trace comparisons agreed. The script exited 1, the verification step and job failed, and the [artifact](https://github.com/auenkr/temporal-rs/actions/runs/53087720994/artifacts/18382041037) uploaded successfully. The disposable branch was restored at `2a290f0555b9f932cc1a0fc244d5a06db189786e`.
+* [Drained 53087566993](https://github.com/auenkr/temporal-rs/actions/runs/53087566993) at `5a8c00010d65f33d735acdafd9004e63fb6d5352` **passed** with Bash pipeline failure propagation. The [artifact](https://github.com/auenkr/temporal-rs/actions/runs/53087566993/artifacts/18380909878) records five passing test processes, ten pre-handoff drains and twenty retry dispatches. In control run `01a2cf90-0afb-7e84-aa7a-953143063f19`, timer 1048807 was due at `1798778806282097133` ns and dispatched at `1798778806284762341` ns. The positive control checks recovery and queue drain. The detailed SDK and final History start offsets below come from the negative probe only.
+
+The negative skips waiting for cleanup. Cleanup can still happen naturally. Each cell shows the original transfer at History exit and the signed start offset from the persisted deadline.
+
+| Arm | Phase zero | Phase one |
+| --- | --- | --- |
+| control | 1048867, −140.688 s | 2097288, −137.897 s |
+| control_repeat | 1048613, −140.770 s | 2097229, −134.329 s |
+| go_go | 1048613, −140.455 s | absent, +51.817 ms |
+| rust_go | 1048600, −137.226 s | absent, +55.859 ms |
+
+Both absent rows were already gone at the first scheduled snapshot. Their retry dispatches used timers 2097288 and 2097205 respectively. All eight staggered unrelated starts were 45–151 ms after their deadlines. The six early starts include every all-Go companion. This strengthens the link to transfer cleanup timing across implementations. Production defaults remain unchanged.
