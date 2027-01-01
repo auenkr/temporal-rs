@@ -621,3 +621,53 @@ all 12 stable requests had one execution row each, exact three-event
 histories and consistent run IDs. All four heartbeat recoveries and fresh
 workflows passed. This covers explicit TCP refusal on stopped containers.
 It does not establish behavior for dropped packets or exhausted pools.
+
+## Pool exhaustion and release with live History
+
+From `6296d98cf`, focused runs at `d73520bae` passed on
+[MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53081856434)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53082949202).
+Use `migration_mysql_pool_starts_live_loss_heartbeat_inflight` or
+`migration_postgres_pool_starts_live_loss_heartbeat_inflight`. SQL stays up.
+Only the disposable History processes get the fixture directory. Build-time
+hooks cap the tested pool at four and hold four real connections concurrently.
+Go witnesses a new-branch transaction with all slots occupied and a pool-wide
+WaitCount increase. Rust observes Pending on the branch acquisition future.
+The Go counter can include background requests. Marker polling synchronizes
+release with observed contention or the RPC result. No production settings
+or dependency changes are required for this comparison.
+
+| SQL | History | Early release, 5 s budget | Held through 800 ms | Same-ID retry | Next contended start |
+| --- | --- | --- | --- | --- | --- |
+| MySQL | Go | OK 16 ms | DeadlineExceeded 801 ms | OK 7 ms | OK 13 ms |
+| MySQL | Rust | OK 16 ms | DeadlineExceeded 800 ms | OK 12 ms | OK 18 ms |
+| PostgreSQL | Go | OK 14 ms | DeadlineExceeded 800 ms | OK 9 ms | OK 14 ms |
+| PostgreSQL | Rust | OK 15 ms | DeadlineExceeded 800 ms | OK 9 ms | OK 17 ms |
+
+The late release follows the client result, then the identical request is
+retried immediately. Reconciliation after heartbeat recovery gives detached
+work time to finish. All 12 workflow IDs had one SQL execution row each,
+next_event_id 4, consistent successful run IDs, the expected two-event open
+history and one termination with an unchanged prefix and exact reread.
+All four cases completed a fresh workflow and checked out all four permits
+again simultaneously. No capacity loss or late duplicate was observed.
+These single trials do not measure fairness under sustained load or identify
+which attempt first committed an ambiguous start.
+
+### Smaller alternatives to the SQLx core patch
+
+Source review of pinned 0.8.6 found no equivalent public switch. In
+`src/pool/inner.rs` acquisition waits for a permit and validates idle
+connections before dialing. A refused dial is handled inside `connect`.
+The opt-in patch changes only that error branch. `try_acquire` and
+`try_begin` can return None while all slots are legitimately busy. Treating
+None as failure would reject the successful early and reuse cases. Falling
+back to ordinary acquisition retains the refusal backoff. A shorter outer
+timeout also conflates permit waits with refused dials. `before_acquire`
+checks idle connections and `after_connect` runs after a successful dial,
+so neither sees the failed dial. An extra direct connection or TCP probe
+bypasses pool accounting and can race the actual transaction. Keep the
+pinned vendor patch for now despite its source size and upgrade cost. An
+upstream per-acquisition refusal policy would allow its removal. This review
+used the preceding refusal runs as evidence. The pool fixtures exercise
+healthy SQL separately and leave that production path unchanged.
