@@ -34,7 +34,8 @@ for page in scan:
     if page["next"] is None and not page["outgoing"]:
         page["next"] = []
     page['outgoing'] = page['outgoing'] or ''
-plan = dict(snapshot=rows,layout=[list(page.items()) for page in pre['selected']],scan=scan,incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'] or '')
+change = os.getenv('MEMBERSHIP_CHANGE', 'stable')
+plan = dict(admission_fenced=change in ('stable','lag-stable'),snapshot=rows,layout=[list(page.items()) for page in pre['selected']],scan=scan,incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'] or '')
 if later:
     plan['previous'] = json.loads((base.parent/'plan.json').read_text())
 (base.parent/('later-plan.json' if later else 'plan.json')).write_text(json.dumps(plan))
@@ -50,7 +51,11 @@ def verify(value, refusal=None):
     else:
         print(result.stdout)
 
-change = os.getenv('MEMBERSHIP_CHANGE', 'stable')
+if change in ('lag-new','lag-replace'):
+    reason = 'missing external admission fence' if change == 'lag-new' else 'remaining run no longer running'
+    verify(plan, reason)
+    (root/'refusal.json').write_text(json.dumps(reason))
+    sys.exit(42)
 if change == 'replace':
     fresh = read('fresh-adjusted')
     assert fresh['query'] == active['query']
@@ -63,11 +68,12 @@ if change == 'replace':
     verify(plan, 'remaining run no longer running')
     (root/'refusal.json').write_text(json.dumps(['page membership mismatch','remaining run no longer running']))
     sys.exit(42)
-if change != 'stable':
+if change not in ('stable','lag-stable'):
     reason = {'finish':'unexpected target status', 'reuse':'unexpected matching run'}[change]
     verify(plan,reason)
     (root/'refusal.json').write_text(json.dumps(reason))
     sys.exit(42)
+verify(dict(plan,admission_fenced=False),'missing external admission fence')
 verify(dict(plan,snapshot=rows[1:]), 'incomplete membership snapshot')
 verify(dict(plan,remaining=plan['remaining']+plan['next']), 'ambiguous membership')
 verify(dict(plan,reaped_pid=0),'missing source fence')

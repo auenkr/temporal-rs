@@ -19,7 +19,22 @@ requested = set(data['requested.json'])
 require(len(requested)==4 and requested<expected,'requested subset')
 base={key:'Canceled' if key in requested else 'Running' for key in expected}
 active=expected-requested
-if change=='finish':
+if change in ('lag-new','lag-replace'):
+    added=data['added.json']
+    closed=f'{ns}-target-1/{ids["target-1"]}'
+    fresh=dict(base)
+    fresh[added]='Running'
+    require(added not in expected and data['blocked.json']>0,'missing lag evidence')
+    require(data['committed.json']<p['At']<data['released.json']<=data['caught.json'],'observation ordering')
+    require(data['fresh-base.json']['query']==data['stopped-base.json']['query']==data['preflight.json']['query'],'selector changed')
+    if change=='lag-replace':
+        require(closed in active and added.startswith(ns+'-target-1/') and data['refusal.json']=='remaining run no longer running','stale original')
+        fresh[closed]='Completed'
+    else:
+        require(added.startswith(ns+'-target-12/') and data['refusal.json']=='missing external admission fence','unseen new run')
+    require(data['fresh-base.json']['entries']==fresh and data['fresh-adjusted.json']['entries']=={k:v for k,v in fresh.items() if v=='Running'},'index did not catch up')
+    print('blocked writers',data['blocked.json'],'commit to release ms',(data['released.json']-data['committed.json'])//1000000,'release to count 12 ms',(data['caught.json']-data['released.json'])//1000000)
+elif change=='finish':
     closed=f'{ns}-target-1/{ids["target-1"]}'
     active.remove(closed)
     base[closed]='Completed'
@@ -49,10 +64,12 @@ for stage in ('outage','after-refusal/outage'):
         require(len(calls)==int(key in requested) and all(c['identity']=='batch-canceler' and c['cause']=='scoped cancellation' for c in calls),'unexpected dispatch')
         terminal=[e['eventType'] for e in events if e['eventType'].startswith('EVENT_TYPE_WORKFLOW_EXECUTION_') and e['eventType'] not in ('EVENT_TYPE_WORKFLOW_EXECUTION_STARTED','EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED','EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED')]
         want=base.get(key,'Running')
+        if change=='lag-replace' and key==closed:
+            want='Completed'
         if change=='replace' and stage=='after-refusal/outage' and key==closed:
             want='Completed'
         require(terminal==([] if want=='Running' else ['EVENT_TYPE_WORKFLOW_EXECUTION_'+want.upper()]),'unexpected closure')
-if change in ('reuse','replace'):
+if change in ('reuse','replace','lag-new','lag-replace'):
     events=sdk['read'](directory/'after-refusal')[added.split('/')[1]+'.json']['events']
     require(not any(e['eventType'].startswith('EVENT_TYPE_WORKFLOW_EXECUTION_') and e['eventType']!='EVENT_TYPE_WORKFLOW_EXECUTION_STARTED' for e in events),'new run affected')
 pages,intents,barrier,denied,trace=[json.loads(line) if line else None for line in (root/'journal.txt').read_text().splitlines()]

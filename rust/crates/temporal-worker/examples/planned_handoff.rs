@@ -28,6 +28,8 @@ struct Point {
 }
 #[derive(Deserialize)]
 struct Plan {
+    #[serde(default)]
+    admission_fenced: bool,
     previous: Option<Box<Plan>>,
     namespace_id: String,
     job: String,
@@ -412,6 +414,12 @@ async fn check(plan: Plan) -> Result<()> {
             )?;
         }
     }
+    // A run outside the observed set has no corresponding History lookup.
+    // Only the trusted supervisor can attest to excluding new admissions.
+    require(
+        plan.admission_fenced && previous.is_none_or(|old| old.admission_fenced),
+        "missing external admission fence",
+    )?;
     if plan.source == "go" && !have_next {
         // Seal only the independently listed continuation. Never synthesize
         // Go intents, successful operations or a completed journal page.

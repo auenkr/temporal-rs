@@ -4,9 +4,12 @@ from multipage_handoff import edit, query, checker
 from repeated_handoff import launcher, Path
 
 change = os.environ['MEMBERSHIP_CHANGE']
+if change == 'lag-stable':
+    import visibility_lag
+    raise SystemExit(0)
 if change == 'stable':
     raise SystemExit(0)
-assert change in ('finish','reuse','replace')
+assert change in ('finish','reuse','replace','lag-new','lag-replace')
 edit(launcher,'cmd.Env = append(cmd.Env, "CANARY_BATCH_SWAP=true")',
      'cmd.Env = append(cmd.Env, "CANARY_BATCH_SWAP=true", "MEMBERSHIP_CHANGE="+os.Getenv("MEMBERSHIP_CHANGE"))')
 edit(launcher,'if err:=guard.Run();err!=nil{return fmt.Errorf("handoff refused: %w",err)}', '''if err:=guard.Run();err!=nil {
@@ -59,3 +62,6 @@ if change == 'replace':
             if err:=write(dir,"added.json",added.GetID()+"/"+added.GetRunID());err!=nil{return err}
             if err:=membershipSnapshot(ctx,c,ns,dir,query,"fresh");err!=nil{return err}
             info,err:=c.WorkflowService().DescribeNamespace''')
+
+if change in ('lag-new','lag-replace'):
+    import visibility_lag
