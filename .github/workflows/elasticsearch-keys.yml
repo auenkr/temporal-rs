@@ -80,6 +80,7 @@ jobs:
           export ACK_INPUT="$GITHUB_WORKSPACE/evals/visibility/acks.json" ACK_OUTPUT="$GITHUB_WORKSPACE/results/go-acks.txt"
           BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -timeout 180s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^Test(ESVisibilitySuite|ElasticsearchProcessorSuite|VisibilityLifecycle|VisibilityHTTP)$/^Test(Bulk|Ack)Parity$' "./$pkg"
           # Its subtests have other names than those of the suites above.
+          set -o pipefail
           go test -timeout 240s -parallel 8 -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestVisibilityOutage$' "./$pkg" | tee ../results/outage.log
           test -s ../results/go.jsonl
       - name: Construct Rust bulk requests
