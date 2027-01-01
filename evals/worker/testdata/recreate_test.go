@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -42,7 +43,13 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	require.NoError(t, err)
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "refresh.yaml")
-	require.NoError(t, os.WriteFile(cfg, []byte("system.namespaceCacheRefreshInterval:\n  - value: 1s\nfrontend.enableNamespaceSoftDelete:\n  - value: true\n"), 0600))
+	pair := os.Getenv("RECLAIM_PAIR")
+	multi := strings.HasPrefix(pair, "pages-")
+	config := "system.namespaceCacheRefreshInterval:\n  - value: 1s\nfrontend.enableNamespaceSoftDelete:\n  - value: true\n"
+	if multi {
+		config += "frontend.deleteNamespaceDeletePageSize:\n  - value: 6\nfrontend.deleteNamespaceConcurrentDeleteExecutionsActivities:\n  - value: 1\n"
+	}
+	require.NoError(t, os.WriteFile(cfg, []byte(config), 0600))
 	env = append(env, "DYNAMIC_CONFIG_FILE_PATH="+cfg)
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	roles := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Rust}
@@ -184,9 +191,10 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	stop()
 	require.NoError(t, os.WriteFile(route, []byte(name), 0600))
 	binaries[cluster.Rust] = os.Getenv("RECLAIM_SERVER")
-	pair := os.Getenv("RECLAIM_PAIR")
 	from, to := cluster.Rust, cluster.Rust
-	switch pair {
+	switch strings.TrimPrefix(pair, "pages-") {
+	case "go-go":
+		from, to = cluster.Go, cluster.Go
 	case "go-rust":
 		from = cluster.Go
 	case "rust-go":
@@ -202,21 +210,28 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 		if impl == cluster.Go {
 			extra["worker"] = []string{"EVAL_RECLAIM_QUEUE=evals-reclaim-" + name}
 		}
-		if pause {
+		if pause && multi {
+			extra["worker"] = append(extra["worker"], "EVAL_RECLAIM_PAUSE=before")
+		} else if pause {
 			extra["worker"] = append(extra["worker"], "EVAL_RECLAIM_PAUSE=1")
 		}
 		require.NoError(t, c.StartService(ctx, "worker"))
 		pid = workerProcess(t, c, binaries[impl])
 		return fmt.Sprintf("%s-reclaim-%d", impl, pid)
 	}
-	reclaimPublic(t, ctx, cli, name, first, 21, launch(from, pair != ""), func() string {
+	reclaimPublic(t, ctx, cli, name, first, 21, dir, launch(from, pair != ""), func() string {
 		if pair == "" {
 			stop()
 		} else {
 			require.NoError(t, c.CrashService("worker"))
 			_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
 			require.True(t, os.IsNotExist(err))
-			remainingRuns(t, ctx, first, runs, 20)
+			if multi {
+				remainingRuns(t, ctx, first, runs, 14)
+				auditRequests(t, dir, runs, 7)
+			} else {
+				remainingRuns(t, ctx, first, runs, 20)
+			}
 		}
 		checkSentinel()
 		return launch(to, false)
@@ -225,6 +240,9 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	checkSentinel()
 	if pair != "" {
 		remainingRuns(t, ctx, first, runs, 0)
+		if multi {
+			auditRequests(t, dir, runs, 21)
+		}
 		return
 	}
 	require.NoError(t, os.Remove(route))
@@ -303,7 +321,7 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	verify(newJob, fresh, "fresh", fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, name))
 	stop()
 	start(cluster.Go, "")
-	reclaimPublic(t, ctx, cli, name, second, 2, "", nil)
+	reclaimPublic(t, ctx, cli, name, second, 2, dir, "", nil)
 	stop()
 	checkSentinel()
 	cli = dial()
@@ -326,6 +344,36 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	verify(nextJob, next, "go", "temporal-system@"+host+"@"+name)
 	stop()
 	t.Log("recreation identities=3 stale=denied fresh=rust,go duplicate=0 skipped=0")
+}
+
+func workerLogs(t *testing.T, dir string) string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*-worker-*.log"))
+	require.NoError(t, err)
+	var logs strings.Builder
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		logs.Write(data)
+		logs.WriteByte('\n')
+	}
+	return logs.String()
+}
+
+func auditRequests(t *testing.T, dir string, runs map[string]string, count int) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, line := range strings.Split(workerLogs(t, dir), "\n") {
+		if strings.HasPrefix(line, "reclaim-request ") {
+			fields := strings.Fields(line)
+			require.Len(t, fields, 3)
+			require.False(t, seen[fields[1]], line)
+			require.Equal(t, runs[fields[1]], fields[2])
+			seen[fields[1]] = true
+		}
+	}
+	require.Len(t, seen, count)
+	t.Logf("observed delete requests=%d duplicates=0", count)
 }
 
 // Independent read-only visibility observation while both Workers are down.
@@ -354,7 +402,7 @@ func remainingRuns(t *testing.T, ctx context.Context, id string, runs map[string
 }
 
 // Follow the actual started children. Parent completion only proves the rename.
-func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, id string, expected int, owner string, restart func() string) {
+func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, id string, expected int, logs, owner string, restart func() string) {
 	t.Helper()
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "temporal_worker_eval", os.Getenv("DBNAME"))
@@ -372,6 +420,7 @@ func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, i
 	require.Equal(t, enums.NAMESPACE_STATE_SOFT_DELETED, info.NamespaceInfo.State)
 	delay := time.Duration(0)
 	pair := os.Getenv("RECLAIM_PAIR")
+	multi := strings.HasPrefix(pair, "pages-")
 	if restart != nil && pair == "" {
 		delay = 40 * time.Second
 	}
@@ -397,12 +446,20 @@ func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, i
 			a := desc.PendingActivities[0]
 			var saved struct{ SuccessCount, ErrorCount int }
 			pageRun = desc.WorkflowExecutionInfo.Execution.RunId
+			if multi {
+				return a.Attempt == 1 && a.LastWorkerIdentity == owner && a.HeartbeatDetails == nil &&
+					strings.Contains(workerLogs(t, logs), "reclaim-before-heartbeat")
+			}
 			return a.Attempt == 1 && a.LastWorkerIdentity == owner && a.HeartbeatDetails != nil &&
 				converter.GetDefaultDataConverter().FromPayloads(a.HeartbeatDetails, &saved) == nil &&
 				saved.SuccessCount == 1 && saved.ErrorCount == 0
 		}, 45*time.Second, 100*time.Millisecond)
 		require.NotEmpty(t, pageRun)
-		t.Logf("durable success=1 errors=0 attempt=1 owner=%s run=%s", owner, pageRun)
+		if multi {
+			t.Logf("page=2 success before heartbeat attempt=1 owner=%s run=%s", owner, pageRun)
+		} else {
+			t.Logf("durable success=1 errors=0 attempt=1 owner=%s run=%s", owner, pageRun)
+		}
 		replacement = restart()
 	} else if restart != nil {
 		require.Eventually(t, func() bool {
@@ -435,7 +492,12 @@ func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, i
 	}
 	require.NoError(t, system.GetWorkflow(ctx, reclaim+"/"+tombstone, "").Get(ctx, &result))
 	require.True(t, result.NamespaceDeleted)
-	require.Equal(t, expected, result.DeleteSuccessCount)
+	credited := expected
+	if multi {
+		// Pinned Go only carries persisted successes into the next attempt.
+		credited--
+	}
+	require.Equal(t, credited, result.DeleteSuccessCount)
 	require.Zero(t, result.DeleteErrorCount)
 	for _, req := range []*ws.DescribeNamespaceRequest{{Id: id}, {Namespace: name}, {Namespace: tombstone}} {
 		_, err := svc.DescribeNamespace(ctx, req)
@@ -446,6 +508,8 @@ func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, i
 	execution := &common.WorkflowExecution{WorkflowId: parent + "/" + name}
 	seen := map[string]int{}
 	remote := 0
+	cursors := map[string]bool{}
+	var credits []int
 	for index, kind := range []string{parent, reclaim, pages} {
 		iter := system.GetWorkflowHistory(ctx, execution.WorkflowId, execution.RunId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		h := &historypb.History{}
@@ -454,13 +518,51 @@ func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, i
 			event, err := iter.Next()
 			require.NoError(t, err)
 			h.Events = append(h.Events, event)
+			if multi && kind == pages {
+				if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+					var input struct {
+						ListPageSize  int
+						NextPageToken []byte
+					}
+					require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(a.Input, &input))
+					require.Equal(t, 6, input.ListPageSize)
+					var cursor struct{ RunID string }
+					if len(cursors) == 0 {
+						require.Empty(t, input.NextPageToken)
+					} else {
+						require.NoError(t, json.Unmarshal(input.NextPageToken, &cursor))
+						require.NotEmpty(t, cursor.RunID)
+					}
+					require.False(t, cursors[cursor.RunID])
+					cursors[cursor.RunID] = true
+				}
+				if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+					var page struct{ SuccessCount, ErrorCount int }
+					require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(a.Result, &page))
+					require.Zero(t, page.ErrorCount)
+					credits = append(credits, page.SuccessCount)
+				}
+			}
 			if restart != nil {
 				if w := event.GetWorkflowTaskStartedEventAttributes(); w != nil {
 					require.Contains(t, []string{owner, replacement}, w.Identity)
 					seen[w.Identity]++
 				}
 				if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
-					if pair == "" {
+					if multi {
+						wantOwner, attempt := replacement, 1
+						if kind == pages {
+							require.Equal(t, pageRun, execution.RunId)
+							switch len(cursors) {
+							case 1:
+								wantOwner = owner
+							case 2:
+								attempt = 2
+							}
+						}
+						require.Equal(t, wantOwner, a.Identity)
+						require.EqualValues(t, attempt, a.Attempt)
+					} else if pair == "" {
 						require.Equal(t, owner, a.Identity)
 					} else {
 						require.Equal(t, replacement, a.Identity)
@@ -502,6 +604,13 @@ func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, i
 	if restart != nil {
 		require.Positive(t, seen[owner])
 		require.Positive(t, seen[replacement])
+		if multi {
+			require.Equal(t, 5, remote)
+			require.Len(t, cursors, 4)
+			require.Equal(t, []int{6, 6, 6, 2}, credits)
+			t.Logf("multipage %s retry=2 credits=%v reported=%d errors=0 run=%s owners=%v", pair, credits, credited, pageRun, seen)
+			return
+		}
 		require.Equal(t, 2, remote)
 		if pair == "" {
 			t.Logf("live Rust reclaim remote=2 owners=%v", seen)

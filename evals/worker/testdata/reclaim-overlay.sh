@@ -38,4 +38,6 @@ done
 # Block at the next iteration. The unmodified Go ticker must publish the
 # previous result before the harness kills this process.
 overlay deletenamespace/deleteexecutions/activities.go '/^import (/a\ "os"
+ /_, err = a.historyClient.DeleteWorkflowExecution(ctx/i\ if params.ListPageSize == 6 { fmt.Println("reclaim-request", execution.Execution.WorkflowId, execution.Execution.RunId) }
+ /result.SuccessCount++/a\ if len(params.NextPageToken) > 0 && os.Getenv("EVAL_RECLAIM_PAUSE") == "before" { fmt.Println("reclaim-before-heartbeat"); <-ctx.Done(); return result, ctx.Err() }
  /for _, execution := range resp.Executions {/a\ if result.SuccessCount == 1 && os.Getenv("EVAL_RECLAIM_PAUSE") == "1" { <-ctx.Done(); return result, ctx.Err() }'

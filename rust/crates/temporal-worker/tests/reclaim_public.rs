@@ -14,7 +14,15 @@ const PARENT: &str = "temporal-sys-delete-namespace-workflow";
 #[ignore = "requires public namespace deletion histories from isolated Actions"]
 async fn public_reclamation() {
     let root = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap());
-    for count in ["21", "2", "21go-rust", "21rust-go"] {
+    for count in [
+        "21",
+        "2",
+        "21go-rust",
+        "21rust-go",
+        "21pages-go-go",
+        "21pages-go-rust",
+        "21pages-rust-go",
+    ] {
         let dir = root.join(format!("reclaim-{count}"));
         for (index, kind) in [PARENT, RECLAIM_WORKFLOW, reclaim::DELETE_EXECUTIONS]
             .into_iter()

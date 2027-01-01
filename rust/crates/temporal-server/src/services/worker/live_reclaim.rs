@@ -1,5 +1,6 @@
-//! Single-owner, single-page deletion fixture. Never poll a shared system queue.
+//! Single-owner deletion fixture. Never poll a shared system queue.
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use temporal_common::headers::{CallerInfo, SERVER_VERSION, caller_type, client_name};
 use temporal_namespace::Namespace;
@@ -8,7 +9,8 @@ use temporal_persistence::{
     types::GetNamespaceRequest,
 };
 use temporal_persistence_visibility_manager::{
-    CountWorkflowExecutionsRequest, ListWorkflowExecutionsRequest, VisibilityManager,
+    CountWorkflowExecutionsRequest, ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse,
+    VisibilityManager,
 };
 use temporal_proto::temporal::{
     api::{common::v1::Payloads, enums::v1::NamespaceState},
@@ -126,21 +128,41 @@ impl Target {
             .map_err(transient)
     }
 
-    async fn page(&self, ctx: &ActivityContext, args: &Value) -> Result<Value, Error> {
-        if args["ListPageSize"].as_i64().unwrap_or_default() < 21 || args["RPS"] != 100 {
-            return Err(denied());
-        }
-        let page = self
-            .visibility
+    async fn list(
+        &self,
+        args: &Value,
+        field: &str,
+    ) -> Result<ListWorkflowExecutionsResponse, Error> {
+        let page_size = match args[field].as_i64() {
+            Some(6) => 6,
+            Some(1000) => 1000,
+            _ => return Err(denied()),
+        };
+        let next_page_token = match &args["NextPageToken"] {
+            Value::Null => vec![],
+            Value::String(token) if page_size == 6 => {
+                STANDARD.decode(token).map_err(|_| denied())?
+            }
+            _ => return Err(denied()),
+        };
+        self.visibility
             .list_workflow_executions(&ListWorkflowExecutionsRequest {
                 namespace_id: self.id.clone(),
                 namespace: self.tombstone.clone(),
                 query: temporal_searchattribute::sadefs::query_with_any_namespace_division(""),
-                page_size: 22,
-                next_page_token: vec![],
+                page_size,
+                next_page_token,
             })
             .await
-            .map_err(transient)?;
+            .map_err(transient)
+    }
+
+    async fn page(&self, ctx: &ActivityContext, args: &Value) -> Result<Value, Error> {
+        if args["RPS"] != 100 {
+            return Err(denied());
+        }
+        let page = self.list(args, "ListPageSize").await?;
+        let multi = args["ListPageSize"] == 6;
         let mut expected: std::collections::HashSet<_> =
             (0..20).map(|i| format!("target-{i:02}")).collect();
         expected.insert("reused-job".into());
@@ -154,18 +176,23 @@ impl Target {
         }
         // Go carries only successes forward. Never infer credit from absent rows.
         let mut success = match value::first(ctx.info.heartbeat_details.as_ref()) {
-            None if ctx.info.attempt == 1 => 0,
+            None if ctx.info.attempt == 1 || multi => 0,
             Some(payload) if ctx.info.attempt > 1 => {
                 let prior: Value = value::from_json(Some(payload)).map_err(|_| denied())?;
                 prior["SuccessCount"].as_u64().ok_or_else(denied)?
             }
             _ => return Err(denied()),
         };
-        if success != expected.len() as u64 || !page.next_page_token.is_empty() {
+        if success > 21
+            || (!multi && (success != expected.len() as u64 || !page.next_page_token.is_empty()))
+        {
             return Err(denied());
         }
         for run in batch {
             self.check(&self.tombstone, NamespaceState::Deleted).await?;
+            if multi {
+                eprintln!("reclaim-request {} {}", run.workflow_id, run.run_id);
+            }
             self.history
                 .delete_workflow_execution(tonic::Request::new(DeleteWorkflowExecutionRequest {
                     namespace_id: self.id.clone(),
@@ -175,6 +202,13 @@ impl Target {
                 .await
                 .map_err(transient)?;
             success += 1;
+            if multi
+                && !args["NextPageToken"].is_null()
+                && std::env::var("EVAL_RECLAIM_PAUSE").as_deref() == Ok("before")
+            {
+                eprintln!("reclaim-before-heartbeat");
+                std::future::pending::<()>().await;
+            }
             ctx.heartbeat(Some(value::single(value::json(&json!({
                 "SuccessCount": success, "ErrorCount": 0
             })))));
@@ -247,16 +281,17 @@ impl Target {
             }
             NEXT_PAGE | DELETE_PAGE
                 if a[0]["NamespaceID"] == self.id
-                    && a[0]["Namespace"] == self.tombstone
-                    && a[0]["NextPageToken"].is_null() =>
+                    && a[0]["Namespace"] == self.tombstone =>
             {
                 self.check(&self.tombstone, NamespaceState::Deleted).await?;
                 if kind == DELETE_PAGE {
                     return reply(self.page(&ctx, &a[0]).await?);
                 }
-                // The remote provider rejects anything beyond the one authorized page.
-                if a[0]["PageSize"].as_i64().unwrap_or_default() < 21 {
-                    return Err(denied());
+                let page = self.list(&a[0], "PageSize").await?;
+                if !page.next_page_token.is_empty() {
+                    return Ok(Some(value::single(temporal_common::payload::from_bytes(
+                        page.next_page_token,
+                    ))));
                 }
             }
             COUNT | ENSURE | REMOVE if a[0] == self.id && a[1] == self.tombstone => {
