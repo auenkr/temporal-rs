@@ -1,0 +1,36 @@
+name: Scheduler target adoption preflight
+on:
+  push:
+    branches: [wip/scheduler-go-target-proof]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: format, run: 'cargo fmt -p temporal-history && git diff --exit-code :/ && test -z "$(gofmt -l ../evals/internal)" && bash -n ../evals/scripts/production-matrix.sh'}
+          - {name: fixture tests, run: 'cargo test --locked -p temporal-history --lib --features eval-scheduler-chain -- scheduler'}
+          - {name: fixture clippy, run: 'cargo clippy --locked -p temporal-history --all-targets --features eval-scheduler-chain -- -D warnings'}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: de4775562d043a2d9e9d892b1292f88d1a43a257
+          persist-credentials: false
+          submodules: true
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - working-directory: rust
+        run: ${{ matrix.run }}
