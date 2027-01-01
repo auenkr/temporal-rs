@@ -460,13 +460,28 @@ async fn watermark_reads_require_one_matching_scope() {
     let name = "evals-migration-watermarks";
     let mock = Arc::new(Offline);
     let reads = || isolated(name).with_migration_counts(mock.clone()).unwrap();
-    assert!(isolated(name).with_migration_watermarks(name, mock.clone()).is_err());
-    assert!(reads().with_migration_watermarks("evals-migration-other", mock.clone()).is_err());
+    assert!(
+        isolated(name)
+            .with_migration_watermarks(name, mock.clone())
+            .is_err()
+    );
+    assert!(
+        reads()
+            .with_migration_watermarks("evals-migration-other", mock.clone())
+            .is_err()
+    );
     let base = reads();
-    let global = reads().with_migration_watermarks(name, mock.clone()).unwrap();
-    let validate = |queues: &[(&str, Registry)]| queue_registration::validate(queues,global.migration.as_ref(),false);
+    let global = reads()
+        .with_migration_watermarks(name, mock.clone())
+        .unwrap();
+    let validate = |queues: &[(&str, Registry)]| {
+        queue_registration::validate(queues, global.migration.as_ref(), false)
+    };
     validate(&global.queues(false)).unwrap();
     assert!(validate(&base.queues(false)).is_err());
-    assert!(queue_registration::validate(&global.queues(false),base.migration.as_ref(),false).is_err());
-    assert!(global.with_migration_watermarks(name,mock).is_err());
+    assert!(
+        queue_registration::validate(&global.queues(false), base.migration.as_ref(), false)
+            .is_err()
+    );
+    assert!(global.with_migration_watermarks(name, mock).is_err());
 }
