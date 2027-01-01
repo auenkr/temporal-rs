@@ -224,6 +224,22 @@ impl Chain {
         self.host_rate.check_api(method, metadata).is_ok()
     }
 
+    /// Authorizes what a request changes beyond its namespace, as a call without one.
+    pub(crate) async fn authorize_cluster_call(
+        &self,
+        api: &'static str,
+        claims: Option<&Claims>,
+        request: &(dyn Any + Send + Sync),
+    ) -> Result<(), ServiceError> {
+        let target = CallTarget {
+            api,
+            namespace: "",
+            nexus_endpoint: "",
+            request: Some(request),
+        };
+        self.gate.authorize(claims, &target).await.map(drop)
+    }
+
     /// The names and versions of clients since the last call, at most 100.
     pub fn take_sdk_versions(&self) -> Vec<(String, String)> {
         self.sdk_versions.take()

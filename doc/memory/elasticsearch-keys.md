@@ -316,4 +316,57 @@ Fixture notes: `partial_seed` has no `cluster_metadata_info` row until a server 
 
 [Run 53180210938](https://github.com/auenkr/temporal-rs/actions/runs/53180210938) passed at `de1e8fa1fc0805cfe3c32943ec053f58663037df` with an empty formatting patch, including the older TLS, single-store and lost-response checks. On two independent nodes, Go→Rust and Rust→Go owners each went through off, dual, an invalid mode, on and dual with equal traces, retained conflicts and resulting mappings. Go and Rust Frontends gave the same rows, types, counts, codes and messages for five queries against each store. A shadow read with a 3 s deadline was cancelled at 2.99 s in both, and one without a deadline was still open after 33 s. Go and Rust History each completed eight polled tokens across the four Matching pairings, with equal status, HistoryLength 5 and StateTransitionCount 3. Repeating a completed token returned NotFound.
 
-Not covered: a mode switch while a bulk write is in flight, shadow deadlines through a proxying Frontend, live changes of the registrations, conflicts with `history.TaskDLQInternalErrors` enabled, timeout redelivery of a polled token, multi-node clusters, and AWS request signing. The polled tokens were completed through the History RPC, not through a Frontend.
+Not covered: shadow deadlines through a proxying Frontend, multi-node clusters, and AWS request signing. The next sections cover what else was missing here.
+
+### Changes under pending writes, registrations and the DLQ
+
+`evals/visibility/transitions.py` runs Go→Go, Go→Rust, Rust→Go and Rust→Rust on the same rows, one owner after the other, and requires equal traces. Its groups are `inflight`, `registration`, `public` and `bootstrap`, one job each.
+
+A write reads `system.secondaryVisibilityWritingMode` once, when it starts:
+
+- A held bulk write that succeeds reaches the stores selected at its start, whatever the mode is by then.
+- A rejected one leaves the task pending, outside the DLQ. The retry reads the mode again. From `dual` to `off` after a rejection by the secondary, the secondary never gets this update. From `dual` to `on` after a rejection by the primary, the primary does not.
+- The next owner of a retained task uses the mode that holds then.
+
+Conflicting types of one attribute, where the secondary cannot decode the value:
+
+- By default the task stays pending. Repairing the registration is enough, and it drains.
+- With `history.TaskDLQInternalErrors` the primary is written and the task moves to the DLQ. Repairing the registration does not repair the secondary.
+
+#### When an explicit backfill is required
+
+| Situation | Is it repaired without help? | Repair |
+|---|---|---|
+| Mode changed back to `dual` after `off` or `on` | No | Refresh the workflow tasks (History `RefreshWorkflowTasks`, as `tdbg workflow refresh-tasks`) while in `dual`, or wait for a later write of the workflow |
+| Write rejected, and the mode then excludes that store | No | The same |
+| Conflicting type, task still pending | Yes, once the registration is repaired | None |
+| Conflicting type, task in the DLQ | No | Repair the registration, then merge the DLQ. A later write of the workflow also repairs its document |
+
+Refreshing made both documents of three running workflows equal, including their versions. Closed workflows were not tested. A DLQ task that is enqueued after a newer write does not replace the newer values.
+
+#### Search attribute registration
+
+Rust's OperatorService stored every custom attribute as a namespace alias. Go does so only for SQL stores, or with `frontend.enableElasticsearchNamespaceSearchAttributeAliases`. For an Elasticsearch store it extends the index mapping and the cluster metadata, and this needs a cluster-level role. `operator/search_attributes.rs` now follows Go for each store.
+
+- Removal only unregisters. The field stays in the mappings. In a dual setup Go changes the registration of the primary index only, and the secondary keeps its entry. Rust does the same.
+- Servers cache registrations for 60 s. Until then History rejects a new attribute with `BadSearchAttributes`. [Run 53185629425](https://github.com/auenkr/temporal-rs/actions/runs/53185629425) shows it for both languages. `system.forceSearchAttributesCacheRefreshOnRead` avoids the wait, for tests.
+- A cache ignores a metadata row whose version is not higher than its own.
+
+#### Polled tokens through the public Frontend
+
+Go and Rust Frontend with Matching, each with all four History pairs: two polled tokens completed their workflows, and repeating one returned NotFound. The third timed out while History was replaced. The next owner delivered it as attempt 2, rejected the old token with NotFound and accepted the new one. Events, close status, HistoryLength and StateTransitionCount were equal.
+
+### Concurrent first start of several services
+
+Services that start together on an empty database all find no row in `cluster_metadata_info`. Each makes up a cluster ID and writes version 0. One write wins. In pinned Go (`initCurrentClusterMetadataRecord` in `go/temporal/fx.go`) the retry of the others then finds another cluster ID, an immutable field, and the server exits with "failed to initialize current cluster metadata". A restart succeeds. This is not a fixture problem: any deployment with one process per service can hit it, and the Rust server did in runs 53185629425 and [53187957106](https://github.com/auenkr/temporal-rs/actions/runs/53187957106).
+
+Rust deliberately differs from Go here. After a failed creation, `startup/cluster.rs` reads the row again and continues as if it had started later, with the same warnings for settings that differ and the persisted values. Without a row, the original error is returned. A rejected update of an existing row is still an error, as in Go, so servers that start together with a changed configuration can still collide and need a restart.
+
+The `bootstrap` group forces the order without History: an `EXCLUSIVE` table lock lets both services read but not write, and the second is stopped with SIGSTOP until the first has committed. The sequential owner cases still wait for the row before they start History, because Go needs that.
+
+#### Evidence
+
+- [Run 53188154553](https://github.com/auenkr/temporal-rs/actions/runs/53188154553) passed every job at `302cd125014d2b2e35b004a955dfeb4a4b0a61cf`, before the startup fix: in-flight writes, registrations with the DLQ, the public Frontend, and the older single-store, TLS, dual-store and lost-response comparison.
+- [Run 53189668825](https://github.com/auenkr/temporal-rs/actions/runs/53189668825) passed every job at `309f88fc200a97d278fa19fa6777171c5f7746fa`, with the startup fix (`3228c4511`) and the `bootstrap` group. As the second server, Go exited in both pairs and joined after a restart. Rust went on in both pairs. The row of the first server was unchanged, and the other shard count was reported each time.
+
+Not covered: backfill of closed workflows, bulk writes whose connection is lost while the mode changes, a concurrent first start on Cassandra or MySQL, servers that update an existing metadata row at the same time, multi-node clusters, and AWS request signing.

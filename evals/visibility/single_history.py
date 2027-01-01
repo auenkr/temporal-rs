@@ -24,6 +24,31 @@ routes = {}
 mirror = False
 
 
+class Hold:
+    """Keeps the bulk requests to one store until it is released, then forwards or rejects them.
+
+    Later requests are forwarded, or rejected as well if `always` is set."""
+    def __init__(self, reject=False, always=False):
+        self.reject = reject
+        self.always = always
+        self.arrived = threading.Event()
+        self.released = threading.Event()
+        self.rejected = []
+
+
+def bulk_actions(body):
+    """The operation and target of every action in a bulk request."""
+    actions = []
+    lines = iter(body.splitlines())
+    for line in lines:
+        if line.strip():
+            (operation, target), = json.loads(line).items()
+            actions.append((operation, target))
+            if operation != 'delete':
+                next(lines)
+    return actions
+
+
 class Recorder(http.server.BaseHTTPRequestHandler):
     """Loopback-only pass-through. Record returned bulk items without changing requests."""
     def forward(self):
@@ -57,6 +82,27 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             route['held'] = (gone, time.monotonic() - start)
             if gone:
                 self.close_connection = True
+                return
+        hold = (route or {}).get('holds', {}).get(port) if operation == '_bulk' else None
+        if hold:
+            # Shorter than the 30 s that both servers wait for an acknowledgement.
+            late = hold.released.is_set()
+            hold.arrived.set()
+            assert hold.released.wait(25), 'held bulk request was not released'
+            if hold.always or (hold.reject and not late):
+                plain = gzip.decompress(body) if self.headers.get('Content-Encoding') == 'gzip' else body
+                actions = bulk_actions(plain)
+                hold.rejected += [target['_id'] for _, target in actions]
+                error = {'type': 'mapper_parsing_exception', 'reason': 'rejected by the fixture'}
+                payload = json.dumps({'took': 1, 'errors': True, 'items': [
+                    {name: {'_index': target['_index'], '_id': target['_id'], 'status': 400, 'error': error}}
+                    for name, target in actions]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('X-Elastic-Product', 'Elasticsearch')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
                 return
         omit = {'connection', 'transfer-encoding', 'content-length', 'host'}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in omit}
@@ -524,6 +570,24 @@ def field_types(index, port):
     return {name: field.get('type') for name, field in es(f'/{index}/_mapping', port=port)[index]['mappings']['properties'].items()}
 
 
+def register(db, config, attributes):
+    """Store custom search attributes of each index before any History owner starts."""
+    # The first server on a database stores the metadata row of its cluster.
+    query = "SELECT encode(data,'hex') FROM cluster_metadata_info WHERE cluster_name='active'"
+    with (results / f'{db}-bootstrap.log').open('w') as log:
+        with services(config, log, 'matching') as proc:
+            deadline = time.monotonic() + 45
+            while not (row := sql(db, query)):
+                assert time.monotonic() < deadline and proc.poll() is None, log.name
+                time.sleep(.2)
+            time.sleep(5)
+    row = sql(db, query)
+    sql(db, 'TRUNCATE cluster_membership')
+    for index, types in attributes.items():
+        row = helper('attributes', row, index, types)
+    sql(db, f"UPDATE cluster_metadata_info SET data=decode('{row}','hex') WHERE cluster_name='active'")
+
+
 def live_case(first, second):
     """Change the writing mode under running owners while the two indexes disagree on custom attributes.
 
@@ -538,20 +602,7 @@ def live_case(first, second):
         **base, 'EvalRoute': {'type': 'keyword'}, 'EvalCount': {'type': 'long'}}}})
     es('/' + indexes[1], {'mappings': {'properties': {**base, 'EvalCount': {'type': 'keyword'}}}}, port=19202)
     config = dual_config(db, indexes)
-    # The first server on a database stores the metadata row of its cluster.
-    query = "SELECT encode(data,'hex') FROM cluster_metadata_info WHERE cluster_name='active'"
-    with (results / f'{db}-bootstrap.log').open('w') as log:
-        with services(config, log, 'matching') as proc:
-            deadline = time.monotonic() + 45
-            while not (row := sql(db, query)):
-                assert time.monotonic() < deadline and proc.poll() is None, log.name
-                time.sleep(.2)
-            time.sleep(5)
-    row = sql(db, query)
-    sql(db, 'TRUNCATE cluster_membership')
-    row = helper('attributes', row, indexes[0], 'EvalRoute=Keyword,EvalCount=Int')
-    row = helper('attributes', row, indexes[1], 'EvalCount=Keyword')
-    sql(db, f"UPDATE cluster_metadata_info SET data=decode('{row}','hex') WHERE cluster_name='active'")
+    register(db, config, {indexes[0]: 'EvalRoute=Keyword,EvalCount=Int', indexes[1]: 'EvalCount=Keyword'})
     for i, index in enumerate(indexes):
         assert 'Keyword01' not in field_types(index, 19200 + 2*i)
     dynamic = tmp / 'single-dynamic.yaml'
@@ -984,77 +1035,79 @@ seed = {doc: int(task) for doc, task in (row.split() for row in (results / 'part
 neighbor, = [doc for doc in seed if doc.startswith('123~')]
 failures = {doc: task for doc, task in seed.items() if doc != neighbor}
 assert len(failures) == 2
-good_version, bad_version = (results / 'pending.ids').read_text().splitlines()
-good, bad = sql('visibility_eval', "SELECT workflow_id || '~' || trim(run_id) FROM executions_visibility ORDER BY _version").splitlines()
-with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder:
-    threading.Thread(target=recorder.serve_forever, daemon=True).start()
-    try:
-        with frontend_routes():
-            dual_case('go', 'rust', 1)
-            dual_case('rust', 'go', 0)
-            dual_case('go', 'go', 1, inline=True)
-            dual_case('rust', 'rust', 1, inline=True)
-            # These groups share no state. Report every failure of a run, and fail it.
-            broken = []
 
-            def attempt(case, *args):
-                try:
-                    return case(*args)
-                except Exception:
-                    traceback.print_exc()
-                    broken.append((case.__name__, args))
-                    routes[19214].update(dual=False, target=None, down=None)
+if __name__ == '__main__':
+    good_version, bad_version = (results / 'pending.ids').read_text().splitlines()
+    good, bad = sql('visibility_eval', "SELECT workflow_id || '~' || trim(run_id) FROM executions_visibility ORDER BY _version").splitlines()
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder:
+        threading.Thread(target=recorder.serve_forever, daemon=True).start()
+        try:
+            with frontend_routes():
+                dual_case('go', 'rust', 1)
+                dual_case('rust', 'go', 0)
+                dual_case('go', 'go', 1, inline=True)
+                dual_case('rust', 'rust', 1, inline=True)
+                # These groups share no state. Report every failure of a run, and fail it.
+                broken = []
 
-            live = [attempt(live_case, *pair) for pair in [('go', 'rust'), ('rust', 'go')]]
-            closed = [attempt(matching_handoff, first, second, completer) for completer in ('go', 'rust')
-                      for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]]
-            assert not broken, broken
-            assert live[0] == live[1], live
-            print('Live writing mode and divergent mapping parity', live[0])
-            assert all(rows == closed[0] for rows in closed), closed
-            print('Completion of polled workflow tasks by both History languages', closed[0])
-        go = compare('go')
-        rust = compare('rust')
-        assert go == rust
-        print('Single-store History restart parity', go)
-        go_rust = replace_owner('go', 'rust')
-        rust_go = replace_owner('rust', 'go')
-        assert go_rust == rust_go
-        print('Bidirectional History handoff parity', go_rust)
-        baseline = replace_owner('go', 'go', 'admin')
-        for first, second in [('go', 'rust'), ('rust', 'go')]:
-            assert replace_owner(first, second, 'admin') == baseline
-        print('AdminService merge handoff parity', baseline)
-        baseline = partial_merge('go', 'go')
-        for first, second in [('go', 'rust'), ('rust', 'go')]:
-            assert partial_merge(first, second) == baseline
-        print('Bounded AdminService merge handoff parity', baseline)
-        baseline = partial_merge('go', 'go', active=True)
-        for first, second in [('go', 'rust'), ('rust', 'go')]:
-            assert partial_merge(first, second, active=True) == baseline
-        print('Active multi-batch AdminService handoff parity', baseline)
-        baseline = partial_merge('go', 'go', active=True, before_delete=True)
-        for first, second in [('go', 'rust'), ('rust', 'go')]:
-            assert partial_merge(first, second, active=True, before_delete=True) == baseline
-        print('Pre-delete AdminService handoff parity', baseline)
-        baseline = partial_merge('go', 'go', active=True, before_delete=True, lose_add=True)
-        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
-            assert partial_merge(first, second, active=True, before_delete=True, lose_add=True) == baseline
-        print('Lost AddTasks response handoff parity', baseline)
-        close_case = dict(active=True, before_delete=True, lose_add=True, close=True)
-        baseline = partial_merge('go', 'go', **close_case)
-        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
-            assert partial_merge(first, second, **close_case) == baseline
-        print('Termination before lost AddTasks retry parity', baseline)
-        live_case = dict(active=True, before_delete=True, lose_add=True, live=True)
-        baseline = partial_merge('go', 'go', **live_case)
-        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
-            assert partial_merge(first, second, **live_case) == baseline
-        print('Live upsert before lost AddTasks retry parity', baseline)
-        removal_case = dict(live_case, remove=True)
-        baseline = partial_merge('go', 'go', **removal_case)
-        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
-            assert partial_merge(first, second, **removal_case) == baseline
-        print('Search attribute removal before lost AddTasks retry parity', baseline)
-    finally:
-        recorder.shutdown()
+                def attempt(case, *args):
+                    try:
+                        return case(*args)
+                    except Exception:
+                        traceback.print_exc()
+                        broken.append((case.__name__, args))
+                        routes[19214].update(dual=False, target=None, down=None)
+
+                live = [attempt(live_case, *pair) for pair in [('go', 'rust'), ('rust', 'go')]]
+                closed = [attempt(matching_handoff, first, second, completer) for completer in ('go', 'rust')
+                          for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]]
+                assert not broken, broken
+                assert live[0] == live[1], live
+                print('Live writing mode and divergent mapping parity', live[0])
+                assert all(rows == closed[0] for rows in closed), closed
+                print('Completion of polled workflow tasks by both History languages', closed[0])
+            go = compare('go')
+            rust = compare('rust')
+            assert go == rust
+            print('Single-store History restart parity', go)
+            go_rust = replace_owner('go', 'rust')
+            rust_go = replace_owner('rust', 'go')
+            assert go_rust == rust_go
+            print('Bidirectional History handoff parity', go_rust)
+            baseline = replace_owner('go', 'go', 'admin')
+            for first, second in [('go', 'rust'), ('rust', 'go')]:
+                assert replace_owner(first, second, 'admin') == baseline
+            print('AdminService merge handoff parity', baseline)
+            baseline = partial_merge('go', 'go')
+            for first, second in [('go', 'rust'), ('rust', 'go')]:
+                assert partial_merge(first, second) == baseline
+            print('Bounded AdminService merge handoff parity', baseline)
+            baseline = partial_merge('go', 'go', active=True)
+            for first, second in [('go', 'rust'), ('rust', 'go')]:
+                assert partial_merge(first, second, active=True) == baseline
+            print('Active multi-batch AdminService handoff parity', baseline)
+            baseline = partial_merge('go', 'go', active=True, before_delete=True)
+            for first, second in [('go', 'rust'), ('rust', 'go')]:
+                assert partial_merge(first, second, active=True, before_delete=True) == baseline
+            print('Pre-delete AdminService handoff parity', baseline)
+            baseline = partial_merge('go', 'go', active=True, before_delete=True, lose_add=True)
+            for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+                assert partial_merge(first, second, active=True, before_delete=True, lose_add=True) == baseline
+            print('Lost AddTasks response handoff parity', baseline)
+            close_case = dict(active=True, before_delete=True, lose_add=True, close=True)
+            baseline = partial_merge('go', 'go', **close_case)
+            for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+                assert partial_merge(first, second, **close_case) == baseline
+            print('Termination before lost AddTasks retry parity', baseline)
+            live_case = dict(active=True, before_delete=True, lose_add=True, live=True)
+            baseline = partial_merge('go', 'go', **live_case)
+            for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+                assert partial_merge(first, second, **live_case) == baseline
+            print('Live upsert before lost AddTasks retry parity', baseline)
+            removal_case = dict(live_case, remove=True)
+            baseline = partial_merge('go', 'go', **removal_case)
+            for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+                assert partial_merge(first, second, **removal_case) == baseline
+            print('Search attribute removal before lost AddTasks retry parity', baseline)
+        finally:
+            recorder.shutdown()

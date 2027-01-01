@@ -10,6 +10,7 @@ workflow="$history/src/shard/tests/workflow_tasks.rs"
 cat evals/elasticsearch_postgres.rs >> "$workflow"
 cp evals/elasticsearch_queue_errors.rs "$history/src/shard/tests/queues/elasticsearch_queue_errors.rs"
 printf '\nmod elasticsearch_queue_errors;\n' >> "$history/src/shard/tests/queues.rs"
+if [[ -n "${TRANSITIONS:-}" ]]; then exit; fi
 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
   shard::tests::queues::elasticsearch_queue_errors::visibility_joined_failures -- --exact --nocapture | tee ../results/queue-rust.log
 grep '^visibility-' ../results/queue-rust.log >../results/queue-rust.txt
