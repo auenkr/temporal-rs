@@ -1048,10 +1048,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				continue
 			}
 			if holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" {
-				if len(suppressed) != 2 || suppressed[0] >= suppressed[1] || suppressed[1] >= r.firstID.Load() {
-					return fmt.Errorf("unexpected bootstrap HIGH tasks %v", suppressed)
+				count := 2
+				if os.Getenv("RAW_COMPLETED") == "true" {
+					count = 3 // start, workflow task started, completion
 				}
 				fmt.Printf("bootstrap suppressed HIGH payloads=%v\n", suppressed)
+				if len(suppressed) != count || suppressed[count-1] >= r.firstID.Load() {
+					return fmt.Errorf("unexpected bootstrap HIGH tasks %v", suppressed)
+				}
+				for i := 1; i < count; i++ {
+					if suppressed[i-1] >= suppressed[i] {
+						return fmt.Errorf("unordered bootstrap HIGH tasks %v", suppressed)
+					}
+				}
 			}
 			select {
 			case <-r.release:
