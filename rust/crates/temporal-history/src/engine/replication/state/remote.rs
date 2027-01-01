@@ -134,11 +134,16 @@ impl RootBatch {
         let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
         if attrs.workflow_task_completed_event_id != task
             || attrs.activity_id.is_empty()
-            || attrs.activity_type.as_ref().is_none_or(|ty| ty.name.is_empty())
+            || attrs
+                .activity_type
+                .as_ref()
+                .is_none_or(|ty| ty.name.is_empty())
             || attrs.session_options.is_some()
             || attrs.use_workflow_build_id
         {
-            return Err(Error::invalid_argument("invalid completed activity schedule"));
+            return Err(Error::invalid_argument(
+                "invalid completed activity schedule",
+            ));
         }
         Ok(())
     }
@@ -192,7 +197,13 @@ impl RootBatch {
                 if task.event_type() == EventType::WorkflowTaskScheduled =>
             {
                 let id = Self::parallel_result(start, done)?;
-                let remaining = if id == a { b } else if id == b { a } else { return Err(invalid()) };
+                let remaining = if id == a {
+                    b
+                } else if id == b {
+                    a
+                } else {
+                    return Err(invalid());
+                };
                 WorkflowTaskScheduledEventAttributes::of(task)?;
                 *completed += 1;
                 Ok(Self::ParallelRemaining(remaining, task.event_id))
@@ -224,7 +235,9 @@ impl RootBatch {
                 match (attrs.attempt, attrs.last_failure.as_ref()) {
                     (1, None) => {}
                     (2, Some(failure)) => {
-                        let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
+                        let event = previous
+                            .filter(|e| e.event_id == schedule)
+                            .ok_or_else(invalid)?;
                         let policy = ActivityTaskScheduledEventAttributes::of(event)?
                             .retry_policy
                             .as_ref()
@@ -261,7 +274,13 @@ impl RootBatch {
             | (Self::TaskStart | Self::InputReceived(_), [_])
             | (Self::TaskCompletion | Self::InputCompletion(_), [_, _]) => {
                 let next = self.validate(batch, WorkflowExecutionStatus::Completed, last, "")?;
-                if matches!(next, Self::TaskStart | Self::TaskCompletion | Self::InputCompletion(_) | Self::Closed) {
+                if matches!(
+                    next,
+                    Self::TaskStart
+                        | Self::TaskCompletion
+                        | Self::InputCompletion(_)
+                        | Self::Closed
+                ) {
                     Ok(next)
                 } else {
                     Err(invalid())
@@ -1906,10 +1925,12 @@ impl WorkflowApi {
             && !linked
             && !child
             && !successor
-            && (completed_activities || matches!(
-                (status, last.event_id),
-                (WorkflowExecutionStatus::Terminated, 3) | (WorkflowExecutionStatus::Completed, 5)
-            ))
+            && (completed_activities
+                || matches!(
+                    (status, last.event_id),
+                    (WorkflowExecutionStatus::Terminated, 3)
+                        | (WorkflowExecutionStatus::Completed, 5)
+                ))
             && namespace.active_cluster_name() == services.clusters.current_cluster_name()
             && namespace.immediately_follows_version(last.version);
         if !namespace.is_global()

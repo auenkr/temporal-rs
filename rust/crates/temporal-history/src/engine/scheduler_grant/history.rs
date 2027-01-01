@@ -19,7 +19,11 @@ pub(super) async fn receipt(
     let invalid = || Error::invalid_argument("missing or stale scheduler history evidence");
     let services = shard.services();
     let manager = &services.execution_manager;
-    let shard_id = workflow_shard(&target.namespace_id, &target.workflow_id, services.config.shard_count);
+    let shard_id = workflow_shard(
+        &target.namespace_id,
+        &target.workflow_id,
+        services.config.shard_count,
+    );
     let lookup = WorkflowKeyRequest {
         shard_id,
         namespace_id: target.namespace_id.clone(),
@@ -69,7 +73,8 @@ pub(super) async fn receipt(
         remaining = remaining.checked_sub(page.size).ok_or_else(invalid)?;
         let empty = page.history_events.is_empty();
         for event in page.history_events {
-            if event.event_id != next || next > tip.event_id
+            if event.event_id != next
+                || next > tip.event_id
                 || event.version != version_history::event_version(branch, next)?
             {
                 return Err(invalid());
@@ -95,22 +100,32 @@ pub(super) async fn receipt(
     let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = first else {
         return Err(invalid());
     };
-    let registration = temporal_chasm::nexus::generate_callback(reference.serialize(), action, true);
-    if start.workflow_id != target.workflow_id || start.original_execution_run_id != target.run_id
+    let registration =
+        temporal_chasm::nexus::generate_callback(reference.serialize(), action, true);
+    if start.workflow_id != target.workflow_id
+        || start.original_execution_run_id != target.run_id
         || start.first_execution_run_id != target.run_id
         || start.completion_callbacks.as_slice() != [registration]
     {
         return Err(invalid());
     }
     let close = last.ok_or_else(invalid)?;
-    let Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) = close.attributes.as_ref() else {
+    let Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) =
+        close.attributes.as_ref()
+    else {
         return Err(invalid());
     };
     if close.event_time.is_none() || close.event_time != info.close_time {
         return Err(invalid());
     }
-    let payload = completed.result.as_ref().and_then(|result| result.payloads.first());
-    eprintln!("scheduler history receipt {action} {} {shard_id} {} {pages}", target.run_id, close.event_id);
+    let payload = completed
+        .result
+        .as_ref()
+        .and_then(|result| result.payloads.first());
+    eprintln!(
+        "scheduler history receipt {action} {} {shard_id} {} {pages}",
+        target.run_id, close.event_id
+    );
     Ok(ChasmNexusCompletion {
         request_id: action.to_owned(),
         close_time: close.event_time,

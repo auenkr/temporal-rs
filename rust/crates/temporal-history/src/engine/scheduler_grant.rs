@@ -2,7 +2,7 @@
 mod history;
 mod postgres;
 use super::*;
-pub(super) use postgres::{validate_callback_task, routed_target};
+pub(super) use postgres::{routed_target, validate_callback_task};
 use prost::Message;
 use std::fs::{self, File};
 use std::io::Write;
