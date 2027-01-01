@@ -18,6 +18,7 @@ type counterEviction struct {
 	cold     bool
 	victim   string
 	overload bool
+	late     *lateOverload
 	lastHot  int64
 	departed map[string]int64
 	retained string
@@ -34,6 +35,9 @@ func (b *reconnectBatch) initialCount() int {
 func (b *reconnectBatch) refillCount() int {
 	if b.fair != nil && b.fair.eviction != nil {
 		if b.fair.eviction.cold {
+			if b.fair.eviction.late != nil {
+				return 2 + hotExtra
+			}
 			return 4 + hotExtra
 		}
 		return 4 // leave a single last receipt after concurrent waves
@@ -47,6 +51,15 @@ func (e *counterEviction) key(index int) string {
 			index = (index + 37) % counterLimit
 		}
 		return fmt.Sprintf("tie-%03d", index)
+	}
+	if e.late != nil && index >= probeEnd-2 {
+		switch index {
+		case lateStart:
+			return e.evicted
+		case lateStart + 1:
+			return "fresh"
+		}
+		return "promoted"
 	}
 	if e.victim != "" && index >= probeEnd {
 		return "promoted"

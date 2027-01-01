@@ -86,7 +86,7 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 	}
 	b.fair.keys[id] = key
 	b.runs = append(b.runs, b.env.Client.GetWorkflow(ctx, id, res.RunId))
-	if b.streaming() && len(b.runs) > probeEnd {
+	if b.streaming() && len(b.runs) > b.initialCount()+b.refillCount() {
 		// Completed rows may already be deleted. The next snapshot waits for
 		// this specific pending workflow and checks its stored bytes.
 		return nil
@@ -131,6 +131,11 @@ func (f *fairCleanup) checkAck(phase string, info *persistence.TaskQueueInfo) er
 			return fmt.Errorf("%s expected three persisted counters %v at zero ack, got %v ack=%v", phase, want, entries, ack)
 		}
 		fmt.Printf("fair persisted phase=%s counters=%v\n", phase, got)
+	}
+	if phase == "late-stop" || phase == "late-rejoin" {
+		if err := f.checkLateCheckpoint(phase, info, ack); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("fair checkpoint phase=%s ack=%v max=%v\n", phase, ack, f.last)
 	if ack.less(f.ack) || f.last.less(ack) {
@@ -225,7 +230,9 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 		}
 	}
 	keyCount := 3
-	if f.restore && (f.eviction == nil || !f.eviction.load) {
+	if b.streaming() && f.eviction.late != nil {
+		keyCount = 2
+	} else if f.restore && (f.eviction == nil || !f.eviction.load) {
 		keyCount = 4
 	}
 	// The drain crosses the same pending count again after overload.
