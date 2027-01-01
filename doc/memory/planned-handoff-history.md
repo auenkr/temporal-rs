@@ -90,8 +90,8 @@ Branch `wip/jan02-handoff-history-activities` starts at ca214427e198f38f31add232
 - Step 2 cannot attribute a release. The live Matching drain and re-executed transfer tasks can both unbind a run. In four of ten jobs, all on PostgreSQL, no bindings were left by the first read after History returned.
 - Step 1 never had bindings left to recover after the History replacement. Replay there is a duplicate. Step 3 is the recovery evidence.
 - Step 3 covers only the return Matching direction within a job. The matrix covers both languages in each role.
-- Matching is always replaced before History in the stranded rounds. The reverse order, and stopping both at once, are not covered.
+- Matching is always replaced before History in the stranded rounds. The reverse order is covered in [running and retrying activities](planned-handoff-running.md). Stopping both at once is not covered.
 - Each worker has one pinned version. Current or ramping versions, routing changes, version changes during a drain and auto-upgrade behavior are not covered.
-- Activities are queued only. Started, heartbeating, retrying or timed-out activities are not covered.
+- Activities are queued only. Started, heartbeating and retrying activities are covered in [the follow-up](planned-handoff-running.md). Timed-out activities are not covered.
 - Cassandra, single-session workers, multiple partitions, multiple hosts, abrupt exits, overlapping owners and actual key reuse are not covered.
 - The guard, allocation counts and completeness flag remain eval inputs. No server code or default changed.
