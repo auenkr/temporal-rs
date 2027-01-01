@@ -41,7 +41,7 @@ with (root / "methods.tsv").open("w") as out:
             print(owner, path, ",".join(sorted(codes)), sep="\t", file=out)
             if owner == "go" and name == "DescribeSchedule":
                 expected.add("FailedPrecondition")
-            if owner == "rust" and name == "StartActivityExecution":
+            if owner == "rust" and name in {"StartActivityExecution", "PauseActivityExecution", "UpdateActivityExecutionOptions"}:
                 expected.add("Unimplemented")
             if codes != expected:
                 failed.append((owner, name, codes, expected))

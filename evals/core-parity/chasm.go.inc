@@ -9,6 +9,7 @@ import (
 	activity "go.temporal.io/api/activity/v1"
 	common "go.temporal.io/api/common/v1"
 	e "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	schedule "go.temporal.io/api/schedule/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	workflow "go.temporal.io/api/workflow/v1"
@@ -35,7 +36,7 @@ import (
 
 type methodProbe struct {
 	env           *Env
-	db, owner, ns string
+	owner, ns string
 	conn          *grpc.ClientConn
 	trace         *json.Encoder
 	phase         string
@@ -57,7 +58,7 @@ func CHASMMethods(owner string) Scenario {
 			return err
 		}
 		defer file.Close()
-		p := &methodProbe{env: env, owner: owner, db: db, ns: ns.NamespaceInfo.Id, trace: json.NewEncoder(file), phase: "initial"}
+		p := &methodProbe{env: env, owner: owner, ns: ns.NamespaceInfo.Id, trace: json.NewEncoder(file), phase: "initial"}
 		if err := p.open(ctx); err != nil {
 			return err
 		}
@@ -146,13 +147,39 @@ func (p *methodProbe) activities(ctx context.Context) error {
 	if err != nil || again.GetFrontendResponse().GetRunId() != run {
 		return fmt.Errorf("start replay: %v %v", again, err)
 	}
-	desc := &a.DescribeActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, IncludeOutcome: true}}
-	_, err = c.PauseActivityExecution(ctx, &a.PauseActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.PauseActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, RequestId: uuid.NewString(), Identity: "probe", Reason: "pause"}})
-	if err != nil {
+	pause := func() error {
+		_, err := c.PauseActivityExecution(ctx, &a.PauseActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.PauseActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, RequestId: uuid.NewString(), Identity: "probe", Reason: "pause"}})
 		return err
 	}
+	err = pause()
+	if p.owner == "go" && err != nil || p.owner == "rust" && (status.Code(err) != codes.Unimplemented || status.Convert(err).Message() != "pause outside standalone retry") {
+		return fmt.Errorf("first dispatch pause %v", err)
+	}
+
+	// Establish the same retry state on both owners, independent of first-dispatch pause.
+	id = uuid.NewString()
+	start.FrontendRequest.ActivityId = id
+	start.FrontendRequest.TaskQueue.Name = id
+	start.FrontendRequest.RequestId = uuid.NewString()
+	start.FrontendRequest.RequestEagerExecution = true
+	start.FrontendRequest.RetryPolicy = &common.RetryPolicy{InitialInterval:durationpb.New(time.Minute),MaximumInterval:durationpb.New(time.Minute),BackoffCoefficient:2,MaximumAttempts:2}
+	retry,err:=c.StartActivityExecution(ctx,start)
+	run=retry.GetFrontendResponse().GetRunId()
+	task:=retry.GetFrontendResponse().GetEagerActivityTask()
+	if err!=nil||run==""||len(task.GetTaskToken())==0||task.GetAttempt()!=1{return fmt.Errorf("eager start %v %v",retry,err)}
+	cause:=&failure.Failure{Message:"retry me",FailureInfo:&failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo:&failure.ApplicationFailureInfo{Type:"Transient"}}}
+	_,err=p.env.Client.WorkflowService().RespondActivityTaskFailed(ctx,&wf.RespondActivityTaskFailedRequest{Namespace:ns,TaskToken:task.TaskToken,Identity:"probe",Failure:cause})
+	if err!=nil{return fmt.Errorf("retry failure %w",err)}
+	desc := &a.DescribeActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, IncludeOutcome: true}}
+	retrying,err:=c.DescribeActivityExecution(ctx,desc)
+	info:=retrying.GetFrontendResponse().GetInfo()
+	if err!=nil||info.GetAttempt()!=2||info.GetCurrentRetryInterval().AsDuration()!=time.Minute{return fmt.Errorf("retry %v %v",info,err)}
+	if err:=pause();err!=nil{return fmt.Errorf("pause retry %w",err)}
+	queue:=uuid.NewString()
+	changed,err:=c.UpdateActivityExecutionOptions(ctx,&a.UpdateActivityExecutionOptionsRequest{NamespaceId:p.ns,FrontendRequest:&wf.UpdateActivityExecutionOptionsRequest{Namespace:ns,ActivityId:id,RunId:run,Identity:"probe",RequestId:uuid.NewString(),ActivityOptions:&activity.ActivityOptions{TaskQueue:&tq.TaskQueue{Name:queue}},UpdateMask:&fieldmaskpb.FieldMask{Paths:[]string{"task_queue.name"}}}})
+	if err!=nil||changed.GetFrontendResponse().GetActivityOptions().GetTaskQueue().GetName()!=queue{return fmt.Errorf("queue update %v %v",changed,err)}
 	up, err := c.UpdateActivityExecutionOptions(ctx, &a.UpdateActivityExecutionOptionsRequest{NamespaceId: p.ns, FrontendRequest: &wf.UpdateActivityExecutionOptionsRequest{Namespace: ns, ActivityId: id, RunId: run, Identity: "probe", ActivityOptions: &activity.ActivityOptions{HeartbeatTimeout: durationpb.New(20 * time.Second)}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}}})
-	if err != nil || up.GetFrontendResponse().GetActivityOptions().GetHeartbeatTimeout().AsDuration() != 20*time.Second {
+	if p.owner=="go" && (err != nil || up.GetFrontendResponse().GetActivityOptions().GetHeartbeatTimeout().AsDuration() != 20*time.Second) || p.owner=="rust" && (status.Code(err)!=codes.Unimplemented || status.Convert(err).Message()!="standalone timer or policy update") {
 		return fmt.Errorf("update %v %v", up, err)
 	}
 	_, err = c.ResetActivityExecution(ctx, &a.ResetActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.ResetActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, KeepPaused: true, Identity: "probe"}})
@@ -162,7 +189,7 @@ func (p *methodProbe) activities(ctx context.Context) error {
 	check := func(ctx context.Context) error {
 		c := a.NewActivityServiceClient(p.conn)
 		state, err := c.DescribeActivityExecution(ctx, desc)
-		if err != nil || state.GetFrontendResponse().GetInfo().GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED {
+		if err != nil || state.GetFrontendResponse().GetInfo().GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED || state.GetFrontendResponse().GetInfo().GetAttempt()!=1 {
 			return fmt.Errorf("paused reset %v %v", state, err)
 		}
 		return nil
