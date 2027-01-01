@@ -184,3 +184,7 @@ checked-in evidence. Both workflows are manual after verification.
 rechecked all 22 methods with [tracked manual actions and range recovery](chasm-tracked-recovery.md).
 The additional CreateSchedule, PatchSchedule and DescribeSchedule calls
 exercise existing methods and leave the method count unchanged.
+
+[53167665960](https://github.com/auenkr/temporal-rs/actions/runs/53167665960)
+added [automatic fixed intervals and routed registration](chasm-routed-intervals.md)
+to the 22-method run. Both orders passed 24 additional interval calls each.

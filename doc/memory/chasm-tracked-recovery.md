@@ -71,3 +71,7 @@ to recheck the archived calls.
 passed on `1db930c5b131461e4e72631f89b39797b1a81206`, reproducing the
 342 RPC rows and both archives' 44 owner-method status sets. Both workflows
 returned to manual dispatch after verification.
+
+[Automatic intervals and routed registration](chasm-routed-intervals.md)
+supersedes the process-local admission design above. The new comparison
+uses a separate Go sender and a single live History owner per phase.

@@ -1211,11 +1211,19 @@ impl WorkflowApi {
         let mut request = active::tracked_request(&scheduler, b, key, Some(&last))?;
         // Go structuredRef includes the execution watermark. Only accept a
         // transition in this source history and reconstruct the full token.
-        if let Some(transition)=reference.execution_last_update {
-            temporal_chasm::transition_history::check_staleness(&info.transition_history,&transition).map_err(|_|invalid())?;
-            let mut checked=ComponentRef::root(key.clone(),archetype());
-            checked.execution_last_update=Some(transition);
-            request.completion_callbacks=vec![temporal_chasm::nexus::generate_callback(checked.serialize(),&b.request_id,true)];
+        if let Some(transition) = reference.execution_last_update {
+            temporal_chasm::transition_history::check_staleness(
+                &info.transition_history,
+                &transition,
+            )
+            .map_err(|_| invalid())?;
+            let mut checked = ComponentRef::root(key.clone(), archetype());
+            checked.execution_last_update = Some(transition);
+            request.completion_callbacks = vec![temporal_chasm::nexus::generate_callback(
+                checked.serialize(),
+                &b.request_id,
+                true,
+            )];
         }
         request.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::Fail);
         request.task_queue.as_mut().ok_or_else(invalid)?.kind = TaskQueueKind::Normal as i32;

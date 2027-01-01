@@ -1,8 +1,5 @@
 name: CHASM method evidence
 on:
-  push:
-    branches: [t3/chasm-routed-intervals]
-    paths: ["rust/**", "evals/core-parity/**", ".github/workflows/chasm-methods.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -68,11 +65,6 @@ jobs:
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd rust
           rustup toolchain install --no-self-update
-          mkdir -p ../results/formatted
-          for file in crates/temporal-chasm/src/scheduler/{active,completion,manual,retry}.rs crates/temporal-history/src/{engine/{scheduler,start,describe},workflow/mutable_state/callbacks/mutation}.rs; do
-            cp --parents "$file" ../results/formatted/
-            rustfmt --edition 2024 --config skip_children=true "../results/formatted/$file"
-          done
           sed -i '/^    ) -> Result<BufferedStart, ServiceError> {$/r crates/temporal-history/src/engine/scheduler_interval_fixture.rs.inc' crates/temporal-history/src/engine/scheduler.rs
           test "$(grep -c 17239 crates/temporal-history/src/engine/scheduler.rs)" = 1
           cargo build --locked -p temporal-server

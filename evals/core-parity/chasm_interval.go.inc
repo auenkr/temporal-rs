@@ -8,16 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-    "time"
+	"time"
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
-    e "go.temporal.io/api/enums/v1"
-    h "go.temporal.io/server/api/historyservice/v1"
-    persistence "go.temporal.io/server/api/persistence/v1"
-    "go.temporal.io/server/chasm"
-    s "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	e "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	h "go.temporal.io/server/api/historyservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	s "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -43,9 +43,13 @@ func (p *methodProbe) intervalCase(original string) crossCase {
 		p.trace = json.NewEncoder(f)
 		defer func() { p.trace = old; f.Close() }()
 		if phase == "seed" {
-            // Leave a full interval to create the three schedules on one UTC boundary.
-            select{case <-ctx.Done():return ctx.Err();case <-time.After(time.Until(time.Now().Truncate(5*time.Second).Add(5*time.Second))):}
-            for _, check := range checks {
+			// Leave a full interval to create the three schedules on one UTC boundary.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(time.Now().Truncate(5 * time.Second).Add(5 * time.Second))):
+			}
+			for _, check := range checks {
 				if err := check(ctx, "arm"); err != nil {
 					return err
 				}
@@ -95,39 +99,62 @@ func (r *intervalRelay) StartWorkflowExecution(ctx context.Context, req *wf.Star
 	}
 	defer conn.Close()
 	svc := wf.NewWorkflowServiceClient(conn)
-    // Read through a separate RPC connection. The relay never reads the
-    // History process's memory or the test database.
-    raw,action,err:=chasm.UnpackNexusCallbackToken(req.CompletionCallbacks[0].GetNexus().GetHeader()["temporal-callback-token"])
-    ref:=&persistence.ChasmComponentRef{}
-    if err!=nil||proto.Unmarshal(raw,ref)!=nil||ref.BusinessId!=id||ref.NamespaceId!=p.ns||action!=req.RequestId{return nil,status.Error(codes.InvalidArgument,"unexpected scheduler reference")}
-    source,err:=historyConn(ctx,grpc.WithDisableRetry())
-    if err!=nil{return nil,err}
-    defer source.Close()
-    desc,err:=h.NewHistoryServiceClient(source).DescribeMutableState(ctx,&h.DescribeMutableStateRequest{NamespaceId:p.ns,ArchetypeId:ref.ArchetypeId,Execution:&common.WorkflowExecution{WorkflowId:id,RunId:ref.RunId}})
-    if err!=nil{return nil,err}
-    snapshot:=desc.GetDatabaseMutableState()
-    inv:=&s.InvokerState{}
-    if snapshot.GetExecutionState().GetRunId()!=ref.RunId||proto.Unmarshal(snapshot.GetChasmNodes()["Invoker"].GetData().GetData(),inv)!=nil{return nil,status.Error(codes.InvalidArgument,"source mismatch")}
-    ready:=0
-    for _,b:=range inv.BufferedStarts{
-        if b.Attempt>0 && b.RunId=="" && b.Completed==nil && b.WorkflowId==req.WorkflowId && b.RequestId==action && !b.Manual{ready++}
-    }
-    if ready!=1{return nil,status.Error(codes.InvalidArgument,"not uniquely ready")}
-    transitions:=snapshot.GetExecutionInfo().GetTransitionHistory()
-    if len(transitions)==0{return nil,status.Error(codes.Internal,"missing source transitions")}
-    ref.ExecutionVersionedTransition=transitions[len(transitions)-1]
-    build:=func(ref *persistence.ChasmComponentRef)(*common.Callback,error){
-        data,err:=proto.Marshal(ref);if err!=nil{return nil,err}
-        return chasm.GenerateNexusCallback(data,action,true)
-    }
-    req.CompletionCallbacks[0],err=build(ref)
-    if err!=nil{return nil,err}
-    future:=proto.Clone(ref).(*persistence.ChasmComponentRef)
-    future.ExecutionVersionedTransition.TransitionCount+=1000000
-    bad:=proto.Clone(req).(*wf.StartWorkflowExecutionRequest)
-    bad.CompletionCallbacks[0],err=build(future)
-    if err!=nil{return nil,err}
-    if _,err:=svc.StartWorkflowExecution(ctx,bad);status.Code(err)!=codes.InvalidArgument||!strings.Contains(err.Error(),"scheduler registration mismatch"){return nil,status.Errorf(codes.Internal,"future transition accepted or wrong error: %v",err)}
+	// Read through a separate RPC connection. The relay never reads the
+	// History process's memory or the test database.
+	raw, action, err := chasm.UnpackNexusCallbackToken(req.CompletionCallbacks[0].GetNexus().GetHeader()["temporal-callback-token"])
+	ref := &persistence.ChasmComponentRef{}
+	if err != nil || proto.Unmarshal(raw, ref) != nil || ref.BusinessId != id || ref.NamespaceId != p.ns || action != req.RequestId {
+		return nil, status.Error(codes.InvalidArgument, "unexpected scheduler reference")
+	}
+	source, err := historyConn(ctx, grpc.WithDisableRetry())
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	desc, err := h.NewHistoryServiceClient(source).DescribeMutableState(ctx, &h.DescribeMutableStateRequest{NamespaceId: p.ns, ArchetypeId: ref.ArchetypeId, Execution: &common.WorkflowExecution{WorkflowId: id, RunId: ref.RunId}})
+	if err != nil {
+		return nil, err
+	}
+	snapshot := desc.GetDatabaseMutableState()
+	inv := &s.InvokerState{}
+	if snapshot.GetExecutionState().GetRunId() != ref.RunId || proto.Unmarshal(snapshot.GetChasmNodes()["Invoker"].GetData().GetData(), inv) != nil {
+		return nil, status.Error(codes.InvalidArgument, "source mismatch")
+	}
+	ready := 0
+	for _, b := range inv.BufferedStarts {
+		if b.Attempt > 0 && b.RunId == "" && b.Completed == nil && b.WorkflowId == req.WorkflowId && b.RequestId == action && !b.Manual {
+			ready++
+		}
+	}
+	if ready != 1 {
+		return nil, status.Error(codes.InvalidArgument, "not uniquely ready")
+	}
+	transitions := snapshot.GetExecutionInfo().GetTransitionHistory()
+	if len(transitions) == 0 {
+		return nil, status.Error(codes.Internal, "missing source transitions")
+	}
+	ref.ExecutionVersionedTransition = transitions[len(transitions)-1]
+	build := func(ref *persistence.ChasmComponentRef) (*common.Callback, error) {
+		data, err := proto.Marshal(ref)
+		if err != nil {
+			return nil, err
+		}
+		return chasm.GenerateNexusCallback(data, action, true)
+	}
+	req.CompletionCallbacks[0], err = build(ref)
+	if err != nil {
+		return nil, err
+	}
+	future := proto.Clone(ref).(*persistence.ChasmComponentRef)
+	future.ExecutionVersionedTransition.TransitionCount += 1000000
+	bad := proto.Clone(req).(*wf.StartWorkflowExecutionRequest)
+	bad.CompletionCallbacks[0], err = build(future)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := svc.StartWorkflowExecution(ctx, bad); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "scheduler registration mismatch") {
+		return nil, status.Errorf(codes.Internal, "future transition accepted or wrong error: %v", err)
+	}
 	altered := proto.Clone(req).(*wf.StartWorkflowExecutionRequest)
 	altered.WorkflowId += "-changed"
 	if _, err := svc.StartWorkflowExecution(ctx, altered); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "scheduler registration mismatch") {
