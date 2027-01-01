@@ -69,6 +69,7 @@ impl WorkflowApi {
             start,
         );
         // Applying a close event resolves retention before the first snapshot.
+        run.administrative_rebuild = true;
         run.provide_own_namespace()?;
         let (size, payloads, txn) = read_replay(
             shard.as_ref(),

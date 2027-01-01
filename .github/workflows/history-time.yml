@@ -1,6 +1,10 @@
 name: History time skipping
 on:
   workflow_dispatch:
+    inputs:
+      rebuild:
+        type: boolean
+        default: false
   push:
     branches: [wip/m3-history-time, wip/m3-history-time-writes, wip/m3-time-chain, wip/m2-hc-direct-*]
     paths: ['.github/workflows/history-time.yml', 'rust/**', 'evals/**']
@@ -29,6 +33,7 @@ jobs:
       DYNAMIC_CONFIG: ${{ github.workspace }}/bin/history-time.yaml
       RESULTS: ${{ github.workspace }}/logs
       HISTORY_TRACE: 'true'
+      TIME_REBUILD: ${{ inputs.rebuild || false }}
       EVALS_SCENARIO: history_time
       FRONTEND_IMPL: go
       MATCHING_IMPL: go
@@ -50,14 +55,24 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history -p temporal-server --check
+          if [[ "$TIME_REBUILD" == true ]]; then
+            rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset/repair,workflow/mutable_state/{mod,options,rebuild,reset,time_skipping,transaction}}.rs
+            gofmt -d ../evals/internal/scenarios/history_time_rebuild.go
+          else
+            cargo fmt -p temporal-history -p temporal-server --check
+          fi
           test -z "$(gofmt -l ../evals/internal/scenarios/history_time*.go ../evals/internal/scenarios/history_baseline.go ../evals/internal/scenarios/workflows.go ../evals/cmd/evals/main.go)"
           cargo build --locked -p temporal-server
-          cargo test --locked -p temporal-history --lib
+          if [[ "$TIME_REBUILD" == true ]]; then
+            cargo test --locked -p temporal-history --lib time_skipping_
+          else
+            cargo test --locked -p temporal-history --lib
+          fi
       - working-directory: go
         env:
           CGO_ENABLED: '0'
         run: |
+          if [[ "$TIME_REBUILD" == true ]]; then test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043; fi
           python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
           go build -overlay "$RUNNER_TEMP/history.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -68,6 +83,24 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
+          if [[ "$TIME_REBUILD" == true ]]; then
+            export EVALS_SCENARIO=history_time_write
+            for side in go rust; do
+              export HISTORY_IMPL="$side" DBNAME="temporal_rebuild_$side" VISIBILITY_DBNAME="visibility_rebuild_$side"
+              bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+              ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
+              jq -e '.status=="passed"' "$RESULTS/$side.json"
+              grep '^TIME_REBUILD ' "$RESULTS/$side.log" | grep -v '^TIME_REBUILD clock' > "$RESULTS/$side.txt"
+              test "$(wc -l < "$RESULTS/$side.txt")" = 32
+              if [[ "$side" == go ]]; then
+                grep '^TIME_REBUILD clock' "$RESULTS/$side.log" > "$RESULTS/options.txt"
+                test "$(wc -l < "$RESULTS/options.txt")" = 8
+                diff -u <(head -4 "$RESULTS/options.txt") <(tail -4 "$RESULTS/options.txt")
+              fi
+            done
+            diff -u "$RESULTS/"{go,rust}.txt
+            exit 0
+          fi
           rpc=/temporal.server.api.historyservice.v1.HistoryService/PollWorkflowExecutionTimeSkipping
           for side in go rust; do
             export HISTORY_IMPL="$side" DBNAME="temporal_history_time_$side" VISIBILITY_DBNAME="visibility_history_time_$side"
@@ -85,6 +118,7 @@ jobs:
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
           done
       - working-directory: evals
+        if: ${{ !inputs.rebuild }}
         shell: bash
         run: |
           export EVALS_SCENARIO=history_time_write RESULTS="$RESULTS/writes"

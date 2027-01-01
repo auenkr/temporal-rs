@@ -85,7 +85,7 @@ func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster,
 	}
 	admin := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+signed)
 	original := active.env
-	active.env = append(active.env, "TEMPORAL_AUTH_AUTHORIZER=default", "TEMPORAL_AUTH_CLAIM_MAPPER=default", "TEMPORAL_JWT_KEY_SOURCE1=file://"+keys)
+	policy := append(active.env, "TEMPORAL_AUTH_AUTHORIZER=default", "TEMPORAL_AUTH_CLAIM_MAPPER=default", "TEMPORAL_JWT_KEY_SOURCE1=file://"+keys)
 	frontend := func(call context.Context, label string) error {
 		if err := stopRestoreServer(active.frontend); err != nil {
 			return err
@@ -96,8 +96,46 @@ func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster,
 		}
 		return active.ready(call)
 	}
-	if err := frontend(admin, "policy"); err != nil {
-		return err
+	if os.Getenv("REAPPLY_NEXUS_LOSS") == "true" {
+		for _, phase := range []string{"dispatch", "retry", "cancel", "deny-cancel"} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				test := nexusLoss{phase: phase}
+				if phase == "deny-cancel" {
+					test.configure = func() (context.Context, error) {
+						active.env = policy
+						return admin, frontend(admin, "cancel-"+target)
+					}
+				}
+				if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, target, false, false, test); err != nil {
+					return fmt.Errorf("loss phase=%s target=%s: %w", phase, target, err)
+				}
+				fmt.Printf("Nexus loss verified phase=%s target=%s\n", phase, target)
+				if phase == "deny-cancel" && target == "RUST_SERVER" {
+					active.env = original
+					if err := frontend(ctx, "cancel-restored"); err != nil {
+						return err
+					}
+					if err := stopRestoreServer(active.peers[0]); err != nil {
+						return err
+					}
+					active.peers[0], err = active.launch(ctx, os.Getenv(target), "cancel-allowed", "history")
+					if err != nil {
+						return err
+					}
+					if err := awaitRestore(ctx, "allowed History ready", func(call context.Context) error {
+						_, err := fullLocalHistory(call, active.workflow, name, existing)
+						return err
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	} else {
+		active.env = policy
+		if err := frontend(admin, "policy"); err != nil {
+			return err
+		}
 	}
 	for _, owner := range []string{"GO_SERVER", "RUST_SERVER", "restore"} {
 		if owner != "GO_SERVER" {
@@ -140,17 +178,28 @@ func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster,
 }
 
 func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, sourceID, workerName, target string, buffered, synchronous bool) error {
+	return nexusDeliveryCase(suite, active, db, name, sourceID, workerName, target, buffered, synchronous, nexusLoss{})
+}
+
+type nexusLoss struct {
+	phase     string
+	configure func() (context.Context, error)
+}
+
+func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *workerCluster, name, sourceID, workerName, target string, buffered, synchronous bool, test nexusLoss) error {
 	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
 	defer cancel()
 	client := active.workflow
 	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
 	endpoint := worker.TaskQueue.Name
 	cross := workerName
-	move := os.Getenv("REAPPLY_NEXUS_POLICY") == "true" && name != cross && !buffered && !synchronous
+	move := test.phase == "" && os.Getenv("REAPPLY_NEXUS_POLICY") == "true" && name != cross && !buffered && !synchronous
 	hold := filepath.Join(os.Getenv("RESULTS"), "lookup.hold")
 	seen := filepath.Join(os.Getenv("RESULTS"), "lookup.seen")
 	if move {
 		workerName = name
+	}
+	if move || test.phase == "dispatch" {
 		if err := os.WriteFile(hold, nil, 0600); err != nil {
 			return err
 		}
@@ -166,6 +215,11 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return err
 	}
 	versionID := created.Endpoint.Version
+	remove := func() error {
+		_, err := operator.NewOperatorServiceClient(active.conn).DeleteNexusEndpoint(ctx, &operator.DeleteNexusEndpointRequest{Id: created.Endpoint.Id, Version: versionID})
+		time.Sleep(500 * time.Millisecond)
+		return err
+	}
 	var retired []*wf.PollNexusTaskQueueRequest
 	retarget := func(ns string) error {
 		retired = append(retired, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
@@ -241,7 +295,56 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		fmt.Printf("Nexus denial verified %s %v\n", target, cause)
 		return nil
 	}
-	if move {
+	replace := func() error {
+		key := uuid.MustParse(run.RunId)
+		row, err := db.sql(ctx, fmt.Sprintf("SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=8", key[:]))
+		if err != nil {
+			return err
+		}
+		version, err := strconv.ParseInt(row, 10, 64)
+		if err != nil {
+			return err
+		}
+		swap := resetSwap{target: target, nextID: 8}
+		return swap.replace(suite, active, db, start, run.RunId, version)
+	}
+	empty := func() error {
+		call, stop := context.WithTimeout(ctx, 20*time.Second)
+		window := time.AfterFunc(2*time.Second, stop)
+		wrong, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		early := window.Stop()
+		stop()
+		if early || ctx.Err() != nil || (err != nil && status.Code(err) != codes.Canceled) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
+			return fmt.Errorf("extra delivery %v: %v", wrong, err)
+		}
+		return nil
+	}
+	deleted := func() error {
+		if err := empty(); err != nil {
+			return err
+		}
+		h, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || len(h.GetEvents()) != 7 || h.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+			return fmt.Errorf("deleted start history %v: %v", h, err)
+		}
+		failed := h.Events[5].GetNexusOperationFailedEventAttributes()
+		cause := failed.GetFailure().GetCause()
+		if failed.GetScheduledEventId() != 5 || failed.GetRequestId() != scheduled.RequestId || cause.GetNexusHandlerFailureInfo().GetType() != "NOT_FOUND" || cause.GetMessage() != "endpoint not registered" {
+			return fmt.Errorf("deleted start failure %v", failed)
+		}
+		if err := replace(); err != nil {
+			return err
+		}
+		if err := empty(); err != nil {
+			return err
+		}
+		after, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || !proto.Equal(h, after) {
+			return fmt.Errorf("deleted start changed after replacement: %v %v", after, err)
+		}
+		return nil
+	}
+	if move || test.phase == "dispatch" {
 		until := time.Now().Add(4 * time.Second)
 		for {
 			if _, err := os.Stat(seen); err == nil {
@@ -252,14 +355,21 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		if err := retarget(cross); err != nil {
+		if test.phase == "dispatch" {
+			if err := remove(); err != nil {
+				return err
+			}
+		} else if err := retarget(cross); err != nil {
 			return err
 		}
 		if err := os.Remove(hold); err != nil {
 			return err
 		}
+		if test.phase == "dispatch" {
+			return deleted()
+		}
 	}
-	if workerName != name {
+	if workerName != name && test.phase == "" {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		window := time.AfterFunc(2*time.Second, stop)
 		wrong, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: "isolated-negative-control"})
@@ -300,8 +410,16 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 			return fmt.Errorf("start attempt=%d request=%v: %v", attempt, req, err)
 		}
 		if attempt == 1 && !synchronous {
+			if test.phase == "retry" {
+				if err := remove(); err != nil {
+					return err
+				}
+			}
 			if err := retry(job); err != nil {
 				return err
+			}
+			if test.phase == "retry" {
+				return deleted()
 			}
 			continue
 		}
@@ -352,17 +470,15 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 	}); err != nil {
 		return err
 	}
-	key := uuid.MustParse(run.RunId)
-	row, err := db.sql(ctx, fmt.Sprintf("SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=8", key[:]))
-	if err != nil {
-		return err
+	if test.configure != nil {
+		suite, err = test.configure()
+		if err != nil {
+			return err
+		}
+		ctx, cancel = context.WithTimeout(suite, 90*time.Second)
+		defer cancel()
 	}
-	version, err := strconv.ParseInt(row, 10, 64)
-	if err != nil {
-		return err
-	}
-	swap := resetSwap{target: target, nextID: 8}
-	if err := swap.replace(suite, active, db, start, run.RunId, version); err != nil {
+	if err := replace(); err != nil {
 		return err
 	}
 	task, err = poll()
@@ -395,7 +511,37 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 	}}); err != nil {
 		return fmt.Errorf("cancel command: %w", err)
 	}
-	if !buffered {
+	if test.phase == "cancel" || test.phase == "deny-cancel" {
+		kind, message := "UNAUTHORIZED", "permission denied"
+		if test.phase == "cancel" {
+			job, err := pollNexus()
+			if err != nil || job.GetRequest().GetCancelOperation().GetOperationToken() != "test-token" {
+				return fmt.Errorf("pending cancel %v: %v", job, err)
+			}
+			if err := remove(); err != nil {
+				return err
+			}
+			if err := retry(job); err != nil {
+				return err
+			}
+			kind, message = "NOT_FOUND", "endpoint not registered"
+		}
+		if err := empty(); err != nil {
+			return err
+		}
+		h, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || len(h.GetEvents()) < 11 {
+			return fmt.Errorf("cancel failure history %v: %v", h, err)
+		}
+		failed := h.Events[10].GetNexusOperationCancelRequestFailedEventAttributes()
+		f := failed.GetFailure()
+		if failed.GetScheduledEventId() != 5 || failed.GetRequestedEventId() != 10 || f.GetNexusHandlerFailureInfo().GetType() != kind || f.GetMessage() != message || !h.Events[10].WorkerMayIgnore {
+			return fmt.Errorf("cancel failure linkage %v", h.Events[10])
+		}
+		if err := finish(); err != nil {
+			return err
+		}
+	} else if !buffered {
 		job, err := pollNexus()
 		if err != nil || job.GetRequest().GetCancelOperation().GetOperationToken() != "test-token" {
 			return fmt.Errorf("cancel poll %v: %v", job.GetRequest(), err)

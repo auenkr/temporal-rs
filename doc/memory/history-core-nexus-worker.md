@@ -118,3 +118,31 @@ completion. Synchronous success and buffered completion (12 events)
 also passed in both namespaces. This covers cancellation under permissive
 policy. Denial during cancellation, endpoint deletion, HTTP callback
 ingress and Rust Frontend or Matching remain untested here.
+
+## Endpoint deletion and cancellation denial
+
+[Actions 53158906991](https://github.com/auenkr/temporal-rs/actions/runs/53158906991)
+passed `delivery-loss` at `147bd5a68e8d98e60980e6355cfad2729ca9ce80`
+against Go 6f1263af4. All four cases passed Go to Rust and Rust to Go.
+The policy and retarget controls above ran in the same job.
+
+* Delete by ID and version while lookup is held, or after receipt of the
+  first start before responding UNAVAILABLE. Both owners recorded NOT_FOUND
+  with message `endpoint not registered` linked to schedule 5 and its
+  request ID. All seven events survived replacement unchanged. Dedicated
+  two-second polls found no task before or after replacement.
+* After async start and sequential takeover, delete while the cancel task
+  is held and fail that attempt with UNAVAILABLE. The retry fails with
+  NOT_FOUND. For the policy case switch to configured default authorization
+  after async start and before takeover. Cancellation fails with UNAUTHORIZED
+  and `permission denied`. Neither case delivered another task during the
+  observation window.
+* Both failures produce an ignorable cancellation failure at 11 linking
+  schedule 5 and request 10. Delayed success via the original completion
+  reference still closes the operation. Duplicate completion returns
+  NotFound and the 13-event history remains unchanged.
+
+No runtime divergence was observed. Deletion followed by same-name
+recreation with optional name fallback, HTTP callback ingress and Rust
+Frontend or Matching remain outside this comparison. See
+[rebuild inventory](history-core-rebuild-transitions.md) for the next gap.

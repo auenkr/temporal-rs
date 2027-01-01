@@ -239,7 +239,7 @@ impl MutableState {
             }
         }
         if self.execution_info.time_skipping_info.is_some()
-            && (policy != TransactionPolicy::Active
+            && ((policy != TransactionPolicy::Active && !self.administrative_rebuild)
                 || !self.machines().is_empty()
                 || !self.chasm_updates.is_empty()
                 || !self.chasm_deletes.is_empty())

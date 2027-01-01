@@ -432,7 +432,10 @@ impl MutableState {
         self.namespaces = namespaces;
         self.provide_own_namespace()?;
         self.refresh_tasks(events, false).await?;
-        let now = self.now();
+        if self.administrative_rebuild {
+            self.refresh_forward_timer();
+        }
+        let now = self.shard.now();
         let info = &mut *self.execution_info;
         info.state_transition_count = old.state_transition_count - 1;
         info.execution_stats.get_or_insert_default().storage_usage =

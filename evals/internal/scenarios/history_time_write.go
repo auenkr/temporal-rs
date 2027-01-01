@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,10 +26,22 @@ type HistoryTimeWrites struct {
 func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 	w.rows = map[string]string{}
 	w.runs = map[string]string{}
-	for _, id := range []string{"waitWorkflow", "timerWorkflow"} {
+	ids := []string{"waitWorkflow", "timerWorkflow"}
+	if os.Getenv("TIME_REBUILD") == "true" {
+		ids = append(ids, "pendingTimer", "pendingForward")
+	}
+	for _, id := range ids {
 		req := &wf.StartWorkflowExecutionRequest{Namespace: e.Namespace, WorkflowId: id, RequestId: uuid.NewString(), WorkflowType: &common.WorkflowType{Name: id}, TaskQueue: &tq.TaskQueue{Name: taskQueue}, WorkflowRunTimeout: durationpb.New(24 * time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second), TimeSkippingConfig: &common.TimeSkippingConfig{Enabled: true, FastForwardConfig: &common.FastForwardConfig{Id: "forward", Duration: durationpb.New(30 * time.Minute)}}}
-		if id == "timerWorkflow" {
-			input, err := converter.GetDefaultDataConverter().ToPayloads(10 * time.Minute)
+		if id == "pendingForward" {
+			req.WorkflowType.Name = "waitWorkflow"
+			req.TaskQueue.Name = "unpolled-" + uuid.NewString()
+		} else if id != "waitWorkflow" {
+			duration := 10 * time.Minute
+			if id == "pendingTimer" {
+				duration = 40 * time.Minute
+				req.WorkflowType.Name = "timerWorkflow"
+			}
+			input, err := converter.GetDefaultDataConverter().ToPayloads(duration)
 			if err != nil {
 				return err
 			}
@@ -39,6 +52,9 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 			return fmt.Errorf("start %s: %w", id, err)
 		}
 		w.runs[id] = started.RunId
+		if id == "pendingForward" {
+			continue
+		}
 		if id == "timerWorkflow" {
 			if err := e.Client.GetWorkflow(ctx, id, started.RunId).Get(ctx, nil); err != nil {
 				return fmt.Errorf("timer completion: %w", err)
@@ -47,6 +63,15 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 		if err := w.check(ctx, e, id); err != nil {
 			return err
 		}
+	}
+	if os.Getenv("TIME_REBUILD") == "true" {
+		if err := w.chains(ctx, e, true); err != nil {
+			return err
+		}
+		if os.Getenv("HISTORY_IMPL") == "go" {
+			return w.writeClockOptions(ctx, e)
+		}
+		return nil
 	}
 	return w.chains(ctx, e, true)
 }
@@ -141,6 +166,9 @@ func (w *HistoryTimeWrites) ReadBack(ctx context.Context, e *Env) error {
 }
 
 func (w *HistoryTimeWrites) Finish(ctx context.Context, e *Env) error {
+	if os.Getenv("TIME_REBUILD") == "true" {
+		return e.Client.TerminateWorkflow(ctx, "pendingTimer", w.runs["pendingTimer"], "replay comparison complete")
+	}
 	for _, id := range []string{"retry", "continue"} {
 		run := w.runs[id+"-next"]
 		if err := e.Client.SignalWorkflow(ctx, id, run, finishSignal, "done"); err != nil {
