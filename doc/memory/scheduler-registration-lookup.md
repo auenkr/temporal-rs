@@ -244,6 +244,52 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Paginated completion evidence at 64 and 65 events
+
+Focused [run 53067163428](https://github.com/auenkr/temporal-rs/actions/runs/53067163428)
+on `d985517fa` passed both `scheduler_claim_committed` jobs. Go sent 59 or
+60 real signals before worker polling. The independent SDK history walk on
+final Go takeover counted exactly 64 or 65 contiguous events, one completion,
+and the original payload and close time for both pinned Go and mixed History.
+
+The 64-event target `c39911d7-ee1c-432a-b43f-ed6797b86634` used shard 3
+after lease transfer 34632 → 35347. The 65-event target
+`2b8a9619-2bbe-4959-b7c5-354bc9559b31` used shard 4 after 34762 → 35487.
+Each artifact recorded seven reconstructions across Rust replacements, all
+reading four pages. Persistence pages count batches rather than events. The
+open target was rejected before completion; stale timestamp, schedule run,
+action and conflicting result probes left the completed action unchanged.
+
+The reader now requests 16 nodes per page, checks event ID and version across
+pages, and retains only the start attributes and terminal event between reads.
+Limits are 1,024 events, 65 reads and 8 MiB of reported persistence bytes.
+An incomplete stream, repeated token or empty nonterminal page fails closed.
+The live eval exercises missing terminal evidence, not corrupted storage.
+Single-branch success only; registration and production defaults are unchanged.
+
+## Completion reconstructed from Temporal history
+
+Focused `scheduler_claim_committed` [run 53063766165](https://github.com/auenkr/temporal-rs/actions/runs/53063766165)
+on `199d2cab4` supersedes the fixture receipt below. The grant now supplies
+only routing and decision identity, not a completion. The receipt column is
+gone. Before locking the scheduler, the receiver computes the target shard,
+reads the exact execution through Temporal's execution manager and checks
+the current version history, contiguous events, create request, original
+run and start callback. The terminal event supplies the payload and close
+time. Neither callback RPC data nor a sender-written result is authoritative.
+
+Issuer 34056 transferred to 34746. Rust logs 13 and 15 independently read
+event 5 on shard 4 for `378ab705-9ac4-41e3-8977-b8ed206b1aee` (four and three
+reads, including negative probes). The open target lacked close evidence and
+was rejected before mutation. Stale schedule run, action and timestamp, and
+a conflicting result were rejected. Rust → Go → Rust → Go preserved one
+completion and its original payload, as did the pinned Go comparison.
+
+This path is opt-in instrumentation, not production registration. It only
+accepts successful, single-branch, non-reset executions of at most 64 events
+in a single page. Durable history is real; the epoch-two routing grant and
+sequential owner model are still fixtures. Go does not enforce this check.
+
 ## Trusted completion after lease transfer
 
 Focused `scheduler_claim_committed` [run 53059138033](https://github.com/auenkr/temporal-rs/actions/runs/53059138033)

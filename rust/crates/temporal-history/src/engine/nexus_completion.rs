@@ -54,7 +54,7 @@ impl WorkflowApi {
         let routed = if reference.archetype_id == temporal_chasm::scheduler::archetype()
             && super::scheduler_grant::committed_fixture()
         {
-            Some(super::scheduler_grant::routed_target(&reference, completion).await?)
+            Some(super::scheduler_grant::routed_target(shard.as_ref(), &reference, completion).await?)
         } else {
             None
         };

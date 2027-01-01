@@ -506,11 +506,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 					defer conn.Close()
 					_, err = historyservice.NewHistoryServiceClient(conn).CompleteNexusOperationChasm(ctx, &historyservice.CompleteNexusOperationChasmRequest{
-						Completion: token, CloseTime: timestamppb.Now(), OperationToken: start.RunId,
+						Completion: token, CloseTime: timestamppb.Now(),
 						Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{Success: want},
 					})
-					if status.Code(err) != codes.InvalidArgument {
-						return fmt.Errorf("expected rejection before trusted publication: %v", err)
+					if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "missing or stale scheduler history evidence" {
+						return fmt.Errorf("expected rejection before target close: %v", err)
 					}
 					_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
 					if err != nil || len(inv.BufferedStarts) != 1 || !proto.Equal(inv.BufferedStarts[0], start) {
@@ -612,19 +612,32 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			defer conn.Close()
 			history := historyservice.NewHistoryServiceClient(conn)
 			if routed {
-				row, err := executionRows(ctx, ns, id, start.RunId, `SELECT encode(receipt,'hex') FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND epoch=2;`)
-				if err != nil {
-					return err
-				}
-				raw, err := hex.DecodeString(row)
-				var duplicate historyservice.CompleteNexusOperationChasmRequest
-				if err != nil || proto.Unmarshal(raw, &duplicate) != nil || !proto.Equal(duplicate.Completion, token) || !proto.Equal(duplicate.GetSuccess(), want) || !proto.Equal(duplicate.CloseTime, finished.Completed.CloseTime) {
-					return fmt.Errorf("wrong persisted completion for %s", start.RunId)
+				duplicate := historyservice.CompleteNexusOperationChasmRequest{
+					Completion: proto.Clone(token).(*tokenpb.NexusOperationCompletion), CloseTime: finished.Completed.CloseTime,
+					Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{Success: want},
 				}
 				if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); err != nil {
 					return fmt.Errorf("duplicate on %s: %w", owner, err)
 				}
 				if owner == cluster.Rust {
+					duplicate.CloseTime = timestamppb.New(finished.Completed.CloseTime.AsTime().Add(-time.Second))
+					if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("stale close time result: %v", err)
+					}
+					duplicate.CloseTime = finished.Completed.CloseTime
+					var stale persistencepb.ChasmComponentRef
+					if err := proto.Unmarshal(token.ComponentRef, &stale); err != nil {
+						return err
+					}
+					stale.RunId = uuid.NewString()
+					duplicate.Completion.ComponentRef, err = proto.Marshal(&stale)
+					if err != nil {
+						return err
+					}
+					if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("stale scheduler run result: %v", err)
+					}
+					duplicate.Completion.ComponentRef = token.ComponentRef
 					duplicate.Completion.RequestId = uuid.NewString()
 					if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); status.Code(err) != codes.InvalidArgument {
 						return fmt.Errorf("stale action result: %v", err)
@@ -646,6 +659,33 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return err
 			}
 			if phase == len(owners)-1 {
+				if os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
+					iter := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, start.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					var count, signals, completions int
+					for iter.HasNext() {
+						event, err := iter.Next()
+						if err != nil {
+							return err
+						}
+						count++
+						if event.EventId != int64(count) {
+							return fmt.Errorf("history gap at %d: %d", count, event.EventId)
+						}
+						if event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() == "receipt-boundary" {
+							signals++
+						}
+						if result := event.GetWorkflowExecutionCompletedEventAttributes(); result != nil {
+							completions++
+							if len(result.GetResult().GetPayloads()) != 1 || !proto.Equal(result.Result.Payloads[0], want) || !proto.Equal(event.EventTime, finished.Completed.CloseTime) {
+								return fmt.Errorf("receipt differs from terminal event %d", count)
+							}
+						}
+					}
+					if fmt.Sprint(count) != os.Getenv("SCHEDULER_RECEIPT_EVENTS") || signals != count-5 || completions != 1 {
+						return fmt.Errorf("unexpected receipt events=%d signals=%d completions=%d", count, signals, completions)
+					}
+					fmt.Printf("scheduler receipt original=%s events=%d signals=%d completions=%d\n", original, count, signals, completions)
+				}
 				if due {
 					if err := checkDue(finished); err != nil {
 						return err
