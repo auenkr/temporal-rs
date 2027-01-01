@@ -54,7 +54,10 @@ pub(super) fn matches(
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
     Replace(&'a UpdateScheduleRequest),
-    Patch { request_id: &'a str, patch: &'a temporal_proto::temporal::api::schedule::v1::SchedulePatch },
+    Patch {
+        request_id: &'a str,
+        patch: &'a temporal_proto::temporal::api::schedule::v1::SchedulePatch,
+    },
 }
 
 impl<'a> Change<'a> {
@@ -80,15 +83,25 @@ impl<'a> Change<'a> {
                     ));
                 }
                 // Go applies both fields in order when a patch supplies both.
-                for (paused, notes, verb) in [(true, &patch.pause, "paused"), (false, &patch.unpause, "unpaused")] {
-                    if notes.is_empty() { continue; }
-                    let schedule = ctx.data_mut(root)?.schedule.as_mut()
+                for (paused, notes, verb) in [
+                    (true, &patch.pause, "paused"),
+                    (false, &patch.unpause, "unpaused"),
+                ] {
+                    if notes.is_empty() {
+                        continue;
+                    }
+                    let schedule = ctx
+                        .data_mut(root)?
+                        .schedule
+                        .as_mut()
                         .ok_or_else(|| ServiceError::internal("missing schedule"))?;
                     let state = schedule.state.get_or_insert_default();
                     state.paused = paused;
                     state.notes.clone_from(notes);
                     if !paused && active::period(schedule).is_none() {
-                        return Err(ServiceError::failed_precondition("unsupported active schedule"));
+                        return Err(ServiceError::failed_precondition(
+                            "unsupported active schedule",
+                        ));
                     }
                     completion::log(ctx, root, format!("{verb} via API: {notes}"))?;
                 }

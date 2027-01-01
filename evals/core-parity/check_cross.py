@@ -7,7 +7,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 expected = {
     "seed": dict(StartActivityExecution=3, DescribeActivityExecution=3,
-                 PauseActivityExecution=1, UpdateActivityExecutionOptions=2,
+                 PauseActivityExecution=1, UpdateActivityExecutionOptions=3,
                  CreateSchedule=2, PatchSchedule=1, DeleteSchedule=1, DescribeSchedule=2),
     "takeover": dict(DescribeActivityExecution=5, PauseActivityExecution=1,
                      UnpauseActivityExecution=1, UpdateActivityExecutionOptions=2,
@@ -28,5 +28,8 @@ for original, other in (("go", "rust"), ("rust", "go")):
         methods = Counter(c["method"].split("/")[-1] for c in rows)
         assert methods == expected[phase], (owner, phase, methods)
         errors = [(c["method"].split("/")[-1], c["code"], c["message"]) for c in rows if c["code"] != "OK"]
-        assert errors == [("DescribeSchedule", "FailedPrecondition", "schedule closed")], errors
+        expected_errors = [("DescribeSchedule", "FailedPrecondition", "schedule closed")]
+        if phase == "seed":
+            expected_errors.append(("UpdateActivityExecutionOptions", "InvalidArgument", "invalid HeartbeatTimeout: negative duration"))
+        assert errors == expected_errors, errors
         print(original, phase, owner, pid, len(rows))
