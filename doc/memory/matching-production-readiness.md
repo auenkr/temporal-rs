@@ -120,7 +120,10 @@ change is justified by the incomplete comparison.
   transitions also restored three persisted fairness counters and matched
   Go pass allocation for existing keys and a fresh equal-weight control.
   At 101 keys the default map retained the promoted key and 99 tied keys.
-  All 420 workflows completed once across the four root transitions.
+  All 420 workflows completed once across the four root transitions. A
+  separate instrumented run exercised 9–10 sketch growths and 3–4 shadow
+  rotations per owner, with 420 real workflows and 9,175,040 additional
+  counter calls. Frequent-key pass increments stayed within 0.025% of target.
   Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate

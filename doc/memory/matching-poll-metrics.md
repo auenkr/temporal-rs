@@ -570,3 +570,48 @@ backlog and drained readers. The final fair checkpoint stayed at (4000, 100002)
 for Go → Go and (4000, 200002) elsewhere across the second restart. No Rust
 divergence was confirmed. Larger sketch growth, reseeding, sustained collision
 behavior and abrupt loss were outside this one-overflow comparison.
+
+### Sustained sketch growth and reseeding, January 1, 2027
+
+[Focused run 53076816065](https://github.com/auenkr/temporal-rs/actions/runs/53076816065)
+passed on `1d135e5d2135c4f27a3ccf37d7d2586924257ad2` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Choose `matching_sketch_load`.
+Only the disposable Actions builds use the Go overlay and Rust source
+instrumentation in `evals/scripts/matching-sketch.py`. Both call the live
+private queue's existing hybrid counter, retaining default production
+hashing, growth, reseeding, checkpoint and deletion settings.
+
+The 101st real write on the departing root and third refill on the new
+root each drive 32,768 rounds of 32 rotating customer keys out of 4,096
+and three frequent keys with weights 1, 2 and 4. That is 1,146,880 added
+counter calls per owner and 9,175,040 overall. These calls create no extra
+workflow or SQL rows. They run as a burst inside a writer. The separate
+end-to-end workload has 105 real workflows per handover. Do not infer
+workflow throughput or RPC latency under millions of write requests.
+
+Sample actual width and shadow index after every round. Count a rotation
+only when width stays unchanged, since growth can itself reset the shadow.
+Both implementations started at width 100 and used the normal 250,000-op
+reseed interval. Each trace must grow, rotate at least twice and keep each
+frequent key's pass increase within 5% of 4,096 times its stride in seven
+consecutive windows after one warm-up window. The tolerance is an eval
+choice. Random hash collisions can change absolute passes and final widths.
+
+| Root transition | Width before → after replacement | Growths before → after | Rotations before → after |
+| --- | --- | --- | --- |
+| Go → Go | 3829 → 5743 | 9 → 10 | 4 → 4 |
+| Go → Rust | 5743 → 5743 | 10 → 10 | 3 → 3 |
+| Rust → Go | 5743 → 5743 | 10 → 10 | 4 → 3 |
+| Rust → Rust | 3829 → 5743 | 9 → 10 | 4 → 4 |
+
+The largest relative window error across 168 checks was 1/4096 (0.0244%)
+on the departing Rust root in Rust → Go. Go's measured windows had zero
+error. Each new owner restored all 100 persisted entries and assigned the
+three real refill passes from the prior counts plus their exact strides.
+The fourth refill verified the live weight-one counter after the second
+burst. All 420 real workflows had one exact receipt and one history start
+and completion. Both Go-child transitions retried four empty first polls.
+All RPCs met the five-second poll bound. Both SQL stores emptied, and each
+final fair acknowledgement survived restart with no replay. No production
+fix was indicated. This sample measures frequent-key pass growth, not a
+bound on every cold key or a guarantee of long-run worker dispatch shares.
