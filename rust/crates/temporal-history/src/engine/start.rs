@@ -539,13 +539,34 @@ impl WorkflowApi {
             .as_mut()
             .ok_or_else(|| Error::invalid_argument("Missing start request."))?;
         self.prepare_start(namespace.name(), request)?;
-        let request = &*request;
+        let mut reactivation = None;
+        if input.parent_execution_info.is_some()
+            && let Some(value) = &request.versioning_override
+        {
+            use temporal_worker_versioning::overrides;
+            overrides::validate_structure(value)?;
+            if overrides::target_version(value).is_some() {
+                let versions = self
+                    .reset_versions
+                    .as_ref()
+                    .ok_or_else(|| Error::unavailable("missing Matching membership client"))?;
+                let queue = request
+                    .task_queue
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid_argument("Missing child task queue."))?;
+                reactivation = versions
+                    .validate(namespace.id(), &queue.name, value)
+                    .await?;
+            }
+        }
+        let request = input.start_request.as_ref().expect("validated above");
         let workflow_id = request.workflow_id.clone();
         let request_id = request.request_id.clone();
         let on_conflict = request.on_conflict_options;
         let conflict = request.workflow_id_conflict_policy;
         let reuse = request.workflow_id_reuse_policy;
         let run_key = |run_id: &str| WorkflowKey::new(&input.namespace_id, &workflow_id, run_id);
+        let permit = self.scheduler_registration(&input).await?;
         let pointer = self
             .cache
             .acquire(run_key(""), workflow_archetype_id(), Priority::High)
@@ -611,6 +632,7 @@ impl WorkflowApi {
             }
             if grant {
                 super::scheduler_grant::verify_claim(
+                    self,
                     &input,
                     &workflow_id,
                     &request_id,
@@ -628,7 +650,13 @@ impl WorkflowApi {
         let mut previous = None;
         let mut initial_branch = None;
         let mut response = loop {
-            let mut state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
+            let mut state = if let Some(id) = &permit {
+                super::scheduler::REGISTRATION.sync_scope(id.clone(), || {
+                    self.new_run(&shard, &namespace, &input, &run_id, None)
+                })?
+            } else {
+                self.new_run(&shard, &namespace, &input, &run_id, None)?
+            };
             if let Some(token) = initial_branch.take() {
                 state.set_current_branch_token(token)?;
             } else {
@@ -736,6 +764,15 @@ impl WorkflowApi {
             previous = Some((current.run_id.clone(), current.last_write_version));
         };
         pointer.release()?;
+        if response.started
+            && keys::ENABLE_VERSION_REACTIVATION_SIGNALS
+                .get(&self.dynamic)
+                .get()
+            && let Some((id, revision)) = reactivation
+            && let Some(versions) = &self.reset_versions
+        {
+            versions.reactivate(namespace.id(), namespace.name(), id, revision);
+        }
         response.clock = Some(shard.new_vector_clock()?);
         Ok(response)
     }

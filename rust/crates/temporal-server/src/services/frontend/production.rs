@@ -1,4 +1,4 @@
-//! Production gRPC startup for SQL deployments.
+//! Production gRPC startup for Frontend.
 use std::sync::Arc;
 
 use temporal_common::error::ServiceError;

@@ -1,0 +1,148 @@
+# Workflow Nexus operations on same-namespace worker queues
+
+[Actions 53153373943](https://github.com/auenkr/temporal-rs/actions/runs/53153373943)
+passed at dd6c3d6f68a8fc33b77c577496f76a4bb9bc563f against Go
+6f1263af4e13f70502187053004d4680d582e043. Dispatch history-direct-reapply
+with nexus_rejections=delivery. This checks formatting without editing the
+build inputs. The earlier [53152697932](https://github.com/auenkr/temporal-rs/actions/runs/53152697932)
+formatted on the runner and did not yet exercise cancellation retries or
+synchronous success.
+
+The fixture uses real Go Frontend and Matching, disposable PostgreSQL, a
+new worker endpoint and separate workflow and Nexus queues per case. No
+external endpoint is contacted. A raw poller responds through Frontend.
+Async completion uses the actual worker callback token on the loopback
+History CompleteNexusOperation RPC, not an HTTP callback. Matching dispatch,
+worker polls and endpoint registration are dependencies, not evidence for
+Rust Frontend or Rust Matching. Neither service was changed.
+
+* Go and Rust each completed a synchronous operation with the original
+  payload, scheduled ID 5 and request ID, then scheduled a workflow task.
+* Both Go→Rust and Rust→Go retried a worker UNAVAILABLE response with
+  unchanged request ID and payload, accepted async start, then changed
+  History owners at next event 8. The old process exited first. The
+  replacement verified unchanged execution data/version and a higher
+  shard range. The four observed range transitions were 2→3→4→5→6.
+* In normal delivery the workflow task completed at 9, cancel request 10
+  referenced 5, the worker rejected the first cancellation as retryable,
+  and the second had the same token and attributes. Cancellation ACK 11
+  referenced 10. This is not an operation terminal event: successful
+  completion still applied once, with 13 events total.
+* In the race, completion arrived while the workflow task was started.
+  The command still recorded cancel request 10 before buffered completion
+  11. Only a terminal event matching the scheduled ID permits this missing
+  operation case. Both owners ended with 12 events. Both scenarios rejected
+  duplicate completion with NotFound and unchanged full history. The four
+  earlier invalid command histories also survived Go takeover unchanged.
+
+The Rust command path uses existing legacy HSM event application, task
+generation, operation timers, retry state and callback handling. Endpoint
+resolution scans version-consistent persistence pages by name; delivery
+rechecks the ID and requires a worker in the caller namespace. This is not
+the Go cached endpoint registry. System, external, cross-namespace and
+nonempty-header scheduling, CHASM workflow rollout, and unresolved older
+cancel IDs without matching buffered evidence remain guarded. No CHASM or
+replication runtime changes. This does not prove every terminal failure,
+deadline, callback transport, or a handoff while a retry timer is pending.
+
+## Cross-namespace worker follow-up
+
+[Actions 53155596230](https://github.com/auenkr/temporal-rs/actions/runs/53155596230)
+passed at 4586d706bd55c3f757721dbc19757c7c943ad753 against the same Go pin.
+Use history-direct-reapply with nexus_rejections=delivery-cross. This
+supersedes the same-namespace restriction above for worker targets only.
+Go's endpoint registry resolves names cluster-wide. Rust History now accepts
+a nonempty worker namespace ID and queue, retains the endpoint ID on the
+scheduled event, and resolves the current spec again at delivery. Matching
+uses the target namespace. The existing registration, active-cluster and
+DispatchByEndpoint authorization checks still apply. External targets remain
+guarded even if a worker endpoint is replaced under the same ID.
+
+The isolated worker namespace was registered separately from the source.
+Six source-side negative polls on the same queue names returned no tasks;
+the workflow was not visible in the worker namespace. Real worker polls
+and responses used only the target namespace. Async callback references
+retained the source namespace ID, workflow, run and scheduled request ID.
+The [first fixture](https://github.com/auenkr/temporal-rs/actions/runs/53154331732)
+used a two-second deadline and Go Frontend refused the poll before dispatch.
+The passing control uses a 20s deadline and cancels after two seconds,
+rejecting early returns, unexpected statuses or any delivered work.
+
+Same-namespace and cross-namespace each passed synchronous success on both
+owners and four sequential replacements (both directions with ordinary
+and buffered completion). The retry and duplicate checks above still apply:
+13 events after cancellation retry and ACK, 12 in the buffered race. Both
+owners rejected a missing endpoint with InvalidArgument and a durable bad
+schedule failure followed by a new workflow task. All four earlier rejection
+histories survived takeover. The fixture uses Go Frontend and Matching with
+loopback traffic and permissive auth. It does not test denied authorization,
+namespace deletion mid-operation, retargeting or Rust peer implementations.
+
+## Worker endpoint revisions and configured policy
+
+Use the opt-in `delivery-policy` choice in `history-direct-reapply.yml`.
+Pinned Go 6f1263af4 resolves the endpoint ID at invocation and cancellation
+in `service/history/hsm/nexusoperations/executors.go`. Frontend resolves the
+current worker namespace and queue in `nexus_operation_http_handler.go`.
+Both start and cancel call `interceptRequest` in `nexus_handler.go` even
+when the target namespace equals the workflow namespace. Rust already
+reloads the worker by ID. Its direct Matching path now checks authorization
+on every classic workflow dispatch, including retargets back to the source.
+The standalone policy and external endpoint guards are unchanged.
+
+Only the Actions fixture pauses lookup, using a Go overlay and a temporary
+Rust build edit. A scheduled operation points at a source queue. After
+observing the lookup barrier the harness moves the endpoint to a separate
+worker namespace, then back to a fresh source queue before failing start
+attempt one. After History replacement it moves to another worker queue
+for cancellation and back to another source queue for the cancel retry.
+Each response uses the original poll namespace. The same endpoint ID reaches
+version five. The operation keeps its original scheduling link, request ID,
+source completion reference and token. Duplicate completion leaves the
+13-event history unchanged. Empty polls are bounded observations.
+
+[Run 53157042300](https://github.com/auenkr/temporal-rs/actions/runs/53157042300)
+at `336db69513cd400440413786e3e699b88be645d6` reached version five both
+ways. Go recorded a terminal UNAUTHORIZED handler failure with message
+`permission denied`. The first Rust policy probe raced membership. Wait
+for a workflow history read after each replacement before issuing commands.
+The policy phase uses the default authorizer and mapper with ephemeral
+fixture keys for the harness. The worker dispatch has no caller credentials.
+
+[Run 53157742844](https://github.com/auenkr/temporal-rs/actions/runs/53157742844)
+passed at `c52a9b2a73e04351c1fa21f22d92f30f0ca63a1e`. Both History owners
+recorded the same denial for same- and cross-namespace starts, linked to
+schedule 5 with a new workflow task at 7 and no worker delivery. Both
+retarget sequences passed with empty polls on all five queues after
+completion. Synchronous success and buffered completion (12 events)
+also passed in both namespaces. This covers cancellation under permissive
+policy. Denial during cancellation, endpoint deletion, HTTP callback
+ingress and Rust Frontend or Matching remain untested here.
+
+## Endpoint deletion and cancellation denial
+
+[Actions 53158906991](https://github.com/auenkr/temporal-rs/actions/runs/53158906991)
+passed `delivery-loss` at `147bd5a68e8d98e60980e6355cfad2729ca9ce80`
+against Go 6f1263af4. All four cases passed Go to Rust and Rust to Go.
+The policy and retarget controls above ran in the same job.
+
+* Delete by ID and version while lookup is held, or after receipt of the
+  first start before responding UNAVAILABLE. Both owners recorded NOT_FOUND
+  with message `endpoint not registered` linked to schedule 5 and its
+  request ID. All seven events survived replacement unchanged. Dedicated
+  two-second polls found no task before or after replacement.
+* After async start and sequential takeover, delete while the cancel task
+  is held and fail that attempt with UNAVAILABLE. The retry fails with
+  NOT_FOUND. For the policy case switch to configured default authorization
+  after async start and before takeover. Cancellation fails with UNAUTHORIZED
+  and `permission denied`. Neither case delivered another task during the
+  observation window.
+* Both failures produce an ignorable cancellation failure at 11 linking
+  schedule 5 and request 10. Delayed success via the original completion
+  reference still closes the operation. Duplicate completion returns
+  NotFound and the 13-event history remains unchanged.
+
+No runtime divergence was observed. Deletion followed by same-name
+recreation with optional name fallback, HTTP callback ingress and Rust
+Frontend or Matching remain outside this comparison. See
+[rebuild inventory](history-core-rebuild-transitions.md) for the next gap.

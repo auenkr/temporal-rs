@@ -135,8 +135,12 @@ impl Store for WriteStore {
             .await
     }
 
-    async fn add_search_attributes(&self, _: &TypeMap) -> Result<()> {
-        Err(unsupported())
+    async fn add_search_attributes(&self, search_attributes: &TypeMap) -> Result<()> {
+        self.list
+            .as_ref()
+            .ok_or_else(unsupported)?
+            .put_mapping(&self.index, search_attributes)
+            .await
     }
 
     async fn close(&self) {

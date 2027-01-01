@@ -4,39 +4,38 @@
 mod build_id_scan;
 #[cfg(feature = "worker-batch")]
 mod executions_scan;
+#[cfg(not(feature = "worker-batch"))]
+mod isolated;
+#[cfg(feature = "eval-live-reclaim")]
+mod live_reclaim;
 #[cfg(feature = "worker-batch")]
 pub mod restore_visibility;
-#[cfg(feature = "worker-batch")]
 mod scanner_target;
 #[cfg(feature = "worker-batch")]
 mod schedule_invariants;
 mod system_namespace;
+#[cfg(not(feature = "worker-batch"))]
+pub use isolated::{build, is_enabled};
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-#[cfg(feature = "worker-batch")]
 use temporal_common::quotas::{
     DynamicRateLimiter, RateLimiter,
     calculator::{QuotaLogger, cluster_aware_quota},
 };
-#[cfg(feature = "worker-batch")]
 use temporal_dynamicconfig::{Collection, keys};
-use temporal_membership::ServiceName;
-#[cfg(feature = "worker-batch")]
-use temporal_membership::ServiceResolver;
+use temporal_membership::{ServiceName, ServiceResolver};
 #[cfg(feature = "worker-batch")]
 use temporal_namespace_store::replication::TaskExecutor;
 #[cfg(feature = "worker-batch")]
 use temporal_proto::temporal::server::api::adminservice::v1::admin_service_server::AdminService;
 use temporal_worker::replicator;
 use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
-#[cfg(feature = "worker-batch")]
 use temporal_worker::{
     batcher::PAGE_SIZE,
     components::{Components, Dependencies},
 };
-#[cfg(feature = "worker-batch")]
 use temporal_workflow::worker::Frontend;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
@@ -51,18 +50,21 @@ use crate::startup::{Listener, Service, Shared};
 
 /// Turns on the batcher and the scheduler for one namespace.
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
+const BATCH_NAMESPACES: &str = "TEMPORAL_WORKER_BATCH_NAMESPACES";
+const BATCH_NAMESPACE_ID: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE_ID";
 #[cfg(feature = "worker-batch")]
 const DEPLOYMENT_EVAL: &str = "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL";
+#[cfg(feature = "worker-batch")]
 const GLOBAL_NAMESPACE: &str = "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE";
 #[cfg(feature = "eval-migration-catchup")]
 mod migration_fixture;
 /// Turns on namespace replication if it is `true`.
+#[cfg(feature = "worker-batch")]
 const REPLICATION: &str = "TEMPORAL_WORKER_NAMESPACE_REPLICATION";
 
 pub const HEALTH_SERVICE: &str = "temporal.api.workflowservice.v1.WorkerService";
 
 /// The limit for all admin batches on this host.
-#[cfg(feature = "worker-batch")]
 fn admin_batch_limiter(
     config: &Arc<Collection>,
     resolver: Arc<dyn ServiceResolver>,
@@ -79,11 +81,15 @@ fn admin_batch_limiter(
 
 /// Whether an environment turns on one of the ported parts of the worker. The others are missing, so
 /// without this the worker does not start.
+#[cfg(feature = "worker-batch")]
 pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
-    cfg!(feature = "worker-batch")
-        && (env(BATCH_NAMESPACE).is_some_and(|name| !name.is_empty())
-            || env(GLOBAL_NAMESPACE).is_some_and(|name| !name.is_empty())
-            || env(REPLICATION).is_some_and(|value| value == "true"))
+    #[cfg(feature = "eval-live-reclaim")]
+    if env(live_reclaim::SCOPE).is_some() {
+        return true;
+    }
+    env(BATCH_NAMESPACE).is_some_and(|name| !name.is_empty())
+        || env(GLOBAL_NAMESPACE).is_some_and(|name| !name.is_empty())
+        || env(REPLICATION).is_some_and(|value| value == "true")
 }
 
 /// Whether these variables turn on the batcher and the scheduler, and nothing else. An unknown variable
@@ -104,6 +110,16 @@ pub fn is_batch_only(variables: impl IntoIterator<Item = String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    #[cfg(feature = "eval-live-reclaim")]
+    if let Some(scope) = std::env::var_os(live_reclaim::SCOPE) {
+        return live_reclaim::build(shared, scope.to_str().ok_or("invalid reclaim scope")?).await;
+    }
+    if [BATCH_NAMESPACES, BATCH_NAMESPACE_ID]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("namespace lists and ID pins require the isolated standard Worker".into());
+    }
     // Restore selectors never enable the Worker by themselves. Only the discovery
     // list may reserve an exact name that is absent at construction.
     const TARGET: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET";
@@ -208,7 +224,10 @@ async fn build_scoped(
         managers.push(build_global(shared, restore, retention).await?);
     }
     if is_set(BATCH_NAMESPACE) {
-        managers.push(build_batch(shared)?);
+        let namespace = std::env::var(BATCH_NAMESPACE).map_err(|e| e.to_string())?;
+        let runtime = batch_components(shared, namespace, batch_limiter(shared)?)?;
+        let hostname = format!("rust-worker-{}", std::process::id());
+        managers.push(namespace_manager(shared, hostname, Arc::new(runtime))?);
     }
     if let Some(scope) = std::env::var_os("TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL") {
         for selector in [
@@ -364,6 +383,66 @@ async fn build_global(
             global.with_migration_reads(shared.clients.frontend(), Reads::CountsAndLists)?
         }
     };
+    let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_WATERMARK_NAMESPACE") {
+        Ok(scope) => global.with_migration_watermarks(&scope, shared.clients.history())?,
+        Err(std::env::VarError::NotPresent) => global,
+        Err(e) => return Err(e.to_string()),
+    };
+    let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER") {
+        Ok(remote) => {
+            let scope = std::env::var("TEMPORAL_WORKER_MIGRATION_WATERMARK_NAMESPACE")
+                .map_err(|_| "migration waits require a watermark namespace".to_string())?;
+            global.with_migration_waits(&scope, &remote, shared.clients.history())?
+        }
+        Err(std::env::VarError::NotPresent) => global,
+        Err(e) => return Err(e.to_string()),
+    };
+    let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_STATE_NAMESPACE") {
+        Ok(target) => {
+            let stores = &shared.config.persistence;
+            let isolated = stores
+                .data_stores
+                .get(&stores.default_store)
+                .and_then(|store| store.sql.as_ref())
+                .is_some_and(|sql| {
+                    scanner_target::isolated_endpoint(sql)
+                        && matches!(sql.plugin_name.as_str(), "postgres12" | "postgres12_pgx")
+                        && sql.database_name == "global_active"
+                });
+            if !isolated
+                || !shared.cluster.is_global_namespace_enabled()
+                || shared.cluster.current_cluster_name() != "active"
+            {
+                return Err("state updates require the isolated active PostgreSQL cluster".into());
+            }
+            let required =
+                |key: &str| std::env::var(key).map_err(|_| format!("state updates require {key}"));
+            global.with_migration_state(
+                temporal_worker::global::migration::State {
+                    control_id: required("TEMPORAL_WORKER_MIGRATION_CONTROL_ID")?,
+                    target_id: required("TEMPORAL_WORKER_MIGRATION_STATE_ID")?,
+                    target,
+                    active: shared.cluster.current_cluster_name().into(),
+                    remote: required("TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER")?,
+                    frontend: shared.clients.frontend(),
+                },
+                shared.clients.history(),
+            )?
+        }
+        Err(std::env::VarError::NotPresent) => global,
+        Err(e) => return Err(e.to_string()),
+    };
+    let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_CATCHUP_TARGET") {
+        Ok(target) => global.with_migration_catchup(
+            &target,
+            temporal_worker::global::migration::Catchup {
+                frontend: shared.clients.frontend(),
+                history: shared.clients.history(),
+            },
+        )?,
+        Err(std::env::VarError::NotPresent) => global,
+        Err(e) => return Err(e.to_string()),
+    };
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_METADATA").as_deref() == Ok("1") {
         global.with_migration_metadata(temporal_worker::global::migration::Metadata::new(
             shared.namespaces.clone(),
@@ -432,11 +511,17 @@ async fn build_global(
     namespace_manager(shared, hostname, Arc::new(global))
 }
 
-/// Opt in for one namespace. No wildcard registration is safe while other per-namespace components
-/// are incomplete.
-#[cfg(feature = "worker-batch")]
-fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
-    let namespace = std::env::var(BATCH_NAMESPACE).map_err(|e| e.to_string())?;
+/// All selected namespaces share the host quota.
+fn batch_limiter(shared: &Shared) -> Result<Arc<dyn RateLimiter>, String> {
+    let resolver = (shared.monitor.resolver(ServiceName::Worker)).map_err(|e| e.to_string())?;
+    Ok(admin_batch_limiter(&shared.dynamic_config, resolver))
+}
+
+fn batch_components(
+    shared: &Shared,
+    namespace: String,
+    limiter: Arc<dyn RateLimiter>,
+) -> Result<Components, String> {
     if namespace.trim().is_empty() || namespace.starts_with("temporal-") {
         return Err("expected a dedicated non-system batch namespace".into());
     }
@@ -449,7 +534,6 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
     if !(1..=PAGE_SIZE).contains(&page_size) {
         return Err(format!("batch page size must be between 1 and {PAGE_SIZE}"));
     }
-    let resolver = (shared.monitor.resolver(ServiceName::Worker)).map_err(|e| e.to_string())?;
     let admin = (shared.clients)
         .admin(shared.cluster.current_cluster_name())
         .map_err(|e| e.to_string())?;
@@ -464,21 +548,22 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
         migration: Arc::new(temporal_worker::scheduler::HistoryMigrationTarget(
             shared.history(),
         )),
-        admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
+        admin_batch_limiter: limiter,
         batch_page_size: page_size,
     });
+    #[cfg(feature = "worker-batch")]
     let runtime = if std::env::var_os(DEPLOYMENT_EVAL).is_some() {
         runtime.with_deployment_registration(shared.matching().map_err(|e| e.to_string())?)?
     } else {
         runtime
     };
+    #[cfg(feature = "worker-batch")]
     let runtime = match std::env::var("TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL") {
         Ok(name) => runtime.with_deployment_deletion(&name)?,
         Err(std::env::VarError::NotPresent) => runtime,
         Err(e) => return Err(e.to_string()),
     };
-    let hostname = format!("rust-worker-{}", std::process::id());
-    namespace_manager(shared, hostname, Arc::new(runtime))
+    Ok(runtime)
 }
 
 struct Worker {

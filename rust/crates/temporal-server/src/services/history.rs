@@ -3,6 +3,7 @@ mod background;
 mod callback;
 mod dispatch;
 mod heartbeat;
+mod preallocated_search_attributes;
 use std::sync::Arc;
 
 use temporal_common::clock::RealTimeSource;
@@ -110,6 +111,9 @@ struct History {
     readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     schedulers: Arc<schedulers::Schedulers>,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
+    search_attributes: Arc<dyn temporal_searchattribute::Provider>,
+    /// Maps search attributes in the background.
+    registration: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
     health: HealthReporter,
@@ -206,6 +210,7 @@ async fn assemble(
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
     let (visibility, translator) = background::visibility(shared, target).await?;
+    let search_attributes = translator.provider.clone();
     let search = Arc::new(temporal_history::engine::HistorySearchAttributes::new(
         dynamic,
         translator,
@@ -445,6 +450,8 @@ async fn assemble(
             readiness: Default::default(),
             schedulers,
             visibility,
+            search_attributes,
+            registration: Default::default(),
             monitor: shared.monitor.clone(),
             controller: controller.clone(),
             health,
@@ -478,6 +485,11 @@ impl Service for History {
             self.visibility.close().await;
             return Err(error.to_string());
         }
+        let registration = preallocated_search_attributes::register(
+            self.visibility.clone(),
+            self.search_attributes.clone(),
+        );
+        *self.registration.lock().await = Some(tokio::spawn(registration));
         self.health.set_not_serving::<Rpc>().await;
         self.health
             .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)
@@ -522,6 +534,10 @@ impl Service for History {
     }
 
     async fn stop(&self) {
+        if let Some(task) = self.registration.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
         self.schedulers.stop().await;
         self.visibility.close().await;
     }

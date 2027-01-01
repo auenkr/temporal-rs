@@ -92,6 +92,8 @@ func runRawRelay(args []string) error {
 						close(midRelease)
 					case 4:
 						relay.middleRestored.Store(true)
+					case 6, 7:
+						relay.probeOpen[release[0]-6].Store(true)
 					case 5:
 						relay.replaced.Store(true)
 						report(rawReport{Kind: "swap-ready", Stream: relay.streams.Load()})
@@ -170,8 +172,12 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
-	probes    [2]*rawBootstrap
+	probes    []*rawBootstrap
 	probeIDs  sync.Map
+	probeHits sync.Map
+	probeRead sync.Map
+	firstWave int64
+	released  [3]int64
 	senderPID int
 	sender    string
 	captured  atomic.Pointer[[]byte]
@@ -266,12 +272,18 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 			}
 			switch event.Kind {
 			case "reverse-open":
+				if lowBlockCount() == 64 && event.Shard == 1 {
+					fmt.Printf("LOW profile open stream=%d ms=%d\n", event.Stream, time.Now().UnixMilli())
+				}
 				if event.Stream > latest[event.Shard] {
 					latest[event.Shard] = event.Stream
 					lane.ack.Store(0)
 					lane.live.Store(&reverseStream{id: event.Stream})
 				}
 			case "reverse-close":
+				if lowBlockCount() == 64 && event.Shard == 1 {
+					fmt.Printf("LOW profile close stream=%d ms=%d\n", event.Stream, time.Now().UnixMilli())
+				}
 				if event.Stream == latest[event.Shard] {
 					lane.live.Store(nil)
 					lane.ack.Store(0)
@@ -296,6 +308,8 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				}
 			case "middle-unavailable":
 				r.failed.Store(&event)
+			case "probe-unavailable":
+				r.probeHits.Store(event.Run, event.ID)
 			case "middle-restored":
 				r.recovered.Store(&event)
 			case "middle-state":
@@ -305,7 +319,14 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
+			case "probe-read":
+				r.probeRead.Store(event.Run, event.ID)
+			case "probe-delay-end":
+				fmt.Printf("LOW profile delay-end run=%s ms=%d\n", event.Run, event.ID)
 			case "probe-low":
+				if lowBlockCount() == 64 {
+					fmt.Printf("LOW profile frame run=%s ms=%d\n", event.Run, time.Now().UnixMilli())
+				}
 				if prior, loaded := r.probeIDs.LoadOrStore(event.Run, &event); loaded && prior.(*rawReport).ID != event.ID {
 					p.unsafe.Store(true)
 				}

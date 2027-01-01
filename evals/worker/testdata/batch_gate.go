@@ -49,3 +49,13 @@ func batchSignalGate(ctx context.Context, request *workflowservice.SignalWorkflo
 	}
 	return ctx.Err()
 }
+
+// The public API still constructs the workflow and waits for its result.
+func reclaimQueue(name, normal string) string {
+	if path := os.Getenv("EVAL_RECLAIM_ROUTE"); path != "" {
+		if target, err := os.ReadFile(path); err == nil && name != "" && name == string(target) {
+			return "evals-reclaim-" + name
+		}
+	}
+	return normal
+}

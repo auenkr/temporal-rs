@@ -41,6 +41,8 @@ func main() {
 		err = historyContinuity(os.Stdin, os.Stdout)
 	case "reader-readiness":
 		err = readerReadinessCommand(args, os.Stdin, os.Stdout, os.Stderr)
+	case "session-loss-worker":
+		err = sessionLossWorker(args)
 	case "timer-effect-worker":
 		err = runTimerEffectWorker(args)
 	case "global-restore":
@@ -134,6 +136,11 @@ func run(label string, impl map[string]string, logs string, iterations int, isol
 
 func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int, isolated bool) (err error) {
 	ctx := context.Background()
+	cleanupTLS, err := cluster.PrepareSchedulerTLS()
+	if err != nil {
+		return err
+	}
+	defer cleanupTLS()
 	if os.Getenv("HISTORY_TRACE") == "true" {
 		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", impl["history"])); err != nil {
 			return err
@@ -1099,6 +1106,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if (s.Name == "history_time_write" || s.Name == "history_options" || s.Name == "history_reactivation_concurrent" || s.Name == "history_options_continue") && s.Status == report.Passed {
 			readBack := writes.ReadBack
 			readers := []string{impl["history"], cluster.Go}
+			if s.Name == "history_time_write" && os.Getenv("TIME_REBUILD") == "true" {
+				readers = []string{cluster.Rust, cluster.Go}
+				if impl["history"] == cluster.Rust {
+					readers = []string{cluster.Go, cluster.Rust}
+				}
+				readBack = writes.Rebuild
+			}
 			if s.Name == "history_options_continue" {
 				readBack = chain.Step
 				if os.Getenv("OPTIONS_SWAP") == "true" {
@@ -1164,8 +1178,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
 	timeout := scenarioTimeout
-	if scenario.Name == "scheduler_transfer_retry" && os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "timeout" {
+	if scenario.Name == "scheduler_transfer_retry" && strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout") {
 		timeout = 5 * time.Minute
+		if strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout_retry_timeout-") {
+			timeout = 7 * time.Minute
+		}
+	}
+	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {
+		// A second default checkpoint interval and graceful replacement.
+		timeout += 2 * time.Minute
 	}
 	if scenario.Name == "scheduler_transfer_limit" || scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" || scenario.Name == "scheduler_timer_allow_all" || scenario.Name == "scheduler_delivery_retry" || scenario.Name == "scheduler_delivery_lost_ack" || scenario.Name == "scheduler_delivery_terminal" || scenario.Name == "scheduler_delivery_repeated" {
 		timeout = 5 * time.Minute

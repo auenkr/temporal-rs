@@ -204,7 +204,7 @@ impl MutableState {
         .then(|| info.workflow_id.clone())
     }
 
-    pub(in crate::workflow::mutable_state) fn retry_scheduler_callbacks(
+    pub(in crate::workflow::mutable_state) fn inherited_scheduler_callbacks(
         &self,
     ) -> Result<Vec<common::Callback>> {
         if !self.chasm_nodes.contains_key("Callbacks") {
@@ -315,7 +315,19 @@ impl MutableState {
                 let enabled = cfg!(feature = "eval-scheduler-delivery")
                     && (state.request_id.starts_with("sched-auto-") || manual);
                 let inherited = self.inherited_scheduler_id(&state.request_id, &nexus.header);
-                if !attached && !enabled && inherited.is_none() {
+                // A Go or Rust manual start persists the registration under
+                // the workflow start request ID. Never admit a token on shape alone.
+                let started = self
+                    .execution_state()
+                    .request_ids
+                    .get(&state.request_id)
+                    .is_some_and(|r| r.event_type == EventType::WorkflowExecutionStarted as i32)
+                    && (temporal_chasm::scheduler::manual_request_id(&state.request_id)
+                        || state
+                            .request_id
+                            .strip_prefix("sched-auto-")
+                            .is_some_and(|v| uuid::Uuid::parse_str(v).is_ok()));
+                if !started && !attached && !enabled && inherited.is_none() {
                     return Err(unsupported());
                 }
                 super::scheduler_token(
@@ -353,8 +365,9 @@ impl MutableState {
             }
             if self.is_running()
                 || (self.scheduler_grant_chain()
-                    && self.execution_state().status() == Status::Failed
-                    && self.execution_info().has_retry_policy
+                    && (self.execution_state().status() == Status::ContinuedAsNew
+                        || (self.execution_state().status() == Status::Failed
+                            && self.execution_info().has_retry_policy))
                     && self.execution_info().cron_schedule.is_empty()
                     && !self.execution_info().new_execution_run_id.is_empty()
                     && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)

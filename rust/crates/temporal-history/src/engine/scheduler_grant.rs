@@ -1,5 +1,6 @@
 //! One irreversible dispatch decision per isolated History fixture.
 mod history;
+pub(crate) mod owner;
 mod postgres;
 use super::*;
 pub(super) use postgres::{routed_target, validate_callback_task};
@@ -72,6 +73,7 @@ impl WorkflowApi {
         source_version: i64,
         transfer_id: i64,
         transfer: &crate::tasks::Chasm,
+        source_range: i64,
     ) -> Result<()> {
         if !key.workflow_id.starts_with(PREFIX)
             || !temporal_chasm::scheduler::isolated_target(&request)
@@ -114,7 +116,15 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("stale scheduler transfer"));
             }
             if sql {
-                postgres::advance(&grant, "claimed", "rearmed").await?;
+                postgres::publish(
+                    &grant,
+                    key,
+                    self.shard()?.shard_id(),
+                    source_range,
+                    source_version,
+                    true,
+                )
+                .await?;
             } else {
                 *ACTIVE.lock().expect("grant lock") = Some(grant);
             }
@@ -125,7 +135,15 @@ impl WorkflowApi {
             return Ok(());
         }
         if sql {
-            return postgres::issue(&grant).await;
+            return postgres::publish(
+                &grant,
+                key,
+                self.shard()?.shard_id(),
+                source_range,
+                source_version,
+                false,
+            )
+            .await;
         }
         let dir = directory()?;
         let pending = dir.join("pending");
@@ -173,6 +191,7 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
 }
 
 pub(super) async fn verify_claim(
+    api: &WorkflowApi,
     input: &api::StartWorkflowExecutionRequest,
     workflow: &str,
     request: &str,
@@ -183,7 +202,7 @@ pub(super) async fn verify_claim(
         if grant.target_run != run || grant.decision.as_ref() != Some(input) {
             return Err(Error::invalid_argument("scheduler grant mismatch"));
         }
-        return postgres::advance(&grant, "rearmed", "resumed").await;
+        return owner::reconcile(api, &grant).await;
     }
     let grant = if postgres::enabled() {
         postgres::load("resumed").await?

@@ -523,7 +523,13 @@ async fn service(settled: bool, outage: bool) {
         let expected = if std::env::var_os("LOSE_ADD").is_some()
             && std::env::var("PARTIAL_START").as_deref() == Ok("1")
         {
-            2
+            if std::env::var_os("REMOVE_FIELD").is_some() {
+                4
+            } else if std::env::var_os("LIVE_UPSERT").is_some() {
+                3
+            } else {
+                2
+            }
         } else {
             1
         };

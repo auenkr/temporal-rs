@@ -528,3 +528,329 @@ peers, a synthetic final-part conflict and loopback storage. The SQL gate and
 saved-byte swap are test controls only. No durable quarantine was implemented
 or inferred outside the observed task and handoff. Concurrent owners, later
 storage mutations and long-term retry or DLQ behavior remain untested.
+
+## Opt-in read-only pre-handoff comparison
+
+[Focused Actions run 53086400936](https://github.com/auenkr/temporal-rs/actions/runs/53086400936)
+at 3fefa2ae4 passed 30 sequential cases and the deterministic Rust policy test.
+The existing direct S3 workflow selects `rust_go_preflight` with
+`ARCHIVE_MODE=preflight`, `FIRST=rust`, `SECOND=go` and disposable databases.
+The `rust_go_handoff` case remains an ungated control. No production setting
+selects this eval. Stock Go does not enforce it.
+
+Capture the closed seven-event history with SkipArchival and cross-check both
+Frontends while Rust rejects the conflicting part. Stop the detector cleanly.
+While the active History process is absent, inspect the three expected keys
+in order via GET on the fixture server, rejecting redirects. Compare decoded
+identity, versions, event ranges and counts, last marker and every ordered
+protobuf event to the trusted history. A successful prefix is insufficient.
+
+Task 2097157 stayed joined to both execution rows through five refusals.
+The first detected a valid but altered event 7. The fixture alone restored
+the saved bytes. With otherwise correct storage, separate checks refused a
+simulated part 1 HTTP 404, HTTP 503, malformed response and a two-part scan.
+Each refusal left History stopped, task and history node rows unchanged,
+archive bytes intact and no retention attempt. A fresh GET0 GET1 GET2 pass
+then permitted Go startup. Go reached the retention barrier on the same task,
+made zero recovery PUTs and cleaned up. Both readers returned the original
+4/2/1 pages and exchanged both version 11 cursors in both directions.
+
+This comparison has no atomic snapshot, object version pin, ownership fence
+or durable approval. A write during the scan or after it can invalidate the
+result before Go checks existence or deletes the primary. Keep writers and
+storage changes quiescent through handoff. Discard the result on any change,
+uncertainty or interruption and repeat the entire comparison against trusted
+live data. The fixture knows its exact part layout and generation. It does
+not discover arbitrary runs, secure a real bucket or provide an operational
+repair tool. Never treat stock Go startup as proof that this check ran.
+
+## Multi-workflow preflight under one namespace prefix
+
+[Focused Actions run 53089394934](https://github.com/auenkr/temporal-rs/actions/runs/53089394934)
+at 56ccc1aa2 passed 31 sequential cases and the isolated Rust policy test.
+`rust_go_inventory` opts into the read-only comparison while active History
+is stopped. Two closed runs share `archive/<namespace-id>/history/`. The
+earlier workflow has three version 11 events in one part. The later workflow
+has seven events in three parts at versions 1, 2 and 11. An unrelated
+`history-neighbor/0` sentinel tests the trailing slash boundary. The fixture
+holds companion retention separately so the clean run remains pending.
+
+The loopback ListObjectsV2 fixture returns one sorted key per page. Follow
+opaque continuation tokens and require the four keys in order against an
+independent manifest derived from trusted run IDs and expected layouts.
+Reject missing or repeated continuations, premature completion, unexpected
+keys or inconsistent page shape. The run exercised a missing token and an
+early terminal page after two keys. Neither allowed Go startup.
+
+After verifying the first run, the later run blocked the entire handoff on
+an altered event, 404, 503, malformed body or partial comparison. All seven
+refusals preserved both scheduled tasks joined to live executions, both
+history node snapshots, stored bytes and the unrelated neighbor. Only the
+fixture restored the original bytes after the first refusal. A fresh complete
+four-page scan and comparison of all ten events preceded Go startup. After
+cleanup both Frontends returned both original histories and exchanged both
+multipart cursors. Each part was stored once. The sentinel remained intact.
+
+Scope is limited to a known manifest, one generation per run, one-key pages
+and an isolated namespace. This does not infer completeness from LIST alone,
+cover arbitrary layouts or create a consistent snapshot. A concurrent change
+between pages, GETs or owner startup can invalidate the result. Keep ownership
+and writes quiescent, discard partial results and repeat from the first page
+after any change. Stock Go does not enforce this eval or its refusal decision.
+
+## Task-derived inventory and reused workflow IDs
+
+[Focused Actions run 53095471863](https://github.com/auenkr/temporal-rs/actions/runs/53095471863)
+at c3ef7c84e passed all 31 sequential cases and the Rust policy test. This
+supersedes the fixed manifest in `rust_go_inventory`. The single-run
+`preflight` control retains its known layout.
+
+Read category 5 SQL rows across shards one at a time in primary-key order,
+checking the window total and terminal page. Decode ArchivalTaskInfo and
+validate encoding, task type and row ID. Scope by namespace and derive the
+generation prefix from workflow ID, run ID and close version. Fetch each
+exact run with SkipArchival before stopping History. Require an execution
+on that shard with the matching identity and next event ID, contiguous live
+events and matching termination version. Rescan after graceful exit and
+require the same task set and protobuf contents. Do not require the old run
+to be current. A live successor reused the earlier workflow ID in this run.
+
+Follow one-key LIST pages to completion, require every pending run before
+GET, then check consecutive parts, headers, all ordered events and the last
+marker against those live histories. Never infer coverage from LIST alone.
+The ten refusal paths include a missing entire run, an interrupted task scan
+and missing live evidence. Both workflows remained intact on refusal. After
+repair both readers returned ten original events across two archived runs,
+resumed both multipart cursors and read the new successor live. The captured
+old task failed exact-run validation after cleanup even though one physical
+row remained. A physical row alone cannot establish pending work. Refuse
+ambiguous evidence rather than silently excluding it or using a newer run.
+
+Run 53092835162 exposed a fixture fault leaking from LIST into GET. Keep
+LIST omissions separate from body faults and assert the refusal reason.
+
+Limits include a disposable PostgreSQL schema, a single namespace, Proto3
+archive tasks, path-safe IDs, terminated unbranched histories and small
+part counts in lexical numeric order. Unexpected generations, empty evidence
+or unsupported layouts fail closed. This does not discover a workflow absent
+from both task scans, establish queue acknowledgement, or provide atomic
+SQL and storage snapshots. OFFSET pages can race concurrent writes. Quiesce
+owners and storage through handoff, repeat on change, and retain independent
+trusted evidence. Stock Go does not enforce the eval.
+
+## Batch 12 Rust preflight for an isolated planned handoff
+
+Based on batch 11 `52050a59d6000f02494306739e541dd0c78eb695` with the
+task-derived eval from `bfcd965f9` kept under the batch 11 testdata layout.
+[Direct S3 History replacement run 53145679490](https://github.com/auenkr/temporal-rs/actions/runs/53145679490)
+passed at `a8393ca5a96e44c1f8178cd1ecc7c9e2036aa261`. The runner formatted
+the Rust source before building it. The follow-up commit copies that exact
+source from the formatted artifact (Git blob prefix `f24e34ee1`).
+
+### Runner interface
+
+The existing Actions workflow builds the opt-in example with
+`cargo build --locked -p temporal-persistence --example archive_preflight`
+from rust/. It invokes `target/debug/examples/archive_preflight <port>`
+with the fake store's numeric HTTP port, PostgreSQL on 127.0.0.1:5432, user
+temporal, DBNAME beginning with archive_restart_ and SQL_PASSWORD from the
+disposable fixture. S3 uses the loopback fixture bucket and dummy credentials.
+No service registration, production defaults, Go changes or writes are needed.
+
+Supply one trusted JSON object on stdin. The Go example producer is
+runPreflight in evals/s3direct/testdata/restart_test.go. Fields are
+`namespace`, `namespace_id` (UUID) and a nonempty `runs` array. Each entry
+contains integer `shard`, `task` (standard base64 of protobuf ArchivalTaskInfo)
+and `history` (standard base64 of protobuf History concatenating all original
+SkipArchival pages for that exact run). Capture while the primary is available,
+keep the export private and stop the active History owner before checking.
+The tool trusts the supplied event bodies. It checks SQL task identity and
+execution length but does not independently reconstruct live events from SQL.
+
+Only exit zero and a complete verified run/part report qualify for the
+simulated handoff. Treat any error, timeout, missing process or incomplete
+output as refusal. Keep ownership stopped, investigate against the primary,
+repair separately from independently trusted data and repeat the full check.
+The verifier has no repair, retention or service-start action.
+
+### Coverage and limits
+
+Two independent read-only repeatable-read SQL transactions bracket paginated
+S3 LIST and GET. Each scans category 5 and checks exact task, shard, namespace,
+workflow, run, close version and next event ID. The object check requires a
+complete contiguous part sequence, header identity, event order and content,
+last marker and no extras. The tool accepts terminated histories and simple
+ASCII workflow IDs in this isolated layout. It requires one key per page,
+loads the task set and export in memory and is intended for small fixtures.
+
+The runner recorded ten explicit Rust refusals covering altered content,
+404, 503, malformed data, truncated live history, missing continuation,
+premature listing completion, an omitted run, missing task evidence and
+empty live history. The Go oracle separately interrupts the comparison or
+SQL pagination where Rust receives a truncated export. Rust accepted both
+runs and four parts only after fixture repair. Both readers recovered ten
+events, exchanged both multipart cursors, and the newer reused-ID execution
+stayed live. The Go oracle separately rejected the captured stale row after
+retention. Rust was exercised before startup, not as a post-retention scanner.
+
+No SQL transaction spans the entire comparison. Changes between observations,
+after approval, or absent from all evidence can escape detection. Keep all
+owners and object writes quiescent through handoff. An external coordinator
+must discard stale results. Stock Go does not consult this check, and the
+example provides neither fencing nor an atomic handoff.
+
+## Exact-run live SQL mode for planned archive handoff
+
+[Focused Actions run 53149685463](https://github.com/auenkr/temporal-rs/actions/runs/53149685463)
+passed at `89c9a96ff44cc5780bc119c97618af17090ee324` on the isolated
+PostgreSQL and loopback S3 workflow. Both Rust files matched the runner's
+formatted artifact. The first build (53149214055) exposed that the generated
+branch token is Bytes. Compare those bytes across snapshots.
+
+In the existing disposable runner setup invoke
+`archive_preflight <port> --live <namespace-name> <namespace-uuid>` after
+the active History owner exits and before starting its replacement. No stdin
+export is required. The original port-only invocation still accepts the
+trusted export. Both modes retain the fixture database restriction, numeric
+loopback endpoint, synthetic credentials, read-only SQL and refusal on error.
+Never start the next owner on missing output, timeout or a nonzero exit.
+
+Each live scan uses a fresh read-only repeatable-read transaction. Page the
+category 5 tasks in primary key order, resolve each exact execution by shard,
+namespace, workflow and run, then decode the selected version history and
+branch. Page history nodes by node ID until exhaustion, reject duplicates,
+gaps and empty batches, and check next event ID, contiguous events, close
+status and each version range. Compare all archive parts to those events.
+Repeat the full SQL read and require unchanged task bytes, execution record
+version, last write version, branch token and decoded history. Do not follow
+current_executions when a newer run reuses an ID.
+
+The eval compared Go SkipArchival evidence, export mode and live mode.
+Rust live mode refused seven object/listing faults, a removed SQL tail,
+a db_record_version change after the first snapshot and a stale task with
+no exact execution after retention. The fixture alone temporarily removed
+and restored the last node and advanced the record version while History
+was stopped. Both Rust modes verified two runs and four parts after repair.
+Go and Rust Frontends recovered ten original events, exchanged both version
+11 cursors and saw the distinct live successor. No recovery PUT occurred.
+
+The supported live scope is deliberately narrow. It requires Proto3, a
+terminated execution, a run-rooted tree without ancestors, unambiguous
+nodes and the existing small synthetic inventory. Forked/reset histories
+and ambiguous transactions need a branch-aware verifier before use. No
+claim is made for evidence absent from both scans, changes reverted between
+observations or writes after the last scan. Keep ownership and storage
+quiescent. Stock Go supplies no fence or enforcement of this decision.
+
+## Live preflight with forked exact-run histories
+
+[Focused Actions run 53153370370](https://github.com/auenkr/temporal-rs/actions/runs/53153370370)
+passed at `5e2614606c5cd4d25e394607876f58b0922b3ade` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. The runner formatted live.rs
+before building it. The follow-up copies the tested file (Git blob
+`ed8f53e1e01267f69231ba03888733edd8be1714`). This supersedes the previous
+unbranched-only limitation of --live. The invocation and export mode are unchanged.
+
+Select the exact execution's current version-history token. For a fork its
+tree UUID can differ from the run UUID. Verify each referenced branch's
+history_tree record, including agreement with the ancestor prefix and any
+legacy token. Require distinct branch IDs and contiguous, ordered half-open
+ranges starting at 1. Read only nodes belonging to each range, rejecting
+duplicate node transactions, gaps and batches spanning boundaries. Exclude
+parent tails. Compare the resulting events to all version ranges and the
+archive, and compare the raw lineage records across both SQL observations.
+
+With active History stopped, the fixture copied nodes into a synthetic tree
+with root [1,5), intermediate [5,7) and two leaves [7,8). Parent tails
+remained in storage. Go ReadHistoryBranch with page size one returned all
+seven events in nine pages for each sibling, differing only in termination
+reason. Rust verified each matching three-part archive alongside the
+one-part companion. It refused the wrong sibling's archive, missing ancestor
+metadata, a repeated branch, a range gap, conflicting lineage, a missing
+ancestor node and a stale ancestor version. After fixture restoration the
+original export check passed, both Frontends read the companion and exchanged
+both version 11 cursors, and no recovery PUT occurred.
+
+This exercises persisted synthetic branches, not a live reset operation.
+The verifier conservatively rejects legacy omissions of begin IDs, absent
+branch info, inconsistent metadata or multiple candidate node transactions.
+It does not choose a winner or repair history. The owner must remain stopped
+and storage quiescent. Two snapshots cannot fence concurrent writers or
+guarantee an atomic handoff. The fixture alone creates and removes synthetic
+rows in disposable PostgreSQL. Scanner deletion and stock Go are unchanged.
+
+## MySQL live archive inventory and fork preflight
+
+[Focused Actions run 53157220788](https://github.com/auenkr/temporal-rs/actions/runs/53157220788)
+passed at `6e9daa4c73a06ae6942a93b87bede9246a52566f` on MySQL 8.4 and
+PostgreSQL 17.5 with pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
+The follow-up copies the two Rust files formatted and built by that runner.
+
+Use `archive_preflight <port> --mysql --live <namespace-name> <namespace-uuid>`
+in the disposable Actions setup. The object store port remains the loopback
+fixture port. MySQL uses 127.0.0.1 port 33306, DBNAME with the archive_restart_
+prefix, temporal and SQL_PASSWORD. Without --mysql PostgreSQL remains the
+default. With --mysql alone the tool reads the same JSON export from stdin
+and additionally requires exact equality with reconstructed MySQL histories.
+The original PostgreSQL export path is unchanged.
+
+The fixture loader copies synthetic task, execution, current execution,
+tree and node rows from a stopped PostgreSQL inventory into the pinned MySQL
+schema before each MySQL probe. Only the loader populates or changes MySQL
+rows. Go and Rust use a SELECT-only MySQL account. MySQL sets repeatable
+read and read-only for the next transaction before BEGIN. PostgreSQL sets
+them after BEGIN. Both roll back each snapshot and share the same task,
+branch, event, version and object checks. UUIDs are bound as raw 16-byte
+values. Do not use the current execution as a fallback for a missing run.
+
+Both Go persistence plugins read each divergent sibling over nine pages at
+one batch per request and returned the expected seven events. Rust verified
+two pending runs and four parts on both stores despite a newer live run
+reusing a workflow ID. MySQL live mode refused 17 negative cases covering
+incomplete inventories, failed reads, altered events, missing history,
+a version change during the scan, wrong sibling, missing or disputed
+ancestry, gaps, stale ancestor version and a retained task without the exact
+execution. MySQL export mode verified the repaired inventory.
+
+This covers pinned Go MySQL persistence reads and Rust preflight on mirrored
+synthetic rows. Service ownership, retention and Frontend cursor checks still
+run on PostgreSQL. It does not exercise a MySQL service cluster, real reset,
+concurrent ownership, scanner deletion or AWS. Keep writers quiescent through
+handoff. Two SQL snapshots cannot fence later writes or prevent changes
+between observations. Stock Go does not enforce this decision.
+
+## Service-written MySQL handoffs and PostgreSQL controls
+
+[Direct S3 History replacement run 53164059735](https://github.com/auenkr/temporal-rs/actions/runs/53164059735)
+passed at `1036a73ebaa438042420ad3b068ef2fe79111cdf`. Four new planned
+cases run Go → Rust and Rust → Go on MySQL 8.4 and PostgreSQL 17.5. Each
+creates fresh default and visibility databases using the pinned Go schema
+tool. The services own all workflow writes. These cases do not invoke the
+inventory mirror, inject task rows or install the retention trigger.
+Run 53160712825 passed the four behavioral cases but failed gofmt. The
+passing revision also checks the exact successor UUID and decodes timer rows.
+
+Create, signal and terminate a local workflow, then start a distinct live
+successor with the same workflow ID. Loopback S3 stores part 2 and withholds
+its response. Require clean SIGTERM exit of History before invoking the Rust
+live reader. While stopped, check the original task bytes, execution record
+version, next event ID and current run ID. Refuse a simulated 503 on GET1,
+then require a new complete GET0 GET1 GET2 pass before replacement. The
+underlying objects remain unchanged. Check no old-run delete-history timer
+is present at each SQL observation. MySQL uses a SELECT-only account for
+preflight and the evidence queries. PostgreSQL preflight uses read-only
+transactions. No History owners overlap.
+
+All four replacements rechecked existing objects, completed retention and
+made zero additional PUTs. Check SQL absence and SkipArchival NotFound for
+the closed run. Both Frontends returned the exact seven archived events in
+4/2/1 pages and resumed both version 0 boundaries in both directions (16
+transfers across four cases). Both also resolved the reused ID to the exact
+live successor. No Rust service defect was confirmed.
+
+This closes the prior MySQL service coverage gap for local namespaces.
+Matching and Worker stay Go. The fork and global failback controls still use
+synthetic or PostgreSQL-backed fixtures. This does not cover live MySQL
+resets or multi-cluster ownership moves. Timer checks are point observations,
+not a durable fence. Keep ownership and storage quiescent through handoff.
+Stock Go does not enforce the preflight. No real AWS resources are used.

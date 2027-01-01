@@ -27,8 +27,11 @@ mod completion;
 pub mod outbound;
 pub use completion::handle_completion;
 mod generator;
+mod manual;
 mod operator;
-pub use operator::{matching_times, update};
+pub use manual::manual_request_id;
+mod backfill;
+pub use operator::{Change, matching_times, update};
 mod listing;
 mod migration;
 pub use listing::list_info;
@@ -64,6 +67,8 @@ pub fn archetype() -> u32 {
 }
 pub fn library() -> Library {
     Library::new("scheduler")
+        .component(ComponentType::new::<backfill::Backfiller>("backfiller"))
+        .task(crate::task::TaskType::pure("backfill", backfill::Resume))
         .task(crate::task::TaskType::pure("processBuffer", retry::Process))
         .task(crate::task::TaskType::side_effect(
             "migrateToWorkflow",

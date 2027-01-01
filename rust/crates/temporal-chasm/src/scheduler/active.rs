@@ -1,4 +1,4 @@
-//! Fixed ALLOW_ALL schedules have no completion callback. Persist deterministic
+//! Fixed interval schedules persist deterministic
 //! starts before dispatching them through the History transfer queue.
 use super::{
     generator::{Generate, Generator},
@@ -47,7 +47,10 @@ impl SideEffectTaskHandler for Execute {
             );
         }
         let starts = &i.buffered_starts;
-        Ok((starts.len() == 1 || starts.iter().all(waiting))
+        Ok((starts.len() == 1
+            || starts
+                .iter()
+                .all(|b| waiting(b) || manual::tracked(b.overlap_policy)))
             && starts
                 .iter()
                 .any(|b| retry::eligible(i, b) && b.completed.is_some() == b.has_callback))
@@ -56,6 +59,20 @@ impl SideEffectTaskHandler for Execute {
 
 pub fn period(schedule: &Schedule) -> Option<i64> {
     let state = schedule.state.as_ref()?;
+    let policy = schedule.policies.as_ref()?.overlap_policy;
+    if state.paused
+        || (policy != ScheduleOverlapPolicy::AllowAll as i32
+            && (state.limited_actions
+                || !manual::tracked(policy)
+                || cfg!(feature = "eval-scheduler-chain")))
+    {
+        return None;
+    }
+    fixed_period(schedule)
+}
+
+pub(super) fn fixed_period(schedule: &Schedule) -> Option<i64> {
+    let state = schedule.state.as_ref()?;
     let spec = schedule.spec.as_ref()?;
     let [interval] = spec.interval.as_slice() else {
         return None;
@@ -63,8 +80,7 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
     let duration = interval.interval?;
     let window = schedule.policies.as_ref()?.catchup_window;
     let Action::StartWorkflow(target) = schedule.action.as_ref()?.action.as_ref()?;
-    if state.paused
-        || (!state.limited_actions && state.remaining_actions != 0)
+    if (!state.limited_actions && state.remaining_actions != 0)
         || state.remaining_actions < 0
         || duration.nanos != 0
         || !(5..=86400).contains(&duration.seconds)
@@ -72,13 +88,14 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
         || *spec
             != (ScheduleSpec {
                 interval: spec.interval.clone(),
+                end_time: spec.end_time,
                 ..Default::default()
             })
         || window.is_some_and(|w| w.nanos != 0 || w.seconds < 0)
         || *schedule.policies.as_ref()?
             != (SchedulePolicies {
                 catchup_window: window,
-                overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+                overlap_policy: schedule.policies.as_ref()?.overlap_policy,
                 ..Default::default()
             })
         || target.workflow_id.is_empty()
@@ -202,8 +219,14 @@ pub(super) fn upcoming(
     } else {
         10
     };
+    let end = s
+        .schedule
+        .as_ref()
+        .and_then(|sch| sch.spec.as_ref())
+        .and_then(|spec| spec.end_time);
     Ok((0..count)
         .map(|n| to_proto_timestamp(first + chrono::Duration::seconds(n * period)))
+        .take_while(|time| end.is_none_or(|e| time.seconds <= e.seconds))
         .collect())
 }
 
@@ -212,6 +235,16 @@ pub(super) fn start(
     start_token: i64,
     fire: chrono::DateTime<chrono::Utc>,
 ) -> Result<BufferedStart, ServiceError> {
+    buffered_start(s, start_token, fire, None)
+}
+
+pub(super) fn buffered_start(
+    s: &SchedulerState,
+    start_token: i64,
+    fire: chrono::DateTime<chrono::Utc>,
+    backfill_id: Option<Uuid>,
+) -> Result<BufferedStart, ServiceError> {
+    let source = backfill_id.map_or_else(|| "auto".to_owned(), |id| id.to_string());
     let Action::StartWorkflow(target) = s
         .schedule
         .as_ref()
@@ -230,7 +263,11 @@ pub(super) fn start(
         nominal_time: at,
         actual_time: at,
         desired_time: at,
-        request_id: format!("sched-auto-{}", Uuid::new_v5(&Uuid::nil(), key.as_bytes())),
+        manual: backfill_id.is_some(),
+        request_id: format!(
+            "sched-{source}-{}",
+            Uuid::new_v5(&Uuid::nil(), key.as_bytes())
+        ),
         workflow_id: format!(
             "{}-{}",
             target.workflow_id,
@@ -320,7 +357,13 @@ pub(super) fn generate(
     }
     .timestamp();
     // This path only supports integral UTC boundaries. The number of them before a second:
-    let before = |second: i64| ((second - first).max(0) + period - 1) / period;
+    let before = |second: i64| {
+        second
+            .saturating_sub(first)
+            .max(0)
+            .saturating_add(period - 1)
+            / period
+    };
     let at = |n: i64| {
         n.checked_mul(period)
             .and_then(|seconds| seconds.checked_add(first))
@@ -329,8 +372,13 @@ pub(super) fn generate(
     };
     let policy = schedule.policies.as_ref().ok_or_else(invalid)?;
     let tweakables = ctx.scheduler_tweakables();
-    let missed = before(cutoff(now, catchup_window(policy, tweakables)));
-    let due = before(now.timestamp() + 1);
+    let end = schedule
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.end_time)
+        .map_or(i64::MAX, |t| t.seconds);
+    let due = before(now.timestamp().min(end).saturating_add(1));
+    let missed = before(cutoff(now, catchup_window(policy, tweakables))).min(due);
     // Go buffers what is due while earlier starts wait for their next attempt, so that their
     // delay does not use up the catch-up window. What does not fit is dropped.
     let room = match tweakables.max_buffer_size {
@@ -347,7 +395,15 @@ pub(super) fn generate(
         buffered
     };
     let starts = (missed..missed + taken)
-        .map(|n| start(s, token, at(n)?))
+        .map(|n| {
+            let mut b = start(s, token, at(n)?)?;
+            if manual::tracked(policy.overlap_policy) {
+                b.overlap_policy = policy.overlap_policy;
+                b.attempt = 0;
+                b.desired_time = None;
+            }
+            Ok::<_, ServiceError>(b)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let next = at(due)?;
     let mark = if due > 0 {
@@ -371,7 +427,7 @@ pub(super) fn generate(
             .ok_or_else(invalid)?
             .remaining_actions -= taken;
     }
-    let more = s.schedule.as_ref().is_some_and(fresh);
+    let more = next.timestamp() <= end && s.schedule.as_ref().is_some_and(fresh);
     let future = upcoming(ctx.data(root)?, period, now)?;
     let generator = ctx.data_mut(g)?;
     generator.last_processed_time = mark;
@@ -380,6 +436,7 @@ pub(super) fn generate(
         let i = ctx.data_mut(inv)?;
         i.last_processed_time = Some(to_proto_timestamp(now));
         i.buffered_starts.extend(starts);
+        manual::select(ctx, root, inv)?;
         retry::add_tasks(ctx, inv)?;
     }
     if more {
@@ -395,30 +452,51 @@ fn waiting(b: &BufferedStart) -> bool {
         && b.start_time.is_none()
         && b.completed.is_none()
         && !b.has_callback
-        && !b.manual
         && b.overlap_policy == ScheduleOverlapPolicy::AllowAll as i32
 }
 
 /// The starts without a result. Go may have buffered them, and may have tried them before.
-/// Fails if there is anything else in the invoker, or if a start is not an action of the
-/// current spec that the generator has passed.
+/// Automatic actions must follow the generator watermark. Manual actions can
+/// precede creation and must match the configured target and backfill ID format.
 pub(super) fn pending<'a>(
     ctx: &Context<'a>,
     root: Handle<Scheduler>,
 ) -> Result<&'a [BufferedStart], ServiceError> {
     let s = ctx.data(root)?;
-    let period = s.schedule.as_ref().and_then(period).ok_or_else(invalid)?;
+    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
+    let interval = fixed_period(schedule).ok_or_else(invalid)?;
+    let automatic = period(schedule).is_some();
     let (generator, i) = super::listing::components(ctx, root)?;
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let supported = |b: &BufferedStart| {
+        if manual::tracked(b.overlap_policy) {
+            return tracked_identity(s, b)
+                && (b.manual
+                    || b.actual_time.is_some_and(|t| {
+                        from_proto_timestamp(Some(&t))
+                            <= from_proto_timestamp(generator.last_processed_time.as_ref())
+                    }))
+                && if b.run_id.is_empty() {
+                    b.attempt >= -1
+                        && b.start_time.is_none()
+                        && !b.has_callback
+                        && b.completed.is_none()
+                } else {
+                    b.attempt > 0 && b.start_time.is_some() && b.has_callback
+                };
+        }
+        if b.manual {
+            return waiting(b) && manual::valid(s, b);
+        }
         let (Some(time), Some(created)) = (b.actual_time, info.create_time) else {
             return false;
         };
         let fire = from_proto_timestamp(Some(&time));
         // Go leaves the desired time empty.
-        waiting(b)
+        automatic
+            && waiting(b)
             && time.nanos == 0
-            && time.seconds.rem_euclid(period) == 0
+            && time.seconds.rem_euclid(interval) == 0
             && fire > from_proto_timestamp(Some(&created))
             && updated(info).is_none_or(|t| fire > from_proto_timestamp(Some(&t)))
             && fire <= from_proto_timestamp(generator.last_processed_time.as_ref())
@@ -432,6 +510,11 @@ pub(super) fn pending<'a>(
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
+        || i.buffered_starts
+            .iter()
+            .filter(|b| manual::tracked(b.overlap_policy) && b.attempt > 0 && b.completed.is_none())
+            .count()
+            > 1
         || !i.buffered_starts.iter().all(supported)
     {
         return Err(invalid());
@@ -451,7 +534,105 @@ pub fn requests(
         _ => Tweakables::default().max_actions_per_execution as usize,
     };
     let ready = starts.iter().filter(|b| retry::eligible(i, b)).take(limit);
-    ready.map(|b| request(ctx.data(root)?, b)).collect()
+    ready.map(|b| dispatch_request(ctx, root, b)).collect()
+}
+
+pub(super) fn dispatch_request(
+    ctx: &Context<'_>,
+    root: Handle<Scheduler>,
+    b: &BufferedStart,
+) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    let s = ctx.data(root)?;
+    if !manual::tracked(b.overlap_policy) {
+        return request(s, b);
+    }
+    tracked_request(
+        s,
+        b,
+        ctx.execution_key(),
+        ctx.data_field(root, completion::LAST)?,
+    )
+}
+
+fn tracked_identity(s: &SchedulerState, b: &BufferedStart) -> bool {
+    let Some(schedule) = s.schedule.as_ref() else {
+        return false;
+    };
+    if b.manual {
+        return schedule.state.as_ref().is_some_and(|v| v.paused) && manual::valid(s, b);
+    }
+    let (Some(time), Some(interval), Some(created)) = (
+        b.actual_time,
+        fixed_period(schedule),
+        s.info.as_ref().and_then(|v| v.create_time),
+    ) else {
+        return false;
+    };
+    if time.nanos != 0
+        || time.seconds.rem_euclid(interval) != 0
+        || time.seconds <= created.seconds
+        || schedule
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.end_time)
+            .is_some_and(|end| time.seconds > end.seconds)
+        || b.nominal_time != Some(time)
+        || !schedule
+            .policies
+            .as_ref()
+            .is_some_and(|p| p.overlap_policy == b.overlap_policy)
+        || schedule.state.as_ref().is_none_or(|v| v.limited_actions)
+    {
+        return false;
+    }
+    // A pause advances the conflict token without replacing deferred actions.
+    b.request_id
+        .strip_prefix("sched-auto-")
+        .is_some_and(|v| Uuid::parse_str(v).is_ok())
+        && start(s, s.conflict_token, from_proto_timestamp(Some(&time)))
+            .is_ok_and(|v| v.workflow_id == b.workflow_id)
+}
+
+pub fn tracked_request(
+    s: &SchedulerState,
+    b: &BufferedStart,
+    key: &crate::component_ref::ExecutionKey,
+    last: Option<
+        &temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::LastCompletionResult,
+    >,
+) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    if !manual::tracked(b.overlap_policy)
+        || !tracked_identity(s, b)
+        || b.attempt <= 0
+        || !b.run_id.is_empty()
+        || b.completed.is_some()
+        || b.has_callback
+        || b.start_time.is_some()
+        || s.closed
+        || s.sentinel
+        || s.workflow_migration.is_some()
+        || s.namespace_id != key.namespace_id
+        || s.schedule_id != key.business_id
+        || key.run_id.is_empty()
+    {
+        return Err(invalid());
+    }
+    let reference = crate::component_ref::ComponentRef::root(key.clone(), archetype());
+    let mut r = start_request(s, b, reference.serialize())
+        .map_err(|e| ServiceError::internal(e.to_string()))?;
+    if b.manual {
+        r.workflow_id_reuse_policy =
+            temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
+    }
+    if let Some(last) = last {
+        r.last_completion_result = last
+            .success
+            .clone()
+            .filter(|p| p != &Default::default())
+            .map(|p| temporal_proto::temporal::api::common::v1::Payloads { payloads: vec![p] });
+        r.continued_failure = last.failure.clone();
+    }
+    Ok(r)
 }
 
 /// The request of a pending start, whose ID must be one that this schedule can have.
@@ -459,6 +640,12 @@ pub(super) fn request(
     s: &SchedulerState,
     b: &BufferedStart,
 ) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    if b.manual {
+        if !waiting(b) || !manual::valid(s, b) {
+            return Err(invalid());
+        }
+        return start_request(s, b, Vec::new()).map_err(|e| ServiceError::internal(e.to_string()));
+    }
     // Each limited action advances the token. A start keeps the one from when it was buffered,
     // while others of the same run and of later ones are taken.
     const OTHERS: i64 = 2000;

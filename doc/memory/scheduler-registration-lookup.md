@@ -244,6 +244,164 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Internode service identities and cross-process decision reads
+
+[scheduler_claim_owner_tls 53184995092](https://github.com/auenkr/temporal-rs/actions/runs/53184995092)
+passed at `4fbb45adf7ba4aca3689ce73f2ce43f9d249e4cd`. The earlier
+[run 53180213450](https://github.com/auenkr/temporal-rs/actions/runs/53180213450)
+stopped at the unrelated negative database guard. Keep its TLS flag empty;
+only the isolated Go baseline and Rust History candidate use this profile.
+
+The harness issues a short-lived CA and separate service, observer and probe
+certificates in a private runner temporary directory. The CA key stays in
+memory. The standard internode TLS configuration supplies the server and
+routed History client credentials. Public Frontend settings are unchanged.
+In this mode the instrumented owner checks the verified RPC peer leaf pin,
+not a caller-provided role. History can request a rearmed decision; a
+separate Go observer can read only a resumed decision. No process HMAC key
+is shared. TLS authenticates the response; the returned digest correlates
+the challenge, decision, shard and current range, not a portable signature.
+
+* Go → Rust retry success: issuer 43270, recovery 44047, observer verified
+  shard 3 range 8. Rust → Go exhaustion: issuer 44777, recovery 45475,
+  observer verified shard 1 range 8. Both rejected a CA-valid probe with
+  the wrong role and a stale digest from the approved observer.
+* The target version and lease confirmation survived replacement. Both
+  mixed chains matched pinned Go, retained dormant intermediate callbacks,
+  rejected changed input/policy and broken links, and closed exactly once.
+
+The separate Go process is a read-only test client, not a Go grant issuer.
+The two shards still share one active History process at a time. This does
+not prove concurrent cross-host recovery, credential rotation, or independent
+trust domains. Production also needs a shared decision protocol, restricted
+database roles and per-generation keys, atomic creation or missing/closed
+target reconciliation, retention across deletion and ID reuse, and complete
+request normalization. Registration remains disabled by default.
+
+## Routed owner attestation and durable target reconciliation
+
+[scheduler_claim_mixed_retry 53175122718](https://github.com/auenkr/temporal-rs/actions/runs/53175122718)
+passed all four comparisons at `5aa013d707263491cf592a62ab0b55bcaae2e76e`.
+The scheduler-reconciled.txt artifacts each had one confirmation, for shard
+pairs 1 → 4, 2 → 1, 4 → 3 and 3 → 4. Each issuer was replaced before
+recovery. Go/Rust and Rust/Go authored attempts 2 and 3; both eventual
+success and exhausted failure matched their all-Go controls. Duplicate
+delivery and restart retained one action and one terminal outcome.
+
+In the committed PostgreSQL fixture, the target releases its pointer and
+execution leases before requesting an attestation via the server's routed
+History client. The scheduler DescribeSchedule route selects the shard from
+the namespace and schedule ID in the grant callback. Only the instrumented
+handler recognizes the binary lookup metadata. HMAC-SHA256 binds the request
+to a fresh challenge, grant digest and route. The response binds that
+challenge to the owning shard and range after checking the current run and
+ownership. Invalid signatures and signed stale digests were rejected.
+
+Recovery rereads the reserved execution, original start event and standby
+registration. A PostgreSQL transaction locks the published source generation
+and version, both shard ranges, target pointer and target execution version
+before confirming the unexpired replacement lease and recording the target
+version. A stale target version failed before valid confirmation. The
+persisted confirmation was checked after process replacement and Go replay.
+
+This authenticates **same-process** shard owners using a random key that
+does not survive restart. It does not authenticate independent hosts or Go
+issuers. Go controls and handbacks use ordinary APIs, not the private proof.
+Production still needs managed service identities and key rotation, a shared
+Go/Rust decision protocol with restricted roles and per-generation keys,
+reconciliation for missing or already closed targets, retention across
+deletion and ID reuse, and complete request normalization. Initial creation
+is not atomic with publication. Default registration remains disabled.
+
+## Terminal timeout exhaustion and fenced source publication
+
+[Focused scheduler_claim_timeout_exhaustion](https://github.com/auenkr/temporal-rs/actions/runs/53162881347)
+passed both comparisons at `6b30aaea0483618daa0befc76de9099071373f13`.
+Pinned Go and the two mixed candidates followed 65 + 5 + 5 + 3 events.
+Go/Rust/Go and Rust/Go/Rust authored the first run timeout retry, workflow
+continuation and application retry. Rust handled the last timeout in both
+candidates. The continuation selected a 45-second run timeout. Attempts
+were 1 → 2 → 1 → 2; the last run scheduled its task after one second of
+backoff, never started it, and timed out at maximum attempts without a
+successor. No intermediate callback fired. One exact timeout outcome on
+the original action survived duplicate delivery, restart and Go handback.
+Missing/stale links, altered input/policy and one-page reads were rejected.
+
+The opt-in PostgreSQL fixture now locks the shard range, current scheduler
+pointer and matching execution version with FOR SHARE in the same transaction
+as initial grant insertion or rearm. The range is captured before reconstructing
+the request. Rearm checks the fresh source version, not the original grant's
+lower bound. Both scheduler-publication.txt artifacts showed shard 1 advancing
+from range 3 to 5, source versions 8 → 11 and 9 → 12, with each generation
+unchanged. Wrong range, prior record version and unrelated run probes had
+to miss before either write. These checks are not a concurrent takeover test.
+
+The locks end at publication, not target creation. Production still requires
+authenticated owner routing and restricted roles, a shared Go/Rust protocol
+and multi-generation decision keys, atomic target commit or reconciliation
+after ownership loss, deletion and ID reuse retention, and complete request
+normalization. This is a single-slot loopback Actions fixture only. No
+production registration, default behavior or lookup budget was enabled or
+expanded.
+
+## Timeout retry receipts and original grant binding
+
+[Focused timeout traversal](https://github.com/auenkr/temporal-rs/actions/runs/53153348373)
+passed at `0faf0d0ac56618b119690647a06fed3750f91274`.
+[Grant binding and restart probes](https://github.com/auenkr/temporal-rs/actions/runs/53158393696)
+passed at `4509bfb29b07243ebdf2b55fa512fefc2abb4877`. Both used
+`scheduler_claim_timeout_retry`, four isolated comparisons with pinned Go.
+
+* Read **all** events: the close-only API can rewrite a retrying timeout
+  into a continuation. The first run naturally timed out after three minutes
+  with 62 signals, a scheduled task and no worker. The timeout carried an
+  in-progress retry link. Its successor had the exact server-generated
+  start-to-close failure, not the scheduler's terminal timeout payload.
+* Go/Rust/Go and Rust/Go/Rust sequentially authored the timeout retry,
+  Continue-As-New and application retry. Attempts were 1 → 2 → 1 → 2;
+  both retry tasks honored the one-second backoff. All three intermediate
+  callbacks stayed dormant. Across 65 + 5 + 5 + 5 events, the original
+  scheduler action received one success or one exact exhausted application
+  failure after lease transfer. This is not terminal timeout exhaustion.
+* The receiver and sender now compare the first persisted start with the
+  grant's workflow type, queue, input, retry policy, run timeout and callback.
+  Do not compare successors to the first input: a continuation may change it.
+  Separate restarts rejected a missing forward link, stale predecessor,
+  changed decision input, changed decision retry policy and a one-page
+  lookup. Probes change only in-memory observations. Normal replay retained
+  the receipt. Limits remain 16 runs, 1,024 events, 65 pages and 8 MiB total.
+
+This checks a committed registration, not authority to issue one. The isolated
+single-slot SQL decision is not a shared Go/Rust owner protocol. Production
+still needs authenticated owner routing, atomic fencing of source generation
+and publication, target reconciliation, retention across ID reuse, and shared
+normalization beyond the tested start fields. Registration remains disabled.
+
+## Rust-authored Continue-As-New and renewed retry budgets
+
+Batch 11 base `52050a59d6000f02494306739e541dd0c78eb695`. The opt-in grant
+fixture now copies the validated standby scheduler callback into a workflow
+continuation. The successor gets a fresh registration request ID but keeps
+the original scheduler token. Closing the predecessor must not schedule
+that callback. This uses the existing chain feature, committed SQL fixture
+and target prefix; production registration and chain-wide limits are unchanged.
+
+* [scheduler_claim_rust_continue](https://github.com/auenkr/temporal-rs/actions/runs/53145499134)
+  at `5b61af8d408249d26eb89aaec1f02fa733e18d67`: Rust continuation then Go
+  retry produced 1 → 1 → 2; Go retry then Rust continuation produced 1 → 2 → 1.
+  Each matched its pinned Go control and delivered one success across 75 events.
+* [scheduler_claim_reset_exhaustion](https://github.com/auenkr/temporal-rs/actions/runs/53149727331)
+  at `8f9b897df6bc15a140fe9bf20d9f4e5b780254bc`: with maximum attempts two,
+  Go/Rust/Go and Rust/Go/Rust authored retry, continuation and retry. Both
+  matched Go's 1 → 2 → 1 → 2 across 80 events. Both retries respected one
+  second of backoff. The last failure preserved the application details,
+  reported maximum attempts reached and had no successor.
+
+All four candidates kept intermediate callbacks on standby with attempt zero,
+rejected missing and stale links and retained one original action through
+SQL lease transfer, sequential restarts and duplicate delivery. This does
+not establish timeout-retry receipt traversal or production registration.
+
 ## Retry and Continue-As-New in one scheduled chain
 
 Focused `scheduler_claim_retry_continue` [Actions run 53092615509](https://github.com/auenkr/temporal-rs/actions/runs/53092615509)

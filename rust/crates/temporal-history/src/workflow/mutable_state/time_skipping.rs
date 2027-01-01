@@ -3,6 +3,7 @@ use super::*;
 use crate::tasks::TaskKind;
 use crate::time::{add, from_proto_duration, sub};
 use temporal_proto::temporal::api::common::v1::{TimeSkippingConfig, TimeSkippingStatePropagation};
+use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowBackoffType;
 use temporal_proto::temporal::server::api::persistence::v1::{FastForwardInfo, TimeSkippingInfo};
 
@@ -50,6 +51,53 @@ impl MutableState {
             .get_or_insert_default();
         ts.config = config.cloned();
         ts.last_update_versioned_transition = stamp;
+        Ok(())
+    }
+
+    // A new options session keeps the run's offset, unlike a new start.
+    pub(super) fn replay_clock_options(
+        &mut self,
+        config: Option<&TimeSkippingConfig>,
+    ) -> Result<()> {
+        if !self.settings.time_skipping_enabled || !self.administrative_rebuild {
+            return Err(Error::NotPorted("time skipping options"));
+        }
+        if config.is_none() && self.execution_info.time_skipping_info.is_none() {
+            return Ok(());
+        }
+        let stamp = self.skip_stamp();
+        let target = match config {
+            Some(c) if !inert_config(c) => {
+                let ff = c
+                    .fast_forward_config
+                    .as_ref()
+                    .ok_or(Error::NotPorted("unbounded time skipping"))?;
+                let duration = from_proto_duration(ff.duration.as_ref());
+                if c.max_session_skip_count <= 0
+                    || ff.id.trim().is_empty()
+                    || duration <= Duration::ZERO
+                    || duration > self.settings.max_skip
+                {
+                    return Err(Error::NotPorted("unsupported time skipping configuration"));
+                }
+                Some(add(self.now(), duration))
+            }
+            _ => None,
+        };
+        let ts = self
+            .execution_info
+            .time_skipping_info
+            .get_or_insert_default();
+        ts.config = config.cloned();
+        ts.session_skip_count = 0;
+        if target.is_some() || ts.fast_forward_info.is_some() {
+            ts.fast_forward_info = target.map(|time| FastForwardInfo {
+                target_time: Some(to_proto_timestamp(time)),
+                has_reached: false,
+            });
+            ts.fast_forward_info_last_update_versioned_transition = Some(stamp);
+        }
+        ts.last_update_versioned_transition = self.transition_history_enabled.then_some(stamp);
         Ok(())
     }
 
@@ -141,6 +189,19 @@ impl MutableState {
         Ok(())
     }
 
+    // Full rebuild discards the tasks generated while replaying the start.
+    pub(super) fn refresh_forward_timer(&mut self) {
+        if self.is_running()
+            && let Some(ts) = self.execution_info.time_skipping_info.as_ref()
+            && ts.config.as_ref().is_some_and(|config| config.enabled)
+            && let Some(ff) = ts.fast_forward_info.as_ref()
+            && !ff.has_reached
+            && let Some(target) = ff.target_time.as_ref()
+        {
+            self.schedule_forward(time_value(Some(target)));
+        }
+    }
+
     fn schedule_forward(&mut self, target: Time) {
         let versioned_transition = self
             .execution_info
@@ -173,14 +234,59 @@ impl MutableState {
     }
 
     fn transition_time(&mut self, target: Option<Time>, reached: bool) {
-        self.base_size -= super::size_of(&self.execution_info, &self.execution_state);
         let event = self.history.add_time_skipping_transitioned(target, reached);
+        let now = time_value(event.event_time.as_ref());
+        let delta = target.map(|t| sub(t, now).max(Duration::ZERO));
+        self.apply_time_transition(delta, reached);
+    }
+
+    pub(super) fn replay_time_transition(&mut self, event: &HistoryEvent) -> Result<()> {
+        if !self.administrative_rebuild {
+            return Err(Error::NotPorted("time skipping"));
+        }
+        let invalid = || Error::internal("TimeSkippingTransitionedEvent failed to apply");
+        let Some(Attributes::WorkflowExecutionTimeSkippingTransitionedEventAttributes(a)) =
+            &event.attributes
+        else {
+            return Err(invalid());
+        };
+        let ts = self
+            .execution_info
+            .time_skipping_info
+            .as_ref()
+            .ok_or_else(invalid)?;
+        let config = ts.config.as_ref().ok_or_else(invalid)?;
+        let ff = ts.fast_forward_info.as_ref().ok_or_else(invalid)?;
+        // Go shares the options event's config with mutable state until commit.
+        // A same-batch skip can therefore already have disabled the config.
+        let completed_session =
+            a.disabled_after_fast_forward && !ff.has_reached && ts.session_skip_count == 0;
+        if (!config.enabled && !completed_session) || event.event_time.is_none() {
+            return Err(invalid());
+        }
+        let delta = match a.target_time.as_ref() {
+            Some(target) => {
+                let now = time_value(event.event_time.as_ref());
+                let elapsed = sub(time_value(Some(target)), now);
+                if elapsed < Duration::ZERO || elapsed > self.settings.max_skip - self.skipped() {
+                    return Err(invalid());
+                }
+                Some(elapsed)
+            }
+            None if a.disabled_after_fast_forward => None,
+            None => return Err(invalid()),
+        };
+        self.apply_time_transition(delta, a.disabled_after_fast_forward);
+        Ok(())
+    }
+
+    fn apply_time_transition(&mut self, delta: Option<Duration>, reached: bool) {
+        self.base_size -= super::size_of(&self.execution_info, &self.execution_state);
         let stamp = self.skip_stamp();
         let offset = self.skipped();
         let ts = self.execution_info.time_skipping_info.as_mut().unwrap();
         let config = ts.config.as_mut().unwrap();
-        if let Some(target) = target {
-            let delta = sub(target, time_value(event.event_time.as_ref())).max(Duration::ZERO);
+        if let Some(delta) = delta {
             ts.accumulated_skipped_duration = Some(to_proto_duration(Duration(offset.0 + delta.0)));
         }
         if reached {
@@ -188,7 +294,7 @@ impl MutableState {
             ts.fast_forward_info_last_update_versioned_transition = Some(stamp);
         }
         ts.session_skip_count += 1;
-        config.enabled = !reached && ts.session_skip_count < config.max_session_skip_count;
+        config.enabled &= !reached && ts.session_skip_count < config.max_session_skip_count;
         ts.last_update_versioned_transition = self.transition_history_enabled.then_some(stamp);
         self.base_size += super::size_of(&self.execution_info, &self.execution_state);
         self.restore_clock();

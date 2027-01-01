@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	common "go.temporal.io/api/common/v1"
 	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
+	queuepb "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -24,10 +26,14 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	serverenum "go.temporal.io/server/api/enums/v1"
 	m "go.temporal.io/server/api/matchingservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	internalpb "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -36,6 +42,10 @@ func TestPlannedTransition(t *testing.T) {
 	kind := os.Getenv("GLOBAL_KIND")
 	require.Contains(t, []string{"go", "rust"}, kind)
 	combined := os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-combined"
+	probeRetry := combined && os.Getenv("PLANNED_UNDRAINED") == "true"
+	cleanup := combined && os.Getenv("PLANNED_PAIRED_CLEANUP") == "true"
+	require.False(t, cleanup && probeRetry)
+	idle := cleanup && os.Getenv("PLANNED_IDLE_UNLOAD") == "true"
 	controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
 	swapHistory := combined || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
 	historyMatrix := swapHistory || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history"
@@ -47,12 +57,22 @@ func TestPlannedTransition(t *testing.T) {
 		if controlArm {
 			require.Equal(t, "go_go", dbSuffix)
 			dbSuffix = "control"
+			if (probeRetry || cleanup) && os.Getenv("PLANNED_REPEAT") == "true" {
+				dbSuffix = "control_repeat"
+			}
 		}
 	}
 	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + dbSuffix, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + dbSuffix} {
 		require.Equal(t, want, os.Getenv(k))
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	limit := 6 * time.Minute
+	if cleanup {
+		limit = 8 * time.Minute
+	}
+	if idle {
+		limit = 20 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
 	heartbeat := historyMatrix || os.Getenv("TRANSITION_SCOPE") == "heartbeat"
@@ -142,6 +162,12 @@ func TestPlannedTransition(t *testing.T) {
 	paired := queued || os.Getenv("TRANSITION_SCOPE") == "cancel-retry"
 	retry := pickup || paired || os.Getenv("TRANSITION_SCOPE") == "retry"
 	const delay = 35 * time.Second
+	const backoffBeat = 8 * time.Second
+	backoffDelay := 142 * time.Second
+	if cleanup {
+		backoffDelay = 110 * time.Second
+	}
+	inBackoff := func(id string) bool { return combined && strings.HasPrefix(id, "backoff-") }
 	const cause = "PlannedGreenFailure"
 	outage := retry || os.Getenv("TRANSITION_SCOPE") == "outage"
 	rollback := outage || os.Getenv("TRANSITION_SCOPE") == "rollback"
@@ -153,6 +179,7 @@ func TestPlannedTransition(t *testing.T) {
 	if outage {
 		activityDeadline = 3 * time.Minute
 	}
+	deadlines := map[string]time.Time{}
 	launch := func(build string, workflowOnly bool) worker.Worker {
 		identity := "private-" + build
 		w := worker.New(cli, q, worker.Options{Identity: identity, LocalActivityWorkerOnly: workflowOnly || !rollback, DisableEagerActivities: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: fleet, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
@@ -162,10 +189,16 @@ func TestPlannedTransition(t *testing.T) {
 				info := activity.GetInfo(ctx)
 				id := info.WorkflowExecution.RunID
 				calls[id]++
+				if (probeRetry || cleanup) && build == "green" {
+					t.Logf("SDK run=%s attempt=%d started=%d entered=%d", id, info.Attempt, info.StartedTime.UnixNano(), time.Now().UnixNano())
+				}
 				if retry {
 					observed[id] = append(observed[id], fmt.Sprintf("%s/%d", identity, info.Attempt))
 				}
 				mu.Unlock()
+				if cleanup && strings.HasPrefix(info.WorkflowExecution.ID, "sweep-") {
+					return identity, nil
+				}
 				if heartbeat && build == "green" {
 					if info.Attempt == 1 {
 						activity.RecordHeartbeat(ctx, checkpoint(id))
@@ -200,6 +233,10 @@ func TestPlannedTransition(t *testing.T) {
 				}
 				options.WaitForCancellation = paired && !expiry
 				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
+				if inBackoff(workflow.GetInfo(ctx).WorkflowExecution.ID) {
+					options.HeartbeatTimeout = backoffBeat
+					options.RetryPolicy.InitialInterval = backoffDelay
+				}
 				if expiry && strings.HasPrefix(workflow.GetInfo(ctx).WorkflowExecution.ID, "retry-") {
 					if startExpiry {
 						options.ScheduleToStartTimeout = startLimit
@@ -229,7 +266,14 @@ func TestPlannedTransition(t *testing.T) {
 		require.NoError(t, w.Start())
 		return w
 	}
-	var greenWorker worker.Worker
+	var greenWorker, blueWorker worker.Worker
+	stopBlue := func() {
+		if blueWorker != nil {
+			blueWorker.Stop()
+			blueWorker = nil
+		}
+	}
+	defer stopBlue()
 	stopGreen := func() {
 		if greenWorker != nil {
 			greenWorker.Stop()
@@ -242,7 +286,7 @@ func TestPlannedTransition(t *testing.T) {
 		if build == "green" {
 			greenWorker = w
 		} else {
-			defer w.Stop()
+			blueWorker = w
 		}
 		require.Eventually(t, func() bool {
 			r, e := svc.DescribeWorkerDeploymentVersion(ctx, &ws.DescribeWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: fleet, BuildId: build}})
@@ -311,7 +355,7 @@ func TestPlannedTransition(t *testing.T) {
 		require.NoError(t, e)
 		require.Empty(t, h.NextPageToken)
 		want := 1
-		if retry && build == "green" {
+		if retry && build == "green" && !(cleanup && strings.HasPrefix(run.GetID(), "sweep-")) {
 			want = 2
 		}
 		var scheduleID, startID int64
@@ -335,7 +379,12 @@ func TestPlannedTransition(t *testing.T) {
 					a := event.GetActivityTaskScheduledEventAttributes()
 					require.Equal(t, executionLimit, a.GetStartToCloseTimeout().AsDuration())
 					if heartbeat {
-						require.Equal(t, heartbeatLimit, a.GetHeartbeatTimeout().AsDuration())
+						if inBackoff(run.GetID()) {
+							require.Equal(t, backoffBeat, a.GetHeartbeatTimeout().AsDuration())
+							require.Equal(t, backoffDelay, a.GetRetryPolicy().GetInitialInterval().AsDuration())
+						} else {
+							require.Equal(t, heartbeatLimit, a.GetHeartbeatTimeout().AsDuration())
+						}
 					}
 					require.Equal(t, activityDeadline, a.GetScheduleToCloseTimeout().AsDuration())
 					require.EqualValues(t, 2, a.GetRetryPolicy().GetMaximumAttempts())
@@ -343,6 +392,13 @@ func TestPlannedTransition(t *testing.T) {
 			}
 			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 				started++
+				if deadline, ok := deadlines[run.GetRunID()]; ok {
+					at := event.GetEventTime().AsTime()
+					t.Logf("START run=%s schedule=%d attempt=%d due=%d history=%d offset=%s", run.GetRunID(), a.GetScheduledEventId(), a.GetAttempt(), deadline.UnixNano(), at.UnixNano(), at.Sub(deadline))
+					if at.Before(deadline) {
+						t.Errorf("early activity run=%s by %s", run.GetRunID(), deadline.Sub(at))
+					}
+				}
 				require.Equal(t, result, a.GetIdentity())
 				require.EqualValues(t, want, a.GetAttempt())
 				if pickup {
@@ -479,12 +535,22 @@ func TestPlannedTransition(t *testing.T) {
 				require.NoError(t, err)
 				defer db.Close(ctx)
 			}
-			var held, controls [2]client.WorkflowRun
+			var held, controls, delayed, sweeps [2]client.WorkflowRun
 			expected := map[string][]string{}
 			for i := range held {
+				if cleanup {
+					sweeps[i] = start("ExistingPinned", selectID(fmt.Sprintf("sweep-%d", i), 0, 75))
+					check(sweeps[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+					expected[sweeps[i].GetRunID()] = []string{"private-green/1"}
+				}
 				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("retry-%d", i), 0, 75))
 				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 				expected[held[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
+				if combined {
+					delayed[i] = start("ExistingPinned", selectID(fmt.Sprintf("backoff-%d", i), 0, 75))
+					check(delayed[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+					expected[delayed[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
+				}
 				if paired {
 					controls[i] = start("ExistingPinned", selectID(fmt.Sprintf("control-%d", i), 0, 75))
 					check(controls[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
@@ -496,6 +562,107 @@ func TestPlannedTransition(t *testing.T) {
 			for phase, target := range []string{"green", ""} {
 				setRoute(target, 0)
 				run := held[phase]
+				companion := delayed[phase]
+				var retryDue, beat time.Time
+				var retrySchedule int64
+				snapshotTransfer := func(stage string) {
+					if !probeRetry {
+						return
+					}
+					rows, e := db.Query(ctx, `SELECT task_id,data FROM transfer_tasks WHERE position(convert_to($1::text,'UTF8') IN data)>0`, companion.GetRunID())
+					require.NoError(t, e)
+					defer rows.Close()
+					var ids []int64
+					for rows.Next() {
+						var raw []byte
+						var id int64
+						require.NoError(t, rows.Scan(&id, &raw))
+						var task persistence.TransferTaskInfo
+						require.NoError(t, proto.Unmarshal(raw, &task))
+						if task.GetTaskType() != serverenum.TASK_TYPE_TRANSFER_ACTIVITY_TASK {
+							continue
+						}
+						require.Equal(t, companion.GetRunID(), task.GetRunId())
+						require.Equal(t, desc.NamespaceInfo.Id, task.GetNamespaceId())
+						require.Equal(t, companion.GetID(), task.GetWorkflowId())
+						require.Equal(t, retrySchedule, task.GetScheduledEventId())
+						require.Equal(t, id, task.GetTaskId())
+						require.Zero(t, task.GetStamp())
+						ids = append(ids, id)
+					}
+					require.NoError(t, rows.Err())
+					t.Logf("TRANSFER run=%s stage=%s at=%d schedule=%d ids=%v stamp=0", companion.GetRunID(), stage, time.Now().UnixNano(), retrySchedule, ids)
+				}
+				companionStarted := func() bool { return probeRetry && attempts(companion) == 2 }
+				verifyBackoff := func() {
+					if !combined || companionStarted() {
+						return
+					}
+					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(companion)})
+					require.NoError(t, e)
+					require.Len(t, d.PendingActivities, 1)
+					a := d.PendingActivities[0]
+					v := d.GetWorkflowExecutionInfo().GetVersioningInfo()
+					require.Equal(t, enums.VERSIONING_BEHAVIOR_PINNED, v.GetBehavior())
+					require.Equal(t, "green", v.GetDeploymentVersion().GetBuildId())
+					require.Equal(t, fleet, v.GetDeploymentVersion().GetDeploymentName())
+					require.Equal(t, enums.PENDING_ACTIVITY_STATE_SCHEDULED, a.GetState())
+					require.EqualValues(t, 2, a.GetAttempt())
+					require.Equal(t, 1, attempts(companion))
+					require.Equal(t, "private-green", a.GetLastWorkerIdentity())
+					require.True(t, saved(a.GetHeartbeatDetails(), companion.GetRunID()))
+					require.True(t, beat.Equal(a.GetLastHeartbeatTime().AsTime()))
+					require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+					require.True(t, retryDue.Equal(a.GetNextAttemptScheduleTime().AsTime()))
+					schedule := durableBackoff(ctx, t, db, desc.NamespaceInfo.Id, companion, retryDue, beat, checkpoint(companion.GetRunID()))
+					if retrySchedule == 0 {
+						retrySchedule = schedule
+					}
+					require.Equal(t, retrySchedule, schedule)
+					t.Logf("verified durable backoff run=%s attempt=2 due=%s checkpoint=%s", companion.GetRunID(), retryDue, checkpoint(companion.GetRunID()))
+				}
+				if combined {
+					require.NoError(t, cli.SignalWorkflow(ctx, companion.GetID(), companion.GetRunID(), "release", true))
+					require.Eventually(t, func() bool {
+						d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(companion)})
+						if e != nil || len(d.PendingActivities) != 1 {
+							return false
+						}
+						a := d.PendingActivities[0]
+						if !saved(a.GetHeartbeatDetails(), companion.GetRunID()) || a.GetLastHeartbeatTime() == nil {
+							return false
+						}
+						if a.GetAttempt() == 1 {
+							beat = a.GetLastHeartbeatTime().AsTime()
+							return false
+						}
+						if beat.IsZero() || a.GetNextAttemptScheduleTime() == nil {
+							return false
+						}
+						retryDue = a.GetNextAttemptScheduleTime().AsTime()
+						return true
+					}, 25*time.Second, 150*time.Millisecond, "confirmed heartbeat then scheduled retry")
+					verifyBackoff()
+					if probeRetry {
+						deadlines[companion.GetRunID()] = retryDue
+						snapshotTransfer("scheduled")
+					} else {
+						// A restart can replay the stamp-zero original transfer during backoff.
+						// Wait for the normal transfer checkpoint without changing service settings.
+						until := time.Now().Add(45 * time.Second)
+						for {
+							var transfers int
+							require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM transfer_tasks WHERE position(convert_to($1::text,'UTF8') IN data)>0`, companion.GetRunID()).Scan(&transfers))
+							if transfers == 0 {
+								break
+							}
+							require.True(t, time.Now().Before(until), "original transfer not drained")
+							time.Sleep(250 * time.Millisecond)
+						}
+						verifyBackoff()
+						t.Logf("original transfers drained before handoff run=%s", companion.GetRunID())
+					}
+				}
 				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
 				var due, firstStart, lastBeat time.Time
 				if pickup {
@@ -538,6 +705,7 @@ func TestPlannedTransition(t *testing.T) {
 						}
 					}
 					for index, service := range services {
+						verifyBackoff()
 						if swapHistory {
 							oldPID := c.PIDs()[service]
 							previous := map[string]string{"history": historyKind, "matching": matchingKind}[service]
@@ -545,7 +713,9 @@ func TestPlannedTransition(t *testing.T) {
 							if controlArm {
 								next = "go"
 							}
+							snapshotTransfer("before-" + service)
 							require.NoError(t, c.StopService(service))
+							snapshotTransfer("exit-" + service)
 							_, exitErr := os.Stat(fmt.Sprintf("/proc/%d", oldPID))
 							require.True(t, os.IsNotExist(exitErr), "old %s PID %d still present", service, oldPID)
 							if service == "history" {
@@ -560,6 +730,7 @@ func TestPlannedTransition(t *testing.T) {
 								require.NoError(t, c.StartMatchingReplacement(ctx, next, oldPID))
 								matchingPID = c.PIDs()[service]
 							}
+							snapshotTransfer("ready-" + service)
 							require.NotEqual(t, oldPID, c.PIDs()[service])
 							t.Logf("phase=%d step=%d service=%s from=%s to=%s old=%d new=%d", phase, index, service, previous, next, oldPID, c.PIDs()[service])
 						} else {
@@ -568,6 +739,7 @@ func TestPlannedTransition(t *testing.T) {
 						}
 						verifyRoute(target, 0)
 						verifyHistory()
+						verifyBackoff()
 						if swapHistory {
 							require.Eventually(t, running, 10*time.Second, 100*time.Millisecond, "same checkpoint before heartbeat deadline")
 							t.Logf("phase=%d restored live checkpoint=%s history=%s heartbeat=%s", phase, checkpoint(run.GetRunID()), historyKind, lastBeat)
@@ -588,6 +760,7 @@ func TestPlannedTransition(t *testing.T) {
 						stage = phase*3 + 1
 					}
 					record(stage, 0, blue, "blue", false)
+					verifyBackoff()
 					require.True(t, running())
 					t.Logf("phase=%d owner=%s target=%q green started=%s blue completed during attempt one", phase, owner, target, firstStart)
 				}
@@ -643,7 +816,20 @@ func TestPlannedTransition(t *testing.T) {
 				}
 				require.Eventually(t, func() bool { return pending(true) }, retryWait, 100*time.Millisecond, "scheduled retry")
 				stopGreen()
+				recoveredEarly := companionStarted()
+				if probeRetry || cleanup {
+					deadlines[companion.GetRunID()] = retryDue
+					deadlines[run.GetRunID()] = due
+					durableBackoff(ctx, t, db, desc.NamespaceInfo.Id, run, due, lastBeat, checkpoint(run.GetRunID()))
+					if !cleanup {
+						require.True(t, due.Before(retryDue))
+					}
+					if recoveredEarly {
+						finish(companion, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					}
+				}
 				require.True(t, pending(true))
+				verifyBackoff()
 				if pickup {
 					h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
 					require.NoError(t, e)
@@ -656,11 +842,27 @@ func TestPlannedTransition(t *testing.T) {
 					}
 					require.Positive(t, id)
 					rows := func() map[string]string {
-						return retryRows(ctx, t, db, desc.NamespaceInfo.Id, q, map[string]int64{run.GetRunID(): id}, map[string]client.WorkflowRun{run.GetRunID(): run}, map[string]time.Time{run.GetRunID(): due})
+						ids := map[string]int64{run.GetRunID(): id}
+						runs := map[string]client.WorkflowRun{run.GetRunID(): run}
+						deadlines := map[string]time.Time{run.GetRunID(): due}
+						if combined {
+							ids[companion.GetRunID()] = retrySchedule
+							runs[companion.GetRunID()] = companion
+							deadlines[companion.GetRunID()] = retryDue
+						}
+						return retryRows(ctx, t, db, desc.NamespaceInfo.Id, q, ids, runs, deadlines)
 					}
 					require.Eventually(t, func() bool { return pending(false) }, delay+5*time.Second, 250*time.Millisecond)
 					until := time.Now().Add(20 * time.Second)
-					for len(rows()) == 0 {
+					wantRows := 1
+					if cleanup {
+						wantRows = 2
+						until = retryDue.Add(30 * time.Second)
+						if due.After(retryDue) {
+							until = due.Add(30 * time.Second)
+						}
+					}
+					for len(rows()) != wantRows {
 						require.True(t, time.Now().Before(until), "retry row missing")
 						time.Sleep(250 * time.Millisecond)
 					}
@@ -673,9 +875,112 @@ func TestPlannedTransition(t *testing.T) {
 					}
 					record(stage, 0, blue, "blue", false)
 					require.True(t, pending(false))
-					require.Len(t, rows(), 1)
+					require.Contains(t, rows(), run.GetRunID())
+					if combined && !recoveredEarly {
+						require.Equal(t, 1, attempts(companion))
+						if !cleanup {
+							verifyBackoff()
+						} else {
+							require.False(t, time.Now().Before(retryDue))
+						}
+					}
+					var pairedQueue *cleanupQueue
+					if cleanup {
+						pairedQueue = observePair(ctx, t, db, matching, desc.NamespaceInfo.Id, q, rows())
+						pairedQueue.backlog(2)
+						t.Logf("release phase=%d matching=%s at=%d", phase, matchingKind, time.Now().UnixNano())
+					}
 					greenWorker = launch("green", false)
 					actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					if cleanup {
+						finish(companion, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+						delivered := time.Now()
+						pairedQueue.sample("completed")
+						pairedQueue.backlog(0)
+						pairedQueue.wait(false)
+						pairedQueue.sample("acked")
+						if idle {
+							require.True(t, pairedQueue.loaded())
+							old := matchingPID
+							lease := pairedQueue.lease
+							stopGreen()
+							stopBlue()
+							quiet := time.Now()
+							// No Matching calls or SDK pollers during the observation window.
+							for _, seconds := range []int{30, 150, 290, 330} {
+								time.Sleep(time.Until(quiet.Add(time.Duration(seconds) * time.Second)))
+								require.True(t, pairedQueue.sample(fmt.Sprintf("quiet%d", seconds)))
+								require.Equal(t, lease, pairedQueue.lease)
+							}
+							require.False(t, pairedQueue.loaded(), "green activity queue still loaded after %s", time.Since(quiet))
+							verifyHistory()
+							require.Equal(t, old, c.PIDs()["matching"])
+							t.Logf("idle unload phase=%d matching=%s pid=%d quiet=%s remaining=%d", phase, matchingKind, old, time.Since(quiet), pairedQueue.remaining)
+							blueWorker = launch("blue", false)
+							greenWorker = launch("green", false)
+							until := time.Now().Add(20 * time.Second)
+							for !pairedQueue.loaded() {
+								require.True(t, time.Now().Before(until), "green worker did not reopen queue")
+								time.Sleep(250 * time.Millisecond)
+							}
+							pairedQueue.backlog(0)
+							require.Never(t, func() bool { return attempts(run) != 2 || attempts(companion) != 2 }, 5*time.Second, 100*time.Millisecond)
+							require.True(t, pairedQueue.sample("reopened"))
+							require.Greater(t, pairedQueue.lease, lease)
+							verifyHistory()
+						} else {
+							time.Sleep(time.Until(delivered.Add(30 * time.Second)))
+							require.True(t, pairedQueue.sample("idle30"))
+							pairedQueue.backlog(0)
+							old := matchingPID
+							require.NoError(t, c.StopService("matching"))
+							_, statErr := os.Stat(fmt.Sprintf("/proc/%d", old))
+							require.True(t, os.IsNotExist(statErr))
+							require.True(t, pairedQueue.sample("stopped"))
+							require.NoError(t, c.StartMatchingReplacement(ctx, matchingKind, old))
+							matchingPID = c.PIDs()["matching"]
+							verifyHistory()
+							verifyRoute(target, 0)
+							pairedQueue.backlog(0)
+							require.Never(t, func() bool { return attempts(run) != 2 || attempts(companion) != 2 }, 5*time.Second, 100*time.Millisecond)
+							require.True(t, pairedQueue.sample("restarted"))
+						}
+						// A further persisted activity advances the same queue's deletion boundary.
+						stopGreen()
+						greenWorker = launch("green", true)
+						sweep := sweeps[phase]
+						require.NoError(t, cli.SignalWorkflow(ctx, sweep.GetID(), sweep.GetRunID(), "release", true))
+						pairedQueue.backlog(1)
+						pairedQueue.capture(sweep.GetRunID())
+						stopGreen()
+						greenWorker = launch("green", false)
+						finish(sweep, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+						pairedQueue.backlog(0)
+						pairedQueue.wait(true)
+						pairedQueue.sample("advanced")
+					} else if combined && !recoveredEarly {
+						// Let the first ack drain before the second delivery. A second ack
+						// inside the cleanup interval need not start a new range deletion.
+						stopGreen()
+						verifyBackoff()
+						for len(rows()) != 0 {
+							require.True(t, time.Now().Before(retryDue), "first retry row still present at companion deadline")
+							time.Sleep(250 * time.Millisecond)
+						}
+						for time.Now().Before(retryDue) {
+							require.Equal(t, 1, attempts(companion))
+							time.Sleep(100 * time.Millisecond)
+						}
+						until = retryDue.Add(15 * time.Second)
+						for len(rows()) == 0 {
+							require.True(t, time.Now().Before(until), "companion retry missing")
+							time.Sleep(250 * time.Millisecond)
+						}
+						require.Contains(t, rows(), companion.GetRunID())
+						require.Equal(t, 1, attempts(companion))
+						greenWorker = launch("green", false)
+						finish(companion, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					}
 					until = time.Now().Add(30 * time.Second)
 					for len(rows()) != 0 {
 						require.True(t, time.Now().Before(until), "retry row not drained")
@@ -685,6 +990,13 @@ func TestPlannedTransition(t *testing.T) {
 					require.NoError(t, e)
 					require.Empty(t, d.PendingActivities)
 					require.Never(t, func() bool { return attempts(run) != 2 }, 3*time.Second, 100*time.Millisecond)
+					if combined {
+						var remaining int
+						rid := uuid.MustParse(companion.GetRunID())
+						require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM activity_info_maps WHERE workflow_id=$1 AND run_id=$2`, companion.GetID(), rid[:]).Scan(&remaining))
+						require.Zero(t, remaining)
+						t.Logf("backoff recovered id=%s green attempts=%d drained=1", companion.GetID(), attempts(companion))
+					}
 					reason := "START_TO_CLOSE"
 					if heartbeat {
 						reason = "HEARTBEAT restored=chunk-17"
@@ -914,7 +1226,11 @@ func TestPlannedTransition(t *testing.T) {
 			verifyHistory()
 			mu.Lock()
 			defer mu.Unlock()
-			if paired || combined {
+			if cleanup {
+				require.Len(t, expected, 12)
+			} else if combined {
+				require.Len(t, expected, 10)
+			} else if paired {
 				require.Len(t, expected, 8)
 			} else {
 				require.Len(t, expected, 6)
@@ -1097,6 +1413,9 @@ func retryRows(ctx context.Context, t *testing.T, db *pgx.Conn, ns, q string, sc
 		require.Equal(t, id, task.GetTaskId())
 		// A prior attempt can still be awaiting garbage collection.
 		if info.GetCreateTime().AsTime().Before(deadlines[run.GetRunID()].Add(-time.Millisecond)) {
+			if strings.HasPrefix(run.GetID(), "backoff-") {
+				require.FailNow(t, "early retry row", "%v", info)
+			}
 			continue
 		}
 		require.NotContains(t, found, run.GetRunID())
@@ -1105,4 +1424,173 @@ func retryRows(ctx context.Context, t *testing.T, db *pgx.Conn, ns, q string, sc
 	}
 	require.NoError(t, rows.Err())
 	return found
+}
+
+// Check the committed History state independently of Describe and of Matching.
+func durableBackoff(ctx context.Context, t *testing.T, db *pgx.Conn, ns string, run client.WorkflowRun, due, beat time.Time, progress string) int64 {
+	t.Helper()
+	var raw []byte
+	var schedule int64
+	namespaceID, runID := uuid.MustParse(ns), uuid.MustParse(run.GetRunID())
+	require.NoError(t, db.QueryRow(ctx, `SELECT schedule_id,data FROM activity_info_maps WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3`, namespaceID[:], run.GetID(), runID[:]).Scan(&schedule, &raw))
+	var a persistence.ActivityInfo
+	require.NoError(t, proto.Unmarshal(raw, &a))
+	require.Positive(t, schedule)
+	require.Equal(t, schedule, a.GetScheduledEventId())
+	require.EqualValues(t, 2, a.GetAttempt())
+	require.Zero(t, a.GetStartedEventId())
+	require.Equal(t, "private-green", a.GetRetryLastWorkerIdentity())
+	require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, a.GetRetryLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+	require.True(t, due.Equal(a.GetScheduledTime().AsTime()))
+	require.True(t, beat.Equal(a.GetLastHeartbeatUpdateTime().AsTime()))
+	var value string
+	require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(a.GetLastHeartbeatDetails(), &value))
+	require.Equal(t, progress, value)
+	rows, e := db.Query(ctx, `SELECT data FROM timer_tasks WHERE position(convert_to($1::text,'UTF8') IN data)>0`, run.GetRunID())
+	require.NoError(t, e)
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		require.NoError(t, rows.Scan(&raw))
+		var timer persistence.TimerTaskInfo
+		require.NoError(t, proto.Unmarshal(raw, &timer))
+		if timer.GetTaskType() != serverenum.TASK_TYPE_ACTIVITY_RETRY_TIMER || timer.GetRunId() != run.GetRunID() {
+			continue
+		}
+		count++
+		t.Logf("TIMER run=%s schedule=%d id=%d stamp=%d due=%d visibility=%d", run.GetRunID(), schedule, timer.GetTaskId(), timer.GetStamp(), due.UnixNano(), timer.GetVisibilityTime().AsTime().UnixNano())
+		require.Equal(t, ns, timer.GetNamespaceId())
+		require.Equal(t, run.GetID(), timer.GetWorkflowId())
+		require.Equal(t, schedule, timer.GetEventId())
+		require.EqualValues(t, 2, timer.GetScheduleAttempt())
+		require.WithinDuration(t, due, timer.GetVisibilityTime().AsTime(), time.Millisecond)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, 1, count)
+	require.True(t, time.Now().Before(due))
+	return schedule
+}
+
+// Observe one physical activity queue, keeping the durable cursor distinct from row deletion.
+type cleanupQueue struct {
+	ctx              context.Context
+	t                *testing.T
+	db               *pgx.Conn
+	matching         m.MatchingServiceClient
+	ns, name, store  string
+	key              []byte
+	highPass, highID int64
+	remaining        int
+	lease            int64
+}
+
+func observePair(ctx context.Context, t *testing.T, db *pgx.Conn, matching m.MatchingServiceClient, ns, name string, pair map[string]string) *cleanupQueue {
+	require.Len(t, pair, 2)
+	c := &cleanupQueue{ctx: ctx, t: t, db: db, matching: matching, ns: ns, name: name}
+	for run, row := range pair {
+		parts := strings.Split(row, "/")
+		require.Len(t, parts, 4)
+		key, e := hex.DecodeString(parts[1])
+		require.NoError(t, e)
+		if c.key == nil {
+			c.store, c.key = parts[0], key
+		}
+		require.Equal(t, c.key, key)
+		require.Equal(t, c.store, parts[0])
+		c.capture(run)
+	}
+	c.sample("queued")
+	return c
+}
+func (c *cleanupQueue) capture(run string) {
+	var raw []byte
+	table := "tasks"
+	if c.store == "fair" {
+		table = "tasks_v2"
+	}
+	require.NoError(c.t, c.db.QueryRow(c.ctx, `SELECT data FROM `+table+` WHERE task_queue_id=$1 AND position(convert_to($2::text,'UTF8') IN data)>0`, c.key, run).Scan(&raw))
+	var task persistence.AllocatedTaskInfo
+	require.NoError(c.t, proto.Unmarshal(raw, &task))
+	require.Equal(c.t, run, task.GetData().GetRunId())
+	require.Equal(c.t, c.ns, task.GetData().GetNamespaceId())
+	pass, id := task.GetTaskPass(), task.GetTaskId()
+	if c.store != "fair" {
+		pass = 0
+	}
+	if pass > c.highPass || pass == c.highPass && id > c.highID {
+		c.highPass, c.highID = pass, id
+	}
+	c.t.Logf("queued run=%s store=%s pass=%d id=%d created=%d key=%x", run, c.store, pass, id, task.GetData().GetCreateTime().AsTime().UnixNano(), c.key)
+}
+func (c *cleanupQueue) backlog(want int64) {
+	const version = "planned-fleet:green"
+	var count int64
+	require.Eventually(c.t, func() bool {
+		resp, e := c.matching.DescribeTaskQueuePartition(c.ctx, &m.DescribeTaskQueuePartitionRequest{NamespaceId: c.ns, ReportStats: true, TaskQueuePartition: &internalpb.TaskQueuePartition{TaskQueue: c.name, TaskQueueType: enums.TASK_QUEUE_TYPE_ACTIVITY, PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{}}, Versions: &queuepb.TaskQueueVersionSelection{BuildIds: []string{version}}})
+		if e != nil {
+			return false
+		}
+		stats := resp.GetVersionsInfoInternal()[version].GetPhysicalTaskQueueInfo().GetTaskQueueStats()
+		if stats == nil {
+			return false
+		}
+		count = stats.GetApproximateBacklogCount()
+		return count == want
+	}, 15*time.Second, 250*time.Millisecond, "green backlog want %d", want)
+	c.t.Logf("green live backlog=%d at=%d", count, time.Now().UnixNano())
+}
+func (c *cleanupQueue) sample(stage string) bool {
+	meta, tasks := "task_queues", "tasks"
+	if c.store == "fair" {
+		meta, tasks = "task_queues_v2", "tasks_v2"
+	}
+	var raw []byte
+	var ids []int64
+	var lease int64
+	require.NoError(c.t, c.db.QueryRow(c.ctx, `SELECT range_id,data,ARRAY(SELECT task_id FROM `+tasks+` WHERE task_queue_id=$1 ORDER BY task_id) FROM `+meta+` WHERE task_queue_id=$1`, c.key).Scan(&lease, &raw, &ids))
+	c.remaining = len(ids)
+	c.lease = lease
+	var info persistence.TaskQueueInfo
+	require.NoError(c.t, proto.Unmarshal(raw, &info))
+	require.Equal(c.t, c.ns, info.GetNamespaceId())
+	require.Equal(c.t, enums.TASK_QUEUE_TYPE_ACTIVITY, info.GetTaskType())
+	pass, id := int64(0), info.GetAckLevel()
+	if c.store == "fair" {
+		require.NotEmpty(c.t, info.Subqueues)
+		level := info.Subqueues[0].GetFairAckLevel()
+		pass, id = level.GetTaskPass(), level.GetTaskId()
+	}
+	empty := info.GetApproximateBacklogCount() == 0
+	for _, sub := range info.Subqueues {
+		empty = empty && sub.GetApproximateBacklogCount() == 0
+	}
+	if stage != "" {
+		c.t.Logf("cleanup stage=%s at=%d lease=%d high=%d/%d ack=%d/%d backlog=%d rows=%v", stage, time.Now().UnixNano(), lease, c.highPass, c.highID, pass, id, info.GetApproximateBacklogCount(), ids)
+	}
+	return empty && (pass > c.highPass || pass == c.highPass && id >= c.highID)
+}
+func (c *cleanupQueue) wait(clear bool) {
+	until := time.Now().Add(30 * time.Second)
+	for !c.sample("") || clear && c.remaining != 0 {
+		if time.Now().After(until) {
+			c.sample("timeout")
+			c.t.Fatalf("durable ACK or cleanup did not converge clear=%t", clear)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// Asking for a specific build could create its physical queue. Enumerate only active versions.
+func (c *cleanupQueue) loaded() bool {
+	resp, err := c.matching.DescribeTaskQueuePartition(c.ctx, &m.DescribeTaskQueuePartitionRequest{
+		NamespaceId: c.ns, OnlyIfLoaded: true,
+		TaskQueuePartition: &internalpb.TaskQueuePartition{TaskQueue: c.name, TaskQueueType: enums.TASK_QUEUE_TYPE_ACTIVITY, PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{}},
+		Versions:           &queuepb.TaskQueueVersionSelection{AllActive: true},
+	})
+	if status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), "partition was not loaded") {
+		return false
+	}
+	require.NoError(c.t, err)
+	_, ok := resp.GetVersionsInfoInternal()["planned-fleet:green"]
+	return ok
 }

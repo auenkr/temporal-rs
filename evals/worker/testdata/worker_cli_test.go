@@ -88,6 +88,26 @@ func TestBatchWorkerSwap(t *testing.T) {
 	if os.Getenv("BATCH_SWAP_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")
 	}
+	if os.Getenv("STANDARD_WORKER_TEST") == "1" {
+		env, err := serverEnvironment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, scope := range []string{"", "temporal-system", "evals-*", "evals-a,b", "default"} {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			cmd := exec.CommandContext(ctx, os.Getenv("RUST_SERVER"), "--allow-no-auth", "start", "--service", "worker")
+			cmd.Env = slices.Clone(env)
+			if scope != "" {
+				cmd.Env = append(cmd.Env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+scope)
+			}
+			output, err := cmd.CombinedOutput()
+			cancel()
+			if err == nil || !bytes.Contains(output, []byte("not implemented in the Rust server: worker")) {
+				t.Fatalf("scope %q did not fail closed: %v %s", scope, err, output)
+			}
+			t.Logf("standard Worker refused scope %q", scope)
+		}
+	}
 	for _, pair := range [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}} {
 		t.Run(pair[0]+"-to-"+pair[1], func(t *testing.T) {
 			runBatchReplacement(t, pair[0], pair[1], cluster.Go, cluster.Go, cluster.Go)
@@ -662,4 +682,258 @@ func TestGlobalWorkerCLI(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A removed scope must leave its job untouched for the next explicit owner.
+// Reuse IDs across namespaces to detect accidental cross-namespace dispatch.
+func TestIsolatedWorkerScopes(t *testing.T) {
+	if os.Getenv("STANDARD_WORKER_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+		t.Skip("requires the disposable standard Worker fixture")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	env, err := serverEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, d := "evals-"+uuid.NewString(), "evals-"+uuid.NewString(), "evals-"+uuid.NewString()
+	const selector = "TEMPORAL_WORKER_BATCH_NAMESPACES="
+	for _, list := range []string{a + "," + a, a + ",", a + ",temporal-system", a + ", " + b} {
+		negative, stop := context.WithTimeout(ctx, 10*time.Second)
+		cmd := exec.CommandContext(negative, os.Getenv("RUST_SERVER"), "--allow-no-auth", "start", "--service", "worker")
+		cmd.Env = append(slices.Clone(env), selector+list)
+		output, err := cmd.CombinedOutput()
+		stop()
+		if err == nil || !bytes.Contains(output, []byte("not implemented in the Rust server: worker")) {
+			t.Fatalf("accepted invalid list %q: %v %s", list, err, output)
+		}
+	}
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	roles := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Rust}
+	logDir := t.TempDir()
+	template, err := os.ReadFile(filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "rust/crates/temporal-config/src/config_template_embedded.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(logDir, "worker.yaml")
+	dynamic := filepath.Join(logDir, "count.yaml")
+	server := strings.Replace(string(template), `pollInterval: "60s"`, `pollInterval: "5s"`, 1)
+	if server == string(template) {
+		t.Fatal("missing dynamic configuration polling interval")
+	}
+	if err := os.WriteFile(config, []byte(server), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setCount := func(count int) {
+		t.Helper()
+		// D has a positive count throughout but is outside the first allowlist.
+		data := fmt.Sprintf("worker.perNamespaceWorkerCount:\n  - value: %d\n    constraints:\n      namespace: %s\n  - value: 1\n    constraints:\n      namespace: %s\n", count, a, d)
+		if err := os.WriteFile(dynamic+".new", []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dynamic+".new", dynamic); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCount(1)
+	scopes := map[string][]string{"worker": {selector + a + "," + b, "TEMPORAL_SERVER_CONFIG_FILE_PATH=" + config, "DYNAMIC_CONFIG_FILE_PATH=" + dynamic}}
+	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: roles, Env: env, ServiceEnv: scopes, LogDir: logDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Kill()
+	peers := c.PIDs()
+	pid := workerProcess(t, c, binaries[cluster.Rust])
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain := func() {
+		t.Helper()
+		if err := c.StopService("worker"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); !os.IsNotExist(err) {
+			t.Fatalf("source PID %d not reaped", pid)
+		}
+		t.Logf("drained %s PID %d", roles["worker"], pid)
+	}
+	replace := func(impl string, names ...string) {
+		t.Helper()
+		drain()
+		delete(scopes, "worker")
+		if impl == cluster.Rust {
+			scopes["worker"] = []string{selector + strings.Join(names, ",")}
+		}
+		roles["worker"] = impl
+		if err := c.StartService(ctx, "worker"); err != nil {
+			t.Fatal(err)
+		}
+		pid = workerProcess(t, c, binaries[impl])
+		for _, peer := range []string{"frontend", "history", "matching"} {
+			if peers[peer] != c.PIDs()[peer] {
+				t.Fatalf("changed peer %s", peer)
+			}
+		}
+	}
+	clients := map[string]client.Client{}
+	register := func(ns string) {
+		t.Helper()
+		cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cli.Close)
+		clients[ns] = cli
+		_, err = cli.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			if _, err := cli.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: ns}); err == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+	type work struct {
+		ns, job string
+		target  client.WorkflowRun
+	}
+	var all []work
+	submit := func(ns, id string) work {
+		t.Helper()
+		cli := clients[ns]
+		target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "target-" + id, TaskQueue: "no-pollers"}, pinnedExecution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := work{ns, "job-" + id, target}
+		_, err = cli.WorkflowService().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+			Namespace: ns, JobId: w.job, Reason: "isolated scope turnover",
+			TargetExecutions: []*commonpb.Execution{{BusinessId: target.GetID(), RunId: target.GetRunID(), Type: enumspb.EXECUTION_TYPE_WORKFLOW}},
+			Operation: &workflowservice.StartBatchOperationRequest_SignalOperation{
+				SignalOperation: &batchpb.BatchOperationSignal{Signal: "scope", Identity: "scope-eval"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, w)
+		return w
+	}
+	verify := func(w work, pending bool) {
+		t.Helper()
+		cli := clients[w.ns]
+		if !pending {
+			var result batcher.HeartBeatDetails
+			if err := cli.GetWorkflow(ctx, w.job, "").Get(ctx, &result); err != nil || result.SuccessCount != 1 || result.ErrorCount != 0 {
+				t.Fatalf("job %s: %+v %v", w.job, result, err)
+			}
+		}
+		owner := fmt.Sprintf("rust-worker-%d", pid)
+		if roles["worker"] == cluster.Go {
+			owner = host
+		}
+		want := "temporal-system@" + owner + "@" + w.ns
+		events := cli.GetWorkflowHistory(ctx, w.job, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		starts, activities, workflows := 0, 0, 0
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if event.GetWorkflowExecutionStartedEventAttributes() != nil {
+				starts++
+			}
+			if task := event.GetWorkflowTaskStartedEventAttributes(); task != nil {
+				workflows++
+				if task.Identity != want {
+					t.Fatalf("workflow owner %q want %q", task.Identity, want)
+				}
+			}
+			if task := event.GetActivityTaskStartedEventAttributes(); task != nil {
+				activities++
+				if task.Identity != want {
+					t.Fatalf("activity owner %q want %q", task.Identity, want)
+				}
+			}
+		}
+		if starts != 1 || (pending && workflows+activities != 0) || (!pending && (workflows == 0 || activities != 1)) {
+			t.Fatalf("job %s pending=%v starts=%d workflows=%d activities=%d", w.job, pending, starts, workflows, activities)
+		}
+		t.Logf("scope %s job %s pending=%v owner=%s tasks=%d/%d", w.ns, w.job, pending, owner, workflows, activities)
+	}
+	register(a)
+	verify(submit(a, "first"), false)
+	register(b)
+	verify(submit(b, "first"), false)
+	register(d)
+	outside := submit(d, "second")
+	setCount(0)
+	logs, err := filepath.Glob(filepath.Join(logDir, "*-worker-rust.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("worker logs %v: %v", logs, err)
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		output, err := os.ReadFile(logs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(output, []byte("Drained isolated Worker for "+a)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing drain acknowledgement: %s", output)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	paused := submit(a, "paused")
+	verify(submit(b, "control"), false)
+	verify(paused, true)
+	verify(outside, true)
+	setCount(1)
+	verify(paused, false)
+	verify(outside, true)
+	if workerProcess(t, c, binaries[cluster.Rust]) != pid {
+		t.Fatal("in-process refresh replaced the Worker")
+	}
+	t.Logf("in-process refresh PID=%d disabled=1 resumed=1 outside=0", pid)
+	replace(cluster.Rust, b, d)
+	held := submit(a, "removed")
+	verify(outside, false)
+	verify(submit(b, "second"), false)
+	verify(held, true)
+	replace(cluster.Go)
+	verify(held, false)
+	verify(submit(b, "go"), false)
+	replace(cluster.Rust, a, d)
+	verify(submit(a, "return"), false)
+	verify(submit(d, "return"), false)
+	drain()
+	for _, w := range all {
+		events := clients[w.ns].GetWorkflowHistory(ctx, w.target.GetID(), w.target.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		signals := 0
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if signal := event.GetWorkflowExecutionSignaledEventAttributes(); signal != nil {
+				if signal.SignalName != "scope" || signal.Identity != "scope-eval" {
+					t.Fatalf("unexpected signal %v", signal)
+				}
+				signals++
+			}
+		}
+		if signals != 1 {
+			t.Fatalf("%s/%s signals=%d", w.ns, w.job, signals)
+		}
+	}
+	t.Logf("isolated scopes targets=%d duplicate=0 skipped=0 drains=4", len(all))
 }

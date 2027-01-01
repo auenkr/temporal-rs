@@ -24,7 +24,6 @@ pub struct Implementations;
 #[async_trait]
 impl Services for Implementations {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
-        #[cfg(feature = "worker-batch")]
         if shared.name == ServiceName::Worker {
             return worker::build(shared).await;
         }

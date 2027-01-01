@@ -363,7 +363,7 @@ impl MutableState {
                 .into());
             }
             EventType::WorkflowExecutionTimeSkippingTransitioned => {
-                return Err(Error::NotPorted("time skipping"));
+                self.replay_time_transition(event)?;
             }
             EventType::NexusOperationScheduled
             | EventType::NexusOperationStarted
@@ -389,9 +389,19 @@ impl MutableState {
     }
 
     fn apply_start(&mut self, request_id: &str, event: &mut Stored<HistoryEvent>) -> Result<()> {
-        if matches!(&event.attributes, Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) if a.time_skipping_config.is_some())
+        if let Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) = &event.attributes
+            && a.time_skipping_config.is_some()
         {
-            return Err(Error::NotPorted("replay of timed workflow"));
+            if !self.administrative_rebuild {
+                return Err(Error::NotPorted("replay of timed workflow"));
+            }
+            if a.time_skipping_state_propagation.is_some()
+                && (a.first_execution_run_id.is_empty()
+                    || a.first_execution_run_id == self.execution_state.run_id
+                    || a.continued_execution_run_id == self.execution_state.run_id)
+            {
+                return Err(Error::invalid_argument("invalid inherited clock ancestry"));
+            }
         }
         if let Some(Attributes::WorkflowExecutionStartedEventAttributes(attributes)) =
             &mut event.attributes

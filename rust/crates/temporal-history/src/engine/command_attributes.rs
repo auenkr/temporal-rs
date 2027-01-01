@@ -265,9 +265,6 @@ pub(super) fn child(
     if command.namespace.is_empty() {
         command.namespace = state.namespace().name().to_owned();
     }
-    if command.versioning_override.is_some() {
-        return Err(Error::NotPorted("versioned child start").into());
-    }
     let max = limits.max_id;
     let id = command.workflow_id.clone();
     let namespace = command.namespace.clone();
@@ -358,6 +355,12 @@ pub(super) fn child(
             })
         })?;
     child_timeouts(command, limits.task_timeout);
+    if let Some(value) = &command.versioning_override {
+        check(
+            cause,
+            temporal_worker_versioning::overrides::validate_structure(value),
+        )?;
+    }
     let queue = command.task_queue.as_ref().map_or("", |q| &q.name);
     if command.inherit_build_id && info.assigned_build_id.is_empty() && queue != info.task_queue {
         return Err(fail(

@@ -147,7 +147,7 @@ impl WorkflowApi {
         token: Token,
         req: api::RespondWorkflowTaskCompletedRequest,
     ) -> Result<api::RespondWorkflowTaskCompletedResponse> {
-        self.complete_with_matching(token, req, None).await
+        self.complete_with_matching(token, req, None, None).await
     }
 
     pub(crate) async fn complete_with_matching(
@@ -155,6 +155,7 @@ impl WorkflowApi {
         token: Token,
         req: api::RespondWorkflowTaskCompletedRequest,
         matching: Option<&dyn super::eager::MatchingService>,
+        endpoints: Option<&temporal_persistence::manager::NexusEndpointManager>,
     ) -> Result<api::RespondWorkflowTaskCompletedResponse> {
         let mut request = req
             .complete_request
@@ -306,6 +307,9 @@ impl WorkflowApi {
         if failure.is_none() {
             let limits = Limits::new(&self.dynamic, &namespace);
             let mut commands = Commands {
+                endpoints,
+                dynamic: &self.dynamic,
+                versions: self.reset_versions.as_deref(),
                 search: self.search.as_deref(),
                 shard: shard.as_ref(),
                 limits: &limits,

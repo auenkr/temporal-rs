@@ -96,6 +96,19 @@ func TestCassandraHistoryCertification(t *testing.T) {
 		return err
 	}))
 	ex := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: run.RunId}
+	// A readable History shard does not imply the replacement Frontend
+	// has discovered Matching. Check routing without consuming a task.
+	waitMatching := func() {
+		check(awaitRestoreFor(ctx, 30*time.Second, "Matching route ready", func(ctx context.Context) error {
+			_, err := c.workflow.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{
+				Namespace: ns, TaskQueue: q, TaskQueueType: enum.TASK_QUEUE_TYPE_WORKFLOW,
+			})
+			if err != nil {
+				t.Log("waiting for Matching route", err)
+			}
+			return err
+		}))
+	}
 	poll := func() []byte {
 		task, err := c.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: "cert"})
 		check(err)
@@ -154,6 +167,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	if !proto.Equal(before, history(3)) {
 		t.Fatal("Rust to Go history changed")
 	}
+	waitMatching()
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
 	check(err)
 	if !live {
@@ -174,6 +188,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	if !proto.Equal(before, history(7)) {
 		t.Fatal("Go to Rust history changed")
 	}
+	waitMatching()
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
 	check(err)
 	if !live {

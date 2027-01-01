@@ -4,6 +4,8 @@
 
 mod search_attributes;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use temporal_common::go::Duration;
@@ -132,6 +134,10 @@ pub trait VisibilityManager: VisibilityStore {
     /// The store that reads of this namespace go to.
     fn read_store_name(&self, namespace: &str) -> String;
     fn store_names(&self) -> Vec<String>;
+    /// The primary and the secondary manager, if this one works on two stores.
+    fn stores(&self) -> Option<[Arc<dyn VisibilityManager>; 2]> {
+        None
+    }
     fn has_store_name(&self, name: &str) -> bool {
         self.store_names().iter().any(|n| n == name)
     }

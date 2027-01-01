@@ -31,7 +31,7 @@ mod reset;
 pub mod reset_versions;
 pub(crate) mod scheduler;
 #[cfg(feature = "eval-scheduler-chain")]
-mod scheduler_grant;
+pub(crate) mod scheduler_grant;
 mod session;
 mod signal;
 mod signal_with_start;

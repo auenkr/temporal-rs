@@ -1,4 +1,4 @@
-//! Build WorkflowService with routed history and matching clients and SQL visibility.
+//! Build WorkflowService with routed history and matching clients and configured visibility.
 use std::sync::Arc;
 
 use temporal_client::MatchingClient;
@@ -8,7 +8,7 @@ use temporal_frontend::workflow_handler::{MatchingRoutes, Services, Stores, Work
 use temporal_namespace_store::SearchAttributes;
 use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_persistence_visibility::{
-    ManagerConfig, ManagerParams, new_manager,
+    ManagerConfig, ManagerParams, new_manager_with_dynamic_config,
     store::{ChasmRegistry, SearchAttributeSources},
 };
 use temporal_proto::temporal::server::chasm::lib::worker::proto::v1::worker_service_server::WorkerService;
@@ -45,11 +45,13 @@ pub async fn workflow_handler(
         cluster_metadata.clone(),
         keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(config),
     ));
+    let primary = persistence.visibility_store_config();
+    let search = primary.elasticsearch.as_ref();
     let mappers = Arc::new(NamespaceMapperProvider::new(
         None,
         shared.namespaces.clone(),
         provider.clone(),
-        "",
+        search.map_or("", |es| es.visibility_index()),
     ));
     let params = ManagerParams {
         attributes: SearchAttributeSources {
@@ -74,7 +76,7 @@ pub async fn workflow_handler(
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    let visibility = new_manager(persistence, &params, &limits)
+    let visibility = new_manager_with_dynamic_config(persistence, &params, &limits, config)
         .await
         .map_err(|e| e.to_string())?;
     let translator = Translator {

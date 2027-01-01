@@ -117,12 +117,17 @@ impl MutableState {
             let retry = event.initiator() == ContinueAsNewInitiator::Retry
                 && event.attempt > 1
                 && !event.continued_execution_run_id.is_empty();
-            let grant_action = if retry && self.scheduler_grant_chain() {
+            let continuation = event.initiator() == ContinueAsNewInitiator::Workflow
+                && event.attempt == 1
+                && !event.continued_execution_run_id.is_empty()
+                && !event.first_execution_run_id.is_empty()
+                && event.first_execution_run_id != execution.run_id;
+            let grant_action = if (retry || continuation) && self.scheduler_grant_chain() {
                 let Some(temporal_proto::temporal::api::common::v1::callback::Variant::Nexus(
                     nexus,
                 )) = event.completion_callbacks[0].variant.as_ref()
                 else {
-                    return Err(Error::invalid_argument("invalid scheduler retry callback"));
+                    return Err(Error::invalid_argument("invalid scheduler chain callback"));
                 };
                 let action = nexus
                     .header
@@ -130,7 +135,7 @@ impl MutableState {
                     .and_then(|token| temporal_chasm::nexus::unpack_callback_token(token).ok())
                     .map(|(_, action)| action)
                     .filter(|action| action.starts_with("sched-auto-"))
-                    .ok_or_else(|| Error::invalid_argument("invalid scheduler retry token"))?;
+                    .ok_or_else(|| Error::invalid_argument("invalid scheduler chain token"))?;
                 Some(action)
             } else {
                 None

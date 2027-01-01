@@ -100,7 +100,7 @@ impl BulkRequest {
         if let Some(attributes) = &record.search_attributes {
             let (values, error) = sa::decode(attributes, Some(types), true);
             if let Some(error) = error {
-                return Err(PersistenceError::Other(format!(
+                return Err(PersistenceError::Internal(format!(
                     "unable to decode search attributes: {error}"
                 )));
             }

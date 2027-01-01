@@ -323,11 +323,43 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if (offset != 0 && os.Getenv("DISPLACED_SOURCE") == "true") || (offset == 0 && os.Getenv("DISPLACED_RUST_RECEIVER") == "true") {
 		mode = "history"
 	}
+	if mode == "wait-progress" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "wait_progress" {
+		// The wait driver owns Worker startup and must reap it before replacement.
+		services := []string{"matching", "history"}
+		placement := os.Getenv("EVALS_WAIT_RUST_HISTORY")
+		if c.name == placement || (placement == "both" && (c.name == "active" || c.name == "standby")) {
+			binary := os.Getenv("RUST_SERVER")
+			if os.Getenv("EVALS_WAIT_MARKERS") == "1" {
+				binary = os.Getenv("RUST_MARKER_HISTORY")
+				if binary == "" || binary == os.Getenv("RUST_SERVER") {
+					return fmt.Errorf("marker comparison requires a separate pinned History executable")
+				}
+			}
+			peer, err := c.launch(ctx, binary, "wait-rust-history", "history")
+			if err != nil {
+				return err
+			}
+			c.peers = append(c.peers, peer)
+			services = []string{"matching"}
+			if _, err := verifyBinary(peer.Process.Pid, binary); err != nil {
+				return err
+			}
+			fmt.Printf("Rust History cluster=%s pid=%d binary=%s\n", c.name, peer.Process.Pid, binary)
+		}
+		peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "wait-peers", services...)
+		if err == nil {
+			c.peers = append(c.peers, peer)
+		}
+		return err
+	}
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
+	if os.Getenv("HISTORY_HANDOVER") == "true" {
+		isolateHistory = true
+	}
 	if offset == 0 && (os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" || os.Getenv("RAW_SOURCE_RESTART") == "true") {
 		isolateHistory = true
 	}
@@ -778,6 +810,9 @@ func globalRestore() (err error) {
 			return err
 		}
 		return multiPeerCleanup(ctx, active, standby, replica, name, relay.cleanup)
+	}
+	if os.Getenv("HISTORY_HANDOVER") == "true" {
+		return historyHandover(ctx, active, standby, name)
 	}
 	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
 		return namespacePeer(ctx, active, standby, replica)
