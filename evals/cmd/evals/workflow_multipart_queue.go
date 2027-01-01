@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -87,13 +88,22 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			identities["worker-1-0"], identities["worker-1-1"] = true, true
 		}
 		var tokens [][]byte
+		cut, refresh := queueBatch/2, -1
 		for i := 0; i <= queueBatch; i++ {
-			if i%(queueBatch/2) == 0 || replacements != nil && i == queueBatch/2+2 {
-				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities)
-				if err != nil {
+			if i == 0 || i == cut || i == refresh || i == queueBatch {
+				canAdvance := replacements != nil && (i == cut && cut < queueBatch/2+3 || i == refresh && refresh < cut+5)
+				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities, canAdvance)
+				if errors.Is(err, errPendingAck) {
+					if i == cut {
+						cut++
+					} else {
+						refresh++
+					}
+				} else if err != nil {
 					return fmt.Errorf("phase=%d: %w", phase, err)
 				}
-				if replacements != nil && i == queueBatch/2 {
+				if replacements != nil && i == cut {
+					refresh = cut + 2
 					next := replacements[phase]
 					if err := c.SwapMatching(ctx, next); err != nil {
 						return err
@@ -104,7 +114,7 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 						}
 					}
 					clear(identities)
-					after, err := awaitMultipart(ctx, ns, next, queue.Name, apis, kind, int64(len(pending)), identities)
+					after, err := awaitMultipart(ctx, ns, next, queue.Name, apis, kind, int64(len(pending)), identities, false)
 					if err != nil || before != after {
 						return fmt.Errorf("phase=%d %s to %s hints=%v then %v: %v", phase, owner, next, before, after, err)
 					}
@@ -115,18 +125,9 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 			if i == queueBatch {
 				break
 			}
-			// Space successive polls during handoff checks. A forwarded task can
-			// still be awaiting acknowledgement when a later poll completes.
-			if replacements != nil && i > 0 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(100 * time.Millisecond):
-				}
-			}
 			api := apis[i%2]
 			identity := fmt.Sprintf("worker-%d-%d", kind, i%2)
-			if replacements != nil && i >= queueBatch/2 {
+			if refresh >= 0 {
 				identity += "-fresh"
 			}
 			identities[identity] = true
@@ -184,9 +185,14 @@ func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.Wor
 	return nil
 }
 
-func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool) ([2]int64, error) {
+// FIFO acknowledgement only advances through a contiguous prefix. A paused
+// queue can need another delivery before its estimate catches up.
+var errPendingAck = errors.New("partial backlog still above pending count")
+
+func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool, canAdvance bool) ([2]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	start := time.Now()
 	for {
 		var views [2]queueSnapshot
 		for i, api := range apis {
@@ -197,6 +203,11 @@ func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.Workf
 			views[i] = s
 		}
 		a, b := views[0], views[1]
+		if canAdvance && time.Since(start) >= 6*time.Second && a.legacy > n && a.legacy < queueBatch &&
+			a.matches(a.legacy, identities) && b.matches(a.legacy, identities) && a.hints == b.hints {
+			fmt.Printf("Partial backlog awaiting acknowledgement pending=%d hints=%v\n", n, a.hints)
+			return a.hints, errPendingAck
+		}
 		if a.matches(n, identities) && b.matches(n, identities) && a.hints == b.hints && maps.Equal(a.local[0], b.local[0]) && maps.Equal(a.local[1], b.local[1]) {
 			fmt.Printf("Multipart matching=%s type=%d expected=%d go=%+v rust=%+v\n", owner, kind, n, a, b)
 			return a.hints, nil
