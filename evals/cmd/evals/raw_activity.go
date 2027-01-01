@@ -38,10 +38,25 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		}}}
 	}
 	input, result, output := payload(1), payload(2), payload(3)
+	var terminal *failure.Failure
 	respond := func(cmd ...*command.Command) error {
 		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
 			return fmt.Errorf("bootstrap workflow task: %v", err)
+		}
+		if terminal != nil {
+			var failed *history.ActivityTaskFailedEventAttributes
+			for _, event := range task.GetHistory().GetEvents() {
+				if attrs := event.GetActivityTaskFailedEventAttributes(); attrs != nil {
+					failed = attrs
+				}
+			}
+			if failed.GetRetryState() != api.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(failed.GetFailure(), terminal) {
+				return fmt.Errorf("workflow did not receive exhausted activity: %v", failed)
+			}
+			// Handle the failure by returning its binary cause details to the caller.
+			output = failed.Failure.Cause.GetApplicationFailureInfo().Details
+			cmd[0].GetCompleteWorkflowExecutionCommandAttributes().Result = output
 		}
 		_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
 			Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: cmd,
@@ -56,6 +71,7 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		return parallelActivityRoot(ctx, source, receiver, name, ns, run, req, respond, payload)
 	}
 	retry := os.Getenv("RAW_ACTIVITY_RETRY") == "true"
+	exhausted := os.Getenv("RAW_ACTIVITY_EXHAUSTED") == "true"
 	if retry {
 		a.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1}
 	}
@@ -82,7 +98,17 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		}
 		activity = second
 	}
-	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Result: result}); err != nil {
+	if exhausted {
+		cause := &failure.Failure{Message: "upstream " + run.RunId, Source: "binary-service", FailureInfo: &failure.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "UpstreamFailure", Details: payload(5)},
+		}}
+		terminal = &failure.Failure{Message: "exhausted " + run.RunId, Source: worker, Cause: cause, FailureInfo: &failure.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TransientBootstrap", Details: result},
+		}}
+		if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Failure: terminal}); err != nil {
+			return nil, fmt.Errorf("fail final bootstrap attempt: %w", err)
+		}
+	} else if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Result: result}); err != nil {
 		return nil, err
 	}
 	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: output}
@@ -94,15 +120,38 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		return nil, fmt.Errorf("bootstrap activity history: %v", err)
 	}
 	var scheduled, picked, completed int64
+	var taskSchedule, taskStart, taskDone int64
 	for _, event := range want.Events {
-		if event.GetActivityTaskFailedEventAttributes() != nil || event.GetActivityTaskTimedOutEventAttributes() != nil {
+		if attrs := event.GetWorkflowTaskScheduledEventAttributes(); attrs != nil {
+			taskSchedule = event.EventId
+		}
+		if attrs := event.GetWorkflowTaskStartedEventAttributes(); attrs != nil {
+			if taskSchedule == 0 || attrs.ScheduledEventId != taskSchedule {
+				return nil, fmt.Errorf("wrong handling task start %d", event.EventId)
+			}
+			taskStart = event.EventId
+		}
+		if attrs := event.GetWorkflowTaskCompletedEventAttributes(); attrs != nil {
+			if taskStart == 0 || attrs.ScheduledEventId != taskSchedule || attrs.StartedEventId != taskStart {
+				return nil, fmt.Errorf("wrong handling task completion %d", event.EventId)
+			}
+			taskDone = event.EventId
+		}
+		if attrs := event.GetActivityTaskFailedEventAttributes(); attrs != nil {
+			if !exhausted || picked == 0 || completed != 0 || attrs.ScheduledEventId != scheduled || attrs.StartedEventId != picked || attrs.Identity != worker || attrs.RetryState != api.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(attrs.Failure, terminal) {
+				return nil, fmt.Errorf("invalid terminal activity failure %v", attrs)
+			}
+			completed = event.EventId
+			fmt.Printf("bootstrap exhausted schedule=%d start=%d failed=%d retry=%v cause=%s\n", scheduled, picked, completed, attrs.RetryState, attrs.Failure.Cause.GetApplicationFailureInfo().Type)
+		}
+		if event.GetActivityTaskTimedOutEventAttributes() != nil {
 			return nil, fmt.Errorf("intermediate failure persisted as terminal activity event")
 		}
 		if attrs := event.GetActivityTaskScheduledEventAttributes(); attrs != nil {
 			if retry && (attrs.GetRetryPolicy().GetMaximumAttempts() != attempt || attrs.RetryPolicy.InitialInterval.AsDuration() != time.Second) {
 				return nil, fmt.Errorf("wrong activity retry policy %v", attrs.RetryPolicy)
 			}
-			if scheduled != 0 || attrs.ActivityId != a.ActivityId || !proto.Equal(attrs.Input, input) {
+			if taskDone == 0 || attrs.WorkflowTaskCompletedEventId != taskDone || scheduled != 0 || attrs.ActivityId != a.ActivityId || !proto.Equal(attrs.Input, input) {
 				return nil, fmt.Errorf("invalid bootstrap activity schedule")
 			}
 			scheduled = event.EventId
@@ -118,14 +167,14 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 			picked = event.EventId
 		}
 		if attrs := event.GetActivityTaskCompletedEventAttributes(); attrs != nil {
-			if picked == 0 || completed != 0 || attrs.ScheduledEventId != scheduled || attrs.StartedEventId != picked || !proto.Equal(attrs.Result, result) {
+			if exhausted || picked == 0 || completed != 0 || attrs.ScheduledEventId != scheduled || attrs.StartedEventId != picked || !proto.Equal(attrs.Result, result) {
 				return nil, fmt.Errorf("invalid bootstrap activity completion")
 			}
 			completed = event.EventId
 		}
 	}
 	last := want.Events[len(want.Events)-1]
-	if completed == 0 || !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), output) {
+	if completed == 0 || taskSchedule <= completed || last.GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != taskDone || !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), output) {
 		return nil, fmt.Errorf("missing binary activity or workflow result")
 	}
 	fmt.Printf("bootstrap binary activity schedule=%d start=%d result=%d workflow=%d\n", scheduled, picked, completed, last.EventId)

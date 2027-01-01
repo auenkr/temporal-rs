@@ -162,6 +162,13 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 		if err != nil || !proto.Equal(got, b.want) {
 			return fmt.Errorf("bootstrap history mismatch after %d duplicates: %v", replay, err)
 		}
+		if os.Getenv("RAW_ACTIVITY_EXHAUSTED") == "true" {
+			resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: b.ns, Execution: b.run})
+			stored := resp.GetDatabaseMutableState()
+			if err != nil || stored.GetExecutionInfo().GetActivityCount() != 1 || len(stored.GetActivityInfos()) != 0 || len(stored.GetBufferedEvents()) != 0 || stored.GetExecutionInfo().GetWorkflowTaskScheduledEventId() != 0 {
+				return fmt.Errorf("unexpected work after handled failure replay=%d: %v", replay, err)
+			}
+		}
 		if os.Getenv("RAW_ACTIVITY_MIXED") == "true" {
 			resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: b.ns, Execution: b.run})
 			stored := resp.GetDatabaseMutableState()

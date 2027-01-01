@@ -9,6 +9,7 @@ use temporal_proto::temporal::api::enums::v1::{
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskCompletedEventAttributes,
+    ActivityTaskFailedEventAttributes,
     ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes,
     ChildWorkflowExecutionStartedEventAttributes, ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
@@ -308,6 +309,28 @@ impl RootBatch {
                 let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
                 let policy = ActivityTaskScheduledEventAttributes::of(event)?.retry_policy.as_ref();
                 Self::check_attempt(attrs, policy, false)?;
+                // Exhaustion persists the final start and failure together.
+                // The workflow may handle that failure and still complete.
+                if let [failed, task] = rest
+                    && failed.event_type() == EventType::ActivityTaskFailed
+                    && task.event_type() == EventType::WorkflowTaskScheduled
+                {
+                    let policy = policy.ok_or_else(invalid)?;
+                    let terminal = ActivityTaskFailedEventAttributes::of(failed)?;
+                    if attrs.attempt < 2
+                        || attrs.attempt != policy.maximum_attempts
+                        || terminal.retry_state() != RetryState::MaximumAttemptsReached
+                        || terminal.scheduled_event_id != schedule
+                        || terminal.started_event_id != start.event_id
+                        || !application_failure(terminal.failure.as_ref())
+                        || !is_retryable(terminal.failure.as_ref(), &policy.non_retryable_error_types)
+                    {
+                        return Err(invalid());
+                    }
+                    WorkflowTaskScheduledEventAttributes::of(task)?;
+                    *completed += 1;
+                    return Ok(Self::TaskStart);
+                }
                 let next = Self::ActivityCompletion(schedule, start.event_id);
                 if rest.is_empty() {
                     Ok(next)
