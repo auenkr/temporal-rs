@@ -43,6 +43,10 @@ pub(super) fn client(config: &S3Archiver) -> Result<Client, ServiceError> {
         None,
         "archive environment",
     );
+    configured_client(config, credentials)
+}
+
+fn configured_client(config: &S3Archiver, credentials: Credentials) -> Result<Client, ServiceError> {
     let mut builder = Config::builder()
         .behavior_version_latest()
         .region(Region::new(config.region.clone()))
@@ -67,6 +71,46 @@ pub(super) fn client(config: &S3Archiver) -> Result<Client, ServiceError> {
         builder = builder.endpoint_url(endpoint);
     }
     Ok(Client::from_conf(builder.build()))
+}
+
+// Pinned Go numbers retries from one, giving full-jitter windows of 2s and 4s.
+// Smithy 2.1 takes non-throttling delays from the merged spec independently
+// of RetryConfig's throttling backoff. Apply this only at the operation layer.
+fn history_retry_override() -> aws_sdk_s3::config::Builder {
+    let retry = RetryConfig::standard().with_retry_spec(
+        RetrySpec::v2_1().with_non_throttling_initial_backoff(Duration::from_secs(2)),
+    );
+    Config::builder().retry_config(retry)
+}
+
+#[test]
+fn history_retry_is_operation_scoped() {
+    let client = configured_client(
+        &S3Archiver {
+            region: "us-east-1".into(),
+            endpoint: Some("http://127.0.0.1:1".into()),
+            s3_force_path_style: true,
+            log_level: 0,
+        },
+        Credentials::new("fixture", "fixture", None, None, "test"),
+    )
+    .unwrap();
+    assert!(client.config().retry_config().is_none());
+    let operation = history_retry_override().build();
+    let retry = operation.retry_config().unwrap();
+    assert_eq!(retry.max_attempts(), 3);
+    let spec = retry.retry_spec().unwrap();
+    assert!(spec.is_at_least(RetrySpec::V2_1));
+    assert_eq!(spec.non_throttling_initial_backoff(), Duration::from_secs(2));
+    assert_eq!(
+        retry.initial_backoff(),
+        RetryConfig::standard().initial_backoff()
+    );
+    let _probe = client
+        .head_object()
+        .customize()
+        .config_override(history_retry_override());
+    assert!(client.config().retry_config().is_none());
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -172,20 +216,13 @@ impl<'a> Bucket<'a> {
                     Err(e) => return Err(e),
                 }
             } else {
-                // Pinned Go numbers the first retry from one. Match its full-jitter
-                // windows (0–2s, 0–4s) for History probes without changing other calls.
-                // Smithy 2.1 takes non-throttling delays from the merged spec,
-                // independently of RetryConfig's throttling backoff.
-                let retry = RetryConfig::standard().with_retry_spec(
-                    RetrySpec::v2_1().with_non_throttling_initial_backoff(Duration::from_secs(2)),
-                );
                 let head = self
                     .client
                     .head_object()
                     .bucket(&self.name)
                     .key(&key)
                     .customize()
-                    .config_override(Config::builder().retry_config(retry));
+                    .config_override(history_retry_override());
                 match head.send().await {
                     Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
                     Err(error) => {
