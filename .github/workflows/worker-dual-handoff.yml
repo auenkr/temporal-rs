@@ -1,23 +1,8 @@
 name: Simultaneous Worker claims and journal outage
 on:
-  workflow_dispatch:
-    inputs:
-      delay_source_exit:
-        description: Suspend the source through both database restarts before confirmed exit
-        type: boolean
-        default: false
-      inflight:
-        description: Hold one live cancellation through each outage and delay exit until restoration
-        type: boolean
-        default: false
-      lose_reply:
-        description: Discard the admitted cancellation success and allow only exact retries after restoration
-        type: boolean
-        default: false
-      loss_window:
-        description: Discard the original success and all exact retry replies for three seconds with both stores offline
-        type: boolean
-        default: false
+  push:
+    branches: [wip/jan01-startup-3885078e7]
+    paths: [.github/workflows/worker-dual-handoff.yml]
 permissions:
   contents: read
 jobs:
@@ -40,10 +25,10 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       RESTORE_ORDER: ${{ matrix.restore }}
-      DELAY_SOURCE_EXIT: ${{ (inputs.delay_source_exit || inputs.inflight || inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
-      INFLIGHT: ${{ (inputs.inflight || inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
-      LOSE_REPLY: ${{ (inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
-      LOSS_WINDOW: ${{ inputs.loss_window && 'true' || 'false' }}
+      DELAY_SOURCE_EXIT: "true"
+      INFLIGHT: "true"
+      LOSE_REPLY: "true"
+      LOSS_WINDOW: "true"
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: clean
       MEMBERSHIP_CHANGE: ${{ matrix.change }}
@@ -144,6 +129,7 @@ jobs:
           rustfmt --check --edition 2024 crates/temporal-worker/src/deployment/ecs_loopback/supervisor.rs evals/ecs_supervisor.rs
           cargo build --locked -p temporal-worker --example planned_handoff --features batch-journal,ecs-loopback-eval
           cargo build --locked -p temporal-server --features worker-batch,temporal-worker/batch-journal,temporal-worker/ecs-loopback-eval
+          cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib runtime::tests::
           cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/claims-path"
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
       - name: Exercise the runtime Worker against stock Go peers

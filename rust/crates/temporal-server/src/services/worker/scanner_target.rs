@@ -1,7 +1,9 @@
 //! Scanner polling is namespaced, but its task manager can delete across the whole store.
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use temporal_config::{Persistence, Sql};
+#[cfg(any(test, feature = "worker-batch"))]
+use temporal_config::Persistence;
+use temporal_config::Sql;
 
 // PostgreSQL trims attribute keys and can replace the host and port, even
 // with a socket path. Neither scanner needs connection overrides.
@@ -17,6 +19,7 @@ pub(super) fn isolated_endpoint(sql: &Sql) -> bool {
             .is_ok_and(|addr| addr.ip() == &Ipv4Addr::LOCALHOST && addr.port() != 0)
 }
 
+#[cfg(any(test, feature = "worker-batch"))]
 pub(super) fn enabled(
     stores: &Persistence,
     opted_in: bool,

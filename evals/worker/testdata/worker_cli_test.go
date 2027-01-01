@@ -88,6 +88,26 @@ func TestBatchWorkerSwap(t *testing.T) {
 	if os.Getenv("BATCH_SWAP_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")
 	}
+	if os.Getenv("STANDARD_WORKER_TEST") == "1" {
+		env, err := serverEnvironment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, scope := range []string{"", "temporal-system", "evals-*", "evals-a,b", "default"} {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			cmd := exec.CommandContext(ctx, os.Getenv("RUST_SERVER"), "--allow-no-auth", "start", "--service", "worker")
+			cmd.Env = slices.Clone(env)
+			if scope != "" {
+				cmd.Env = append(cmd.Env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+scope)
+			}
+			output, err := cmd.CombinedOutput()
+			cancel()
+			if err == nil || !bytes.Contains(output, []byte("not implemented in the Rust server: worker")) {
+				t.Fatalf("scope %q did not fail closed: %v %s", scope, err, output)
+			}
+			t.Logf("standard Worker refused scope %q", scope)
+		}
+	}
 	for _, pair := range [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}} {
 		t.Run(pair[0]+"-to-"+pair[1], func(t *testing.T) {
 			runBatchReplacement(t, pair[0], pair[1], cluster.Go, cluster.Go, cluster.Go)

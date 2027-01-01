@@ -4,39 +4,36 @@
 mod build_id_scan;
 #[cfg(feature = "worker-batch")]
 mod executions_scan;
+#[cfg(not(feature = "worker-batch"))]
+mod isolated;
 #[cfg(feature = "worker-batch")]
 pub mod restore_visibility;
-#[cfg(feature = "worker-batch")]
 mod scanner_target;
 #[cfg(feature = "worker-batch")]
 mod schedule_invariants;
 mod system_namespace;
+#[cfg(not(feature = "worker-batch"))]
+pub use isolated::{build, is_enabled};
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-#[cfg(feature = "worker-batch")]
 use temporal_common::quotas::{
     DynamicRateLimiter, RateLimiter,
     calculator::{QuotaLogger, cluster_aware_quota},
 };
-#[cfg(feature = "worker-batch")]
 use temporal_dynamicconfig::{Collection, keys};
-use temporal_membership::ServiceName;
-#[cfg(feature = "worker-batch")]
-use temporal_membership::ServiceResolver;
+use temporal_membership::{ServiceName, ServiceResolver};
 #[cfg(feature = "worker-batch")]
 use temporal_namespace_store::replication::TaskExecutor;
 #[cfg(feature = "worker-batch")]
 use temporal_proto::temporal::server::api::adminservice::v1::admin_service_server::AdminService;
 use temporal_worker::replicator;
 use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
-#[cfg(feature = "worker-batch")]
 use temporal_worker::{
     batcher::PAGE_SIZE,
     components::{Components, Dependencies},
 };
-#[cfg(feature = "worker-batch")]
 use temporal_workflow::worker::Frontend;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
@@ -53,16 +50,17 @@ use crate::startup::{Listener, Service, Shared};
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
 #[cfg(feature = "worker-batch")]
 const DEPLOYMENT_EVAL: &str = "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL";
+#[cfg(feature = "worker-batch")]
 const GLOBAL_NAMESPACE: &str = "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE";
 #[cfg(feature = "eval-migration-catchup")]
 mod migration_fixture;
 /// Turns on namespace replication if it is `true`.
+#[cfg(feature = "worker-batch")]
 const REPLICATION: &str = "TEMPORAL_WORKER_NAMESPACE_REPLICATION";
 
 pub const HEALTH_SERVICE: &str = "temporal.api.workflowservice.v1.WorkerService";
 
 /// The limit for all admin batches on this host.
-#[cfg(feature = "worker-batch")]
 fn admin_batch_limiter(
     config: &Arc<Collection>,
     resolver: Arc<dyn ServiceResolver>,
@@ -79,11 +77,11 @@ fn admin_batch_limiter(
 
 /// Whether an environment turns on one of the ported parts of the worker. The others are missing, so
 /// without this the worker does not start.
+#[cfg(feature = "worker-batch")]
 pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
-    cfg!(feature = "worker-batch")
-        && (env(BATCH_NAMESPACE).is_some_and(|name| !name.is_empty())
-            || env(GLOBAL_NAMESPACE).is_some_and(|name| !name.is_empty())
-            || env(REPLICATION).is_some_and(|value| value == "true"))
+    env(BATCH_NAMESPACE).is_some_and(|name| !name.is_empty())
+        || env(GLOBAL_NAMESPACE).is_some_and(|name| !name.is_empty())
+        || env(REPLICATION).is_some_and(|value| value == "true")
 }
 
 /// The parts of the worker that the environment turns on.
@@ -193,7 +191,8 @@ async fn build_scoped(
         managers.push(build_global(shared, restore, retention).await?);
     }
     if is_set(BATCH_NAMESPACE) {
-        managers.push(build_batch(shared)?);
+        let namespace = std::env::var(BATCH_NAMESPACE).map_err(|e| e.to_string())?;
+        managers.push(build_batch(shared, namespace)?);
     }
     if let Some(scope) = std::env::var_os("TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL") {
         for selector in [
@@ -419,9 +418,7 @@ async fn build_global(
 
 /// Opt in for one namespace. No wildcard registration is safe while other per-namespace components
 /// are incomplete.
-#[cfg(feature = "worker-batch")]
-fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
-    let namespace = std::env::var(BATCH_NAMESPACE).map_err(|e| e.to_string())?;
+fn build_batch(shared: &Shared, namespace: String) -> Result<NamespaceManager, String> {
     if namespace.trim().is_empty() || namespace.starts_with("temporal-") {
         return Err("expected a dedicated non-system batch namespace".into());
     }
@@ -452,11 +449,13 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
         admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
         batch_page_size: page_size,
     });
+    #[cfg(feature = "worker-batch")]
     let runtime = if std::env::var_os(DEPLOYMENT_EVAL).is_some() {
         runtime.with_deployment_registration(shared.matching().map_err(|e| e.to_string())?)?
     } else {
         runtime
     };
+    #[cfg(feature = "worker-batch")]
     let runtime = match std::env::var("TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL") {
         Ok(name) => runtime.with_deployment_deletion(&name)?,
         Err(std::env::VarError::NotPresent) => runtime,
