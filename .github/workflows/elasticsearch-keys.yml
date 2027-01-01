@@ -1,7 +1,7 @@
 name: Elasticsearch visibility writes and workflow lists
 on:
   push:
-    branches: [t3/appointy-visibility-indexing, t3/appointy-visibility-failover]
+    branches: [t3/appointy-visibility-indexing]
     paths: ["rust/crates/temporal-history/src/queues/error.rs", "rust/crates/temporal-persistence/src/error.rs", "rust/crates/temporal-persistence-visibility/src/dual.rs", "rust/crates/temporal-server/src/services/history.rs", "rust/crates/temporal-server/src/services/history/background.rs", "rust/crates/temporal-server/src/services/frontend/workflows.rs", "evals/visibility/**", "rust/evals/elasticsearch_*.rs", "rust/crates/temporal-persistence-visibility/src/elasticsearch/**", ".github/workflows/elasticsearch-keys.yml"]
   workflow_dispatch:
 permissions:
