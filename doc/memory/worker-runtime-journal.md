@@ -22,8 +22,10 @@ and requires access to DescribeMutableState, including the database result.
 Only non-admin workflow cancellations selected by a visibility query use
 the backend. Explicit targets, other operation types and admin batches keep
 the stock paths. A configured invalid or unavailable journal fails closed.
-A page lookup or save failure is a non-retryable activity error. Per-target
-evidence failures count as failed targets. The journal has no silent fallback
+Initial page access and page saves fail with a non-retryable activity error.
+See [transient recovery](worker-transient-journal.md) for retries after target
+journal outages and during resumed page lookup. Unproven ownership still
+counts as a failed target. The journal has no silent fallback
 to the stock closed-target success rule.
 
 * Each activity owns a bounded connection pool. A committed page binds the

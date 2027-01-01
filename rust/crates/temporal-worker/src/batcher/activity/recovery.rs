@@ -27,10 +27,37 @@ fn unavailable(_: sqlx::Error) -> Error {
     failure("batch journal unavailable before page dispatch")
 }
 
+fn transient(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => db.code().is_some_and(|code| {
+            code.starts_with("08")
+                || matches!(
+                    code.as_ref(),
+                    "57P01" | "57P02" | "57P03" | "40001" | "40P01"
+                )
+        }),
+        _ => false,
+    }
+}
+
+// A lost reply can mean the transaction committed. Retry the whole target
+// through the processor budget so both the intent and History are read again.
+fn target_error(error: sqlx::Error) -> Failed {
+    if transient(&error) {
+        Failed {
+            error: ServiceError::unavailable("batch target journal temporarily unavailable"),
+            retry: Retry::Journal,
+        }
+    } else {
+        conflict()
+    }
+}
+
 fn conflict() -> Failed {
     Failed {
         error: ServiceError::unknown("unproven cancellation ownership"),
-        non_retryable: true,
+        retry: Retry::Never,
     }
 }
 
@@ -97,7 +124,17 @@ impl Journal {
         .bind(token.as_ref())
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(|error| {
+            if self.attempt > 1 && transient(&error) {
+                Error::application(
+                    "batch journal unavailable during page recovery",
+                    "BatchJournalUnavailable",
+                    false,
+                )
+            } else {
+                unavailable(error)
+            }
+        })?;
         let Some((json, next)) = row else {
             if self.attempt > 1 && last_progress(context).map_or(0, |p| p.current_page) == number {
                 return Err(failure("missing or mismatched first-dispatch page"));
@@ -216,7 +253,7 @@ impl Journal {
         .bind(&key)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|_| conflict())?;
+        .map_err(target_error)?;
         let before = self.winner(batcher, target).await?;
         let replay = !before.is_empty();
         if replay && before != id {
@@ -230,7 +267,7 @@ impl Journal {
             None => {
                 sqlx::query("INSERT INTO batch_journal.intent(job_run,target,request,attempt) VALUES($1,$2,$3,$4)")
                     .bind(&self.run).bind(&key).bind(&id).bind(self.attempt)
-                    .execute(&self.pool).await.map_err(|_| conflict())?;
+                    .execute(&self.pool).await.map_err(target_error)?;
             }
             Some(_) => {}
         }
@@ -239,6 +276,7 @@ impl Journal {
         let dispatch = if replay {
             Ok(())
         } else {
+            tracing::debug!("Dispatching journal cancellation {id}");
             caller.apply(target).await
         };
         let actual = self.winner(batcher, target).await?;
@@ -261,7 +299,7 @@ impl Journal {
         .bind(&actual)
         .execute(&self.pool)
         .await
-        .map_err(|_| conflict())?;
+        .map_err(target_error)?;
         if result.rows_affected() != 1 {
             return Err(conflict());
         }
