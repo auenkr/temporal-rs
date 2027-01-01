@@ -27,6 +27,9 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		defer conn.Close()
 		clients = append(clients, wf.NewWorkflowServiceClient(conn))
 	}
+	if os.Getenv("EVALS_RESET_INDEX_DELAY") == "true" {
+		return resetIndexDelay(ctx, ns, owner, clients)
+	}
 	if os.Getenv("EVALS_RESET_RELOAD") == "true" {
 		return resetReload(ctx, ns, owner, clients, func() error { return verify(owner) })
 	}
@@ -47,6 +50,9 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		modes := []string{"stock"}
 		if os.Getenv("EVALS_RESET_WITHHOLD") == "true" {
 			modes = append(modes, "receipt", "lost")
+		}
+		if os.Getenv("EVALS_RESET_ATTRIBUTE") == "true" {
+			modes = []string{"lost"}
 		}
 		for _, mixed := range []bool{false, true} {
 			for _, mode := range modes {

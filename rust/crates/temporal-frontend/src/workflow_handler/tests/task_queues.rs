@@ -9,6 +9,33 @@ use super::{update_task_queue_config_request::RateLimitUpdate, *};
 
 const NAMESPACE_ID: &str = "test-namespace-id";
 
+#[allow(deprecated)]
+#[tokio::test]
+async fn describe_preserves_unknown_wire_values() {
+    let (handler, matching) = handler_and_matching(&[]);
+    let mut request = describe("/_sys/queue/1", DescribeTaskQueueMode::Unspecified);
+    request.api_mode = 99;
+    assert_invalid(
+        handler.describe_task_queue(Request::new(request)).await,
+        "task queue name cannot start with reserved prefix /_sys/",
+    );
+    assert!(lock(&matching.requests).describe_queue.is_empty());
+
+    for (mode, expected) in [(0, 99), (99, 99), (1, TaskQueueType::Workflow as i32)] {
+        let mut request = describe("queue", DescribeTaskQueueMode::Unspecified);
+        request.api_mode = mode;
+        request.task_queue_type = 99;
+        handler
+            .describe_task_queue(Request::new(request))
+            .await
+            .unwrap();
+        let sent = lock(&matching.requests).describe_queue.pop().unwrap();
+        let desc = sent.desc_request.unwrap();
+        assert_eq!(desc.api_mode, mode);
+        assert_eq!(desc.task_queue_type, expected);
+    }
+}
+
 fn queue(name: &str, kind: TaskQueueKind) -> Option<TaskQueue> {
     Some(TaskQueue {
         name: name.into(),

@@ -214,3 +214,100 @@ the intervening run and produced four runs. Eight receipt cases reported
 withheld cases retained three runs, unchanged histories and creation IDs,
 and a running intervening execution. The experiment changes no server or
 SDK behavior and makes no atomicity claim for the read.
+
+## Public evidence after a lost response
+
+Set `EVALS_RESET_ATTRIBUTE=true` in the delayed reset fixture. This selects
+only lost replies and skips recovery reads before the intervening action.
+No retry of the original reset is sent. `resetPublicEvidence` receives only
+the original request and a reader exposing List, GetWorkflowExecutionHistory
+and Describe. The harness separately checks its findings against the dropped
+reply and SQL state. It waits for the known three disposable runs to appear
+in visibility. That count is a test assertion, unavailable to a real caller.
+
+The public `WorkflowTaskFailed` reset marker identifies the base, fork event
+and new run. Its failure message can repeat across requests. Task-start
+request IDs identify other operations. `WorkflowExecutionExtendedInfo`
+exposes `request_id_infos` through Describe. The pinned schema documents
+start requests there. Go's `service/history/api/describeworkflow/api.go`
+and Rust's `temporal-history/src/engine/continuation.rs` populate it from
+execution state. The fixture checks for an exact request ID mapped to an
+unbuffered workflow start at event 1 on a matching reset fork. Neither
+reason nor timing participates in selecting a match.
+
+[Focused Actions run 53055892972](https://github.com/auenkr/temporal-rs/actions/runs/53055892972)
+passed on `755cb4e06` with driver `390dbea40`. Eight lost replies covered Go,
+Rust and both mixed History sequences. In all 16 reader checks, serialized
+public histories lacked the original request ID. Describe matched exactly
+the original tagged fork, including after Continue-As-New. The other reset
+had the same reason and reset point but a different ID. An unrelated fresh
+ID matched zero forks. All eight cases retained three runs with unchanged
+histories and a running intervening execution. No original reset was replayed.
+
+Treat this as corroboration for these pinned versions with tagging enabled.
+The public schema does not promise reset receipts. A missing tag, delayed
+visibility, expired run or incomplete page can hide a candidate. A repeated
+ID can appear on multiple forks as demonstrated by the delayed replay test.
+Even a single visible match cannot prove uniqueness across unseen runs.
+Keep the no-replay decision for ambiguous outcomes. No history-only lookup
+or current-run read provides an atomic precondition for a subsequent write.
+
+## Negative public evidence checks
+
+The attribution fixture also exercises `workflow_reset_negative.go`. The
+reader has only List, History and Describe methods. The page case requests
+one real visibility row and requires a continuation token. The other faults
+alter cloned public responses only. They remove the current row or a
+Continue-As-New parent without a token, remove the original request tag,
+or give the other same-reason reset fork an identical event 1 tag. This
+last case simulates two historical matches without issuing another reset or
+changing persisted IDs. The earlier stock replay test separately established
+that real repeated IDs can exist on different forks.
+
+A partial page, missing base, missing current run or missing continuation
+parent discards the observation. Zero or multiple matching forks produce no
+candidate. A single observed candidate is diagnostic only. These consistency
+checks cannot detect every silent omission, especially a historical sibling
+with no visible reference. Public reads have no shared snapshot and the
+no-replay decision remains in force even after a positive control match.
+
+[Focused Actions run 53057700782](https://github.com/auenkr/temporal-rs/actions/runs/53057700782)
+passed both jobs on `31c6491cc` with driver `3219deb85`. All 64 observations
+remained unresolved across Go, Rust and both mixed sequences. Counts were
+16 real partial pages, 16 omitted current rows, 16 missing tags, eight
+missing continuation parents and eight duplicate matches. All eight lost
+reply workflows kept three runs, unchanged histories and creation IDs, and
+a running intervening execution. No automatic reset occurred. The
+[first attempt](https://github.com/auenkr/temporal-rs/actions/runs/53056823459)
+hit namespace visibility throttling. Pace the fixture's repeated list calls
+by 400 ms and require each fault to take effect. Server limits are unchanged.
+
+## Delayed PostgreSQL indexing of a historical fork
+
+Use `EVALS_RESET_INDEX_DELAY=true` with the mixed held-update and reset
+config swap flags and the default enabled setting. This mode keeps the
+History owner fixed per job, with both Frontends live. In the disposable
+Actions visibility database only, `workflow_reset_index.go` installs a
+trigger scoped to a generated workflow ID. The first reset's visibility
+writes receive a retryable PostgreSQL serialization error. A sequence
+proves that a write reached the trigger despite transaction rollback.
+After the first response the gate selects that run alone. Cleanup removes
+the trigger, function, gate table and sequence.
+
+Setup deliberately submits IDs A, B, A, C against the same explicit base
+and event. Both A forks are historical and C remains current. The fixture
+checks the real index before reading through each Frontend, removes the
+gate and waits for the service to index the older A. It never inserts a
+visibility row itself. The diagnostic uses only public reads. Independent
+checks compare all five histories, the four terminated executions, the
+running C fork, its current pointer and persisted event 1 request tag.
+
+[Focused Actions run 53058724403](https://github.com/auenkr/temporal-rs/actions/runs/53058724403)
+passed on `2935a28a8` with driver `a3a819143`. All four Go/Rust Frontend
+and History pairings returned four visible rows and only the newer A while
+the gate was active. The diagnostic reported `observed-only` despite the
+complete page and visible base and current run. After service catch-up all
+four pairings returned five rows, both A forks and `ambiguous`. No recovery
+reset was issued. The C run and all histories were unchanged. This tests a
+controlled retryable indexing failure, not a bound on visibility lag. A
+single observation cannot prove uniqueness or authorize an automatic replay.
