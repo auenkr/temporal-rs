@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -100,6 +102,17 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
 	target := s.Schedule.Action.GetStartWorkflow()
+	wantStatus := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	var wantFailure *failurepb.Failure
+	switch os.Getenv("SCHEDULER_RECEIPT_OUTCOME") {
+	case "failure":
+		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
+	case "cancellation":
+		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
+	case "timeout":
+		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
+		target.WorkflowRunTimeout = durationpb.New(exhaustedRunTimeout)
+	}
 	if !chain {
 		target.TaskQueue.Name = "delivery-" + id
 	}
@@ -117,6 +130,31 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	var start *schedulespb.BufferedStart
 	var beforeAck *schedulespb.BufferedStart
 	complete := func(workflow, runID string) error {
+		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+			blocker := resetWorkflow{env: env, id: workflow, queue: target.TaskQueue.Name}
+			if err := closeExhaustedTarget(ctx, blocker, runID, id, wantStatus); err != nil {
+				return err
+			}
+			event, err := env.Client.GetWorkflowHistory(ctx, workflow, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+			if err != nil {
+				return err
+			}
+			switch wantStatus {
+			case enumspb.WORKFLOW_EXECUTION_STATUS_FAILED:
+				wantFailure = event.GetWorkflowExecutionFailedEventAttributes().GetFailure()
+			case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED:
+				wantFailure = &failurepb.Failure{Message: "operation canceled", FailureInfo: &failurepb.Failure_CanceledFailureInfo{
+					CanceledFailureInfo: &failurepb.CanceledFailureInfo{Details: event.GetWorkflowExecutionCanceledEventAttributes().GetDetails()},
+				}}
+			case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
+				wantFailure = &failurepb.Failure{Message: "operation exceeded internal timeout", FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{}}}
+			}
+			if wantFailure == nil {
+				return fmt.Errorf("missing terminal failure for %s", runID)
+			}
+			want = nil
+			return nil
+		}
 		w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
 		w.RegisterWorkflow(completeWorkflow)
 		if err := w.Start(); err != nil {
@@ -432,11 +470,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		if err != nil {
 			return err
 		}
-		if len(inv.BufferedStarts) != 1 || !proto.Equal(last.Success, want) || last.Failure != nil {
+		if len(inv.BufferedStarts) != 1 || !proto.Equal(last.Success, want) || !proto.Equal(last.Failure, wantFailure) {
 			return fmt.Errorf("unexpected receiver %v result %v", inv, last)
 		}
 		b := inv.BufferedStarts[0]
-		if b.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.Completed.CloseTime == nil || b.RunId != start.RunId || b.RequestId != start.RequestId || !b.HasCallback {
+		if b.GetCompleted().GetStatus() != wantStatus || b.Completed.CloseTime == nil || b.RunId != start.RunId || b.RequestId != start.RequestId || !b.HasCallback {
 			return fmt.Errorf("unexpected completion %v", b)
 		}
 		if early && !proto.Equal(beforeAck.Completed, b.Completed) {
@@ -480,6 +518,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		env.Cluster.SchedulerGrantPostgres = true
 		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
 		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
+		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Go}
+		}
 	}
 	recoveryPhase := 1
 	if outage {
@@ -494,6 +535,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
+		limited := routed && phase == 2 && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		env.Cluster.SchedulerReceiptOnePage = limited
 		if outage && phase < recoveryPhase {
 			env.Cluster.UnavailableCompletion = start.RequestId
 		}
@@ -611,10 +654,13 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			}
 			defer conn.Close()
 			history := historyservice.NewHistoryServiceClient(conn)
-			if routed {
+			if routed && !limited {
 				duplicate := historyservice.CompleteNexusOperationChasmRequest{
 					Completion: proto.Clone(token).(*tokenpb.NexusOperationCompletion), CloseTime: finished.Completed.CloseTime,
 					Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{Success: want},
+				}
+				if wantFailure != nil {
+					duplicate.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Failure{Failure: wantFailure}
 				}
 				if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); err != nil {
 					return fmt.Errorf("duplicate on %s: %w", owner, err)
@@ -649,6 +695,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				if status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("conflicting receipt result: %v", err)
 				}
+				if limited {
+					if status.Convert(err).Message() != "scheduler history page limit reached" {
+						return fmt.Errorf("expected page limit rejection: %v", err)
+					}
+					fmt.Printf("scheduler receipt page limit rejected success for %s\n", start.RunId)
+				}
 			} else if err != nil {
 				return err
 			}
@@ -674,6 +726,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						if event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() == "receipt-boundary" {
 							signals++
 						}
+						if event.GetWorkflowExecutionFailedEventAttributes() != nil || event.GetWorkflowExecutionCanceledEventAttributes() != nil || event.GetWorkflowExecutionTimedOutEventAttributes() != nil {
+							completions++
+							if wantFailure == nil || !proto.Equal(event.EventTime, finished.Completed.CloseTime) {
+								return fmt.Errorf("unexpected failure event %d", count)
+							}
+						}
 						if result := event.GetWorkflowExecutionCompletedEventAttributes(); result != nil {
 							completions++
 							if len(result.GetResult().GetPayloads()) != 1 || !proto.Equal(result.Result.Payloads[0], want) || !proto.Equal(event.EventTime, finished.Completed.CloseTime) {
@@ -681,7 +739,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 							}
 						}
 					}
-					if fmt.Sprint(count) != os.Getenv("SCHEDULER_RECEIPT_EVENTS") || signals != count-5 || completions != 1 {
+					base := 5
+					if wantStatus == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT {
+						base = 3
+					}
+					if fmt.Sprint(count) != os.Getenv("SCHEDULER_RECEIPT_EVENTS") || signals != count-base || completions != 1 {
 						return fmt.Errorf("unexpected receipt events=%d signals=%d completions=%d", count, signals, completions)
 					}
 					fmt.Printf("scheduler receipt original=%s events=%d signals=%d completions=%d\n", original, count, signals, completions)
@@ -696,7 +758,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return err
 				}
 				info := d.GetFrontendResponse().GetInfo()
-				if d.GetFrontendResponse().GetSchedule().GetState().GetPaused() == due || info.GetActionCount() != 1 || len(info.GetRunningWorkflows()) != 0 || len(info.GetRecentActions()) != 1 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != start.RunId || info.RecentActions[0].GetStartWorkflowStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+				if d.GetFrontendResponse().GetSchedule().GetState().GetPaused() == due || info.GetActionCount() != 1 || len(info.GetRunningWorkflows()) != 0 || len(info.GetRecentActions()) != 1 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != start.RunId || info.RecentActions[0].GetStartWorkflowStatus() != wantStatus {
 					return fmt.Errorf("Go takeover: %v", d)
 				}
 			}
@@ -704,6 +766,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			return nil
 		})
 		env.Cluster.UnavailableCompletion = ""
+		env.Cluster.SchedulerReceiptOnePage = false
 		if err != nil {
 			return fmt.Errorf("delivery %s phase %d: %w", owner, phase, err)
 		}
