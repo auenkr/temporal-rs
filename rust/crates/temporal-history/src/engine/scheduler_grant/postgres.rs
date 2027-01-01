@@ -49,9 +49,12 @@ pub(in crate::engine) async fn validate_callback_task(
             .as_ref()
             .ok_or_else(|| Error::invalid_argument("missing callback"))?;
         let route = ComponentRef::deserialize(&token.component_ref)?;
-        target.run_id = history::receipt(shard, &target, &route, &token.request_id)
-            .await?
-            .0;
+        let start = grant
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.start_request.as_ref())
+            .ok_or_else(|| Error::invalid_argument("missing scheduler decision"))?;
+        target.run_id = history::receipt(shard, &target, &route, start).await?.0;
     }
     if phase != "resumed" || target != *task {
         return Err(Error::invalid_argument(
@@ -78,15 +81,20 @@ pub(in crate::engine) async fn routed_target(
     .ok_or_else(invalid)?;
     let grant = Grant::decode(bytes.as_slice()).map_err(|_| invalid())?;
     let decision = grant.decision.ok_or_else(invalid)?;
-    let start = decision.start_request.ok_or_else(invalid)?;
-    let target = WorkflowKey::new(decision.namespace_id, start.workflow_id, reserved);
+    let mut start = decision.start_request.ok_or_else(invalid)?;
+    let target = WorkflowKey::new(decision.namespace_id, &start.workflow_id, reserved);
     if target.run_id != grant.target_run
         || target.namespace_id != reference.key.namespace_id
         || start.request_id != completion.request_id
     {
         return Err(invalid());
     }
-    let (_, expected) = history::receipt(shard, &target, reference, &start.request_id).await?;
+    match std::env::var("EVALS_CLAIM_PHASE").as_deref() {
+        Ok("changed-input") => start.input = None,
+        Ok("changed-policy") => start.retry_policy = None,
+        _ => {}
+    }
+    let (_, expected) = history::receipt(shard, &target, reference, &start).await?;
     if completion != &expected {
         return Err(invalid());
     }

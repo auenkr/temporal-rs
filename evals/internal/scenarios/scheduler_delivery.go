@@ -709,16 +709,22 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
 	}
 	owners := []string{original, original, cluster.Go}
+	var probes []string
 	if routed {
-		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
 		if continued {
-			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Rust, cluster.Go}
-			if timeoutRetry {
-				owners = append(owners[:5], cluster.Rust, cluster.Go)
+			probes = []string{"missing-link", "stale-link"}
+			if retrying {
+				probes = append(probes, "changed-input", "changed-policy")
 			}
-		} else if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
-			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Go}
 		}
+		if timeoutRetry || (!continued && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED) {
+			probes = append(probes, "one-page")
+		}
+		owners = []string{cluster.Rust, cluster.Go}
+		for range probes {
+			owners = append(owners, cluster.Rust)
+		}
+		owners = append(owners, cluster.Rust, cluster.Go)
 	}
 	recoveryPhase := 1
 	if outage {
@@ -733,11 +739,15 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
-		limited := routed && ((!continued && phase == 2 && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED) || (timeoutRetry && phase == 4))
+		limited := false
 		linkProbe := ""
-		if routed && continued && (phase == 2 || phase == 3) {
-			linkProbe = []string{"missing-link", "stale-link"}[phase-2]
-			env.Cluster.SchedulerClaimPhase = linkProbe
+		if phase >= 2 && phase-2 < len(probes) {
+			probe := probes[phase-2]
+			limited = probe == "one-page"
+			if !limited {
+				linkProbe = probe
+				env.Cluster.SchedulerClaimPhase = linkProbe
+			}
 		}
 		env.Cluster.SchedulerReceiptOnePage = limited
 		if outage && phase < recoveryPhase {
@@ -867,7 +877,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				}
 				if linkProbe != "" {
 					_, err := history.CompleteNexusOperationChasm(ctx, &duplicate)
-					message := map[string]string{"missing-link": "missing scheduler run link", "stale-link": "inconsistent scheduler run link"}[linkProbe]
+					message := map[string]string{
+						"missing-link":   "missing scheduler run link",
+						"stale-link":     "inconsistent scheduler run link",
+						"changed-input":  "scheduler start decision mismatch",
+						"changed-policy": "scheduler start decision mismatch",
+					}[linkProbe]
 					if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != message {
 						return fmt.Errorf("expected %s: %v", linkProbe, err)
 					}

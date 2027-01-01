@@ -19,8 +19,9 @@ pub(super) async fn receipt(
     shard: &dyn ShardContext,
     target: &WorkflowKey,
     reference: &ComponentRef,
-    action: &str,
+    decision: &StartWorkflowExecutionRequest,
 ) -> Result<(String, ChasmNexusCompletion)> {
+    let action = decision.request_id.as_str();
     let invalid = || Error::invalid_argument("missing or stale scheduler history evidence");
     let services = shard.services();
     let manager = &services.execution_manager;
@@ -129,6 +130,16 @@ pub(super) async fn receipt(
         };
         let registration =
             temporal_chasm::nexus::generate_callback(reference.serialize(), action, true);
+        if previous.is_empty()
+            && (start.workflow_type != decision.workflow_type
+                || start.task_queue != decision.task_queue
+                || start.input != decision.input
+                || start.retry_policy != decision.retry_policy
+                || start.workflow_run_timeout != decision.workflow_run_timeout
+                || start.completion_callbacks != decision.completion_callbacks)
+        {
+            return Err(Error::invalid_argument("scheduler start decision mismatch"));
+        }
         if start.workflow_id != target.workflow_id
             || start.original_execution_run_id != lookup.run_id
             || start.first_execution_run_id != target.run_id
