@@ -27,6 +27,24 @@ fn unavailable(_: sqlx::Error) -> Error {
     failure("batch journal unavailable before page dispatch")
 }
 
+// A lost reply can mean the transaction committed. Retry the whole target
+// through the processor budget so both the intent and History are read again.
+fn target_error(error: sqlx::Error) -> Failed {
+    let transient = match &error {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => db.code().is_some_and(|code| {
+            code.starts_with("08")
+                || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "40001" | "40P01")
+        }),
+        _ => false,
+    };
+    if transient {
+        ServiceError::unavailable("batch target journal temporarily unavailable").into()
+    } else {
+        conflict()
+    }
+}
+
 fn conflict() -> Failed {
     Failed {
         error: ServiceError::unknown("unproven cancellation ownership"),
@@ -216,7 +234,7 @@ impl Journal {
         .bind(&key)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|_| conflict())?;
+        .map_err(target_error)?;
         let before = self.winner(batcher, target).await?;
         let replay = !before.is_empty();
         if replay && before != id {
@@ -230,7 +248,7 @@ impl Journal {
             None => {
                 sqlx::query("INSERT INTO batch_journal.intent(job_run,target,request,attempt) VALUES($1,$2,$3,$4)")
                     .bind(&self.run).bind(&key).bind(&id).bind(self.attempt)
-                    .execute(&self.pool).await.map_err(|_| conflict())?;
+                    .execute(&self.pool).await.map_err(target_error)?;
             }
             Some(_) => {}
         }
@@ -239,6 +257,7 @@ impl Journal {
         let dispatch = if replay {
             Ok(())
         } else {
+            tracing::debug!("Dispatching journal cancellation {id}");
             caller.apply(target).await
         };
         let actual = self.winner(batcher, target).await?;
@@ -261,7 +280,7 @@ impl Journal {
         .bind(&actual)
         .execute(&self.pool)
         .await
-        .map_err(|_| conflict())?;
+        .map_err(target_error)?;
         if result.rows_affected() != 1 {
             return Err(conflict());
         }
