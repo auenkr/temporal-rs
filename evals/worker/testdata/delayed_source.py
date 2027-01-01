@@ -4,7 +4,7 @@ import os
 
 launcher = 'cmd/canary-cluster/main.go'
 if os.getenv('INFLIGHT') == 'true':
-    edit(launcher, 'binaries := map[string]string', '''env=append(env,"FLIGHT_DIR="+dir,"FLIGHT_NS="+ns,"LOSE_REPLY="+os.Getenv("LOSE_REPLY"))
+    edit(launcher, 'binaries := map[string]string', '''env=append(env,"FLIGHT_DIR="+dir,"FLIGHT_NS="+ns,"LOSE_REPLY="+os.Getenv("LOSE_REPLY"),"LOSS_WINDOW="+os.Getenv("LOSS_WINDOW"))
     binaries := map[string]string''')
 edit(launcher, '"os/exec"', '"os/exec"\n"syscall"')
 edit(launcher, 'pid, err := c.CrashCanaryService("worker")', '''

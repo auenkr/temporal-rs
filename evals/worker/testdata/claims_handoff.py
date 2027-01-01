@@ -19,6 +19,8 @@ dual = os.getenv("RESTORE_ORDER")
 delayed = os.getenv('DELAY_SOURCE_EXIT') == 'true'
 flight = os.getenv('INFLIGHT') == 'true'
 lost = os.getenv('LOSE_REPLY') == 'true'
+window = os.getenv('LOSS_WINDOW') == 'true'
+assert not window or lost
 assert not lost or flight
 assert not flight or delayed
 assert not delayed or dual
@@ -173,6 +175,16 @@ def cutover(current, epoch, root, launcher):
         assert effect.read_text() == key
         assert source_state(pid, root, launcher, running=True) == birth
         print(f'{source["impl"]} PID={pid} History accepted {key} with both stores offline', flush=True)
+        if window:
+            started = time.monotonic()
+            time.sleep(3)
+            (root / 'window-closed').touch(exist_ok=False)
+            elapsed = time.monotonic() - started
+            drops = list(root.glob('discarded-retry-*'))
+            assert drops and not (root / 'retry-permit').exists()
+            assert not replacement.exists() and not (root / 'pause.request').exists()
+            assert source_state(pid, root, launcher, running=True) == birth
+            print(f'{source["impl"]} epoch={epoch} offline window={elapsed:.3f}s discarded retries={len(drops)}', flush=True)
     if dual == "journal-first":
         if not delayed:
             journal.refuse(plan, offline=True)
@@ -206,6 +218,11 @@ def cutover(current, epoch, root, launcher):
                 assert not (root / 'reply').exists() and not (root / 'committed').exists()
                 retries = list(root.glob('retry-[0-9]*'))
                 assert all(path.read_text() == key for path in retries)
+                if window:
+                    attempts = list(root.glob('attempt-retry-*'))
+                    assert len(attempts) == len(list(root.glob('discarded-retry-*')))
+                    for path in attempts:
+                        assert path.read_text() == key == (root / path.name.replace('attempt-', 'discarded-')).read_text()
                 assert source['impl'] == 'rust' or retries
                 print(f"{source['impl']} epoch={epoch} discarded original success, exact retries={len(retries)}", flush=True)
             saved = journal.snapshot()

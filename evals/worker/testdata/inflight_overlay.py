@@ -12,12 +12,16 @@ reply = 'return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil'
 assert text.count(call) == text.count(reply) == 1
 before = r'''
     var held string
+    var dropDir, dropName string
     var key string
     if dir := os.Getenv("FLIGHT_DIR"); dir != "" && request.Namespace == os.Getenv("FLIGHT_NS") {
         key = request.WorkflowExecution.GetWorkflowId()+"/"+request.WorkflowExecution.GetRunId()+" "+request.GetRequestId()
         if replayDir := flightReplay(dir,key,request.GetIdentity(),request.GetReason()); replayDir != "" {
             name := fmt.Sprintf("retry-%d",flightRetries.Add(1))
-            if err:=flightWait(ctx,replayDir,name,"retry-permit",key);err!=nil{return nil,err}
+            if os.Getenv("LOSS_WINDOW")=="true" && !flightOpen(replayDir+"/window-closed") {
+                dropDir,dropName=replayDir,name
+                if err:=flightMark(replayDir,"attempt-"+name,key);err!=nil{return nil,err}
+            } else if err:=flightWait(ctx,replayDir,name,"retry-permit",key);err!=nil{return nil,err}
             if flightOpen(replayDir+"/claims.launch") || flightOpen(replayDir+"/reaped.json") {
                 return nil,serviceerror.NewUnavailable("source no longer admitted")
             }
@@ -46,6 +50,14 @@ after = r'''
         if err:=flightWait(ctx,held,"committed","reply",key);err!=nil{return nil,err}
     }
 '''
+# Suppress even a duplicate's error response before normal error handling.
+boundary = text.index('if err != nil {', text.index(call), text.index(reply))
+text = text[:boundary] + r'''
+    if dropDir != "" {
+        if markErr:=flightMark(dropDir,"discarded-"+dropName,key);markErr!=nil{return nil,markErr}
+        return nil,serviceerror.NewUnavailable("fixture discarded retry response")
+    }
+''' + text[boundary:]
 text = text.replace(call, before + call).replace(reply, after + reply) + r'''
 var flightCalls atomic.Int64
 var flightRetries atomic.Int64
