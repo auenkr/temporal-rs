@@ -41,6 +41,7 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 			b.fair.eviction = &counterEviction{load: os.Getenv("MATCHING_SKETCH_LOAD") == "true"}
 			b.fair.eviction.cold = os.Getenv("MATCHING_COLD_KEYS") == "true"
 			if os.Getenv("MATCHING_COLD_STREAM") == "true" {
+				b.fair.eviction.overload = os.Getenv("MATCHING_COLD_OVERLOAD") == "true"
 				b.fair.eviction.victim = "tie-000"
 				if os.Getenv("MATCHING_RECONNECT_TRIAL") == "2" {
 					b.fair.eviction.victim = "tie-036"
@@ -221,7 +222,7 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 	if b.cleanup != nil {
 		want += b.refillCount()
 		if b.streaming() {
-			want += streamWaves
+			want += streamWaves * b.hotPerWave()
 		}
 	}
 	if len(b.runs) != want {

@@ -41,6 +41,13 @@ type fairCleanup struct {
 }
 
 func (f *fairCleanup) weight(key string) float32 {
+	if f.eviction != nil && f.eviction.overload && key == "fresh" {
+		// Use the other probe weight in each trial.
+		if f.eviction.victim == "tie-036" {
+			return 2
+		}
+		return 4
+	}
 	if f.eviction != nil && f.eviction.victim != "" && key == f.eviction.victim {
 		if key == "tie-036" {
 			return 4
@@ -221,7 +228,8 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 	if f.restore && (f.eviction == nil || !f.eviction.load) {
 		keyCount = 4
 	}
-	refilled := len(pending) == b.initialCount()-refillAfter+b.refillCount() && len(b.runs) > b.initialCount()
+	// The drain crosses the same pending count again after overload.
+	refilled := len(pending) == b.initialCount()-refillAfter+b.refillCount() && len(b.runs) == b.initialCount()+b.refillCount()
 	if refilled && len(refillKeys) != keyCount {
 		return 0, 0, fmt.Errorf("missing refill keys %v", refillKeys)
 	}

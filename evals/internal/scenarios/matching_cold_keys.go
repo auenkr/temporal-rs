@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"go.temporal.io/sdk/client"
 )
@@ -13,21 +14,48 @@ const hotExtra = 32
 
 const (
 	probeEnd    = counterLimit + 1 + hotExtra + 4
-	streamWaves = 24 // one additional hot workflow after receipts 24, 28, ..., 116
+	streamWaves = 24 // hot additions after receipts 24, 28, ..., 116
 )
 
 func (b *reconnectBatch) streaming() bool {
 	return b.fair != nil && b.fair.eviction != nil && b.fair.eviction.victim != ""
 }
 
-func (b *reconnectBatch) checkStreamWrite(step int) error {
-	f := b.fair
-	id := b.runs[probeEnd+step-1].GetID()
-	level := f.levels[id]
-	if f.keys[id] != "promoted" || level.pass != int64(2000*(hotExtra+2+step)) || level.id <= f.levels[b.runs[probeEnd+step-2].GetID()].id {
-		return fmt.Errorf("hot replenishment %d unexpected level %v", step, level)
+func (b *reconnectBatch) hotPerWave() int {
+	if b.fair.eviction.overload {
+		return batchPollers + 1
 	}
-	fmt.Printf("hot replenishment step=%d level=%v\n", step, level)
+	return 1
+}
+
+// fairSnapshot has matched every pending ID to a distinct persisted row.
+// Completed rows awaiting deletion are excluded from this backlog count.
+func (b *reconnectBatch) checkStreamWrite(step, backlog int) error {
+	f := b.fair
+	width := b.hotPerWave()
+	added := step * width
+	if len(b.runs) != probeEnd+added || backlog != probeEnd-refillAfter+added-step*batchPollers {
+		return fmt.Errorf("hot wave %d submitted=%d backlog=%d", step, len(b.runs), backlog)
+	}
+	if step == 1 {
+		f.eviction.lastHot = f.levels[b.runs[probeEnd-1].GetID()].id
+	}
+	// History may enqueue this wave in a different order than submission.
+	levels := make([]cleanupLevel, 0, width)
+	for _, run := range b.runs[len(b.runs)-width:] {
+		if f.keys[run.GetID()] != "promoted" {
+			return fmt.Errorf("unexpected non-hot addition at step %d", step)
+		}
+		levels = append(levels, f.levels[run.GetID()])
+	}
+	sort.Slice(levels, func(i, j int) bool { return levels[i].id < levels[j].id })
+	for i, level := range levels {
+		if level.pass != int64(2000*(hotExtra+2+added-width+i+1)) || level.id <= f.eviction.lastHot {
+			return fmt.Errorf("hot replenishment %d unexpected level %v", step, level)
+		}
+		f.eviction.lastHot = level.id
+	}
+	fmt.Printf("hot replenishment step=%d added=%d receipts=%d backlog=%d last=%v\n", step, added, step*batchPollers, backlog, levels[width-1])
 	return nil
 }
 
@@ -44,8 +72,9 @@ func (f *fairCleanup) checkColdPasses(refill []client.WorkflowRun, pending map[s
 			want = 1000 // actual omitted key triggers migration
 		case hotExtra + 3:
 			// Fresh sketch lookup may collide with a seeded counter.
+			stride := int64(1000 / f.weight("fresh"))
 			switch pass {
-			case 1000, 2000, 3000, 2000*(hotExtra+2) + 1000:
+			case 1000, 1000 + stride, 2000 + stride, 2000*(hotExtra+2) + stride:
 				want = pass
 			default:
 				return fmt.Errorf("invalid cold sketch pass %d", pass)
