@@ -1,10 +1,12 @@
 name: Planned Matching deployment transition
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
         type: choice
-        options: [queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
+        options: [queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      TRANSITION_SCOPE: ${{ inputs.scope || 'outage' }}
+      TRANSITION_SCOPE: ${{ inputs.scope || 'queued-expiry' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -71,7 +73,13 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == cancel-retry || "$TRANSITION_SCOPE" == queued-cancel ]]; then
+            if [[ "$TRANSITION_SCOPE" == queued-expiry ]]; then
+              test "$(wc -l < "$RESULTS/trace")" = 10
+              test "$(grep -c 'queued=2 unchangedAfterSwap=2 drained=2' "$RESULTS/trace")" = 2
+              test "$(grep -c 'retry=TIMEOUT cause=PlannedGreenFailure' "$RESULTS/trace")" = 2
+              test "$(grep -c 'expiredCalls=1 control=private-green calls=2' "$RESULTS/trace")" = 2
+              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
+            elif [[ "$TRANSITION_SCOPE" == cancel-retry || "$TRANSITION_SCOPE" == queued-cancel ]]; then
               if [[ "$TRANSITION_SCOPE" == queued-cancel ]]; then
                 test "$(wc -l < "$RESULTS/trace")" = 10
                 test "$(grep -c 'queued=2 unchangedAfterSwap=2 drained=2' "$RESULTS/trace")" = 2
