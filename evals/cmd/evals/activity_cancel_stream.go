@@ -78,7 +78,7 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		t.bootstrap.missing.Store(true)
 	}
 	if t.mode == "runtime" && os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
-		if err := withoutReverseReader(ctx, func() error {
+		if err := withoutReverseReader(ctx, false, func() error {
 			close(t.release)
 			return awaitRestoreFor(ctx, 20*time.Second, "Rust rejected warm reconnect with terminal backlog", func(call context.Context) error {
 				log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "standby-canceled-restart.log"))

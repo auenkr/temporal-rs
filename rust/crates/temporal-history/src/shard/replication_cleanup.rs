@@ -99,7 +99,12 @@ impl ShardImpl {
         let mut high = high;
         if let Some(policy) = self.required_readers() {
             for &reader in &policy.ids {
-                high = high.min(super::required_cursor(&durable, reader, i64::MAX - 1)?);
+                high = high.min(super::required_cursor(
+                    &durable,
+                    reader,
+                    [i64::MAX - 1; 3],
+                    policy.tiered,
+                )?);
             }
         }
         let next = boundary(current, &clusters, self.id, &durable, high);

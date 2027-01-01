@@ -68,7 +68,7 @@ func checkMappedSeeds(ctx context.Context) error {
 	return nil
 }
 
-func withoutReverseReader(ctx context.Context, probe func() error) error {
+func withoutReverseReader(ctx context.Context, cold bool, probe func() error) error {
 	const read = "SELECT encode(data,'hex') FROM shards WHERE shard_id=1"
 	original, err := standbyHeartbeatSQL(ctx, read)
 	if err != nil {
@@ -86,8 +86,35 @@ func withoutReverseReader(ctx context.Context, probe func() error) error {
 	if shard.QueueStates[3].ReaderStates[reader] == nil {
 		return fmt.Errorf("no reader %d to remove", reader)
 	}
-	fmt.Printf("remove required reader source=1 reader=%d\n", reader)
-	delete(shard.QueueStates[3].ReaderStates, reader)
+	restore := original
+	state := shard.QueueStates[3].ReaderStates[reader]
+	if fault := os.Getenv("CANCEL_TIERED"); fault != "" {
+		positions, err := tieredPositions(state.Scopes)
+		if err != nil || (cold && positions != [3]int64{1, 1, 1}) {
+			return fmt.Errorf("unexpected tiered seed %v: %v", positions, err)
+		}
+		fmt.Printf("tiered fault=%s cold=%t before=%v\n", fault, cold, positions)
+		if cold {
+			lane := 1
+			if fault == "tiered-inconsistent" {
+				lane = 2
+			}
+			state.Scopes[lane].Range.InclusiveMin.TaskId = 2
+			valid, err := proto.Marshal(&shard)
+			if err != nil {
+				return err
+			}
+			restore = hex.EncodeToString(valid)
+		}
+		if fault == "tiered-missing" {
+			state.Scopes = state.Scopes[:2]
+		} else {
+			state.Scopes[0].Range.InclusiveMin.TaskId++
+		}
+	} else {
+		fmt.Printf("remove required reader source=1 reader=%d\n", reader)
+		delete(shard.QueueStates[3].ReaderStates, reader)
+	}
 	data, err = proto.Marshal(&shard)
 	if err != nil {
 		return err
@@ -106,7 +133,7 @@ func withoutReverseReader(ctx context.Context, probe func() error) error {
 	if err := probe(); err != nil {
 		return err
 	}
-	return swap(missing, original)
+	return swap(missing, restore)
 }
 
 func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string) error {
@@ -114,9 +141,16 @@ func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string)
 	if err != nil {
 		return err
 	}
-	err = awaitRestoreFor(ctx, 45*time.Second, "Rust rejected missing required replication reader before acquisition", func(context.Context) error {
+	reason := "missing required replication reader"
+	switch os.Getenv("CANCEL_TIERED") {
+	case "tiered-missing":
+		reason = "missing required replication scopes"
+	case "tiered-inconsistent":
+		reason = "invalid required replication scopes"
+	}
+	err = awaitRestoreFor(ctx, 45*time.Second, "Rust rejected "+reason+" before acquisition", func(context.Context) error {
 		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", c.name+"-reader-loss.log"))
-		if err != nil || !strings.Contains(string(log), "missing required replication reader") {
+		if err != nil || !strings.Contains(string(log), reason) {
 			return fmt.Errorf("waiting for History rejection: %v", err)
 		}
 		return nil
@@ -185,7 +219,7 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 		if next, err := reverseReaderNext(ctx); err != nil || next != 1 {
 			return fmt.Errorf("expected durable initial reader before first ACK: %d %v", next, err)
 		}
-		if err := withoutReverseReader(ctx, func() error {
+		if err := withoutReverseReader(ctx, true, func() error {
 			return owner.rejectMissingReader(ctx, prior.Path)
 		}); err != nil {
 			return err
@@ -207,6 +241,28 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 		return err
 	}
 	owner.peers[index] = peer
+	if fault := os.Getenv("CANCEL_TIERED"); fault != "" {
+		want := [3]int64{1, 2, 1}
+		if fault == "tiered-inconsistent" {
+			want = [3]int64{1, 1, 2}
+		}
+		return awaitRestoreFor(ctx, 30*time.Second, fmt.Sprintf("acquired unequal tiered reader %v", want), func(call context.Context) error {
+			raw, err := standbyHeartbeatSQL(call, "SELECT encode(data,'hex') FROM shards WHERE shard_id=1 AND range_id > 1")
+			if err != nil {
+				return err
+			}
+			data, err := hex.DecodeString(raw)
+			var shard pb.ShardInfo
+			if err != nil || proto.Unmarshal(data, &shard) != nil {
+				return fmt.Errorf("cannot read acquired shard")
+			}
+			got, err := tieredPositions(shard.QueueStates[3].GetReaderStates()[1<<32|1].GetScopes())
+			if err != nil || got != want {
+				return fmt.Errorf("acquired positions %v: %v", got, err)
+			}
+			return nil
+		})
+	}
 	if runtime {
 		return nil
 	}

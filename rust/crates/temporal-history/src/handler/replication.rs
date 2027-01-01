@@ -1,6 +1,7 @@
 //! History replication. A reader position always denotes the first
 //! task still needed, while GetReplicationStatus reports the last one applied.
 mod lanes;
+pub(crate) use lanes::positions;
 use super::*;
 use crate::queues::{Iterator as TaskIterator, Range, ShardTaskSource};
 use crate::shard::{replication_reader_id, to_persistence_task_key};
@@ -157,10 +158,12 @@ impl HistoryHandler {
         let required = shard.required_readers()
             .filter(|policy| policy.cluster == i64::from(client.cluster_id));
         if let Some(policy) = required
-            && (tiered.get() || target_count != policy.target_count || !policy.ids.contains(&reader))
+            && (tiered.get() != policy.tiered
+                || target_count != policy.target_count
+                || !policy.ids.contains(&reader))
         {
             return Err(Status::failed_precondition(
-                "required reader needs configured single-lane mapping",
+                "required reader mapping or priority mode changed",
             ));
         }
         let positions = match reader_position(shard.as_ref(), reader).map_err(|e| self.status(e))? {
@@ -185,11 +188,12 @@ impl HistoryHandler {
                 let live = reader_position(shard.as_ref(), id)
                     .map_err(|e| self.status(e))?
                     .ok_or_else(|| Status::failed_precondition("missing mapped reader"))?;
-                crate::shard::required_cursor(&durable, id, live[0]).map_err(|error| {
+                crate::shard::required_cursor(&durable, id, live, policy.tiered).map_err(|error| {
                     tracing::error!(reader = id, %error, "Rejected unsafe replication reconnect");
                     Status::failed_precondition("unsafe required replication checkpoint")
                 })?;
             }
+            tracing::info!(reader, ?positions, "Required replication stream positions");
         }
         let lanes = if tiered.get() {
             vec![

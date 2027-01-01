@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -104,13 +104,14 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && (inputs.cancellation_stream == 'runtime-rust' || startsWith(inputs.cancellation_stream, 'mapped')) && '["matching_both"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && (inputs.cancellation_stream == 'runtime-rust' || startsWith(inputs.cancellation_stream, 'mapped') || startsWith(inputs.cancellation_stream, 'tiered')) && '["matching_both"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
         recovery: >-
           ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'mapped' && '["mapped-2-4","mapped-4-2"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered' && '["tiered-missing","tiered-inconsistent"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'prevention' && '["immediate","durable"]'
             || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
@@ -138,7 +139,8 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
-      CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-')) && 'runtime' || matrix.recovery }}
+      CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}
+      CANCEL_TIERED: ${{ startsWith(matrix.recovery, 'tiered-') && matrix.recovery || '' }}
       CANCEL_MAPPING: ${{ startsWith(matrix.recovery, 'mapped-') && matrix.recovery || '' }}
       RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && (inputs.pending_cancel_restart || matrix.recovery != 'off') }}
@@ -168,6 +170,9 @@ jobs:
           mkdir -p "$RESULTS"
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS $ACTIVITY_RETRY_STAMP partitions=$MATCHING_PARTITIONS" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          if [[ -n "$CANCEL_TIERED" ]]; then
+            printf 'history.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap || ( "$CANCEL_STREAM" == runtime && "$RESTORE_RUST_PEERS" != matching_both ) ]]; then
             printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
           fi

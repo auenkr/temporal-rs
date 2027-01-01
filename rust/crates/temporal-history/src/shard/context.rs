@@ -200,7 +200,13 @@ fn reader_policy(
         .into_iter()
         .map(|target| super::replication_reader_id(cluster, target))
         .collect();
-    Ok(Some(super::RequiredReaders { cluster, target_count, ids, new }))
+    Ok(Some(super::RequiredReaders {
+        cluster,
+        target_count,
+        ids,
+        tiered: services.config.replication_tiered.get(),
+        new,
+    }))
 }
 
 impl ShardImpl {
@@ -530,7 +536,11 @@ impl ShardImpl {
             let mut info = ShardInfo::default();
             let queue = info.queue_states.entry(Category::REPLICATION.id).or_default();
             for &reader in &policy.ids {
-                queue.reader_states.insert(reader, crate::handler::replication_checkpoint(1));
+                let mut initial = crate::handler::replication_checkpoint(1);
+                if policy.tiered {
+                    initial.scopes.resize(3, initial.scopes[0].clone());
+                }
+                queue.reader_states.insert(reader, initial);
             }
             info
         });
@@ -546,7 +556,7 @@ impl ShardImpl {
                 .and_then(|range| range.checked_mul(1_i64 << self.services.config.range_size_bits))
                 .ok_or_else(|| Error::unavailable("invalid reader range"))?;
             for &reader in &policy.ids {
-                super::required_cursor(&info, reader, limit)?;
+                super::required_cursor(&info, reader, [limit; 3], policy.tiered)?;
             }
         }
         *ownership_changed = info.owner != self.owner;
