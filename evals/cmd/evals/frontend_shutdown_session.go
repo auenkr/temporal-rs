@@ -136,6 +136,26 @@ func shutdownSessionPair(ctx context.Context, ns string, api wf.WorkflowServiceC
 	if control {
 		next = cluster.Go
 	}
+	if os.Getenv("EVALS_OPEN_SESSION") == "true" {
+		peer := 1 - side
+		if control {
+			peer = side
+		}
+		return openSessionPair(ctx, ns, address[side], apis[side], apis[peer], func() error {
+			if err := restart(nil); err != nil {
+				return err
+			}
+			if err := c.SwapMatching(ctx, next); err != nil {
+				return err
+			}
+			for _, listener := range apis {
+				if err := waitForQueuePeer(ctx, ns, listener); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
 	d := &sessionDeliveries{held: make(chan struct{})}
 	name := "sdk-session-" + uuid.NewString()
 	run := &common.WorkflowExecution{WorkflowId: uuid.NewString()}
