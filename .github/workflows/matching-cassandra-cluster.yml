@@ -83,6 +83,10 @@ jobs:
           rf=1
           if [[ $HISTORY_RF3 == true ]]; then
             RPC_QUORUM=true bash evals/matching/testdata/cassandra/ring.sh healthy
+            for n in 1 2 3; do
+              docker exec "m1-db$n" nodetool settimeout cascontention 8000
+              docker exec "m1-db$n" nodetool settimeout write 8000
+            done
             CASSANDRA=m1-db1
             rf=3
           fi

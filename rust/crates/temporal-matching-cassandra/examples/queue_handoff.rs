@@ -81,6 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match writer.enqueue_message(3, "race", &blob(value)).await {
                             Ok(id) => return (id, value, retries),
                             Err(E::ConditionFailed(_)) => continue,
+                            Err(E::Unavailable(message)) if message.contains("Cas") => {
+                                println!("uncertain writer {value}: {message}");
+                                return (-1, value, retries);
+                            }
                             Err(err) => panic!("{err}"),
                         }
                     }
@@ -90,6 +94,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut expected = Vec::new();
             while let Some(result) = writers.join_next().await {
                 expected.push(result?);
+            }
+            // A Paxos timeout is ambiguous. Once all writers have stopped,
+            // reconcile by the fixture's unique payload before issuing retries.
+            for (id, value, retries) in &mut expected {
+                if *id >= 0 {
+                    continue;
+                }
+                let rows = q.read_messages(3, "race", &page(16)).await?.messages;
+                *id = match rows.iter().find(|row| row.data == blob(*value)) {
+                    Some(row) => row.id,
+                    None => {
+                        *retries += 1;
+                        q.enqueue_message(3, "race", &blob(*value)).await?
+                    }
+                };
             }
             expected.sort_unstable();
             let mut ordered = Vec::new();
