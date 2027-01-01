@@ -818,3 +818,39 @@ run on PostgreSQL. It does not exercise a MySQL service cluster, real reset,
 concurrent ownership, scanner deletion or AWS. Keep writers quiescent through
 handoff. Two SQL snapshots cannot fence later writes or prevent changes
 between observations. Stock Go does not enforce this decision.
+
+## Service-written MySQL handoffs and PostgreSQL controls
+
+[Direct S3 History replacement run 53164059735](https://github.com/auenkr/temporal-rs/actions/runs/53164059735)
+passed at `1036a73ebaa438042420ad3b068ef2fe79111cdf`. Four new planned
+cases run Go → Rust and Rust → Go on MySQL 8.4 and PostgreSQL 17.5. Each
+creates fresh default and visibility databases using the pinned Go schema
+tool. The services own all workflow writes. These cases do not invoke the
+inventory mirror, inject task rows or install the retention trigger.
+Run 53160712825 passed the four behavioral cases but failed gofmt. The
+passing revision also checks the exact successor UUID and decodes timer rows.
+
+Create, signal and terminate a local workflow, then start a distinct live
+successor with the same workflow ID. Loopback S3 stores part 2 and withholds
+its response. Require clean SIGTERM exit of History before invoking the Rust
+live reader. While stopped, check the original task bytes, execution record
+version, next event ID and current run ID. Refuse a simulated 503 on GET1,
+then require a new complete GET0 GET1 GET2 pass before replacement. The
+underlying objects remain unchanged. Check no old-run delete-history timer
+is present at each SQL observation. MySQL uses a SELECT-only account for
+preflight and the evidence queries. PostgreSQL preflight uses read-only
+transactions. No History owners overlap.
+
+All four replacements rechecked existing objects, completed retention and
+made zero additional PUTs. Check SQL absence and SkipArchival NotFound for
+the closed run. Both Frontends returned the exact seven archived events in
+4/2/1 pages and resumed both version 0 boundaries in both directions (16
+transfers across four cases). Both also resolved the reused ID to the exact
+live successor. No Rust service defect was confirmed.
+
+This closes the prior MySQL service coverage gap for local namespaces.
+Matching and Worker stay Go. The fork and global failback controls still use
+synthetic or PostgreSQL-backed fixtures. This does not cover live MySQL
+resets or multi-cluster ownership moves. Timer checks are point observations,
+not a durable fence. Keep ownership and storage quiescent through handoff.
+Stock Go does not enforce the preflight. No real AWS resources are used.
