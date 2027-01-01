@@ -1,0 +1,49 @@
+# Batch 11 SQL store inventory and task queue version fences
+
+Base 52050a59d6000f02494306739e541dd0c78eb695 includes the preceding
+SQL deltas. The pinned Go server is 6f1263af4e13f70502187053004d4680d582e043.
+I compared the Go persistence interfaces and SQL factory with Rust store
+traits, SQL factory and implementations for MySQL and PostgreSQL. This is
+a source inventory. Only the cases below received new live coverage.
+
+| Store | Operations accounted for | Transaction boundary or remaining difference |
+| --- | --- | --- |
+| Shard | Get or create, update, assert ownership | Duplicate creation rereads the winner. Updates use a write lock and ownership checks use a read lock. |
+| Task and fair task | Queue CRUD and list, create/get/complete tasks, user data get/update/list, build-ID lookup and count | Task inserts and the lease check share a transaction. Conditional fair completion locks the lease. The Rust fair reader selects pass, which the pinned Go query can omit. Missing pass tokens remain invalid. |
+| Namespace | Create, get, update, rename, delete by ID/name, list, get metadata | Metadata version and row changes commit together on create/update. Deletes are separate operations. |
+| Cluster | Metadata list/get/save/delete and membership get/upsert/prune | Save locks and checks the stored version before writing. |
+| Execution | Workflow create/update/set/conflict resolution, current and concrete reads/deletes, task operations, replication DLQ and history node/tree operations | Check shard and execution fences before committing mutable state and tasks. Ordinary history appends can commit separately. Both SQL stores return Unimplemented for ListConcreteExecutions. Rust propagates failed tree reads to avoid treating shared branches as absent. |
+| Queue and QueueV2 | Legacy init, enqueue/read/delete/ack and DLQ counterparts, V2 create/list/enqueue/read/range delete | V2 range deletion and metadata advancement share a transaction. Rust refuses a rewrite that would discard unknown metadata fields. |
+| Nexus | Create or update, delete, get, list | Writers advance the table version and change the endpoint in one transaction. |
+
+No missing Go SQL operation surfaced at the store interface level.
+This does not establish parity for every dialect, error or page token.
+In particular, namespace notification, cluster metadata and Nexus table
+and endpoint version increments still warrant separate boundary fixtures.
+Do not infer that Go's unimplemented concrete listing supports scanning.
+
+## Task queue user data
+
+Both Go plugins bind request.Version+1 before the conditional UPDATE.
+A stale MaxInt64 request can reach this expression against an ordinary
+version 1 row. Rust's plain addition could panic with overflow checking
+enabled before SQL could report the conflict. Explicit wrapping keeps the
+same bound value as Go in all build profiles. It leaves version zero's
+insert path and the exact previous-version predicate intact.
+
+The Persistence workflow's sql_rollback selection uses disposable schema
+fixtures. Go seeds four queues, two per implementation. The Rust ordered
+batch writes the first queue and changes its build-ID mapping before the
+second queue rejects MaxInt64. Go map order is unspecified. Check durable
+rollback for both without assuming which queue Go visited first. Only the
+stale entry is conflicting and neither is applied. Set the second rows to
+MaxInt64, retry the batch, replay the stale version, then advance MinInt64
+to MinInt64+1. At each barrier the pinned Go store reads both writers'
+versions, payloads and old/new/final mappings. These opaque payloads test
+the store boundary, not Matching's protobuf validation or RPC routing.
+
+[Persistence 53145681380](https://github.com/auenkr/temporal-rs/actions/runs/53145681380)
+passed on c7b6963330339bbaf0faea18dc4d0fb4056d900e. MySQL 8.4 and
+PostgreSQL 17.5 each logged conflict, success, conflict, success across
+the four barriers. Both verified all payloads, versions and mappings after
+each step. The pre-fix overflow was identified by source inspection.
