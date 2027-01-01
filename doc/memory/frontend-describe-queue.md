@@ -367,3 +367,13 @@ activity. No stale delivery appeared during the 8, 17 and 8 second deadline
 probes. This covers controlled placement and sequential graceful ownership.
 It makes no claim about sticky queues, crashes or unlimited observation.
 No service or production default changes were needed.
+
+### Schedule-to-start expiry in the activity FIFO gap
+
+[Focused Actions 53084110198](https://github.com/auenkr/temporal-rs/actions/runs/53084110198) passed candidate `c225fb43a` using runner driver `150bf63bc` and pinned Go `6f1263af4`. Set `EVALS_ACTIVITY_GAP_EXPIRY=true` alongside `EVALS_GAP_RESTART=true` and `EVALS_ACTIVITY_GAP=true` with the driver's private partition routing. The suite budget increases to 12 minutes for expiry. Go and Rust History each passed Go→Go, Go→Rust, Rust→Rust and Rust→Go Matching with both public Frontends. The synthetic child received IDs 1 and 2. The worker claimed 2 and held its token across graceful shutdown. Only ID 1 had a 30 second schedule-to-start deadline.
+
+Both Frontends returned equal protobuf histories at five events after shutdown and seven before replacement. Event 6 was ActivityTaskTimedOut linked to schedule 5 with started ID 0 and ScheduleToStart failure. Observed elapsed times were 30.0017–30.0030 seconds and retry state was Timeout. Event 7 scheduled the final workflow task. Start 8, completion 9 and workflow completion 10 closed the exact sequence. The neighbor and fresh run each had the ordinary 11 events on attempt one. Both listeners returned matching histories again after fresh work.
+
+All eight expired checkpoints retained two rows with ack 0 and stored count 2. All 16 initial Frontend snapshots showed root/child hints 0/2, legacy and enhanced totals 2 and no pollers. These initial counts are observations during reload. The eval requires convergence to zero on both listeners after the empty root poll, which returned neither the expired activity nor a duplicate neighbor. At that point rows were gone while persisted ack/count remained 0/2. Graceful flush advanced ack to 100000 with zero count and rows. Reopen stayed empty, fresh ID 200001 was the only row and the final flush reached ack 200001 with zero rows and count. Queue estimates can include expired work until Matching processes the backlog.
+
+This covers sequential graceful owners and bounded polls on disposable PostgreSQL queues. It does not establish behavior for crashes, overlapping owners or random partition selection. No service or default change was needed.
