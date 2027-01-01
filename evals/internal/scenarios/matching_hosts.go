@@ -345,6 +345,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			if err := peer.StopService("matching"); err != nil {
 				return err
 			}
+			if batch.cleanup != nil {
+				if err := batch.checkFinalSQL(ctx, "stopped"); err != nil {
+					return err
+				}
+			}
 			if err := membership(1); err != nil {
 				return err
 			}
@@ -720,11 +725,15 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 	return matchingRowsForLayout(ctx, ns, name, runs, seen, false)
 }
 
-func matchingRowsForLayout(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string, rootOnly bool) (string, error) {
-	rows, err := chainSQL(ctx, name, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
+func matchingTaskRows(ctx context.Context, name string) (string, error) {
+	return chainSQL(ctx, name, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
  SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL
  SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
  ) t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,2;`)
+}
+
+func matchingRowsForLayout(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string, rootOnly bool) (string, error) {
+	rows, err := matchingTaskRows(ctx, name)
 	if err != nil {
 		return "", err
 	}

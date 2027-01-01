@@ -110,6 +110,11 @@ change is justified by the incomplete comparison.
   concurrent pollers per handover, all 192 workflows completed once and all
   eight restarted roots reported zero backlog. Three handovers through Go
   children needed first-wave retries, including both Go-only controls.
+  A separate PostgreSQL refill test verified all 116 receipts, preservation
+  of new tasks during range deletion, zero physical rows and durable final
+  acknowledgements after restart across all four pairings. The fair-store
+  comparison verified another 116 workflows across three keys, contiguous
+  deletion by pass and task ID, and durable fair acknowledgements.
   Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
