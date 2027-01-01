@@ -10,9 +10,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [2to4]
-        order: [sender-first]
-        path: [completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source, completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source]
+        direction: [2to4, 4to2]
+        order: [sender-first, receiver-first]
+        path: [rust-completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-cross-go-source, completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source, completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source]
+        exclude:
+          - order: sender-first
+            direction: 2to4
+            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

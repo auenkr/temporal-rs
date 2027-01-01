@@ -218,17 +218,21 @@ impl Receiver {
         // Pin the ACK on a transient delayed LOW failure. Reconnecting after
         // the first independent import would repeatedly revisit the same
         // unacknowledged prefix. Share one deadline across all later batches.
-        let mut blocked: Option<(String, String, Error)> = None;
+        let mut blocked: Option<(String, Error)> = None;
+        // Keep all runs of each failed workflow ordered. Bound the temporary
+        // set even when a peer sends a large batch of unavailable snapshots.
+        const MAX_BLOCKED_WORKFLOWS: usize = 32;
+        let mut blocked_workflows = HashSet::new();
         let mut deadline = tokio::time::Instant::now();
         loop {
-            if let Some((_, _, error)) = &blocked
+            if let Some((_, error)) = &blocked
                 && tokio::time::Instant::now() >= deadline
             {
                 return Err(error.clone());
             }
             let message = tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if blocked.is_some() => {
-                    return Err(blocked.unwrap().2);
+                    return Err(blocked.unwrap().1);
                 }
                 message = call.responses.next() => message,
                 _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
@@ -259,7 +263,7 @@ impl Receiver {
                 .map(|t| t.source_task_id)
                 .min();
             for task in batch.replication_tasks {
-                if let Some((_, _, error)) = &blocked {
+                if let Some((_, error)) = &blocked {
                     // Check within a coalesced batch too. Let an in-flight
                     // write finish, but never start another after the deadline.
                     if tokio::time::Instant::now() >= deadline
@@ -328,7 +332,7 @@ impl Receiver {
                     {
                         return Err(Error::NotPorted("unsupported snapshot namespace ownership"));
                     }
-                    if let Some((namespace, workflow, error)) = &blocked {
+                    if let Some((namespace, error)) = &blocked {
                         if !delayed
                             || raw.namespace_id != *namespace
                             || tokio::time::Instant::now() >= deadline
@@ -336,7 +340,7 @@ impl Receiver {
                         {
                             return Err(error.clone());
                         }
-                        if raw.workflow_id == *workflow {
+                        if blocked_workflows.contains(&raw.workflow_id) {
                             continue;
                         }
                     }
@@ -351,12 +355,16 @@ impl Receiver {
                         .await;
                     if let Err(error) = result {
                         if delayed
-                            && blocked.is_none()
                             && matches!(&error, Error::Service(status) if status.code() == tonic::Code::Unavailable)
                         {
-                            deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                            blocked =
-                                Some((raw.namespace_id.clone(), raw.workflow_id.clone(), error));
+                            if blocked_workflows.len() >= MAX_BLOCKED_WORKFLOWS {
+                                return Err(error);
+                            }
+                            blocked_workflows.insert(raw.workflow_id.clone());
+                            if blocked.is_none() {
+                                deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                                blocked = Some((raw.namespace_id.clone(), error));
+                            }
                             continue;
                         }
                         return Err(error);
