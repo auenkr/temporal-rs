@@ -2,6 +2,7 @@
 //! Provision recovery.sql separately. All attempts must use the same database.
 use super::*;
 use crate::batcher::{read_bytes, write_bytes};
+use prost::Message;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use temporal_proto::temporal::{
@@ -11,6 +12,24 @@ use temporal_proto::temporal::{
     },
     server::api::historyservice::v1::DescribeMutableStateRequest,
 };
+
+const CHECKPOINT_LIMIT: usize = 1024 * 1024;
+
+// The frontend measures the serialized Details field, including metadata and
+// the repeated Payload framing. The JSON body alone understates that size.
+fn check_size(details: &Payloads) -> Result<(), Error> {
+    let size = details.encoded_len();
+    if size > CHECKPOINT_LIMIT {
+        return Err(Error::application(
+            format!(
+                "batch page save checkpoint is {size} bytes, limit is {CHECKPOINT_LIMIT} bytes"
+            ),
+            "BatchJournalError",
+            true,
+        ));
+    }
+    Ok(())
+}
 
 // Only a failed, pre-dispatch save supplies this additional heartbeat field.
 // A normal heartbeat (including stock Go) cannot authorize a missing page.
@@ -269,10 +288,9 @@ impl Journal {
                     outgoing: next.clone(),
                 }),
             });
-            if checkpoint.data.len() > 1024 * 1024 {
-                return Err(failure("page save checkpoint too large"));
-            }
-            context.heartbeat(Some(value::single(checkpoint)));
+            let details = value::single(checkpoint);
+            check_size(&details)?;
+            context.heartbeat(Some(details));
             return Err(Error::application(
                 "batch journal page save interrupted",
                 "BatchJournalUnavailable",
@@ -391,5 +409,65 @@ impl Journal {
             return Err(conflict());
         }
         Ok(())
+    }
+}
+
+#[test]
+fn page_checkpoint_wire_boundary() {
+    // Size a real 1,000-member selection, including escaped JSON and cursors.
+    let make = |extra: usize| {
+        let members: Vec<_> = (0..1000)
+            .map(|i| {
+                let width = 900 + extra / 1000 + usize::from(i < extra % 1000);
+                (format!("{i}-{}", "x".repeat(width)), format!("{i:036}"))
+            })
+            .collect();
+        let progress = Progress {
+            current_page: 2,
+            page_token: Bytes::from_static(b"incoming"),
+            success_count: 2000,
+            total_estimate: 4000,
+            ..Default::default()
+        };
+        let pending = PendingSelection {
+            run: "batch-run".into(),
+            namespace_id: "namespace".into(),
+            job: "job".into(),
+            selector: "WorkflowType = 'test'".into(),
+            page: progress.current_page,
+            incoming: progress.page_token.clone(),
+            members: serde_json::to_string(&members).unwrap(),
+            outgoing: Bytes::from_static(b"outgoing"),
+        };
+        value::single(value::json(&SaveCheckpoint {
+            progress,
+            pending: Some(pending),
+        }))
+    };
+    let base = make(0).encode_to_vec().len();
+    for size in [1_048_575, 1_048_576, 1_048_577] {
+        let details = make(size - base);
+        let wire = details.encode_to_vec();
+        let json = details.payloads[0].data.len();
+        let actual = wire.len();
+        println!("checkpoint JSON={json} serialized={actual} members=1000");
+        assert_eq!(wire.len(), size);
+        assert!(json < CHECKPOINT_LIMIT);
+        let decoded = Payloads::decode(wire.as_slice()).unwrap();
+        if size > CHECKPOINT_LIMIT {
+            let error = check_size(&decoded).unwrap_err();
+            assert!(error.application_info().unwrap().non_retryable);
+            assert_eq!(
+                error.failure().message,
+                "batch page save checkpoint is 1048577 bytes, limit is 1048576 bytes"
+            );
+        } else {
+            check_size(&decoded).unwrap();
+            let saved = value::from_json::<SaveCheckpoint>(value::first(Some(&decoded))).unwrap();
+            let members = saved.pending.unwrap().members;
+            let rows: Vec<(String, String)> = serde_json::from_str(&members).unwrap();
+            assert_eq!(rows.len(), 1000);
+            assert_eq!(saved.progress.success_count, 2000);
+        }
     }
 }

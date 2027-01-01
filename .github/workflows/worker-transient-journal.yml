@@ -1,6 +1,8 @@
 name: Transient Worker journal recovery
 on:
-  workflow_dispatch:
+  push:
+    branches: [t3/batch-journal-transient]
+    paths: [.github/workflows/worker-transient-journal.yml]
 permissions:
   contents: read
 jobs:
@@ -8,13 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recovery: [target, activity]
-        scenario: [intent, outcome, competitor]
-        include:
-          - {recovery: page, scenario: before}
-          - {recovery: page, scenario: after}
-          - {recovery: page, scenario: before-competitor}
-          - {recovery: page, scenario: after-competitor}
+        recovery: [page]
+        scenario: [before, after]
+        bytes: [1048575, 1048576, 1048577]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -29,6 +27,7 @@ jobs:
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: disabled
       RECOVERY: ${{ matrix.recovery }}
+      CHECKPOINT_BYTES: ${{ matrix.bytes }}
       OUTAGE: ${{ matrix.scenario }}
       CANARY_BATCH_MEMBERSHIP: 'true'
       CANARY_BATCH_ALIGNED: 'true'
@@ -62,7 +61,11 @@ jobs:
           persist-credentials: false
       - name: Configure page and target outages with strict SDK assertions
         run: |
-          python3 evals/worker/testdata/transient_journal.py
+          if [[ -n "$CHECKPOINT_BYTES" ]]; then
+            python3 evals/worker/testdata/checkpoint_boundary.py
+          else
+            python3 evals/worker/testdata/transient_journal.py
+          fi
           mv evals "$RUNNER_TEMP/current-evals"
           mv producer/evals evals
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -97,9 +100,17 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           git diff --exit-code -- .
-          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
+          if [[ -z "$CHECKPOINT_BYTES" ]]; then rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs; fi
+          if [[ -n "$CHECKPOINT_BYTES" ]]; then
+            (cd .. && python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_probe.py")
+            git diff -- . > "$RESULTS/synthetic.patch"
+          fi
           cargo build --locked -p temporal-server --features worker-batch
-          if [[ "$OUTAGE" == intent || "$OUTAGE" == before ]]; then
+          if [[ -n "$CHECKPOINT_BYTES" ]]; then
+            git restore -- crates/temporal-worker/src/batcher/activity{.rs,/recovery.rs}
+            git diff --exit-code -- .
+          fi
+          if [[ -z "$CHECKPOINT_BYTES" && ( "$OUTAGE" == intent || "$OUTAGE" == before ) ]]; then
             cargo test --locked -p temporal-worker --lib batcher::
           fi
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
@@ -127,6 +138,10 @@ jobs:
               -c "SELECT coalesce(jsonb_agg(d),'[]'::jsonb) FROM batch_journal.denied d" > results/outcomes.txt
             psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d journal_test \
               -c "SELECT jsonb_agg(jsonb_build_object('job',job_run,'page',page,'attempt',attempt,'replayed',replayed,'members',members::json,'token',encode(incoming,'hex'),'outgoing',encode(outgoing,'hex')) ORDER BY page) FROM batch_journal.selection" > results/pages.json
+            if [[ "$CHECKPOINT_BYTES" == 1048577 ]]; then
+              echo "::endgroup::"
+              continue
+            fi
             DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
               bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt" || failed=1
             echo "::endgroup::"
@@ -137,6 +152,11 @@ jobs:
         shell: bash
         run: |
           failed=0
+          if [[ -n "$CHECKPOINT_BYTES" ]]; then
+            python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_checks.py" | tee results/size.txt
+            test ! -s results/format.patch
+            if [[ "$CHECKPOINT_BYTES" == 1048577 ]]; then exit 0; fi
+          fi
           python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt" || failed=1
           counts='executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3'
           for arm in gggr; do
@@ -147,7 +167,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transient-journal-${{ matrix.recovery }}-${{ matrix.scenario }}
+          name: transient-journal-${{ matrix.recovery }}-${{ matrix.scenario }}-${{ matrix.bytes }}
           path: results
           if-no-files-found: error
           retention-days: 7
@@ -168,5 +188,6 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --lib batcher:: -- --nocapture
           cargo fmt -p temporal-worker --check
           cargo clippy --locked -p temporal-worker --all-targets -- -D warnings

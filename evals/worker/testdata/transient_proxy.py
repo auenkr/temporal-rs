@@ -41,6 +41,8 @@ async def interrupt(client, marker):
             path.with_suffix('.tmp').rename(path)
             while not (path.parent / 'outage-winner').exists():
                 await asyncio.sleep(.05)
+        if os.environ.get("CHECKPOINT_BYTES") == "1048577":
+            return
         if extended:
             while not (root / 'gggr' / 'retry-3.json').exists():
                 await asyncio.sleep(.05)
