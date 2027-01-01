@@ -177,6 +177,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		wantHigh := 1
 		if unackedHigh() {
 			wantHigh = 2
+			if t.low.returned.Load() && os.Getenv("CANCEL_REMAINING") == "high" {
+				wantHigh++
+			}
 		}
 		if delivered != wantHigh || len(h.Events) != 13 || (durable && (readerErr != nil || next <= cutoff)) {
 			return fmt.Errorf("cancel recovery incomplete task=%d durable=%d readerErr=%v delivered=%d passive=%d", task, next, readerErr, delivered, len(h.Events))
