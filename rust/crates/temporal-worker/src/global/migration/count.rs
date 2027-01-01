@@ -47,6 +47,15 @@ impl Bindings {
             if matches!(self.reads, Some(Reads::Lists | Reads::CountsAndLists)) {
                 register(list);
             }
+            if let Some(provider) = &self.watermarks {
+                let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {
+                    "GetMaxReplicationTaskIDs"
+                } else {
+                    "ShardedGetMaxReplicationTaskIDs"
+                };
+                self.activity(default, name, provider);
+                self.activity(&mut registry, name, provider);
+            }
             if let Some(provider) = &self.metadata {
                 self.activity(default, metadata, provider);
                 self.activity(&mut registry, metadata, provider);
