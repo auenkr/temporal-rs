@@ -71,16 +71,18 @@ pub async fn new_manager_with_dynamic_config(
         ));
     };
     let secondary = persistence.secondary_visibility_store_config();
-    Ok(match manager_for(&secondary, params, config, dynamic).await? {
-        Some(secondary) => Arc::new(DualManager::new(
-            primary,
-            secondary,
-            config.read_from_secondary.clone(),
-            config.secondary_writing_mode.clone(),
-            config.shadow_read.clone(),
-        )),
-        None => primary,
-    })
+    Ok(
+        match manager_for(&secondary, params, config, dynamic).await? {
+            Some(secondary) => Arc::new(DualManager::new(
+                primary,
+                secondary,
+                config.read_from_secondary.clone(),
+                config.secondary_writing_mode.clone(),
+                config.shadow_read.clone(),
+            )),
+            None => primary,
+        },
+    )
 }
 
 // Reject unsupported transport settings before opening connections.
@@ -240,13 +242,18 @@ async fn elasticsearch_manager(
 
 async fn manager_for(
     store: &DataStore,
-    dynamic: &Arc<Collection>,
     params: &ManagerParams,
     config: &ManagerConfig,
+    dynamic: &Arc<Collection>,
 ) -> Result<Option<Arc<dyn VisibilityManager>>> {
     if let Some(es) = &store.elasticsearch {
-        if store.sql.is_some() || store.cassandra.is_some() || store.custom_data_store_config.is_some() {
-            return Err(PersistenceError::Internal("ambiguous Elasticsearch visibility datastore".into()));
+        if store.sql.is_some()
+            || store.cassandra.is_some()
+            || store.custom_data_store_config.is_some()
+        {
+            return Err(PersistenceError::Internal(
+                "ambiguous Elasticsearch visibility datastore".into(),
+            ));
         }
         return elasticsearch_manager(es, dynamic, params, config)
             .await
