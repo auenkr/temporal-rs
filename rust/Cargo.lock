@@ -4262,6 +4262,7 @@ dependencies = [
  "temporal-persistence",
  "temporal-proto",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

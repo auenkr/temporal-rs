@@ -3,7 +3,7 @@ name: Cassandra History and Frontend startup
 on:
   workflow_dispatch:
   push:
-    branches: [t3/cassandra-history-startup-compatibility]
+    branches: [t3/cassandra-history-startup-compatibility, t3/cassandra-restart-prepared]
 
 permissions:
   contents: read

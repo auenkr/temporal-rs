@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -15,11 +16,15 @@ const (
 	cqlExecute = 0x0a
 	cqlBatch   = 0x0d
 	cqlResult  = 0x08
+	cqlError   = 0x00
+
+	cqlUnprepared = 0x2500
 )
 
 // cqlProxy forwards plain CQL v4 frames to the Cassandra of the fixture. Armed,
 // it withholds the response to the first matching request. Cassandra answered,
-// so the write is decided, and only the client does not know.
+// so the write is decided, and only the client does not know. UNPREPARED is no
+// answer in this sense: it passes, and the next response is withheld.
 type cqlProxy struct {
 	port     int
 	mu       sync.Mutex
@@ -27,6 +32,14 @@ type cqlProxy struct {
 	match    func(op byte, statements string, body []byte) bool
 	requests int
 	withheld []byte
+	// Everything below counts or changes all connections.
+	conns      []net.Conn
+	delay      time.Duration
+	prepares   int
+	unprepared int
+	// The next statement with this text gets a wrong ID, as if it came from a
+	// server of another version.
+	wrongID string
 }
 
 func startCQLProxy(t *testing.T, target string) *cqlProxy {
@@ -48,6 +61,9 @@ func startCQLProxy(t *testing.T, target string) *cqlProxy {
 				_ = client.Close()
 				continue
 			}
+			p.mu.Lock()
+			p.conns = append(p.conns, client, server)
+			p.mu.Unlock()
 			p.serve(client, server)
 		}
 	}()
@@ -59,6 +75,29 @@ func (p *cqlProxy) arm(match func(op byte, statements string, body []byte) bool)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.match, p.requests, p.withheld = match, 0, nil
+}
+
+// counts returns how many PREPARE requests and UNPREPARED errors passed.
+func (p *cqlProxy) counts() (prepares, unprepared int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.prepares, p.unprepared
+}
+
+func (p *cqlProxy) mistake(statement string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.wrongID = statement
+}
+
+// cut closes every connection. New ones are accepted right away.
+func (p *cqlProxy) cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, conn := range p.conns {
+		_ = conn.Close()
+	}
+	p.conns = nil
 }
 
 // seen returns the number of matching requests and the withheld response.
@@ -117,6 +156,7 @@ func (p *cqlProxy) serve(client, server net.Conn) {
 			if drop(header, body) {
 				continue
 			}
+			time.Sleep(p.delay)
 			if _, err := to.Write(append(header, body...)); err != nil {
 				return
 			}
@@ -127,6 +167,10 @@ func (p *cqlProxy) serve(client, server net.Conn) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if op == cqlPrepare && len(body) >= 4 {
+			// The driver also prepares its own queries of the system tables.
+			if !strings.Contains(string(body[4:]), "system") {
+				p.prepares++
+			}
 			preparing[stream] = string(body[4:])
 		}
 		if p.match == nil || op != cqlExecute && op != cqlBatch {
@@ -140,7 +184,7 @@ func (p *cqlProxy) serve(client, server net.Conn) {
 		}
 		if p.match(op, strings.Join(statements, "\n"), body) {
 			p.requests++
-			lose[stream] = p.requests == 1
+			lose[stream] = p.withheld == nil
 		}
 		return false
 	})
@@ -156,11 +200,22 @@ func (p *cqlProxy) serve(client, server net.Conn) {
 				size := int(binary.BigEndian.Uint16(result[4:]))
 				if len(result) >= 6+size {
 					p.prepared[string(result[6:6+size])] = statement
+					if p.wrongID != "" && strings.Contains(statement, p.wrongID) {
+						p.wrongID = ""
+						result[6] ^= 0xff
+					}
 				}
 			}
 		}
+		forgotten := header[4] == cqlError && len(body) >= 4 && binary.BigEndian.Uint32(body) == cqlUnprepared
+		if forgotten {
+			p.unprepared++
+		}
 		if lose[stream] {
 			delete(lose, stream)
+			if forgotten || p.withheld != nil {
+				return false
+			}
 			p.withheld = append([]byte{header[4]}, body...)
 			return true
 		}

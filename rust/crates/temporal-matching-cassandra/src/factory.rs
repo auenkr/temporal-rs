@@ -5,18 +5,18 @@ use temporal_persistence::store::{
 };
 
 pub struct CassandraFactory {
-    session: Arc<Session>,
+    session: Prepared,
     cluster_name: String,
 }
 
 impl CassandraFactory {
-    pub fn new(session: Arc<Session>) -> Self {
+    pub fn new(session: impl Into<Prepared>) -> Self {
         Self::with_cluster(session, "")
     }
 
-    pub fn with_cluster(session: Arc<Session>, cluster: &str) -> Self {
+    pub fn with_cluster(session: impl Into<Prepared>, cluster: &str) -> Self {
         Self {
-            session,
+            session: session.into(),
             cluster_name: cluster.into(),
         }
     }
