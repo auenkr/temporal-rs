@@ -1,4 +1,4 @@
-# Planned cancellation handoff across two completed pages
+# Planned cancellation handoff across multiple completed pages
 
 The opt-in `temporal-worker` example `planned_handoff` is a supervisor
 check for a dedicated, fenced cancellation job. The server never invokes it.
@@ -21,8 +21,8 @@ The operator needs access to the routed History endpoint (`HISTORY_ADDRESS`)
 and journal database (`TEMPORAL_WORKER_BATCH_JOURNAL_URL`). This example
 assumes a trusted isolated network and one History instance.
 
-At 0.55 requested operations per second with one processor and a two-row
-cap, a 2.5 second heartbeat can land between operations two and three.
+The original runs used 0.55 requested operations per second with one processor and a two-row
+cap. A 2.5 second heartbeat can land between operations two and three.
 Stock Go cannot be instructed to pause at a page, consume Rust intents,
 or acknowledge a drain. Rate limiting creates an opportunity to stop.
 The supervisor rejects a missed window. SIGKILL and reap prevent further
@@ -30,7 +30,7 @@ submissions by that process but cannot revoke an RPC already sent to another
 service. This experiment cannot guarantee safety after arbitrary crashes,
 with competing pollers, changing queries or delayed external writers.
 
-The initial check accepts attempt one at page one. It compares the durable
+The initial check requires a completed prefix on attempt one. It compares the durable
 History heartbeat and owner against both observations, validates the exact
 partition of selected runs and checks persisted deterministic cancellation
 request IDs for the completed set and absence of requests for the rest.
@@ -71,8 +71,8 @@ and can delay unrelated writers. Use a dedicated database for this check.
 ## Repeated handoffs in one batch
 
 [Run 53066401990 at deaa71c08](https://github.com/auenkr/temporal-rs/actions/runs/53066401990)
-passed both repeated sequences with the same pinned Go server. The manual
-workflow now uses `repeated_handoff.py`. Each direction has a private
+passed both repeated sequences with the same pinned Go server. The earlier manual
+workflow used `repeated_handoff.py`. Each direction has a private
 namespace, a single batch run and three sequential Worker processes. At each
 cut the launcher verifies the source child was killed and reaped, the SDK
 reads all thirteen target and exclusion histories, and the supervisor checks
@@ -103,8 +103,49 @@ duplicate membership, missing process evidence and inconsistent progress.
 The Rust-source check at each applicable cut also refused unconfirmed
 intents. Both later plans hit the four-second timeout under lock contention.
 
-Scope is two consecutive cuts with one full page per attempt, under the
-same external fencing assumptions above. A third cut, skipped checkpoints,
+That run covered two consecutive cuts with one full page per attempt, under the
+same external fencing assumptions above. A third cut,
 concurrent pollers and arbitrary crash recovery remain outside this check.
 The supervisor retains the first plan in its trusted workspace. It must keep
 the source fenced if any guard or process deadline fails.
+
+## Multiple completed pages between observations
+
+[Run 53067595646 at 6cc275a93](https://github.com/auenkr/temporal-rs/actions/runs/53067595646)
+passed both sequences against the same pinned Go. The manual workflow now
+uses `multipage_handoff.py` with 1.34 operations per second and a two-row
+page cap. The SDK waits for four additional visible cancellations before
+reading the pending activity. It consumes no heartbeat for pages one or
+three. Both jobs observed page two at 4/11, page four at 8/11, zero failures
+and exact agreement between persisted progress, public running counts and
+all outage histories. Attempt three processed the last three targets.
+
+* [Rust → Go → Rust](https://github.com/auenkr/temporal-rs/actions/runs/53067595646/job/164327282472)
+  confirmed four Rust-owned targets, four Go-owned targets and three more
+  Rust-owned targets. Rust replayed the verified continuation at index four.
+* [Go → Rust → Go](https://github.com/auenkr/temporal-rs/actions/runs/53067595646/job/164327282902)
+  confirmed four Go-owned targets, four Rust-owned targets and three more
+  Go-owned targets. Rust consumed the sealed continuation at index two.
+
+Each job reported 11/11 and verified one cancellation per selected run,
+two untouched exclusions and SQL totals of 14 executions, current rows,
+histories and visibility rows, with 11 canceled and three completed.
+
+The trusted plan now requires `layout`, the complete ordered preflight
+pages, and `scan`, every remaining SDK page from the durable cursor to
+exhaustion. Older plans missing these fields fail closed. The guard verifies
+each page's exact run set, the completed prefix and the remaining partition.
+For the second stop it checks that the preceding scan contains every skipped
+page, ends the advanced prefix at the new durable cursor and has the same
+remaining suffix as the new scan. It checks available Rust journal pages
+against these observations and verifies persisted cancellation IDs across
+both implementations. Stock Go supplies no intermediate journal. The first
+Go stop relies on fixed preflight membership, exact durable effects and a
+complete verified suffix. It cannot establish an unobserved heartbeat time.
+
+The negative probes refused missing layout and prior scan pages, a broken
+intermediate link, stale earlier cursor, duplicate membership, absent reap,
+conflicting visible count and unconfirmed Rust intents. Both later plans
+hit the four-second timeout under lock contention. Keep the original
+process fence and stable selection throughout. This covers two planned
+cutovers and does not authorize an arbitrary crash or a third cut.

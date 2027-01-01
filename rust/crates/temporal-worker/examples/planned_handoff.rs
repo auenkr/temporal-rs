@@ -69,19 +69,41 @@ struct ScanPage {
     next: Vec<Pair>,
     outgoing: String,
 }
-fn evidence(plan:&Plan)->Result<usize>{
-    let boundary=usize::try_from(plan.stopped.current_page)?;
-    let layout=&plan.layout;
-    require(boundary>0 && boundary<layout.len() && layout.iter().all(|page| !page.is_empty()) && plan.scan.len()==layout.len()-boundary,"missing page evidence")?;
-    let all=layout.concat();
-    require(unique(&all)?==unique(&plan.selected)? && unique(&layout[..boundary].concat())?==unique(&plan.requested)? && unique(&layout[boundary..].concat())?==unique(&plan.remaining)?,"page membership mismatch")?;
-    let mut cursor=&plan.incoming;
-    let mut seen=BTreeSet::new();
-    for (page,expected) in plan.scan.iter().zip(&layout[boundary..]) {
-        require(!cursor.is_empty() && &page.incoming==cursor && seen.insert(STANDARD.decode(cursor)?) && unique(&page.next)?==unique(expected)?,"broken scan chain")?;
-        cursor=&page.outgoing;
+fn evidence(plan: &Plan) -> Result<usize> {
+    let boundary = usize::try_from(plan.stopped.current_page)?;
+    let layout = &plan.layout;
+    require(
+        boundary > 0
+            && boundary < layout.len()
+            && layout.iter().all(|page| !page.is_empty())
+            && plan.scan.len() == layout.len() - boundary,
+        "missing page evidence",
+    )?;
+    let all = layout.concat();
+    require(
+        unique(&all)? == unique(&plan.selected)?
+            && unique(&layout[..boundary].concat())? == unique(&plan.requested)?
+            && unique(&layout[boundary..].concat())? == unique(&plan.remaining)?,
+        "page membership mismatch",
+    )?;
+    let mut cursor = &plan.incoming;
+    let mut seen = BTreeSet::new();
+    for (page, expected) in plan.scan.iter().zip(&layout[boundary..]) {
+        require(
+            !cursor.is_empty()
+                && &page.incoming == cursor
+                && seen.insert(STANDARD.decode(cursor)?)
+                && unique(&page.next)? == unique(expected)?,
+            "broken scan chain",
+        )?;
+        cursor = &page.outgoing;
     }
-    require(cursor.is_empty() && plan.scan[0].next==plan.next && plan.scan[0].outgoing==plan.outgoing,"incomplete continuation")?;
+    require(
+        cursor.is_empty()
+            && plan.scan[0].next == plan.next
+            && plan.scan[0].outgoing == plan.outgoing,
+        "incomplete continuation",
+    )?;
     Ok(boundary)
 }
 async fn check(plan: Plan) -> Result<()> {
@@ -100,16 +122,24 @@ async fn check(plan: Plan) -> Result<()> {
     let remaining = unique(&plan.remaining)?;
     let next = unique(&plan.next)?;
     let previous = plan.previous.as_deref();
-    let boundary=evidence(&plan)?;
-    let prior=if let Some(old)=previous {evidence(old)?}else{0};
-    require(prior<boundary,"nonadvancing page plan")?;
-    let first=unique(&plan.layout[..if prior==0 {boundary}else{prior}].concat())?;
+    let boundary = evidence(&plan)?;
+    let prior = if let Some(old) = previous {
+        evidence(old)?
+    } else {
+        0
+    };
+    require(prior < boundary, "nonadvancing page plan")?;
+    let first = unique(&plan.layout[..if prior == 0 { boundary } else { prior }].concat())?;
     let attempt = if let Some(old) = previous {
-        require(plan.layout==old.layout,"nonadvancing page plan")?;
-        let advanced=boundary-prior;
+        require(plan.layout == old.layout, "nonadvancing page plan")?;
+        let advanced = boundary - prior;
         // Intermediate heartbeats may never have been observed. Every skipped
         // page still has to be present in the preceding scan in cursor order.
-        require(old.scan.get(advanced..)==Some(plan.scan.as_slice()) && old.scan[advanced-1].outgoing==p.page_token,"stale handoff receipt")?;
+        require(
+            old.scan.get(advanced..) == Some(plan.scan.as_slice())
+                && old.scan[advanced - 1].outgoing == p.page_token,
+            "stale handoff receipt",
+        )?;
         require(
             old.previous.is_none()
                 && old.partial == old.stopped
@@ -215,7 +245,11 @@ async fn check(plan: Plan) -> Result<()> {
         require(pages.is_empty(), "preexisting journal")?;
     } else {
         require(
-            if plan.source=="rust" {have_next} else {pages.len()>prior},
+            if plan.source == "rust" {
+                have_next
+            } else {
+                pages.len() > prior
+            },
             "missing journal page",
         )?;
         let mut cursor = if start > 0 {
@@ -238,16 +272,31 @@ async fn check(plan: Plan) -> Result<()> {
             let incoming: Vec<u8> = row.try_get("incoming")?;
             let end: Vec<u8> = row.try_get("outgoing")?;
             require(incoming == cursor, "journal cursor chain")?;
-            let expected=plan.layout.get(i).ok_or("unexpected journal page")?;
-            require(unique(&members)?==unique(expected)?,"journal page membership")?;
-            let receipt=previous.unwrap_or(&plan);
-            let cut=if prior==0 {boundary}else{prior};
-            if i+1==cut {require(end==STANDARD.decode(&receipt.incoming)?,"journal checkpoint")?;}
-            if i>=cut {
-                let proof=receipt.scan.get(i-cut).ok_or("missing scan page")?;
-                require(incoming==STANDARD.decode(&proof.incoming)? && end==STANDARD.decode(&proof.outgoing)?,"journal continuation")?;
+            let expected = plan.layout.get(i).ok_or("unexpected journal page")?;
+            require(
+                unique(&members)? == unique(expected)?,
+                "journal page membership",
+            )?;
+            let receipt = previous.unwrap_or(&plan);
+            let cut = if prior == 0 { boundary } else { prior };
+            if i + 1 == cut {
+                require(
+                    end == STANDARD.decode(&receipt.incoming)?,
+                    "journal checkpoint",
+                )?;
             }
-            require((i+1==plan.layout.len())==end.is_empty() && incoming!=end,"invalid page cursor")?;
+            if i >= cut {
+                let proof = receipt.scan.get(i - cut).ok_or("missing scan page")?;
+                require(
+                    incoming == STANDARD.decode(&proof.incoming)?
+                        && end == STANDARD.decode(&proof.outgoing)?,
+                    "journal continuation",
+                )?;
+            }
+            require(
+                (i + 1 == plan.layout.len()) == end.is_empty() && incoming != end,
+                "invalid page cursor",
+            )?;
             cursor = end;
         }
     }
