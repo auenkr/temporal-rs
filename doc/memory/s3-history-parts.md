@@ -528,3 +528,38 @@ peers, a synthetic final-part conflict and loopback storage. The SQL gate and
 saved-byte swap are test controls only. No durable quarantine was implemented
 or inferred outside the observed task and handoff. Concurrent owners, later
 storage mutations and long-term retry or DLQ behavior remain untested.
+
+## Opt-in read-only pre-handoff comparison
+
+[Focused Actions run 53086400936](https://github.com/auenkr/temporal-rs/actions/runs/53086400936)
+at 3fefa2ae4 passed 30 sequential cases and the deterministic Rust policy test.
+The existing direct S3 workflow selects `rust_go_preflight` with
+`ARCHIVE_MODE=preflight`, `FIRST=rust`, `SECOND=go` and disposable databases.
+The `rust_go_handoff` case remains an ungated control. No production setting
+selects this eval. Stock Go does not enforce it.
+
+Capture the closed seven-event history with SkipArchival and cross-check both
+Frontends while Rust rejects the conflicting part. Stop the detector cleanly.
+While the active History process is absent, inspect the three expected keys
+in order via GET on the fixture server, rejecting redirects. Compare decoded
+identity, versions, event ranges and counts, last marker and every ordered
+protobuf event to the trusted history. A successful prefix is insufficient.
+
+Task 2097157 stayed joined to both execution rows through five refusals.
+The first detected a valid but altered event 7. The fixture alone restored
+the saved bytes. With otherwise correct storage, separate checks refused a
+simulated part 1 HTTP 404, HTTP 503, malformed response and a two-part scan.
+Each refusal left History stopped, task and history node rows unchanged,
+archive bytes intact and no retention attempt. A fresh GET0 GET1 GET2 pass
+then permitted Go startup. Go reached the retention barrier on the same task,
+made zero recovery PUTs and cleaned up. Both readers returned the original
+4/2/1 pages and exchanged both version 11 cursors in both directions.
+
+This comparison has no atomic snapshot, object version pin, ownership fence
+or durable approval. A write during the scan or after it can invalidate the
+result before Go checks existence or deletes the primary. Keep writers and
+storage changes quiescent through handoff. Discard the result on any change,
+uncertainty or interruption and repeat the entire comparison against trusted
+live data. The fixture knows its exact part layout and generation. It does
+not discover arbitrary runs, secure a real bucket or provide an operational
+repair tool. Never treat stock Go startup as proof that this check ran.
