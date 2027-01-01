@@ -41,7 +41,8 @@ import (
 func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
 	transient := os.Getenv("ARCHIVE_MODE") == "transient"
-	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient
+	verification := os.Getenv("ARCHIVE_MODE") == "verify"
+	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
@@ -86,6 +87,16 @@ func TestS3DirectRestart(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	first, second := os.Getenv("FIRST"), os.Getenv("SECOND")
+	// Go trusts an existing key. Rust also checks the stored body against
+	// live history, so fail only that GET and let all of its HEADs succeed.
+	verifyMethod := "HEAD"
+	if second == cluster.Rust {
+		verifyMethod = "GET"
+	}
+	var verifying bool
+	var verifyTimes []time.Time
+	ready := make(chan struct{})
+	release := make(chan struct{})
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	var trace, puts []string
@@ -123,6 +134,29 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		index := filepath.Base(key)
 		mu.Lock()
+		if verifying && index == "2" && r.Method == verifyMethod {
+			verifyTimes = append(verifyTimes, time.Now())
+			// Exhaust the first pass. On the next pass fail twice, then
+			// hold the successful response until we inspect durable state.
+			if len(verifyTimes) <= 5 {
+				trace = append(trace, r.Method+index+"-503")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+				return
+			}
+			verifying = false
+			mu.Unlock()
+			close(ready)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				t.Error("verification canceled before release")
+				return
+			}
+			mu.Lock()
+		}
 		var upload []byte
 		if r.Method == "PUT" {
 			var err error
@@ -211,6 +245,8 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 	}))
 	defer store.Close()
+	releaseVerification := sync.OnceFunc(func() { close(release) })
+	defer releaseVerification()
 	defer func() {
 		mu.Lock()
 		defer mu.Unlock()
@@ -523,6 +559,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	t.Logf("task %s survived %s shutdown with execution and no retention attempt", task, first)
 	mu.Lock()
 	measuring = outage
+	verifying = verification
 	mu.Unlock()
 	impl["history"] = second
 	check(servers.StartService(ctx, "history"))
@@ -530,6 +567,33 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatal("archival writer was not replaced")
 	}
 	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
+	if verification {
+		select {
+		case <-ready:
+		case <-time.After(100 * time.Second):
+			t.Fatal("did not retry verification after exhaustion")
+		}
+		if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
+			t.Fatal("task or live execution lost, or retention attempted before verification")
+		}
+		_, blocked := snapshot(3)
+		pass := "HEAD0 HEAD1 "
+		if second == cluster.Rust {
+			pass = "HEAD0 GET0 HEAD1 GET1 HEAD2 "
+		}
+		failure := verifyMethod + "2-503 "
+		want := boundary + " " + pass + strings.Repeat(failure, 3) + pass + strings.Repeat(failure, 2)
+		if blocked+" " != want {
+			t.Fatalf("unexpected verification attempts before release %s", blocked)
+		}
+		releaseVerification()
+		var gaps []time.Duration
+		for _, i := range []int{1, 2, 4, 5} {
+			gaps = append(gaps, verifyTimes[i].Sub(verifyTimes[i-1]).Round(time.Millisecond))
+		}
+		t.Logf("%s to %s %s2 exhausted 3, retried 2, task intact without retention, within-pass gaps %v", first, second, verifyMethod, gaps)
+		boundary = blocked
+	}
 	if outage {
 		var start time.Time
 		select {
@@ -567,6 +631,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	if !final {
 		want += " PUT2"
+	}
+	if verification {
+		want = verifyMethod + "2"
 	}
 	if outage {
 		mu.Lock()
