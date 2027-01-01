@@ -40,6 +40,18 @@ async fn supervise_cutover() {
             }
         }
         let action = match command.as_str() {
+            "reserve-external" => Action::Reserve,
+            _ if command.starts_with("register-external ") => {
+                Action::Register(command.split_once(' ').unwrap().1.parse().unwrap())
+            }
+            _ if command.starts_with("resolve-reaped ") => {
+                let mut fields = command.split_whitespace().skip(1);
+                Action::ResolveReaped {
+                    owner: fields.next().unwrap().to_owned(),
+                    epoch: fields.next().unwrap().parse().unwrap(),
+                    pid: fields.next().unwrap().parse().unwrap(),
+                }
+            }
             "acquire" => Action::Acquire,
             "go" | "rust" => Action::Reserve,
             "stop" => Action::Stopped,
