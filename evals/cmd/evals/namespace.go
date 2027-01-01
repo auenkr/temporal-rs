@@ -31,7 +31,7 @@ import (
 
 func namespaceSmoke() (err error) {
 	timeout := 6 * time.Minute
-	if os.Getenv("EVALS_GAP_HISTORY") == "true" {
+	if os.Getenv("EVALS_GAP_HISTORY") == "true" || os.Getenv("EVALS_SDK_HISTORY_EXIT") == "true" {
 		timeout = 18 * time.Minute
 	}
 	if os.Getenv("EVALS_ACTIVITY_GAP_EXPIRY") == "true" {

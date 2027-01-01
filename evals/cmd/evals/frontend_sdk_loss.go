@@ -34,6 +34,7 @@ type sdkLoss struct {
 	id, run    string
 	createID   string
 	err        error
+	beforeLoss func() error
 }
 
 func sdkFrame(data []byte, encoding string, dst proto.Message) error {
@@ -149,6 +150,9 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 		f.err = fmt.Errorf("unexpected committed run %q -> %q", f.run, run)
 	}
 	f.run = run
+	if f.beforeLoss != nil && f.err == nil {
+		f.err = f.beforeLoss()
+	}
 	w.Header().Set("Content-Type", "application/grpc")
 	if f.mode == "partial" || f.mode == "trailers" {
 		if encoding != "" {

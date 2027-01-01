@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -184,6 +185,10 @@ func sdkUpdateHistory(ctx context.Context, ns string, api wf.WorkflowServiceClie
 			return err
 		}
 	}
+	return sdkReuseHistory(ctx, ns, queue, api, clients, db, nsID, pending, replace)
+}
+
+func sdkReuseHistory(ctx context.Context, ns, queue string, api wf.WorkflowServiceClient, clients []client.Client, db *sql.DB, nsID uuid.UUID, pending []*sdkPending, replace func(context.Context) error) error {
 	var successors []*sdkPending
 	for _, p := range pending {
 		next, err := p.reuseSDK(ctx, ns, queue, clients[p.side], clients[1-p.side])

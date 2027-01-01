@@ -260,6 +260,9 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			return verify()
 		})
 	}
+	exit := held && os.Getenv("EVALS_SDK_UPDATE_HISTORY") == "true" && os.Getenv("EVALS_SDK_HISTORY_EXIT") == "true"
+	control := os.Getenv("EVALS_SDK_GO_CONTROL") == "true"
+	var afterReap func() error
 	var replace func(context.Context) error
 	if held && os.Getenv("EVALS_SWAP_ACCEPTED_HISTORY") == "true" {
 		replace = func(ctx context.Context) error {
@@ -268,7 +271,27 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 				next = cluster.Go
 			}
 			old := pids["history"]
-			if err := c.SwapHistory(ctx, next); err != nil {
+			if exit {
+				if err := verify(); err != nil {
+					return err
+				}
+				if control {
+					next = cluster.Go
+				}
+				pid, err := c.CrashCanaryService("history")
+				if err != nil || pid != old {
+					return fmt.Errorf("History SIGKILL pid=%d expected=%d: %v", pid, old, err)
+				}
+				fmt.Printf("SDK History reaped pid=%d impl=%s\n", pid, previous)
+				if afterReap != nil {
+					if err := afterReap(); err != nil {
+						return err
+					}
+				}
+				if err := c.StartStoppedHistory(ctx, next); err != nil {
+					return err
+				}
+			} else if err := c.SwapHistory(ctx, next); err != nil {
 				return err
 			}
 			after := c.PIDs()
@@ -288,6 +311,16 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if held && os.Getenv("EVALS_SDK_UPDATE_HISTORY") == "true" {
 		if replace == nil {
 			return fmt.Errorf("SDK History fixture requires sequential replacements")
+		}
+		if exit {
+			if err := sdkHistoryExit(ctx, ns, api, func(hook func() error) error {
+				afterReap = hook
+				defer func() { afterReap = nil }()
+				return replace(ctx)
+			}, control); err != nil {
+				return err
+			}
+			return verify()
 		}
 		if err := sdkUpdateHistory(ctx, ns, api, replace); err != nil {
 			return err
