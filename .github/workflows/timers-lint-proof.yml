@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d9c4051b30584fa6436f11a8e3df76d2841b1fb1
+          ref: c5e2e6c84c2344dcefc974a74b442362e1b3548c
           persist-credentials: false
           submodules: true
       - run: rustup toolchain install --no-self-update
@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d9c4051b30584fa6436f11a8e3df76d2841b1fb1
+          ref: c5e2e6c84c2344dcefc974a74b442362e1b3548c
           persist-credentials: false
       - name: Verify registry archive, licenses and reviewed pool-only delta
         working-directory: rust
