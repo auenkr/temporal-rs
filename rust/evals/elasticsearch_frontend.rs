@@ -75,12 +75,14 @@ async fn serve_visibility() {
         secondary_writing_mode: Property::fixed("off".into()),
     };
     let manager = new_workflow_manager(
-        std::env::var("REMOVAL_INDEX").unwrap_or_else(|_| if history {
-            "temporal_visibility_v1_eval_history_rust"
-        } else {
-            "temporal_visibility_v1_eval_list"
-        }
-        .into()),
+        std::env::var("REMOVAL_INDEX").unwrap_or_else(|_| {
+            if history {
+                "temporal_visibility_v1_eval_history_rust"
+            } else {
+                "temporal_visibility_v1_eval_list"
+            }
+            .into()
+        }),
         processor,
         Duration::from_secs(10).into(),
         http,

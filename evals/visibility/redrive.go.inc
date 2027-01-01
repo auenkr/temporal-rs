@@ -11,13 +11,13 @@ import (
 	enum "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	frontend "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/tasktoken"
- "go.temporal.io/server/common/payload"
- "path/filepath"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -299,8 +299,8 @@ func updateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClien
 		})
 		check(err)
 	}
-	clearing:=false
-    req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:19200/"+index+"/_doc/"+order[0], nil)
+	clearing := false
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:19200/"+index+"/_doc/"+order[0], nil)
 	check(err)
 	for {
 		res, err := http.DefaultClient.Do(req)
@@ -315,7 +315,7 @@ func updateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClien
 			Source struct {
 				ExecutionStatus       string
 				TemporalChangeVersion []string
-                TemporalScheduledById string
+				TemporalScheduledById string
 			} `json:"_source"`
 		}
 		check(json.Unmarshal(raw, &hit))
@@ -324,17 +324,24 @@ func updateBeforeRetry(ctx context.Context, client frontend.WorkflowServiceClien
 				panic(string(raw))
 			}
 			if clearing {
-                if hit.Source.TemporalScheduledById!="" {time.Sleep(100*time.Millisecond);continue}
-                check(os.WriteFile(path+".removed.json",raw,0600))
-            } else {
-                check(os.WriteFile(path+".upsert.json", raw, 0600))
-                if os.Getenv("REMOVE_FIELD")=="1" {
-                    if hit.Source.TemporalScheduledById!="previous-schedule" {panic(string(raw))}
-                    queryUpdate(ctx,client,index,order[0],true)
-                    upsert(ctx,wid,run,true);clearing=true;continue
-                }
-            }
-            queryUpdate(ctx, client, index, order[0],false)
+				if hit.Source.TemporalScheduledById != "" {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				check(os.WriteFile(path+".removed.json", raw, 0600))
+			} else {
+				check(os.WriteFile(path+".upsert.json", raw, 0600))
+				if os.Getenv("REMOVE_FIELD") == "1" {
+					if hit.Source.TemporalScheduledById != "previous-schedule" {
+						panic(string(raw))
+					}
+					queryUpdate(ctx, client, index, order[0], true)
+					upsert(ctx, wid, run, true)
+					clearing = true
+					continue
+				}
+			}
+			queryUpdate(ctx, client, index, order[0], false)
 			return
 		}
 		if !live && hit.Source.ExecutionStatus == "Terminated" {
@@ -357,26 +364,27 @@ func upsert(ctx context.Context, wid, run string, clear bool) {
 	state, err := h.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: ns, Execution: execution, SkipForceReload: true})
 	check(err)
 	info := state.DatabaseMutableState.ExecutionInfo
-	task, err := h.RecordWorkflowTaskStarted(ctx, &history.RecordWorkflowTaskStartedRequest{NamespaceId: ns, WorkflowExecution: execution, ScheduledEventId: info.WorkflowTaskScheduledEventId, Stamp: info.WorkflowTaskStamp, RequestId: fmt.Sprintf("visibility-upsert-%s-%t",run,clear), PollRequest: &frontend.PollWorkflowTaskQueueRequest{Namespace: "local", Identity: "visibility-eval", TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL}}})
+	task, err := h.RecordWorkflowTaskStarted(ctx, &history.RecordWorkflowTaskStartedRequest{NamespaceId: ns, WorkflowExecution: execution, ScheduledEventId: info.WorkflowTaskScheduledEventId, Stamp: info.WorkflowTaskStamp, RequestId: fmt.Sprintf("visibility-upsert-%s-%t", run, clear), PollRequest: &frontend.PollWorkflowTaskQueueRequest{Namespace: "local", Identity: "visibility-eval", TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL}}})
 	check(err)
 	token, err := tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns, wid, run, task.ScheduledEventId, task.StartedEventId, task.StartedTime, task.Attempt, task.Clock, task.Version))
 	check(err)
 	value, err := sadefs.EncodeValue([]string{"handoff-2", "routing-7"}, enum.INDEXED_VALUE_TYPE_KEYWORD_LIST)
 	check(err)
-	fields:=map[string]*api.Payload{sadefs.TemporalChangeVersion:value}
-    removal:=os.Getenv("REMOVE_FIELD")=="1"
-    if clear {
-        unset,err:=payload.Encode(nil);check(err)
-        fields=map[string]*api.Payload{sadefs.TemporalScheduledById:unset}
-    } else if removal {
-        fields[sadefs.TemporalScheduledById]=sadefs.MustEncodeValue("previous-schedule",enum.INDEXED_VALUE_TYPE_KEYWORD)
-    }
-    cmd := &command.Command{CommandType: enum.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, Attributes: &command.Command_UpsertWorkflowSearchAttributesCommandAttributes{UpsertWorkflowSearchAttributesCommandAttributes: &command.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes: &api.SearchAttributes{IndexedFields: fields}}}}
-	_, err = h.RespondWorkflowTaskCompleted(ctx, &history.RespondWorkflowTaskCompletedRequest{NamespaceId: ns, CompleteRequest: &frontend.RespondWorkflowTaskCompletedRequest{Namespace: "local", Identity: "visibility-eval", TaskToken: token, ForceCreateNewWorkflowTask:removal && !clear, Commands: []*command.Command{cmd}}})
+	fields := map[string]*api.Payload{sadefs.TemporalChangeVersion: value}
+	removal := os.Getenv("REMOVE_FIELD") == "1"
+	if clear {
+		unset, err := payload.Encode(nil)
+		check(err)
+		fields = map[string]*api.Payload{sadefs.TemporalScheduledById: unset}
+	} else if removal {
+		fields[sadefs.TemporalScheduledById] = sadefs.MustEncodeValue("previous-schedule", enum.INDEXED_VALUE_TYPE_KEYWORD)
+	}
+	cmd := &command.Command{CommandType: enum.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, Attributes: &command.Command_UpsertWorkflowSearchAttributesCommandAttributes{UpsertWorkflowSearchAttributesCommandAttributes: &command.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes: &api.SearchAttributes{IndexedFields: fields}}}}
+	_, err = h.RespondWorkflowTaskCompleted(ctx, &history.RespondWorkflowTaskCompletedRequest{NamespaceId: ns, CompleteRequest: &frontend.RespondWorkflowTaskCompletedRequest{Namespace: "local", Identity: "visibility-eval", TaskToken: token, ForceCreateNewWorkflowTask: removal && !clear, Commands: []*command.Command{cmd}}})
 	check(err)
 }
 
-func queryUpdate(ctx context.Context, client frontend.WorkflowServiceClient, index, doc string,populated bool) {
+func queryUpdate(ctx context.Context, client frontend.WorkflowServiceClient, index, doc string, populated bool) {
 	req, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:19200/"+index+"/_refresh", nil)
 	check(err)
 	res, err := http.DefaultClient.Do(req)
@@ -385,37 +393,54 @@ func queryUpdate(ctx context.Context, client frontend.WorkflowServiceClient, ind
 	if res.StatusCode != 200 {
 		panic(res.Status)
 	}
-    removal:=strings.Contains(index,"_lost_live_remove_")
-    queryFrontend(ctx,client,"local",doc,removal,populated)
-    if removal {
-        addr,err:=os.ReadFile(filepath.Join(os.Getenv("NODE_RESULTS"),index,"frontend.addr"));check(err)
-        conn,err:=grpc.NewClient(string(addr),grpc.WithTransportCredentials(insecure.NewCredentials()));check(err);defer conn.Close()
-        queryFrontend(ctx,frontend.NewWorkflowServiceClient(conn),"test-namespace",doc,true,populated)
-    }
+	removal := strings.Contains(index, "_lost_live_remove_")
+	queryFrontend(ctx, client, "local", doc, removal, populated)
+	if removal {
+		addr, err := os.ReadFile(filepath.Join(os.Getenv("NODE_RESULTS"), index, "frontend.addr"))
+		check(err)
+		conn, err := grpc.NewClient(string(addr), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		defer conn.Close()
+		queryFrontend(ctx, frontend.NewWorkflowServiceClient(conn), "test-namespace", doc, true, populated)
+	}
 }
 
-func queryFrontend(ctx context.Context, client frontend.WorkflowServiceClient, namespace,doc string, removal,populated bool) {
-    cases:=map[string]int{"TemporalChangeVersion = 'handoff-2'":1,"TemporalChangeVersion = 'routing-7'":1,"TemporalChangeVersion = 'handoff-1'":0}
-    if removal {
-        exists:=0;if populated {exists=1}
-        cases["TemporalScheduledById = 'previous-schedule'"]=exists
-        cases["TemporalChangeVersion = 'handoff-2' AND TemporalScheduledById IS NULL"]=1-exists
-    }
-    for filter,count:=range cases {
-        query:="ExecutionStatus = 'Running' AND "+filter
-        page,err:=client.ListWorkflowExecutions(ctx,&frontend.ListWorkflowExecutionsRequest{Namespace:namespace,Query:query,PageSize:10});check(err)
-        if len(page.Executions)!=count || len(page.NextPageToken)!=0 {panic(fmt.Sprintf("%s %s expected %d got %v",namespace,query,count,page))}
-        if count==1 {
-            row:=page.Executions[0];id:=row.Execution.WorkflowId+"~"+row.Execution.RunId
-            if id!=doc || row.Status!=enum.WORKFLOW_EXECUTION_STATUS_RUNNING {panic(row.String())}
-            fields:=row.GetSearchAttributes().GetIndexedFields()
-            var retained []string;check(json.Unmarshal(fields[sadefs.TemporalChangeVersion].GetData(),&retained))
-            if strings.Join(retained,",")!="handoff-2,routing-7" {panic(row.String())}
-            if removal {
-                old,ok:=fields[sadefs.TemporalScheduledById]
-                if ok!=populated || (ok && string(old.Data)!=`"previous-schedule"`) {panic(row.String())}
-            }
-        }
-        fmt.Printf("query namespace=%s populated=%t %s hits=%d target=%s\n",namespace,populated,query,count,doc)
-    }
+func queryFrontend(ctx context.Context, client frontend.WorkflowServiceClient, namespace, doc string, removal, populated bool) {
+	cases := map[string]int{"TemporalChangeVersion = 'handoff-2'": 1, "TemporalChangeVersion = 'routing-7'": 1, "TemporalChangeVersion = 'handoff-1'": 0}
+	if removal {
+		exists := 0
+		if populated {
+			exists = 1
+		}
+		cases["TemporalScheduledById = 'previous-schedule'"] = exists
+		cases["TemporalChangeVersion = 'handoff-2' AND TemporalScheduledById IS NULL"] = 1 - exists
+	}
+	for filter, count := range cases {
+		query := "ExecutionStatus = 'Running' AND " + filter
+		page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: namespace, Query: query, PageSize: 10})
+		check(err)
+		if len(page.Executions) != count || len(page.NextPageToken) != 0 {
+			panic(fmt.Sprintf("%s %s expected %d got %v", namespace, query, count, page))
+		}
+		if count == 1 {
+			row := page.Executions[0]
+			id := row.Execution.WorkflowId + "~" + row.Execution.RunId
+			if id != doc || row.Status != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				panic(row.String())
+			}
+			fields := row.GetSearchAttributes().GetIndexedFields()
+			var retained []string
+			check(json.Unmarshal(fields[sadefs.TemporalChangeVersion].GetData(), &retained))
+			if strings.Join(retained, ",") != "handoff-2,routing-7" {
+				panic(row.String())
+			}
+			if removal {
+				old, ok := fields[sadefs.TemporalScheduledById]
+				if ok != populated || (ok && string(old.Data) != `"previous-schedule"`) {
+					panic(row.String())
+				}
+			}
+		}
+		fmt.Printf("query namespace=%s populated=%t %s hits=%d target=%s\n", namespace, populated, query, count, doc)
+	}
 }
