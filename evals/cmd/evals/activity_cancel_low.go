@@ -200,6 +200,16 @@ func (low *cancelLow) holdAck(state *replication.SyncReplicationState, previous 
 	next := state.GetLowPriorityState().GetInclusiveLowWatermark()
 	if fresh := low.migration.Load(); fresh != nil {
 		fresh.processed.Store(next)
+		if partialLow() && !low.returned.Load() && fresh.history.Load() != nil {
+			historyID := fresh.history.Load().SourceTaskId
+			if next > historyID && (fresh.hsm.Load() == nil || next <= fresh.hsm.Load().SourceTaskId) {
+				low.priorLow.Store(state.LowPriorityState)
+				return false
+			}
+			if low.priorLow.Load().GetInclusiveLowWatermark() > historyID {
+				boundary = low.priorLow.Load().InclusiveLowWatermark
+			}
+		}
 	}
 	if boundary == 0 || next <= boundary || !low.holding("low") {
 		return false
@@ -390,7 +400,11 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		if os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
 			from, to = to, from
 		}
-		if prior.Path != from || from == to {
+		control := partialLow() && os.Getenv("CANCEL_GO_CONTROL") == "true"
+		if control {
+			from, to = os.Getenv("GO_SERVER"), os.Getenv("GO_SERVER")
+		}
+		if prior.Path != from || (!control && from == to) {
 			return fmt.Errorf("unexpected sender %s for %s -> %s", prior.Path, from, to)
 		}
 		binary = to
@@ -413,7 +427,7 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		return err
 	}
 	owner.peers[index] = peer
-	if swapLow() {
+	if swapLow() && os.Getenv("CANCEL_GO_CONTROL") != "true" {
 		rust := peer
 		if prior.Path == os.Getenv("RUST_SERVER") {
 			rust = prior
@@ -458,19 +472,41 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 			if err := low.startMigration(ctx, fixture, owner, passive, held, advanced, generation, &middle); err != nil {
 				return err
 			}
+			if bufferedLow() && os.Getenv("CANCEL_PLANNED") == "true" {
+				if ready, err := low.waitForCutover(ctx, time.Second, generation, &middle); err != nil || ready {
+					return fmt.Errorf("expected blocked preflush cutover, ready=%t: %v", ready, err)
+				}
+				if ready, err := low.waitForCutover(ctx, 45*time.Second, generation, &middle); err != nil || !ready {
+					return fmt.Errorf("planned cutover not ready at %v: %v", middle, err)
+				}
+				after, err := fixture.callbackTree(ctx, passive)
+				if err != nil || !proto.Equal(after, low.passive) {
+					return fmt.Errorf("passive callback changed before cutover: %v", err)
+				}
+				if err := fixture.checkCanceledHistory(ctx, passive); err != nil {
+					return err
+				}
+			}
 		}
 		if err := stopRestoreServer(peer); err != nil {
 			return err
 		}
 		owner.peers[index] = nil
 		current, ids, err := reverseLanes(ctx)
-		if err != nil || current != generation || ids[held] != middle[held] || ids[advanced] < middle[advanced] || low.replaySeq.Load() != 2 {
+		validLow := ids[held] == middle[held]
+		if bufferedLow() {
+			fresh := low.migration.Load()
+			validLow = ids[held] >= middle[held] && ids[held] <= fresh.hsm.Load().SourceTaskId
+			fresh.shutdown.Store(ids[held])
+			fmt.Printf("graceful checkpoint before=%v after=%v replay original HSM=%t fresh History=%t fresh HSM=true\n", middle, ids, ids[2] <= low.hsm.Load(), fresh.replayHistory())
+		}
+		if err != nil || current != generation || !validLow || ids[advanced] < middle[advanced] || low.replaySeq.Load() != 2 {
 			return fmt.Errorf("checkpoint changed at return %d:%v -> %d:%v: %v", generation, middle, current, ids, err)
 		}
 		epoch, split = current, ids
 		if remaining == "high" {
 			low.resumed.Store(false)
-		} else {
+		} else if !partialLow() || ids[2] <= low.hsm.Load() {
 			low.hsmCount.Store(0)
 		}
 		low.returned.Store(true)
@@ -491,6 +527,9 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 					want := int32(2)
 					if low.returned.Load() {
 						want++
+						if bufferedLow() && split[2] <= low.hsm.Load() {
+							want++
+						}
 					}
 					resumed = resumed && low.replaySeq.Load() == want
 				}

@@ -176,7 +176,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		t.mu.Unlock()
 		if fresh := t.low.migration.Load(); fresh != nil {
 			var expected int32
-			if os.Getenv("CANCEL_REMAINING") == "low" {
+			if partialLow() && !fresh.replayHistory() {
+				expected = 1
+			} else if os.Getenv("CANCEL_REMAINING") == "low" {
 				expected = 2
 			}
 			if fresh.replays.Load() != expected || freshCount != 1+int(expected)/2 || unique != want {

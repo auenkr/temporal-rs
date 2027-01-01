@@ -13,12 +13,26 @@ import (
 	api "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
 	enums "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	replication "go.temporal.io/server/api/replication/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
+func partialLow() bool {
+	return swapLow() && os.Getenv("CANCEL_PARTIAL") == "true"
+}
+
+func bufferedLow() bool {
+	return partialLow() && os.Getenv("CANCEL_BUFFERED") == "true"
+}
+
 type freshMigration struct {
+	highFloor int64
+	sentHigh  atomic.Int64
+	shutdown  atomic.Int64
 	history   atomic.Pointer[replication.ReplicationTask]
 	hsm       atomic.Pointer[replication.ReplicationTask]
 	processed atomic.Int64
@@ -30,6 +44,14 @@ func (fresh *freshMigration) observe(low *cancelLow, batch *replication.Workflow
 		return false
 	}
 	returned := low.returned.Load()
+	if returned && partialLow() && !fresh.replayHistory() {
+		prior := fresh.hsm.Load()
+		if prior == nil || task.SourceTaskId != prior.SourceTaskId || !proto.Equal(task.GetSyncHsmAttributes(), prior.GetSyncHsmAttributes()) || !fresh.replays.CompareAndSwap(0, 1) {
+			return false
+		}
+		fmt.Printf("sender replay #%d fresh LOW SyncHSM task=%d\n", low.replaySeq.Add(1), task.SourceTaskId)
+		return true
+	}
 	if returned && (os.Getenv("CANCEL_REMAINING") != "low" || low.hsmCount.Load() != 1) {
 		return false
 	}
@@ -47,19 +69,76 @@ func (fresh *freshMigration) observe(low *cancelLow, batch *replication.Workflow
 		return fresh.hsm.CompareAndSwap(nil, task)
 	}
 	prior := fresh.hsm.Load()
-	return prior != nil && task.SourceTaskId == prior.SourceTaskId && fresh.replays.CompareAndSwap(1, 2)
+	if prior == nil || task.SourceTaskId != prior.SourceTaskId || !fresh.replays.CompareAndSwap(1, 2) {
+		return false
+	}
+	if bufferedLow() {
+		fmt.Printf("sender replay #%d fresh LOW SyncHSM task=%d\n", low.replaySeq.Add(1), task.SourceTaskId)
+	}
+	return true
+}
+
+func (fresh *freshMigration) replayHistory() bool {
+	return bufferedLow() && fresh.shutdown.Load() <= fresh.history.Load().GetSourceTaskId()
+}
+
+func senderHigh(ctx context.Context, client historyservice.HistoryServiceClient) (int64, error) {
+	status, err := client.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{"active"}})
+	if err != nil {
+		return 0, err
+	}
+	for _, shard := range status.Shards {
+		if shard.ShardId == 1 && shard.RemoteClusters["active"] != nil {
+			return shard.RemoteClusters["active"].AckedTaskId + 1, nil
+		}
+	}
+	return 0, fmt.Errorf("missing sender shard 1 active ACK status")
 }
 
 func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFixture, owner, passive *restoreCluster, held, advanced int, generation int64, middle *[3]int64) error {
 	fresh := &freshMigration{}
+	var client historyservice.HistoryServiceClient
+	if bufferedLow() && os.Getenv("CANCEL_PROCESSED") == "true" {
+		conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		client = historyservice.NewHistoryServiceClient(conn)
+		fresh.highFloor = middle[advanced]
+		before, err := senderHigh(ctx, client)
+		if err != nil || before > fresh.highFloor {
+			return fmt.Errorf("unexpected initial sender HIGH=%d checkpoint=%v: %v", before, *middle, err)
+		}
+		fmt.Printf("sender initial HIGH minimum=%d gate=%d\n", before, fresh.highFloor)
+	}
 	low.migration.Store(fresh)
 	var source cancelLow
 	if err := source.generateTasks(ctx, owner, passive, fixture, middle[advanced]); err != nil {
 		return err
 	}
+	if client != nil && (source.task.Load() < fresh.highFloor || source.hsm.Load() != source.task.Load()+1) {
+		return fmt.Errorf("cannot isolate partial ACK for tasks %d,%d", source.task.Load(), source.hsm.Load())
+	}
 	return awaitRestoreFor(ctx, 45*time.Second, "fresh LOW migration processed before return", func(call context.Context) error {
+		if client != nil {
+			high, err := senderHigh(call, client)
+			if err != nil || high <= source.hsm.Load() || high > fresh.sentHigh.Load() {
+				return fmt.Errorf("sender HIGH minimum=%d sent=%d partial LOW=%d: %v", high, fresh.sentHigh.Load(), source.hsm.Load(), err)
+			}
+			fmt.Printf("sender processed HIGH minimum=%d with partial LOW=%d\n", high, source.hsm.Load())
+		}
 		current, ids, err := reverseLanes(call)
-		if err != nil || current != generation || ids[held] != middle[held] || ids[advanced] <= source.hsm.Load() ||
+		boundary := middle[held]
+		if partialLow() {
+			boundary = source.hsm.Load()
+		}
+		ready := ids[held] == boundary && ids[advanced] > source.hsm.Load()
+		if bufferedLow() {
+			ready = fresh.sentHigh.Load() > boundary && low.forwarded.Load() == boundary &&
+				ids[held] >= middle[held] && ids[held] <= boundary && ids[advanced] >= middle[advanced]
+		}
+		if err != nil || current != generation || !ready ||
 			fresh.processed.Load() <= source.hsm.Load() || fresh.history.Load().GetSourceTaskId() != source.task.Load() ||
 			fresh.hsm.Load().GetSourceTaskId() != source.hsm.Load() || low.invalid.Load() {
 			return fmt.Errorf("fresh LOW history=%d HSM=%d receiver=%d positions=%v invalid=%t: %v", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), ids, low.invalid.Load(), err)
@@ -71,10 +150,36 @@ func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFix
 		if err := fixture.checkCanceledHistory(call, passive); err != nil {
 			return err
 		}
-		fmt.Printf("fresh LOW history=%d HSM=%d receiver=%d checkpoint %v -> %v\n", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), *middle, ids)
+		fmt.Printf("fresh LOW history=%d HSM=%d receiver=%d checkpoint %v -> %v sent HIGH=%d LOW=%d\n", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), *middle, ids, fresh.sentHigh.Load(), low.forwarded.Load())
 		*middle = ids
 		return nil
 	})
+}
+
+func (low *cancelLow) waitForCutover(ctx context.Context, budget time.Duration, generation int64, middle *[3]int64) (bool, error) {
+	wait, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	started := time.Now()
+	fresh := low.migration.Load()
+	boundary := fresh.hsm.Load().SourceTaskId
+	for {
+		current, ids, err := reverseLanes(wait)
+		if err != nil || current != generation || ids[1] < middle[1] || ids[2] < middle[2] || ids[2] > boundary ||
+			low.forwarded.Load() != boundary || low.invalid.Load() || low.replaySeq.Load() != 2 {
+			return false, fmt.Errorf("unsafe cutover checkpoint %d:%v -> %d:%v target=%d: %v", generation, *middle, current, ids, boundary, err)
+		}
+		*middle = ids
+		if ids[2] == boundary && ids[1] > boundary && wait.Err() == nil {
+			fmt.Printf("planned cutover ready epoch=%d checkpoint=%v elapsed=%v\n", current, ids, time.Since(started))
+			return true, nil
+		}
+		select {
+		case <-wait.Done():
+			fmt.Printf("planned cutover blocked epoch=%d checkpoint=%v target=%d budget=%v\n", current, ids, boundary, budget)
+			return false, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }
 
 type freshSenderWork struct {

@@ -1260,3 +1260,96 @@ LOW History never repeated. Only within-lane order is asserted. All 13 events
 and the passive callback tree including local request ID and zero attempts
 were unchanged, and aggregate ACK and durable minimum reached 5242880.
 These are new task IDs for equal state, not a newer callback transition.
+
+## Partial LOW ACK between fresh History and SyncHSM
+
+Focused Actions `53086778662` (`68007bcc3`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-partial`) passed all six pinned Go→Go→Go,
+Go→Rust→Go and Rust→Go→Rust cases on 2→4 and 4→2. Fresh LOW History
+4194304 and SyncHSM 4194305 were separate frames. The relay waited for
+Go's actual LOW ACK 4194305 before sending SyncHSM, without splitting a
+frame or inventing a task boundary. This cumulative ACK covers the older
+SyncHSM as well. It then held the next LOW ACK (4194306) at the previously
+observed position and timestamp while forwarding HIGH independently.
+
+Durable overall/high/low moved from `[3145737,4194304,3145737]` to
+`[4194305,4194306,4194305]` and survived graceful shutdown. Only fresh
+SyncHSM replayed on return, once, with identical attributes. Fresh History
+had one delivery total. All 13 passive events and the callback tree including
+local request ID and zero attempts stayed unchanged. Aggregate ACK and
+durable minimum converged to 5242880 after reconnect. This establishes
+separate ACK granularity under paced delivery, not a guarantee that unpaced
+traffic produces one ACK per task. No runtime changes were required.
+
+## Graceful replacement before the partial LOW checkpoint flushes
+
+Focused Actions run 53088606951 (`a20de4a8b`, rollback, Rust Matching,
+`tiered-swap-partial-buffered`) passed Go→Go→Go, Go→Rust→Go and Rust→Go→Rust
+on both 2→4 and 4→2 with a pinned Go receiver. Only the intermediate History
+sender used a 20s shard update minimum. The relay waited for a successful
+send of the genuine LOW 4194305 before releasing SyncHSM, not for a SQL
+flush. The receiver processed through 4194306; HIGH advanced independently
+to 4194306 on the wire while LOW stayed at 4194305.
+
+In all six cases SQL overall/HIGH/LOW was `[3145737,4194304,3145737]` both
+before SIGTERM and after process exit, before starting the next owner.
+Graceful shutdown therefore does **not** guarantee a final ACK flush. Use
+the post-exit inclusive LOW position, not the transmitted ACK, to predict
+replay. Original SyncHSM 3145737, fresh History 4194304 and fresh SyncHSM
+4194305 each replayed once. No original HIGH History replayed on return.
+These duplicates were permitted, not lost work: fresh History had two
+deliveries total, passive history stayed at 13 events, callback state and
+local request ID were unchanged, and ACK and durable minimum reached
+5242880 after reconnect. No Go/Rust divergence or runtime fix was observed.
+
+## Distinguishing a sent ACK from a processed ACK
+
+`tiered-swap-partial-processed` (Actions 53091361486, `2edf7faf3`) passed
+the same six sender/layout cases. A successful relay send alone is not a
+processing barrier. Before generating the fresh pair, the relay gates the
+target reader: HIGH above 4194304 may pass only in a frame carrying LOW
+4194305 (fresh History + 1, checked against the actual SyncHSM ID). It
+does not advance either watermark. Other mapped readers remain independent.
+
+Pinned Go `replication/stream_sender.go` and Rust `handler/replication.rs`
+both update the queue reader before publishing HIGH minus one to remote
+reader info. The sender's live `GetReplicationStatus` reports the minimum
+across mapped readers. Thus seeing `AckedTaskId + 1` advance from 4194304
+to 4194306 proves the gated reader processed that partial LOW, even with
+a sibling. This is an ordering witness, not a direct LOW field in the RPC.
+
+After that observation, all six SQL reads still showed overall/HIGH/LOW
+`[3145737,4194304,3145737]`, unchanged after graceful exit. Original LOW
+SyncHSM and both fresh LOW tasks replayed; original HIGH did not replay
+again. Passive history and callback checks passed and the durable minimum
+and ACK reached 5242880 on reconnect. Processing did not imply durability
+with the fixture's 20s throttle. No server instrumentation was needed.
+
+## Planned sender cutover after natural persistence
+
+Actions 53093732140 (`f9512e381`, `tiered-swap-partial-planned`) passed
+Go→Go→Go, Go→Rust→Go and Rust→Go→Rust on 2→4 and 4→2. It reuses the
+processing barrier and 20s intermediate throttle of immediate control
+53091361486, but delays SIGTERM until the following read-only checks pass:
+
+1. Keep the owner and normal ACK traffic running. For the selected source
+   shard and mapped reader, read the persisted shard range ID and three
+   canonical queue scopes together. Require unchanged ownership, monotonic
+   lanes, overall = min(HIGH, LOW), LOW at the held inclusive boundary and
+   HIGH beyond it. Live status alone cannot prove this. No forced writes.
+2. Poll 500ms apart with a deadline. The 1s negative control blocked all
+   six at `[3145737,4194304,3145737]`. A separate 45s budget with the same
+   owner observed `[4194305,4194306,4194305]` after 16.9–18.0s. On a stall,
+   abort the planned replacement; never treat elapsed time as readiness.
+   A read error, malformed state, regression or epoch change also fails closed.
+3. Check passive history and callback state, stop and reap the sender, then
+   re-read SQL before launching its replacement. All six checkpoints held.
+   Only fresh SyncHSM replayed, versus three LOW tasks on immediate exit.
+   Fresh History arrived once total. Passive history stayed at 13 events,
+   the callback tree and local request ID were unchanged, and ACK and
+   durable minimum converged to 5242880 after reconnect.
+
+The short budget exercises delayed persistence, not a database outage.
+These timings are not a flush guarantee. The exact LOW equality relies on
+this fixture's deliberate hold; the selected reader is not evidence that
+all other readers are ready, nor does this check fence concurrent owners.
