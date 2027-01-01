@@ -1,0 +1,10 @@
+# Disposable public session comparison. Multi-session admission is off by default.
+frontend.enableMultiSessionWorkers:
+  - value: true
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1
+# Keep a backlog across graceful listener replacement.
+matching.sessionWorkerQueueDrainMaxRatePerSecond:
+  - value: 1
