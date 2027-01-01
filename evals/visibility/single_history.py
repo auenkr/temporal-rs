@@ -60,7 +60,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 assert copy.status == 200 and not json.loads(data)['errors'], data
             finally:
                 other.close()
-        backend = 19202 if route and port % 2 and operation in ('_search', '_count') else 19200
+        backend = 19202 if route and port % 2 and (route.get('dual') or operation in ('_search', '_count')) else 19200
         conn = http.client.HTTPConnection('127.0.0.1', backend, timeout=15)
         try:
             conn.request(self.command, self.path, body, headers)
@@ -68,6 +68,8 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             payload = res.read()
             if route and operation in ('_search', '_count'):
                 route['events'].append((operation, port, res.status))
+                if route.get('dual'):
+                    route.setdefault('paths', []).append((port, self.path.split('?')[0]))
             if '_bulk' in self.path:
                 decoded = gzip.decompress(payload) if res.getheader('Content-Encoding') == 'gzip' else payload
                 for op in json.loads(decoded)['items']:
@@ -461,6 +463,90 @@ def active_companions(db, index):
             assert proc.poll() is None
 
 
+def dual_case(first, second, failed, inline=False):
+    db = f'dual_{first}_{second}_{failed}_{int(inline)}'
+    clone('history_eval', db)
+    sql(db, 'TRUNCATE cluster_membership')
+    indexes = ['temporal_visibility_v1_eval_' + db + suffix for suffix in ('_a', '_b')]
+    ports = [19200, 19200 if inline else 19202]
+    for i, index in enumerate(indexes):
+        es('/' + index, {'mappings': mapping(i != failed)}, port=ports[i])
+    config = go_config(db, indexes[0], 'dual')
+    template = endpoints(config.read_text(), 19214).replace('pollInterval: "10s"', 'pollInterval: "5s"')
+    template = template.replace('          - scheme: "https"\n            host: "127.0.0.2:19215"\n', '')
+    if inline:
+        template = template.replace('# secondary_visibility: temporal_visibility_v2_dev',
+                                    'secondary_visibility: ' + indexes[1])
+    else:
+        store = template[template.index('    es-visibility:\n'):template.index('\nglobal:')]
+        secondary = store.replace('es-visibility:', 'es-secondary:').replace(indexes[0], indexes[1])
+        secondary = secondary.replace('127.0.0.1:19214', '127.0.0.2:19215')
+        template = template.replace('\nglobal:', secondary + '\nglobal:').replace(
+            '  visibilityStore:', '  secondaryVisibilityStore: es-secondary\n  visibilityStore:')
+    config.write_text(template)
+    dynamic = tmp / 'single-dynamic.yaml'
+    settings = json.loads(dynamic.read_text())
+    settings['system.secondaryVisibilityWritingMode'] = [{'value': 'dual'}]
+    dynamic.write_text(json.dumps(settings))
+    route = routes[19214]
+    route['dual'] = True
+    for phase, language in enumerate((first, second, first)):
+        before = state(db)[0]
+        items.clear()
+        with (results / f'{db}-{phase}-{language}.log').open('w') as log:
+            with services(config, log, 'history', rust=language == 'rust') as proc:
+                deadline = time.monotonic() + 75
+                while True:
+                    owner, pending, depth = state(db)
+                    assert time.monotonic() < deadline and proc.poll() is None, (log.name, items)
+                    if owner > before and (pending, depth) == (int(phase == 0), 0):
+                        if phase or items.count((bad, 400, 'mapper_parsing_exception')) >= 2:
+                            break
+                    time.sleep(.25)
+                time.sleep(1.5)
+        print(db, phase, language, state(db), items)
+        assert state(db)[1:] == (int(phase == 0), 0)
+        if phase == 2:
+            assert not items
+        for i, index in enumerate(indexes):
+            peer = es(f'/{index}/_doc/{good}', port=ports[i])
+            assert str(peer['_version']) == good_version
+            missing = phase == 0 and i == failed
+            hit = es(f'/{index}/_doc/{bad}', missing=missing, port=ports[i])
+            if not missing:
+                assert str(hit['_version']) == bad_version
+                assert hit['_source']['VisibilityTaskKey'] == '1~' + bad_version
+        if phase == 0:
+            if not inline:
+                dual_reads(config, db, first, route, dynamic, settings, indexes, failed)
+            es('/' + indexes[failed] + '/_mapping', mapping(True), port=ports[failed])
+    route['dual'] = False
+
+
+def dual_reads(config, db, language, route, dynamic, settings, indexes, failed):
+    with (results / f'{db}-frontend.log').open('w') as log:
+        with services(config, log, 'frontend', rust=language == 'rust'):
+            for secondary, shadow in [(False, False), (True, False), (True, True), (False, True)]:
+                if secondary or shadow:
+                    settings['system.enableReadFromSecondaryVisibility'] = [
+                        {'constraints': {'namespace': 'local'}, 'value': secondary}]
+                    settings['system.visibilityEnableShadowReadMode'] = [{'value': shadow}]
+                    staging = dynamic.with_suffix('.tmp')
+                    staging.write_text(json.dumps(settings))
+                    staging.replace(dynamic)
+                    time.sleep(6)
+                route['paths'] = []
+                subprocess.run([tmp / 'visibility-redrive', 'dual', bad, str(int(secondary != failed))],
+                               check=True, timeout=35)
+                expected = sorted((19214+i, f'/{indexes[i]}/{op}') for i in range(2)
+                                  if shadow or i == secondary for op in ('_search', '_count'))
+                deadline = time.monotonic() + 5
+                while len(route['paths']) < len(expected) and time.monotonic() < deadline:
+                    time.sleep(.05)
+                print(db, 'secondary', secondary, 'shadow', shadow, route['paths'])
+                assert sorted(route['paths']) == expected, expected
+
+
 def matching_handoff(first, second):
     db = f'matching_visibility_{first}_{second}'
     clone('partial_seed', db)
@@ -510,6 +596,12 @@ def matching_handoff(first, second):
                             assert time.monotonic() < deadline and proc.poll() is None
                             time.sleep(.2)
                         subprocess.run([tmp / 'visibility-redrive', 'poll', *failures], check=True, timeout=50)
+                        deadline = time.monotonic() + 45
+                        while state(db)[1] or any(es(f'/{index}/_doc/{doc}')['_source']['ExecutionStatus'] != 'Completed'
+                                                  for doc in failures):
+                            assert time.monotonic() < deadline and proc.poll() is None
+                            time.sleep(.2)
+                        print(db, 'both workflow tasks completed and indexed')
         print(db, owner, 'Matching stopped cleanly, range', current, 'tasks', len(rows))
 
 
@@ -685,6 +777,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
     threading.Thread(target=recorder.serve_forever, daemon=True).start()
     try:
         with frontend_routes():
+            dual_case('go', 'rust', 1)
+            dual_case('rust', 'go', 0)
+            dual_case('rust', 'rust', 1, inline=True)
             for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
                 matching_handoff(first, second)
         go = compare('go')

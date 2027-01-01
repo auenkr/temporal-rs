@@ -65,14 +65,45 @@ func main() {
 		}
 		return
 	}
-	if os.Args[1] == "poll" {
+	if os.Args[1] == "dual" {
+        ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+        defer cancel()
+        conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+        check(err)
+        defer conn.Close()
+        for {
+            reply, err := health.NewHealthClient(conn).Check(ctx, &health.HealthCheckRequest{Service:"temporal.api.workflowservice.v1.WorkflowService"}, grpc.WaitForReady(true))
+            check(err)
+            if reply.Status == health.HealthCheckResponse_SERVING { break }
+            time.Sleep(100*time.Millisecond)
+        }
+        client := frontend.NewWorkflowServiceClient(conn)
+        query := "WorkflowId = '"+strings.Split(os.Args[2], "~")[0]+"'"
+        page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace:"local", Query:query, PageSize:10})
+        check(err)
+        total, err := client.CountWorkflowExecutions(ctx, &frontend.CountWorkflowExecutionsRequest{Namespace:"local",Query:query})
+        check(err)
+        want,err := strconv.Atoi(os.Args[3])
+        check(err)
+        if len(page.Executions)!=want || len(page.NextPageToken)!=0 || total.Count!=int64(want) { panic(fmt.Sprintf("want %d got %v %v",want,page,total)) }
+        if want==1 {
+            e:=page.Executions[0].Execution
+            if e.WorkflowId+"~"+e.RunId!=os.Args[2] { panic(e.String()) }
+        }
+        return
+    }
+    if os.Args[1] == "poll" {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		check(err)
 		defer conn.Close()
 		client := matching.NewMatchingServiceClient(conn)
-		expected := map[string]bool{os.Args[2]: true, os.Args[3]: true}
+		hc,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()))
+        check(err)
+        defer hc.Close()
+        h:=history.NewHistoryServiceClient(hc)
+        expected := map[string]bool{os.Args[2]: true, os.Args[3]: true}
 		for len(expected) > 0 {
 			task, err := client.PollWorkflowTaskQueue(ctx, &matching.PollWorkflowTaskQueueRequest{
 				NamespaceId: "07f740a0-f6bb-4157-a30f-22063109b9e6", PollerId: "visibility-single-poller",
@@ -85,7 +116,14 @@ func main() {
 				panic(fmt.Sprintf("unexpected poll %s event=%d", id, task.StartedEventId))
 			}
 			fmt.Printf("Matching poll delivered %s started=%d\n", id, task.StartedEventId)
-			delete(expected, id)
+			_,err=h.RespondWorkflowTaskCompleted(ctx,&history.RespondWorkflowTaskCompletedRequest{
+                NamespaceId:"07f740a0-f6bb-4157-a30f-22063109b9e6",
+                CompleteRequest:&frontend.RespondWorkflowTaskCompletedRequest{Namespace:"local",Identity:"visibility-eval",TaskToken:task.TaskToken,
+                    Commands:[]*command.Command{{CommandType:enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,Attributes:&command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes:&command.CompleteWorkflowExecutionCommandAttributes{}}}},
+                },
+            })
+            check(err)
+            delete(expected, id)
 		}
 		return
 	}
