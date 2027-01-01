@@ -506,6 +506,10 @@ def dual_case(first, second, failed, inline=False):
                 time.sleep(1.5)
         print(db, phase, language, state(db), items)
         assert state(db)[1:] == (int(phase == 0), 0)
+        if phase == 1:
+            # Replaying the same external version must preserve the healthy
+            # document and create just the missing copy.
+            assert sorted(items) == [(bad, 201, None), (bad, 409, 'version_conflict_engine_exception')], items
         if phase == 2:
             assert not items
         for i, index in enumerate(indexes):
@@ -788,6 +792,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         with frontend_routes():
             dual_case('go', 'rust', 1)
             dual_case('rust', 'go', 0)
+            dual_case('go', 'go', 1, inline=True)
             dual_case('rust', 'rust', 1, inline=True)
             for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
                 matching_handoff(first, second)
