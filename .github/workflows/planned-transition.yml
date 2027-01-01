@@ -1,5 +1,7 @@
 name: Planned Matching deployment transition
 on:
+  push:
+    branches: [t3/appointy-undrained-manual]
   workflow_dispatch:
     inputs:
       scope:
@@ -10,7 +12,7 @@ permissions:
   contents: read
 jobs:
   compare:
-    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'heartbeat-history-combined'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/t3/appointy-undrained-manual' && github.event.head_commit.message == 'Run isolated undrained negative once 5d0fa928-c484-43d2-aca4-c5b7ba424eaa'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -22,7 +24,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      TRANSITION_SCOPE: ${{ inputs.scope || 'outage' }}
+      TRANSITION_SCOPE: ${{ inputs.scope || 'heartbeat-history-combined' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
