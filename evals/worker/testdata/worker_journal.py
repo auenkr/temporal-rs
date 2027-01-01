@@ -4,7 +4,7 @@ from stock_query_restart import edit, Path
 import os
 
 mode = os.environ['JOURNAL_CASE']
-if mode not in ('clean', 'race', 'missing', 'client-first', 'worker-first'):
+if mode not in ('clean', 'race', 'missing', 'offline', 'client-first', 'worker-first'):
     raise ValueError(mode)
 failures = int(mode not in ('clean', 'worker-first'))
 launcher = 'cmd/canary-cluster/main.go'
@@ -37,40 +37,35 @@ start = source.index('if err := poll(', source.index('func stoppedLedger('))
 edit(sdk, source[start:source.index('out := filepath.Join(dir, "outage")', start)], '')
 
 crate = Path('rust/crates/temporal-worker')
-manifest = crate / 'Cargo.toml'
-manifest.write_text(manifest.read_text().replace('[dependencies]', '''[dependencies]
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres"] }'''))
-lock = Path('rust/Cargo.lock')
-a, b = lock.read_text().split('name = "temporal-worker"\n')
-lock.write_text(a + 'name = "temporal-worker"\n' + b.replace(' "serde_json",', ' "serde_json",\n "sqlx",', 1))
-activity = crate / 'src/batcher/activity.rs'
-module = activity.with_suffix('') / 'journal.rs'
-module.parent.mkdir(exist_ok=True)
-module.write_bytes(Path('rust/evals/batch_journal.rs').read_bytes())
-text = activity.read_text()
-for old, new in [
-    ('use std::sync::Arc;', 'mod journal;\nuse std::sync::Arc;'),
-    ('struct Selection {', 'struct Selection {\n    durable: bool,'),
-    ('let selection = Selection {', '''let selection = Selection {
-            durable: admin.is_none() && !query.is_empty() && input.request.as_ref().is_some_and(|req|
-                journal::enabled(&namespace, &req.job_id) && matches!(req.operation.as_ref(),
-                    Some(temporal_proto::temporal::api::workflowservice::v1::start_batch_operation_request::Operation::CancellationOperation(_)))),'''),
-    ('let list = async {', '''let incoming = token.clone();
-        if selection.durable {
-            if let Some(page) = journal::lookup(context, selection, number, &token).await? {return Ok(page)}
-        }
-        let list = async {'''),
-    ('Ok(Page::new(number, targets, next_token))', '''if selection.durable {journal::save(context, selection, number, incoming, &targets, &next_token).await?;}
-        Ok(Page::new(number, targets, next_token))'''),
-    ('struct Processor {', 'struct Processor {\n    job_run:String, attempt_no:i32, durable:bool,'),
-    ('let processor = Arc::new(Processor {', '''let processor = Arc::new(Processor {
-            job_run:context.info.workflow_execution.run_id.clone(), attempt_no:context.info.attempt, durable:selection.durable,'''),
-    ('caller.apply(target).await', '''if self.durable {journal::reconcile(self,&caller,target).await} else {caller.apply(target).await}'''),
-]:
-    if text.count(old) != 1:
-        raise ValueError(old)
-    text = text.replace(old, new)
-activity.write_text(text)
+if os.getenv('RUNTIME_JOURNAL') != 'true':
+    activity = crate / 'src/batcher/activity.rs'
+    module = activity.with_suffix('') / 'journal.rs'
+    module.parent.mkdir(exist_ok=True)
+    module.write_bytes(Path('rust/evals/batch_journal.rs').read_bytes())
+    text = activity.read_text()
+    for old, new in [
+        ('use std::sync::Arc;', 'mod journal;\nuse std::sync::Arc;'),
+        ('struct Selection {', 'struct Selection {\n    durable: bool,'),
+        ('let selection = Selection {', '''let selection = Selection {
+                durable: admin.is_none() && !query.is_empty() && input.request.as_ref().is_some_and(|req|
+                    journal::enabled(&namespace, &req.job_id) && matches!(req.operation.as_ref(),
+                        Some(temporal_proto::temporal::api::workflowservice::v1::start_batch_operation_request::Operation::CancellationOperation(_)))),'''),
+        ('let list = async {', '''let incoming = token.clone();
+            if selection.durable {
+                if let Some(page) = journal::lookup(context, selection, number, &token).await? {return Ok(page)}
+            }
+            let list = async {'''),
+        ('Ok(Page::new(number, targets, next_token))', '''if selection.durable {journal::save(context, selection, number, incoming, &targets, &next_token).await?;}
+            Ok(Page::new(number, targets, next_token))'''),
+        ('struct Processor {', 'struct Processor {\n    job_run:String, attempt_no:i32, durable:bool,'),
+        ('let processor = Arc::new(Processor {', '''let processor = Arc::new(Processor {
+                job_run:context.info.workflow_execution.run_id.clone(), attempt_no:context.info.attempt, durable:selection.durable,'''),
+        ('caller.apply(target).await', '''if self.durable {journal::reconcile(self,&caller,target).await} else {caller.apply(target).await}'''),
+    ]:
+        if text.count(old) != 1:
+            raise ValueError(old)
+        text = text.replace(old, new)
+    activity.write_text(text)
 
 # Keep the pinned process, SDK, snapshot and outage checks. Replace only the
 # Frontend trace and held-file observations with durable database evidence.
