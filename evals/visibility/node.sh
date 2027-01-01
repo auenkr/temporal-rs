@@ -133,6 +133,7 @@ for attempt in {1..90}; do
   sleep 2
 done
 curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
+python3 -u evals/visibility/single_history.py | tee results/single-history.log
 # A numeric subfield rejects the unmodified workflow ID wf but accepts 123.
 index=temporal_visibility_v1_eval_history_rust
 mapping='{"properties":{"WorkflowId":{"type":"keyword","fields":{"numeric":{"type":"long","ignore_malformed":false}}}}}'

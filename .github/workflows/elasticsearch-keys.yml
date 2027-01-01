@@ -121,6 +121,9 @@ jobs:
         run: bash evals/visibility/history.sh
       - name: Build isolated Frontend gRPC fixture
         run: bash evals/visibility/frontend.sh
+      - name: Build pinned Go History for single-store restart comparison
+        working-directory: go
+        run: go build -tags disable_grpc_modules -ldflags="-s -w" -o "$RUNNER_TEMP/visibility-go-server" ./cmd/server
       - name: Compare external writes and readback on disposable Elasticsearch 8.5.0
         run: bash evals/visibility/node.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -36,7 +36,7 @@ use temporal_searchattribute::{
     testing::{TestMapper, TestMapperProvider, TestProvider},
 };
 use temporal_server::services::history::{
-    ElasticsearchVisibility, ShardController, build_with_elasticsearch_secondary,
+    ElasticsearchVisibility, ShardController, build_with_elasticsearch, build_with_elasticsearch_secondary,
 };
 const NS: &str = "07f740a0-f6bb-4157-a30f-22063109b9e6";
 const INDEX: &str = "temporal_visibility_v1_eval_history_rust";
@@ -119,8 +119,11 @@ impl Services for Startup {
             indices: [("visibility".into(), INDEX.into())].into(),
             ..Default::default()
         };
-        let (service, controller) =
-            build_with_elasticsearch_secondary(&shared, &secondary, target).await?;
+        let (service, controller) = if std::env::var_os("SINGLE_HISTORY").is_some() {
+            build_with_elasticsearch(&shared, target).await?
+        } else {
+            build_with_elasticsearch_secondary(&shared, &secondary, target).await?
+        };
         *self.controller.lock().unwrap() = Some(controller);
         Ok(service)
     }
@@ -317,7 +320,13 @@ async fn service(settled: bool, outage: bool) {
     assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
     let mapping = std::env::var_os("MAPPING_REJECT").is_some();
     let dlq = std::env::var_os("MAPPING_DLQ").is_some();
-    let database = if dlq { "mapping_dlq" } else { "history_eval" };
+    let single = std::env::var_os("SINGLE_HISTORY").is_some();
+    let database = match (single, dlq) {
+        (true,true) => "single_rust_dlq",
+        (true,false) => "single_rust",
+        (false,true) => "mapping_dlq",
+        (false,false) => "history_eval",
+    };
     let mut cfg = config(database);
     temporal_common::log::init(&cfg.log).unwrap();
     // PostgreSQL stores the membership port in a signed SMALLINT.
@@ -342,6 +351,14 @@ async fn service(settled: bool, outage: bool) {
     cfg.persistence
         .data_stores
         .insert("primary".into(), primary);
+    if single {
+        cfg.persistence.data_stores.insert("primary".into(),DataStore {
+            elasticsearch: Some(temporal_config::elasticsearch::Config {
+                indices: [("visibility".into(), "temporal_visibility_v1_eval_single_rust".into())].into(),
+                ..Default::default()
+            }), ..Default::default()
+        });
+    }
     let db = managers(&cfg).await;
     let starts = pending(&db).await;
     let saved = db
@@ -399,7 +416,7 @@ async fn service(settled: bool, outage: bool) {
         .build()
         .unwrap();
     let target = Arc::new(Target {
-        http: HttpBulkTransport::new(client.clone(), NODE.parse().unwrap(), true),
+        http: HttpBulkTransport::new(client.clone(), (if single { "http://127.0.0.1:19201" } else { NODE }).parse().unwrap(), true),
         versions: Mutex::default(),
     });
     let services = Arc::new(Startup {
@@ -484,6 +501,9 @@ async fn service(settled: bool, outage: bool) {
     } else if let Some(old) = old.filter(|_| settled) {
         let high = checkpoint(&db, old).await;
         println!("settled visibility restored={old} advanced={high} deliveries=0");
+    } else if single {
+        checkpoint(&db, starts[0].task_id).await;
+        assert_eq!(*target.versions.lock().unwrap(), vec![starts[0].task_id]);
     } else {
         let engine = shard.engine().await.unwrap();
         Box::pin(lifecycle(
@@ -510,7 +530,7 @@ async fn service(settled: bool, outage: bool) {
     let versions = target.versions.lock().unwrap();
     if settled {
         assert!(versions.is_empty());
-    } else if !mapping && !dlq {
+    } else if !mapping && !dlq && !single {
         assert_eq!(versions.len(), 3);
         assert_eq!(versions[0], starts[0].task_id);
         assert!(versions.windows(2).all(|w| w[0] < w[1]));
