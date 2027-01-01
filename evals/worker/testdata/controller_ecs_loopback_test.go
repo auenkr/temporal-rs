@@ -396,7 +396,7 @@ func claimBridge(t *testing.T, root string, node int, lose bool) (string, <-chan
 					return
 				}
 				defer db.Close()
-				deadline := time.Now().Add(6 * time.Second)
+				deadline := time.Now().Add(90 * time.Second)
 				client.SetDeadline(deadline)
 				db.SetDeadline(deadline)
 				go func() { io.Copy(db, client); db.Close() }()

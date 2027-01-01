@@ -31,7 +31,7 @@ func EvalECS(ctx workflow.Context, service string, size int) error {
 }
 
 func TestPlannedCutover(t *testing.T) {
-	for _, mode := range []string{"clean", "unresolved"} {
+	for _, mode := range []string{"clean", "unresolved", "supervisors"} {
 		t.Run(mode, func(t *testing.T) { privateECS(t, "ecs", "ecs", false, mode) })
 	}
 }
@@ -75,7 +75,7 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 	lock := root + "/dispatch.lock"
 	if mode != "" {
 		require.NoError(t, os.WriteFile(lock, nil, 0600))
-		s.confirmFirst = mode == "clean"
+		s.confirmFirst = mode == "clean" || mode=="supervisors"
 	}
 	server := httptest.NewServer(s)
 	defer server.Close()
@@ -141,14 +141,23 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 		}
 		require.Equal(t, 1, starts)
 	}
-	if mode == "clean" {
+	if mode == "clean" || mode=="supervisors" {
 		old := start("ecs-replacement")
 		check(schedule("confirmed", "example", 7), 1, false)
 		require.Equal(t, "0", query("SELECT count(*) FROM eval_ecs_claims"))
 		readiness(t, ctx, addr, lock, "busy")
 		require.NoError(t, old.Process.Kill())
 		require.Error(t, old.Wait())
-		cluster("stop-cutover")
+		if mode=="supervisors"{
+ to="go"
+ supervisedHandoff(t,ctx,addr,query,cluster,func(owner *supervisor,size int){
+ owner.expect("check","ok");stock:=start("go-replacement");defer func(){stock.Process.Kill();stock.Wait()}()
+ if size==4{check(schedule("subsequent","example",4),1,false)}else{check(schedule("other","independent",2),1,false)}
+ owner.expect("check","ok")
+ })
+ s.mu.Lock();defer s.mu.Unlock();require.Equal(t,[]int{7,4},s.writes);require.Equal(t,[]int{2},s.independent);require.Zero(t,s.reads);t.Logf("serialized writes=%v independent=%v",s.writes,s.independent);return
+ }
+ cluster("stop-cutover")
 		readiness(t, ctx, addr, lock, "unavailable")
 		cluster("restart-cutover")
 		release := readiness(t, ctx, addr, lock, "ready")
@@ -225,7 +234,8 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 		readiness(t, ctx, addr, lock, "unavailable")
 		cluster("restart-cutover")
 		readiness(t, ctx, addr, lock, "blocked")
-	}
+ admissionTable(query);for i:=0;i<2;i++{probe:=newSupervisor(t,ctx,addr);probe.expect("acquire","denied");probe.join()};require.Equal(t,"0",query("SELECT epoch FROM eval_admission WHERE owner IS NULL"))
+ }
 	require.Equal(t, before, query(state))
 	s.mu.Lock()
 	defer s.mu.Unlock()
