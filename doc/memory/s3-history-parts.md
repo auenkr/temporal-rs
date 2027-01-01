@@ -429,3 +429,31 @@ windows again. Inspect actual HEAD, PUT and GET traces too. A passing config
 test alone cannot establish effective SDK behavior. The wire check flags
 six consecutive gaps at or below 250ms per PUT or GET series. Its jittered
 samples are observations, not a deterministic schedule.
+
+## Writer verification GET exhaustion
+
+[Focused run 53078667957](https://github.com/auenkr/temporal-rs/actions/runs/53078667957)
+at a609c0fd7 passed the deterministic shared-client isolation test and all
+23 sequential cases. The four `verify` cases replace History after the last
+PUT is stored with its response withheld. Pinned Go 6f1263af4 uses KeyExists
+and skips an existing part. Rust also downloads each part to compare its body
+with live history. For Rust recovery all HEADs succeed and only GET2 fails.
+For Go recovery the equivalent decision point is HEAD2. Go issues no writer
+GET in these traces.
+
+Fail the final operation three times with HTTP 503. Require a fresh pass
+from HEAD0, two more 503s, then hold the sixth response. Before releasing it,
+require the same archival task joined to both execution rows and an untouched
+retention attempt sequence. The exact request order detects both extra SDK
+attempts and early task retries. After release all four preserved the three
+objects byte-for-byte with zero recovery PUTs. Both Frontends recovered seven
+events and exchanged both version 11 cursors after deletion.
+
+Within-pass gaps in milliseconds, excluding task resubmission, were Go → Go
+HEAD [1339, 1506, 1052, 900], Rust → Go HEAD [1858, 935, 74, 222], Go → Rust
+GET [26, 41, 20, 99] and Rust → Rust GET [11, 48, 28, 31]. These involve
+different operations. Keep the writer GET on its existing SDK defaults.
+There is no pinned Go writer GET timing target. The archived Frontend GET
+override remains separate. On upgrades recheck the operation trace and
+three-attempt boundary without asserting jitter samples. Coverage is limited
+to direct recovery on fake S3, excluding heartbeat resume and stream errors.
