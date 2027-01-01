@@ -3,12 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,6 +133,9 @@ func TestS3DirectRestart(t *testing.T) {
 					defer mu.Unlock()
 					var keys []string
 					for name := range objects {
+						if readFault == "omit-run" && name == companionKey {
+							continue
+						}
 						if strings.HasPrefix(name, prefix) {
 							keys = append(keys, name)
 						}
@@ -751,6 +752,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	rowQuery := strings.Replace(pending, "SELECT t.task_id", "SELECT row_to_json(t)::text", 1)
 	var originalRow string
+	var captured map[string]pendingArchive
+	trusted := map[string]*historypb.History{}
+	var successor *commonpb.WorkflowExecution
 	if handoff {
 		originalRow = sql(rowQuery)
 		if originalRow == "" || first != cluster.Rust {
@@ -763,6 +767,33 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		waitForRejection()
 		checkReaders()
+		if inventory {
+			// The previous run still has an archival task but is no longer current.
+			resp, err := service.StartWorkflowExecution(local, &wf.StartWorkflowExecutionRequest{
+				Namespace: ns, WorkflowId: companion.WorkflowId, RequestId: uuid.NewString(),
+				WorkflowIdReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+				WorkflowType:          &commonpb.WorkflowType{Name: "successor"},
+				TaskQueue:             &taskqueuepb.TaskQueue{Name: "archive"},
+			})
+			check(err)
+			successor = &commonpb.WorkflowExecution{WorkflowId: companion.WorkflowId, RunId: resp.RunId}
+			if successor.RunId == companionRun || successor.RunId == "" {
+				t.Fatal("expected distinct successor")
+			}
+			captured, err = pendingArchives(sql, namespaceID, false)
+			check(err)
+			for key, p := range captured {
+				exact := &commonpb.WorkflowExecution{WorkflowId: p.task.WorkflowId, RunId: p.task.RunId}
+				h, archived, err := readRun(exact, true)
+				check(err)
+				if archived {
+					t.Fatal("expected primary evidence")
+				}
+				check(p.validate(sql, h))
+				trusted[key] = h
+			}
+			t.Logf("captured %d pending runs from paginated tasks with distinct current successor", len(captured))
+		}
 		check(servers.StopService("history"))
 		if sql(rowQuery) != originalRow || sql("SELECT is_called FROM attempts") != "f" {
 			t.Fatal("durable task changed or retention attempted before graceful handoff")
@@ -783,68 +814,38 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 				return http.ErrUseLastResponse
 			},
 		}
+		inspectPending := func(client *http.Client, limit int) error {
+			mu.Lock()
+			fault := readFault
+			mu.Unlock()
+			current, err := pendingArchives(sql, namespaceID, fault == "task-page")
+			if err != nil {
+				return err
+			}
+			if len(current) != len(captured) {
+				return fmt.Errorf("task inventory changed")
+			}
+			for key, p := range current {
+				old, ok := captured[key]
+				if !ok || old.shard != p.shard || !proto.Equal(old.task, p.task) {
+					return fmt.Errorf("pending identity changed")
+				}
+				h := trusted[key]
+				if fault == "no-live" && p.task.RunId == companionRun {
+					h = nil
+				}
+				if err := p.validate(sql, h); err != nil {
+					return err
+				}
+			}
+			return compareInventory(client, store.URL+"/fixture", scope, ns, trusted, limit == 2)
+		}
 		inspect := func(limit int) error {
 			if servers.PIDs()["history"] != 0 || second != cluster.Go {
 				return fmt.Errorf("expected quiescent Go handoff")
 			}
 			if inventory {
-				// Derive the expected keys from trusted runs, never from LIST itself.
-				keys := []string{companionKey}
-				for i := range 3 {
-					keys = append(keys, fmt.Sprintf("%s%d/%d", prefix, version, i))
-				}
-				query := url.Values{"list-type": {"2"}, "prefix": {scope}, "max-keys": {"1"}}
-				seen := map[string]bool{}
-				for i := 0; ; i++ {
-					resp, err := client.Get(store.URL + "/fixture?" + query.Encode())
-					if err != nil {
-						return err
-					}
-					var page struct {
-						Keys                  []string `xml:"Contents>Key"`
-						IsTruncated           *bool
-						NextContinuationToken string
-					}
-					err = xml.NewDecoder(resp.Body).Decode(&page)
-					resp.Body.Close()
-					if err != nil || resp.StatusCode != 200 || page.IsTruncated == nil || i >= len(keys) || len(page.Keys) != 1 || page.Keys[0] != keys[i] {
-						return fmt.Errorf("unexpected inventory page %d", i+1)
-					}
-					token := page.NextContinuationToken
-					if !*page.IsTruncated {
-						if i+1 != len(keys) || token != "" {
-							return fmt.Errorf("incomplete inventory after %d keys", i+1)
-						}
-						break
-					}
-					if token == "" || seen[token] || i+1 == len(keys) {
-						return fmt.Errorf("invalid continuation after %d keys", i+1)
-					}
-					seen[token] = true
-					query.Set("continuation-token", token)
-				}
-				resp, err := client.Get(store.URL + "/fixture/" + companionKey)
-				if err != nil {
-					return err
-				}
-				data, err := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				blob := &archiverpb.HistoryBlob{}
-				if err != nil || resp.StatusCode != 200 || codec.NewJSONPBEncoder().Decode(data, blob) != nil {
-					return fmt.Errorf("unreadable companion")
-				}
-				want := &archiverpb.HistoryBlobHeader{
-					Namespace: ns, NamespaceId: namespaceID, WorkflowId: companion.WorkflowId, RunId: companionRun,
-					FirstFailoverVersion: version, LastFailoverVersion: version, FirstEventId: 1, LastEventId: 3, EventCount: 3, IsLast: true,
-				}
-				got := &historypb.History{}
-				for _, batch := range blob.Body {
-					got.Events = append(got.Events, batch.GetEvents()...)
-				}
-				if !proto.Equal(blob.Header, want) || !proto.Equal(got, companionLive) {
-					return fmt.Errorf("companion differs from live history")
-				}
-				t.Log("listed four keys across four pages, verified earlier workflow before later workflow")
+				return inspectPending(client, limit)
 			}
 			var fetched [][]byte
 			for i := 0; i < limit; i++ {
@@ -873,7 +874,8 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		var companionState, companionQuery string
 		if inventory {
-			companionQuery = strings.ReplaceAll(rowQuery+";"+nodes, run, companionRun)
+			oldRun := strings.Replace(rowQuery, "JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)", "", 1)
+			companionQuery = strings.ReplaceAll(oldRun+";"+nodes, run, companionRun)
 			companionState = sql(companionQuery)
 			if !strings.Contains(companionState, "\"task_id\"") || !strings.Contains(companionState, "\"node_id\"") {
 				t.Fatal("missing companion task or nodes")
@@ -892,7 +894,13 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			{"", 2, "incomplete comparison"},
 		}
 		if inventory {
-			cases = append(cases, refusal{"no-token", 3, "invalid continuation after 2 keys"}, refusal{"early-end", 3, "incomplete inventory after 2 keys"})
+			cases = append(cases,
+				refusal{"no-token", 3, "invalid continuation after 2 keys"},
+				refusal{"early-end", 3, "incomplete inventory after 2 keys"},
+				refusal{"omit-run", 3, "missing entire pending run"},
+				refusal{"task-page", 3, "incomplete task inventory"},
+				refusal{"no-live", 3, "incomplete live evidence"},
+			)
 		}
 		for index, test := range cases {
 			// Repair only after proving the content refusal. Exercise all
@@ -1215,6 +1223,22 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		check(err)
 		if !archived || !proto.Equal(after, companionLive) {
 			t.Fatal("companion archived history changed")
+		}
+		newRun, archived, err := readRun(successor, true)
+		check(err)
+		if archived || len(newRun.Events) == 0 || newRun.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName() != "successor" {
+			t.Fatal("reused workflow lost its current execution")
+		}
+		for key, p := range captured {
+			if p.task.RunId != companionRun {
+				continue
+			}
+			err := p.validate(sql, trusted[key])
+			if err == nil || err.Error() != "stale task without exact execution" {
+				t.Fatalf("accepted stale task after cleanup: %v", err)
+			}
+			remaining := sql(fmt.Sprintf("SELECT count(*) FROM history_scheduled_tasks WHERE category_id=5 AND shard_id=%d AND task_id=%d", p.shard, p.task.TaskId))
+			t.Logf("rejected captured stale task after retention, physical rows %s, successor still live", remaining)
 		}
 		snapshot(3)
 		t.Logf("%s read exact companion archive after cleanup, neighbor unchanged", impl["frontend"])

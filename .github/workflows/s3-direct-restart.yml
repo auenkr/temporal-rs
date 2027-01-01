@@ -64,7 +64,8 @@ jobs:
           set -euo pipefail
           source="$PWD/s3direct/restart_test.go"
           target="$PWD/cmd/evals/s3_direct_test.go"
-          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          inventory="$PWD/s3direct/inventory_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" > "$RUNNER_TEMP/overlay.json"
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
@@ -101,8 +102,8 @@ jobs:
               done
             fi
           done
-          gofmt -d "$source"
-          test -z "$(gofmt -l "$source")"
+          gofmt -d "$source" "$inventory"
+          test -z "$(gofmt -l "$source" "$inventory")"
           exit "$failed"
       - if: failure()
         run: tail -n 30 logs/*/*history*.log | cut -c1-500 || true
