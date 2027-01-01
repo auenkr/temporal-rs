@@ -28,26 +28,43 @@ pair() {
   echo "primary=$1 standby=$next streaming sync remote_apply fsync=on"
   echo "$1" > current
 }
+promote_checked() {
+  local old=$1 next=$(( $1 + 1 )) before=$2 state=$3
+  local rc=0
+  pg_ctl -D "d$old" status || rc=$?
+  [[ $rc == 3 && ! -e d$old/postmaster.pid && ! -S s$old/.s.PGSQL.5432 ]]
+  [[ $(query "$next" 'SELECT pg_is_in_recovery()') == t ]]
+  pg_ctl -D "d$next" -w promote
+  [[ $(query "$next" 'SELECT pg_is_in_recovery()') == f && $(query "$next" "$state") == "$before" ]]
+  echo "promoted=$next state=$before"
+  pair "$next"
+}
+claims='SELECT target,owner,operation FROM eval_ecs_claims ORDER BY target'
 case "$1" in
   init)
     pg_ctl --version
     initdb -U postgres -A trust -D d0 --no-locale -E UTF8 >/dev/null
     start_node 0
     pair 0 ;;
-  promote)
+  promote|stop-claims)
     old=$(cat current); next=$((old+1))
     check_sync "$old"
     state='SELECT issued,applied,capacity,(SELECT count(*) FROM eval_resize_ops WHERE target=$$demo/fixture$$) FROM eval_resize_targets WHERE target=$$demo/fixture$$'
+    if [[ $1 == stop-claims ]]; then state=$claims; fi
     before=$(query "$old" "$state")
     [[ -n $before && $(query "$next" "$state") == "$before" ]]
     pg_ctl -D "d$old" -m fast -w stop
     rc=0; pg_ctl -D "d$old" status || rc=$?
     [[ $rc == 3 && ! -e d$old/postmaster.pid && ! -S s$old/.s.PGSQL.5432 ]]
     echo "old=$old stopped status=$rc before promotion state=$before"
-    pg_ctl -D "d$next" -w promote
-    [[ $(query "$next" 'SELECT pg_is_in_recovery()') == f && $(query "$next" "$state") == "$before" ]]
-    echo "promoted=$next state=$before"
-    pair "$next" ;;
+    if [[ $1 == stop-claims ]]; then
+      printf '%s\n' "$before" > stopped-claims
+    else
+      promote_checked "$old" "$before" "$state"
+    fi ;;
+  promote-claims)
+    promote_checked "$(cat current)" "$(cat stopped-claims)" "$claims"
+    rm stopped-claims ;;
   cleanup)
     for dir in d[0-9]*; do
       if [[ -f $dir/postmaster.pid ]]; then pg_ctl -D "$dir" -m fast -w stop; fi
