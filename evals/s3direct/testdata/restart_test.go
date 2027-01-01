@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -243,10 +244,12 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	mu.Lock()
 	parts := make([][]byte, 3)
+	var prefix string
 	for name, data := range objects {
 		for i := range parts {
 			if strings.Contains(name, "/history/"+id+"/"+run+"/") && filepath.Base(name) == fmt.Sprint(i) {
 				parts[i] = data
+				prefix = strings.TrimSuffix(name, "0/"+fmt.Sprint(i))
 			}
 		}
 	}
@@ -260,6 +263,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatalf("unexpected direct retry %s", retry)
 	}
 	actual := &historypb.History{}
+	var pages []*historypb.History
 	for i, data := range parts {
 		blob := &archiverpb.HistoryBlob{}
 		check(codec.NewJSONPBEncoder().Decode(data, blob))
@@ -267,9 +271,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
 			t.Fatalf("wrong part %d header %v", i, h)
 		}
+		start := len(actual.Events)
 		for _, batch := range blob.Body {
 			actual.Events = append(actual.Events, batch.Events...)
 		}
+		pages = append(pages, &historypb.History{Events: actual.Events[start:]})
 		if h.LastEventId != int64(len(actual.Events)) || h.EventCount != h.LastEventId-h.FirstEventId+1 {
 			t.Fatalf("wrong part %d extent %v", i, h)
 		}
@@ -286,6 +292,120 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		after, archived, err := read(false)
 		return err == nil && archived && proto.Equal(live, after)
 	})
+	// Reconnect after each replacement. Keep the original cursor bytes from
+	// both page boundaries and exercise each independently on the next reader.
+	replace := func(next string) {
+		t.Helper()
+		old := servers.PIDs()["frontend"]
+		check(servers.StopService("frontend"))
+		impl["frontend"] = next
+		check(servers.StartService(ctx, "frontend"))
+		if servers.PIDs()["frontend"] == old {
+			t.Fatal("frontend process was not replaced")
+		}
+		fresh, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		t.Cleanup(func() { _ = fresh.Close() })
+		service = wf.NewWorkflowServiceClient(fresh)
+		wait(next+" live history absent", func() bool {
+			_, _, err := read(true)
+			return status.Code(err) == codes.NotFound
+		})
+	}
+	// Add separate immutable generations only after deletion. Expected pages
+	// come from the verified live events, independently of the S3 encoding.
+	versions := map[int64][]*historypb.History{0: pages}
+	seed := func(version int64, eventVersions [3]int64) {
+		t.Helper()
+		if !strings.HasSuffix(prefix, "/"+run+"/") || eventVersions[2] != version {
+			t.Fatalf("unexpected archive prefix %q or close version %d", prefix, version)
+		}
+		encoder := codec.NewJSONPBEncoder()
+		for i, data := range parts {
+			want := proto.Clone(pages[i]).(*historypb.History)
+			for _, event := range want.Events {
+				event.Version = eventVersions[i]
+			}
+			versions[version] = append(versions[version], want)
+			blob := &archiverpb.HistoryBlob{}
+			check(encoder.Decode(data, blob))
+			blob.Header.FirstFailoverVersion = eventVersions[i]
+			blob.Header.LastFailoverVersion = eventVersions[i]
+			for _, batch := range blob.Body {
+				for _, event := range batch.Events {
+					event.Version = eventVersions[i]
+				}
+			}
+			encoded, err := encoder.Encode(blob)
+			check(err)
+			mu.Lock()
+			objects[fmt.Sprintf("%s%d/%d", prefix, version, i)] = encoded
+			mu.Unlock()
+		}
+	}
+	page := func(version int64, index int, token []byte) []byte {
+		t.Helper()
+		resp, err := service.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
+			Namespace: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: bytes.Clone(token),
+		})
+		check(err)
+		if !resp.Archived || !proto.Equal(resp.History, versions[version][index]) || (len(resp.NextPageToken) == 0) != (index == len(pages)-1) {
+			t.Fatalf("%s version %d page %d archived=%t events=%d token=%q", impl["frontend"], version, index, resp.Archived, len(resp.GetHistory().GetEvents()), resp.NextPageToken)
+		}
+		if index < len(pages)-1 {
+			want := fmt.Sprintf(`{"CloseFailoverVersion":%d,"BatchIdx":%d}`, version, index+1)
+			if string(resp.NextPageToken) != want {
+				t.Fatalf("%s expected %s, got %s", impl["frontend"], want, resp.NextPageToken)
+			}
+		}
+		return bytes.Clone(resp.NextPageToken)
+	}
+	traverse := func(version int64) [][]byte {
+		t.Helper()
+		tokens := [][]byte{nil}
+		for i := range pages {
+			tokens = append(tokens, page(version, i, tokens[i]))
+		}
+		t.Logf("%s frontend PID %d page lengths %d %d %d cursors %q", impl["frontend"], servers.PIDs()["frontend"], len(pages[0].Events), len(pages[1].Events), len(pages[2].Events), tokens[1:3])
+		return tokens
+	}
+	resume := func(from string, version int64, tokens [][]byte) {
+		t.Helper()
+		for start := 1; start < len(pages); start++ {
+			token := tokens[start]
+			for i := start; i < len(pages); i++ {
+				token = page(version, i, token)
+				if !bytes.Equal(token, tokens[i+1]) {
+					t.Fatalf("%s cursor mismatch after page %d", impl["frontend"], i)
+				}
+			}
+		}
+		t.Logf("%s to %s resumed both archived cursors at version %d", from, impl["frontend"], version)
+	}
+	goZero := traverse(0)
+	replace(cluster.Rust)
+	resume(cluster.Go, 0, goZero)
+	rustZero := traverse(0)
+	replace(cluster.Go)
+	resume(cluster.Rust, 0, rustZero)
+	seed(9, [3]int64{9, 9, 9})
+	goNine := traverse(9)
+	seed(10, [3]int64{7, 10, 10})
+	goTen := traverse(10)
+	replace(cluster.Rust)
+	resume(cluster.Go, 0, goZero)
+	resume(cluster.Go, 9, goNine)
+	resume(cluster.Go, 10, goTen)
+	rustTen := traverse(10)
+	if !bytes.Equal(goTen[1], rustTen[1]) || !bytes.Equal(goTen[2], rustTen[2]) {
+		t.Fatal("independent frontend cursor bytes differ")
+	}
+	seed(101, [3]int64{7, 10, 101})
+	rustLatest := traverse(101)
+	replace(cluster.Go)
+	resume(cluster.Rust, 10, rustTen)
+	resume(cluster.Rust, 101, rustLatest)
+	traverse(101)
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(puts, " ") != "0 1 2" {

@@ -160,3 +160,59 @@ validate it. Go only checks existence. Extra validation passes while the SQL
 barrier is active vary with scheduling. These timings include the configured
 retention delay and process startup. This does not cover concurrent writers,
 live S3 or a Rust Frontend reader.
+
+## Frontend cursor swaps after direct S3 recovery
+
+[Focused run 53055894516](https://github.com/auenkr/temporal-rs/actions/runs/53055894516)
+passed at e7b96e3b4. The previous Go-only reader limitation is closed for
+all three History pairs above. After SQL deletion the test traverses the
+archive on Go Frontend, stops it, starts Rust Frontend, then replaces Rust
+with a fresh Go Frontend. Each replacement checks a changed PID, creates a
+new gRPC connection and requires SkipArchival to return NotFound.
+
+With MaximumPageSize 1 both independent readers returned whole objects
+containing 4, 2 and 1 events. Every page had Archived true and matched its
+decoded object by protobuf equality. Concatenated object events matched all
+seven live events captured before retention. Both readers produced identical
+`{"CloseFailoverVersion":0,"BatchIdx":1}` and
+`{"CloseFailoverVersion":0,"BatchIdx":2}` bytes and an empty final cursor.
+The test forwards the original bytes without parsing or rebuilding them.
+Each replacement resumes both boundaries independently through the final
+page and checks every returned cursor against the original traversal.
+
+Go to Go, Go to Rust and Rust to Go History pairs each passed four cursor
+transfers (two boundaries in each Frontend direction), for 12 total. Each
+case still attempted only PUTs 0, 1 and 2. No Rust change was required.
+Coverage is limited to this version-zero history on disposable PostgreSQL
+and fake S3, with sequential replacement and no concurrent readers.
+
+## Nonzero versions and cursor pinning after retention
+
+[Focused run 53056767204](https://github.com/auenkr/temporal-rs/actions/runs/53056767204)
+passed at 718acf495 from 550f4b467. The direct History restart matrix still
+checks the original version-zero archive before adding fixtures. After SQL
+deletion the test uses pinned Go's JSONPB encoder to add immutable sibling
+prefixes in fake S3. Each copy changes the event versions and matching
+first and last failover versions in the part headers. The expected pages
+are separate clones of the seven verified events with only Version changed.
+This covers reader selection and handoff. It does not produce a live
+namespace failover or test nonzero-version publication by History.
+
+| Close version | Event versions by part | Cursor handoff |
+| --- | --- | --- |
+| 9 | 9, 9, 9 | Go to Rust after 10 appears |
+| 10 | 7, 10, 10 | Go to Rust, then Rust to Go after 101 appears |
+| 101 | 7, 10, 101 | Rust to Go with all four prefixes present |
+
+Both Frontends selected 10 over 9 and then 101 over 10 on fresh requests.
+The first cursor for version 101 carries CloseFailoverVersion 101 even
+though the first four events have version 7. Both cursors keep that close
+version at BatchIdx 1 and 2. Original bytes resumed the right suffix even
+when a higher version was available. Every page matched the expected events
+by protobuf equality, had Archived true and ended at the same boundary.
+
+Across Go to Go, Go to Rust and Rust to Go History replacement, all 24
+nonzero cursor transfers passed (four handoffs times two boundaries times
+three pairs). Each original archive still had exactly three PUT attempts.
+No Rust reader change was needed. Prefix discovery used a single listing
+page and all generations were complete before reads began.
