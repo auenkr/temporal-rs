@@ -1,7 +1,5 @@
 name: Planned Matching deployment transition
 on:
-  push:
-    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
@@ -23,7 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      TRANSITION_SCOPE: ${{ inputs.scope || 'queued-start-timeout' }}
+      TRANSITION_SCOPE: ${{ inputs.scope || 'outage' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
