@@ -2,7 +2,8 @@
 package dlq
 
 import (
-	"context"
+	"bytes"
+ "context"
 	"fmt"
 	"go.temporal.io/sdk/activity"
 	"os"
@@ -44,7 +45,7 @@ func beforeDelete(ctx context.Context, id int64) error {
 	}
 	attempt := activity.GetInfo(ctx).Attempt
 	fmt.Printf("visibility delete activity id=%d attempt=%d\n", id, attempt)
-	if id != 0 {
+	if id != 0 || os.Getenv("LOSE_ADD")=="1" {
 		return nil
 	}
 	if attempt == 1 {
@@ -53,8 +54,29 @@ func beforeDelete(ctx context.Context, id int64) error {
 	return waitAtGate(ctx, []byte("delete-0"))
 }
 
-func recordAdd(ctx context.Context, err error) {
-	if os.Getenv("BEFORE_DELETE") == "1" {
-		fmt.Printf("visibility AddTasks attempt=%d success=%t\n", activity.GetInfo(ctx).Attempt, err == nil)
-	}
+// The worker retries the same activity after the successful response is lost.
+// Keep that retry behind the gate until the next History owner is ready.
+func beforeAdd(ctx context.Context, blob []byte) error {
+    if os.Getenv("LOSE_ADD")!="1" {return nil}
+    path:=os.Getenv("VISIBILITY_GATE")
+    original,err:=os.ReadFile(path+".lost")
+    if os.IsNotExist(err) {return nil}
+    if err!=nil {return err}
+    if !bytes.Equal(original,blob) {return nil}
+    fmt.Printf("visibility replay activity attempt=%d\n",activity.GetInfo(ctx).Attempt)
+    return waitAtGate(ctx,[]byte("retry-add"))
+}
+
+func recordAdd(ctx context.Context, blob []byte, err error) error {
+    if os.Getenv("BEFORE_DELETE")!="1" {return err}
+    fmt.Printf("visibility AddTasks attempt=%d success=%t\n", activity.GetInfo(ctx).Attempt, err == nil)
+    if err!=nil || os.Getenv("LOSE_ADD")!="1" {return err}
+    path:=os.Getenv("VISIBILITY_GATE")+".lost"
+    file,err:=os.OpenFile(path,os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600)
+    if os.IsExist(err) {return nil}
+    if err!=nil {return err}
+    defer file.Close()
+    if _,err=file.Write(blob);err!=nil {return err}
+    fmt.Println("visibility discarded committed AddTasks response")
+    return fmt.Errorf("fixture lost AddTasks response")
 }

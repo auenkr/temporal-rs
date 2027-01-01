@@ -130,10 +130,11 @@ jobs:
           sed -i '/^func (c \*workerComponent) readTasks(/,/^}/ { /req := .*GetDLQTasksRequest/i\            if err := waitForReplacement(ctx, nextPageToken); err != nil { return nil, err }
           }' service/worker/dlq/workflow.go
           sed -i '/resp, err := c.historyClient.DeleteDLQTasks/i\            if err := beforeDelete(ctx, params.MaxMessageID); err != nil { return nil, err }
-          /_, err := taskClient.AddTasks(/,/^\s*})$/ { /^\s*})$/a\            recordAdd(ctx, err)
+          /_, err := taskClient.AddTasks(/i\            if err := beforeAdd(ctx, batch[0].Blob.Data); err != nil { return err }
+          /_, err := taskClient.AddTasks(/,/^\s*})$/ { /^\s*})$/a\            err = recordAdd(ctx, batch[0].Blob.Data, err)
           }' service/worker/dlq/workflow.go
           grep -F 'beforeDelete(ctx, params.MaxMessageID)' service/worker/dlq/workflow.go
-          grep -F 'recordAdd(ctx, err)' service/worker/dlq/workflow.go
+          grep -F 'err = recordAdd(ctx, batch[0].Blob.Data, err)' service/worker/dlq/workflow.go
           grep -F 'waitForReplacement(ctx, nextPageToken)' service/worker/dlq/workflow.go
           go build -tags disable_grpc_modules -ldflags="-s -w" -o "$RUNNER_TEMP/visibility-companions" ./cmd/server
           cp ../evals/visibility/redrive.go.inc "$RUNNER_TEMP/redrive.go"
