@@ -132,7 +132,8 @@ pub(in crate::engine) async fn reject_unmatched(
     ) {
         return Err(failed("missing target"));
     }
-    let edits: [(&str, fn(&mut StartWorkflowExecutionRequest)); 7] = [
+    type Edit = fn(&mut StartWorkflowExecutionRequest);
+    let edits: [(&str, Edit); 7] = [
         ("request", |r| r.request_id.push_str("-other")),
         ("type", |r| r.workflow_type = None),
         ("queue", |r| r.task_queue = None),
