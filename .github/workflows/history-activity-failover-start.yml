@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return, tiered-swap-return-fresh, tiered-swap-return-low, tiered-swap-partial, tiered-swap-partial-buffered]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2, tiered-swap, tiered-swap-unacked, tiered-swap-high, tiered-swap-both, tiered-swap-return, tiered-swap-return-fresh, tiered-swap-return-low, tiered-swap-partial, tiered-swap-partial-buffered, tiered-swap-partial-processed]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -148,7 +148,8 @@ jobs:
       CANCEL_FRESH: ${{ inputs.cancellation_stream == 'tiered-swap-return-fresh' }}
       CANCEL_FRESH_LOW: ${{ inputs.cancellation_stream == 'tiered-swap-return-low' || startsWith(inputs.cancellation_stream, 'tiered-swap-partial') }}
       CANCEL_PARTIAL: ${{ startsWith(inputs.cancellation_stream, 'tiered-swap-partial') }}
-      CANCEL_BUFFERED: ${{ inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-swap-partial-buffered' }}
+      CANCEL_BUFFERED: ${{ inputs.probe == 'rollback' && (inputs.cancellation_stream == 'tiered-swap-partial-buffered' || inputs.cancellation_stream == 'tiered-swap-partial-processed') }}
+      CANCEL_PROCESSED: ${{ inputs.cancellation_stream == 'tiered-swap-partial-processed' }}
       CANCEL_GO_CONTROL: ${{ matrix.peers == 'go_control' }}
       CANCEL_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-unacked' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}
       CANCEL_HIGH_UNACKED: ${{ inputs.cancellation_stream == 'tiered-swap-high' || inputs.cancellation_stream == 'tiered-swap-both' || matrix.remaining != '' }}

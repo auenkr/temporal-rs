@@ -13,8 +13,11 @@ import (
 	api "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
 	enums "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	replication "go.temporal.io/server/api/replication/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -27,6 +30,7 @@ func bufferedLow() bool {
 }
 
 type freshMigration struct {
+	highFloor int64
 	sentHigh  atomic.Int64
 	shutdown  atomic.Int64
 	history   atomic.Pointer[replication.ReplicationTask]
@@ -78,14 +82,52 @@ func (fresh *freshMigration) replayHistory() bool {
 	return bufferedLow() && fresh.shutdown.Load() <= fresh.history.Load().GetSourceTaskId()
 }
 
+func senderHigh(ctx context.Context, client historyservice.HistoryServiceClient) (int64, error) {
+	status, err := client.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{"active"}})
+	if err != nil {
+		return 0, err
+	}
+	for _, shard := range status.Shards {
+		if shard.ShardId == 1 && shard.RemoteClusters["active"] != nil {
+			return shard.RemoteClusters["active"].AckedTaskId + 1, nil
+		}
+	}
+	return 0, fmt.Errorf("missing sender shard 1 active ACK status")
+}
+
 func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFixture, owner, passive *restoreCluster, held, advanced int, generation int64, middle *[3]int64) error {
 	fresh := &freshMigration{}
+	var client historyservice.HistoryServiceClient
+	if bufferedLow() && os.Getenv("CANCEL_PROCESSED") == "true" {
+		conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		client = historyservice.NewHistoryServiceClient(conn)
+		fresh.highFloor = middle[advanced]
+		before, err := senderHigh(ctx, client)
+		if err != nil || before > fresh.highFloor {
+			return fmt.Errorf("unexpected initial sender HIGH=%d checkpoint=%v: %v", before, *middle, err)
+		}
+		fmt.Printf("sender initial HIGH minimum=%d gate=%d\n", before, fresh.highFloor)
+	}
 	low.migration.Store(fresh)
 	var source cancelLow
 	if err := source.generateTasks(ctx, owner, passive, fixture, middle[advanced]); err != nil {
 		return err
 	}
+	if client != nil && (source.task.Load() < fresh.highFloor || source.hsm.Load() != source.task.Load()+1) {
+		return fmt.Errorf("cannot isolate partial ACK for tasks %d,%d", source.task.Load(), source.hsm.Load())
+	}
 	return awaitRestoreFor(ctx, 45*time.Second, "fresh LOW migration processed before return", func(call context.Context) error {
+		if client != nil {
+			high, err := senderHigh(call, client)
+			if err != nil || high <= source.hsm.Load() || high > fresh.sentHigh.Load() {
+				return fmt.Errorf("sender HIGH minimum=%d sent=%d partial LOW=%d: %v", high, fresh.sentHigh.Load(), source.hsm.Load(), err)
+			}
+			fmt.Printf("sender processed HIGH minimum=%d with partial LOW=%d\n", high, source.hsm.Load())
+		}
 		current, ids, err := reverseLanes(call)
 		boundary := middle[held]
 		if partialLow() {

@@ -375,6 +375,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if unacked && trace.low.holdAck(state, previous) {
 					continue
 				}
+				if fresh := trace.low.migration.Load(); unacked && fresh != nil && fresh.highFloor != 0 && !trace.low.returned.Load() &&
+					state.GetHighPriorityState().GetInclusiveLowWatermark() > fresh.highFloor {
+					history := fresh.history.Load()
+					if history == nil || state.GetLowPriorityState().GetInclusiveLowWatermark() != history.SourceTaskId+1 {
+						continue
+					}
+				}
 				if up.Send(req) != nil {
 					return
 				}
