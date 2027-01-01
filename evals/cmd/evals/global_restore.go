@@ -1299,7 +1299,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 							return err
 						}
 						if os.Getenv("RAW_BOOTSTRAP") == "true" {
-							if os.Getenv("RAW_FIXED_GO") == "true" {
+							if os.Getenv("RAW_FIXED_GO") == "true" || os.Getenv("RAW_SWAP_BOTH") == "true" {
 								standby.terminal.reverse.senderPID = standby.peers[0].Process.Pid
 								if err := standby.terminal.reverse.checkSender(standby, "before-chain"); err != nil {
 									return err

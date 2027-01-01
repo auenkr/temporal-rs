@@ -223,8 +223,23 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 		return fmt.Errorf("middle outage advanced blocked LOW target=%d low=%d sample=%+v: %v", target, low, s, err)
 	}
 	if os.Getenv("RAW_SWAP_RECEIVER") == "true" {
+		both := os.Getenv("RAW_SWAP_BOTH") == "true"
+		first := os.Getenv("RAW_SENDER_FIRST") == "true"
+		if both && first {
+			if err := r.swapSender(ctx, standby, early, target); err != nil {
+				return err
+			}
+		}
 		if err := r.swapDuringOutage(ctx, standby, early, target, s.persisted); err != nil {
 			return err
+		}
+		if both && !first {
+			if os.Getenv("RAW_SWAP_TO_RUST") != "true" {
+				early, target = false, r.task.Load()
+			}
+			if err := r.swapSender(ctx, standby, early, target); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := r.input.Write([]byte{4}); err != nil {
@@ -258,16 +273,22 @@ func (r *rawProcess) releasePredecessors(ctx context.Context) error {
 }
 
 func (r *rawProcess) checkSender(standby *restoreCluster, stage string) error {
-	if os.Getenv("RAW_FIXED_GO") != "true" {
+	if os.Getenv("RAW_FIXED_GO") != "true" && os.Getenv("RAW_SWAP_BOTH") != "true" {
 		return nil
 	}
-	if r.senderPID <= 0 || standby.peers[0] == nil || standby.peers[0].Process.Pid != r.senderPID {
-		return fmt.Errorf("Go sender changed during %s", stage)
+	if r.sender == "" {
+		r.sender = "go"
+		if os.Getenv("RAW_FIXED_GO") != "true" {
+			r.sender = "rust"
+		}
 	}
-	if _, err := verifiedExecutable(r.senderPID, "go"); err != nil {
+	if r.senderPID <= 0 || standby.peers[0] == nil || standby.peers[0].Process.Pid != r.senderPID {
+		return fmt.Errorf("sender changed during %s", stage)
+	}
+	if _, err := verifiedExecutable(r.senderPID, r.sender); err != nil {
 		return err
 	}
-	fmt.Printf("bootstrap fixed Go sender stage=%s pid=%d\n", stage, r.senderPID)
+	fmt.Printf("bootstrap sender=%s stage=%s pid=%d\n", r.sender, stage, r.senderPID)
 	return nil
 }
 
@@ -295,6 +316,7 @@ func (r *rawProcess) swapDuringOutage(ctx context.Context, standby *restoreClust
 	if err != nil || before <= 0 || stopped.persisted < before || stopped.persisted > target || r.maxLow.Load() > target {
 		return fmt.Errorf("unsafe stopped receiver before=%d stopped=%d target=%d: %v", before, stopped.persisted, target, err)
 	}
+	r.swapReady.Store(false)
 	if _, err := r.input.Write([]byte{5}); err != nil {
 		return err
 	}
@@ -351,4 +373,77 @@ func (r *rawProcess) swapDuringOutage(ctx context.Context, standby *restoreClust
 	}
 	fmt.Printf("bootstrap automatic replacement %s->%s blocked=%d persisted=%d maxLow=%d sourceStillUnavailable=true\n", from, to, target, after.persisted, r.maxLow.Load())
 	return r.checkSender(standby, "replacement")
+}
+
+// Leave the receiver and relay running. Only the sender's own reader may
+// supply the blocked task again after the new History process takes over.
+func (r *rawProcess) swapSender(ctx context.Context, standby *restoreCluster, absent bool, target int64) error {
+	if err := r.checkSender(standby, "sender-stop"); err != nil {
+		return err
+	}
+	from, to := r.sender, "go"
+	if os.Getenv("RAW_SWAP_TO_RUST") == "true" {
+		to = "rust"
+	}
+	before, err := r.sample(ctx, standby, r.live.Load())
+	if err != nil || before.persisted <= 0 || before.persisted > target || r.maxLow.Load() > target {
+		return fmt.Errorf("unsafe sender before=%d target=%d: %v", before.persisted, target, err)
+	}
+	old := standby.peers[0]
+	if err := stopRestoreServer(old); err != nil {
+		return fmt.Errorf("graceful sender shutdown: %w", err)
+	}
+	standby.peers[0] = nil
+	stopped, err := r.sample(ctx, standby, nil)
+	if err != nil || stopped.persisted < before.persisted || stopped.persisted > target || r.maxLow.Load() > target {
+		return fmt.Errorf("unsafe sender stopped=%d target=%d: %v", stopped.persisted, target, err)
+	}
+	r.swapReady.Store(false)
+	if _, err := r.input.Write([]byte{5}); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "sender exit observed", func(context.Context) error {
+		if !r.swapReady.Load() {
+			return fmt.Errorf("waiting for relay stream boundary")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	next, err := standby.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), "outage-sender", "history")
+	if err != nil {
+		return err
+	}
+	standby.peers[0] = next
+	r.sender, r.senderPID = to, next.Process.Pid
+	if r.senderPID == old.Process.Pid {
+		return fmt.Errorf("unchanged sender PID")
+	}
+	if err := r.checkSender(standby, "sender-start"); err != nil {
+		return err
+	}
+	fmt.Printf("bootstrap sender swap %s->%s pid=%d->%d before=%d stopped=%d blocked=%d\n", from, to, old.Process.Pid, r.senderPID, before.persisted, stopped.persisted, target)
+	if err := awaitRestore(ctx, "sender automatic LOW redelivery", func(context.Context) error {
+		failure := r.failed.Load()
+		if _, ok := r.redeliver.Load(target); !ok || failure == nil || failure.Run != r.bootstrap.middle.run.RunId {
+			return fmt.Errorf("waiting for sender task %d and failed middle read", target)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if absent {
+		if err := r.bootstrap.absent(ctx); err != nil {
+			return err
+		}
+	} else if err := r.bootstrap.verifyFirst(ctx, true); err != nil {
+		return err
+	}
+	after, err := r.sample(ctx, standby, r.live.Load())
+	if err != nil || after.persisted < stopped.persisted || after.persisted > target || r.maxLow.Load() > target {
+		return fmt.Errorf("unsafe sender persisted=%d target=%d maxLow=%d: %v", after.persisted, target, r.maxLow.Load(), err)
+	}
+	event, _ := r.redeliver.Load(target)
+	fmt.Printf("bootstrap automatic sender %s->%s stream=%d blocked=%d persisted=%d maxLow=%d sourceStillUnavailable=true\n", from, to, event.(*rawReport).Stream, target, after.persisted, r.maxLow.Load())
+	return nil
 }

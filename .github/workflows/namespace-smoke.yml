@@ -493,6 +493,8 @@ jobs:
           RAW_SWAP_RECEIVER: ${{ contains(inputs.fixture, '-three-outage-swap-') }}
           RAW_FIXED_GO: ${{ contains(inputs.fixture, '-go-source-') && contains(inputs.fixture, '-three-outage-swap-') }}
           RAW_SWAP_TO_RUST: ${{ contains(inputs.fixture, '-three-outage-swap-rust-') }}
+          RAW_SWAP_BOTH: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-source-both-') }}
+          RAW_SENDER_FIRST: ${{ contains(inputs.fixture, '-source-both-sender-first-') }}
           RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}
           RAW_ACTIVITY_PROPAGATE: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-') }}
           RAW_ACTIVITY_EXHAUSTED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-') }}
