@@ -155,3 +155,13 @@ All 1,288 workflows passed exact receipt, history, cleanup and restart checks.
 The [replenishment experiment](matching-poll-metrics.md#distinct-weighted-victims-during-bounded-replenishment-2027-01-01)
 adds one workflow per four receipts for 24 waves. Sustained overload and
 abrupt sticky retirement remain unverified.
+
+### Capped overload after graceful replacement, 2027-01-01
+
+[Actions 53088782011](https://github.com/auenkr/temporal-rs/actions/runs/53088782011)
+verified SQL-backed backlog growth from 117 to 141 in both weight orders
+for each graceful pairing. Returning and fresh keys matched Go at receipt
+positions 101 and 102 before the last 20 hot arrivals. All 2,056 workflows
+passed exact delivery, cleanup and restart checks. The [overload test](matching-poll-metrics.md#bounded-overload-with-weighted-probes-2027-01-01)
+uses 24 bounded waves and leaves indefinite overload and abrupt sticky
+retirement unverified.
