@@ -262,3 +262,28 @@ unknown and three confirmed. Recovery yielded four confirmed, zero unknown,
 six remaining and one external. All fifteen histories matched, including
 the original and replacement as separate runs. The read allowlist and four
 Worker dispatches held. No Rust compatibility change was warranted.
+
+## Stable Rust History control
+
+[Run 53088909254](https://github.com/auenkr/temporal-rs/actions/runs/53088909254)
+passed all four jobs at `62715e9880001b98a8d621531c8225ba79432c0f`.
+Each job ran Go → Rust and Rust → Go Frontend continuations. Rollback and
+lost acknowledgement each ran on stable Rust History (`grgr`) and pinned
+Go History (`gggr`). The launcher verified process executables and the
+checker required unchanged History, Matching and Worker PIDs across swaps.
+Matching stayed Go. The History service never changed within a job.
+
+All eight continuations had page ends `[2, 3, 4, 6, 7, 9, 9]` and cancellation
+event five. Both engines preserved three confirmed and one unknown until
+restoration, then four confirmed and zero unknown. Six remaining and one
+external were unchanged. Exact comparison used each job's own closed run
+and pre-reuse snapshot because independent jobs have distinct run IDs and
+timestamps. Both readers agreed on fifteen histories within each job.
+The replacement earned no credit, and read-only reconciliation added no
+Worker dispatch or mutating API call. No runtime change was needed.
+
+For the manual workflow, `rust_history` defaults off. Enable it to select
+Rust History and both token directions for the two oversized cases. For
+the Go control enable only `cross_frontend_history`. Other scenarios keep
+their original topology. The synthetic outage and external fence described
+above still apply. This does not exercise History replacement mid-read.
