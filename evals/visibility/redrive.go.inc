@@ -990,7 +990,7 @@ func startWorkflow(id, value, count string) {
 	defer done()
 	number, err := strconv.ParseInt(count, 10, 64)
 	check(err)
-	reply, err := client.StartWorkflowExecution(ctx, &frontend.StartWorkflowExecutionRequest{
+	request := &frontend.StartWorkflowExecutionRequest{
 		Namespace: "local", WorkflowId: id, WorkflowType: &api.WorkflowType{Name: "visibility-eval"},
 		TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
 		Identity:  "visibility-eval", RequestId: "visibility-start-" + id,
@@ -998,7 +998,13 @@ func startWorkflow(id, value, count string) {
 			"EvalRoute": sadefs.MustEncodeValue(value, enum.INDEXED_VALUE_TYPE_KEYWORD),
 			"EvalCount": sadefs.MustEncodeValue(number, enum.INDEXED_VALUE_TYPE_INT),
 		}},
-	})
+	}
+	reply, err := client.StartWorkflowExecution(ctx, request)
+	// The Frontend hears of a new History host a moment after it serves. The request ID stays the same.
+	for status.Code(err) == codes.Unavailable && ctx.Err() == nil {
+		time.Sleep(200 * time.Millisecond)
+		reply, err = client.StartWorkflowExecution(ctx, request)
+	}
 	check(err)
 	fmt.Println(id + "~" + reply.RunId)
 }

@@ -320,7 +320,7 @@ Not covered: shadow deadlines through a proxying Frontend, multi-node clusters, 
 
 ### Changes under pending writes, registrations and the DLQ
 
-`evals/visibility/transitions.py` runs Go→Go, Go→Rust, Rust→Go and Rust→Rust on the same rows, one owner after the other, and requires equal traces. Its groups are `inflight`, `registration`, `public` and `bootstrap`, one job each.
+`evals/visibility/transitions.py` runs Go→Go, Go→Rust, Rust→Go and Rust→Rust on the same rows, one owner after the other, and requires equal traces. Its groups are `inflight`, `registration`, `public`, `bootstrap`, `closed` and `connections`, one job each.
 
 A write reads `system.secondaryVisibilityWritingMode` once, when it starts:
 
@@ -339,10 +339,30 @@ Conflicting types of one attribute, where the secondary cannot decode the value:
 |---|---|---|
 | Mode changed back to `dual` after `off` or `on` | No | Refresh the workflow tasks (History `RefreshWorkflowTasks`, as `tdbg workflow refresh-tasks`) while in `dual`, or wait for a later write of the workflow |
 | Write rejected, and the mode then excludes that store | No | The same |
+| Workflow closed while a store was excluded | No | The same refresh. It also works for closed workflows, as long as retention has not removed them |
+| Workflow deleted while a store was excluded | No. The record stays in that store and public queries still find it there | Admin `DeleteWorkflowExecution` (`tdbg workflow delete`) while in `dual`. A refresh returns NotFound |
+| Connection lost, and the mode then excludes that store | Yes, while the same History process runs and the store comes back | The refresh above if the process stopped first |
+| Bulk refused with 400 or 413, and the mode then excludes that store | No | The refresh above |
 | Conflicting type, task still pending | Yes, once the registration is repaired | None |
 | Conflicting type, task in the DLQ | No | Repair the registration, then merge the DLQ. A later write of the workflow also repairs its document |
 
-Refreshing made both documents of three running workflows equal, including their versions. Closed workflows were not tested. A DLQ task that is enqueued after a newer write does not replace the newer values.
+Refreshing made both documents of three running workflows equal, including their versions. Closed ones became equal too, and so did public list and count answers from both stores. Merging DLQ tasks did not change a record that was closed later, and did not bring back a deleted workflow. A DLQ task that is enqueued after a newer write does not replace the newer values.
+
+#### Lost bulk connections
+
+Go's bulk client keeps a bulk that failed as a whole. The task gets a NACK after the retries of the call (up to about 20 s) and retries with the current mode. The kept bulk goes out again with the next one or the next flush, to the store selected first. Rust dropped it. So after an outage during `dual` to `off`, the secondary stayed stale forever in Rust but not in Go. [Run 53196866885](https://github.com/auenkr/temporal-rs/actions/runs/53196866885) shows it. `elasticsearch/processor.rs` now keeps undelivered bulks.
+
+- A kept write is only in memory. It is lost when the process stops, in both languages.
+- Without responses, repeated writes and deletions change nothing, thanks to external versions.
+- A write kept for a workflow that was deleted in `off` leaves a record in the secondary, in both languages. This is the orphan of the table above.
+- Elasticsearch forgets a deletion after `index.gc_deletes` (60 s). A write kept longer than that, while its deletion already went through another worker, could recreate the record. This follows from the sources for both languages and is not tested.
+
+Rust deliberately differs in two ways:
+
+- Go also keeps a bulk refused with 400 or 413. Each later bulk contains it and is refused too, so the worker is blocked until a restart. Rust drops a refused bulk, including valid writes in it. Their tasks retry.
+- A Rust worker keeps a retried task once. It takes no more writes when it holds 1,000 undelivered ones (or `worker.ESProcessorBulkActions` if larger), or `worker.ESProcessorBulkSize` bytes, and tries again every 5 s. Go waits for an active connection after a lost one, but has no such limit for 503 answers.
+
+`evals/visibility/outage.go.inc` compares both processors on lost connections, 503, 400 and 413.
 
 #### Search attribute registration
 
@@ -369,4 +389,9 @@ The `bootstrap` group forces the order without History: an `EXCLUSIVE` table loc
 - [Run 53188154553](https://github.com/auenkr/temporal-rs/actions/runs/53188154553) passed every job at `302cd125014d2b2e35b004a955dfeb4a4b0a61cf`, before the startup fix: in-flight writes, registrations with the DLQ, the public Frontend, and the older single-store, TLS, dual-store and lost-response comparison.
 - [Run 53189668825](https://github.com/auenkr/temporal-rs/actions/runs/53189668825) passed every job at `309f88fc200a97d278fa19fa6777171c5f7746fa`, with the startup fix (`3228c4511`) and the `bootstrap` group. As the second server, Go exited in both pairs and joined after a restart. Rust went on in both pairs. The row of the first server was unchanged, and the other shard count was reported each time.
 
-Not covered: backfill of closed workflows, bulk writes whose connection is lost while the mode changes, a concurrent first start on Cassandra or MySQL, servers that update an existing metadata row at the same time, multi-node clusters, and AWS request signing.
+- [Run 53196087376](https://github.com/auenkr/temporal-rs/actions/runs/53196087376) passed all 10 jobs at `54f49950be7fb847d2c3f190661640dd6250cf3a`, formatting only.
+- [Run 53196866885](https://github.com/auenkr/temporal-rs/actions/runs/53196866885) at `46c1a25663a5ee8e9a6601a765e1aedbc4a967a5`, before the processor fix: `closed` passed for all four pairs. `connections` failed for Go→Rust and Rust→Go because of the dropped bulk. Rust→Rust exited at startup, when two processes updated the existing metadata row at once. The other 10 jobs passed.
+- [Run 53200136345](https://github.com/auenkr/temporal-rs/actions/runs/53200136345) at `35c00f49bb47f1a59a53408822f5e7f6af180b2b`, with the fix: `connections` passed for all four pairs, and so did the outage comparison in `compare`. `closed` failed for Rust→Go only, because the fixture sent a request before the Frontend knew the new History host.
+- Runs 53196934594, 53199484426 and 53200093509 were cancelled before any job started, and prove nothing.
+
+Not covered: a kept write that outlives the deletion tombstone, the limit of 1,000 kept writes in a live server, a concurrent first start on Cassandra or MySQL, servers that update an existing metadata row at the same time, multi-node clusters, and AWS request signing.

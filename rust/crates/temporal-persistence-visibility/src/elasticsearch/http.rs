@@ -184,9 +184,7 @@ impl BulkTransport for HttpBulkTransport {
         if self.gzip {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             // Writes to memory do not fail.
-            encoder
-                .write_all(&body)
-                .map_err(|_| BulkFailure::Refused)?;
+            encoder.write_all(&body).map_err(|_| BulkFailure::Refused)?;
             body = encoder.finish().map_err(|_| BulkFailure::Refused)?;
         }
         let mut attempt = 1;

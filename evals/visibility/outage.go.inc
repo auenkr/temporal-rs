@@ -66,7 +66,7 @@ func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func TestVisibilityOutage(t *testing.T) {
 	const kept, blocked, dropped = "NACK ACK: first | first,second", "NACK NACK: first | first,second", "NACK ACK: first | second"
 	for name, test := range map[string]struct {
-		status   int
+		status    int
 		go_, rust string
 	}{
 		"disconnect": {0, kept, kept},
