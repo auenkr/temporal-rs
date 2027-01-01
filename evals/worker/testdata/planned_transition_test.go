@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
 	deployment "go.temporal.io/api/deployment/v1"
@@ -22,8 +24,10 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	m "go.temporal.io/server/api/matchingservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -36,6 +40,16 @@ func TestPlannedTransition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
+	pickup := os.Getenv("TRANSITION_SCOPE") == "start-to-close"
+	const executionLimit = 25 * time.Second
+	startExpiry := os.Getenv("TRANSITION_SCOPE") == "queued-start-timeout"
+	const startLimit = 20 * time.Second
+	expiry := startExpiry || os.Getenv("TRANSITION_SCOPE") == "queued-expiry"
+	const closeLimit = 55 * time.Second
+	queued := expiry || os.Getenv("TRANSITION_SCOPE") == "queued-cancel"
+	if queued || pickup {
+		t.Setenv("DYNAMIC_CONFIG", "config/queued-cancel.yaml")
+	}
 	env, err := serverEnvironment()
 	require.NoError(t, err)
 	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": "go", "frontend": "go", "worker": "go"}, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
@@ -62,8 +76,8 @@ func TestPlannedTransition(t *testing.T) {
 	matching := m.NewMatchingServiceClient(conn)
 	// Force subsequent tasks through the normal queue, including after a swap.
 	worker.SetStickyWorkflowCacheSize(0)
-	cancelRetry := os.Getenv("TRANSITION_SCOPE") == "cancel-retry"
-	retry := cancelRetry || os.Getenv("TRANSITION_SCOPE") == "retry"
+	paired := queued || os.Getenv("TRANSITION_SCOPE") == "cancel-retry"
+	retry := pickup || paired || os.Getenv("TRANSITION_SCOPE") == "retry"
 	const delay = 35 * time.Second
 	const cause = "PlannedGreenFailure"
 	outage := retry || os.Getenv("TRANSITION_SCOPE") == "outage"
@@ -90,6 +104,9 @@ func TestPlannedTransition(t *testing.T) {
 				}
 				mu.Unlock()
 				if retry && build == "green" && info.Attempt == 1 {
+					if pickup {
+						return "", activity.ErrResultPending
+					}
 					return "", temporal.NewApplicationError("planned rollback", cause)
 				}
 				return identity, nil
@@ -101,13 +118,25 @@ func TestPlannedTransition(t *testing.T) {
 			}
 			options := workflow.ActivityOptions{TaskQueue: q, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: activityDeadline}
 			if retry {
-				options.WaitForCancellation = cancelRetry
+				if pickup {
+					options.StartToCloseTimeout = executionLimit
+				}
+				options.WaitForCancellation = paired && !expiry
 				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
+				if expiry && strings.HasPrefix(workflow.GetInfo(ctx).WorkflowExecution.ID, "retry-") {
+					if startExpiry {
+						options.ScheduleToStartTimeout = startLimit
+						options.RetryPolicy.MaximumAttempts = 4
+						options.RetryPolicy.BackoffCoefficient = 1
+					} else {
+						options.ScheduleToCloseTimeout = closeLimit
+					}
+				}
 			}
 			ctx = workflow.WithActivityOptions(ctx, options)
 			var actual string
 			if err := workflow.ExecuteActivity(ctx, "RouteActivity").Get(ctx, &actual); err != nil {
-				if cancelRetry && ctx.Err() != nil && temporal.IsCanceledError(err) {
+				if paired && !expiry && ctx.Err() != nil && temporal.IsCanceledError(err) {
 					return "", temporal.NewCanceledError()
 				}
 				return "", err
@@ -208,6 +237,7 @@ func TestPlannedTransition(t *testing.T) {
 		if retry && build == "green" {
 			want = 2
 		}
+		var scheduleID, startID int64
 		count, started, completed := 0, 0, 0
 		scheduled, dispatched, activities := 0, 0, 0
 		for _, event := range h.History.Events {
@@ -223,18 +253,36 @@ func TestPlannedTransition(t *testing.T) {
 			}
 			if event.GetActivityTaskScheduledEventAttributes() != nil {
 				activities++
+				scheduleID = event.GetEventId()
+				if pickup {
+					a := event.GetActivityTaskScheduledEventAttributes()
+					require.Equal(t, executionLimit, a.GetStartToCloseTimeout().AsDuration())
+					require.Equal(t, activityDeadline, a.GetScheduleToCloseTimeout().AsDuration())
+					require.EqualValues(t, 2, a.GetRetryPolicy().GetMaximumAttempts())
+				}
 			}
 			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 				started++
 				require.Equal(t, result, a.GetIdentity())
 				require.EqualValues(t, want, a.GetAttempt())
-				if want == 2 {
+				if pickup {
+					startID = event.GetEventId()
+					require.Equal(t, scheduleID, a.GetScheduledEventId())
+				}
+				if pickup && want == 2 {
+					require.Equal(t, enums.TIMEOUT_TYPE_START_TO_CLOSE, a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+					require.Nil(t, a.GetLastFailure().GetCause())
+				} else if want == 2 {
 					require.Equal(t, cause, a.GetLastFailure().GetApplicationFailureInfo().GetType())
 					require.Equal(t, "planned rollback", a.GetLastFailure().GetMessage())
 				}
 			}
 			if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
 				completed++
+				if pickup {
+					require.Equal(t, scheduleID, a.GetScheduledEventId())
+					require.Equal(t, startID, a.GetStartedEventId())
+				}
 				require.Equal(t, result, a.GetIdentity())
 			}
 			if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
@@ -342,13 +390,19 @@ func TestPlannedTransition(t *testing.T) {
 		}
 		if retry {
 			ramp(75)
+			var db *pgx.Conn
+			if queued || pickup {
+				db, err = pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/"+os.Getenv("DBNAME")+"?sslmode=disable")
+				require.NoError(t, err)
+				defer db.Close(ctx)
+			}
 			var held, controls [2]client.WorkflowRun
 			expected := map[string][]string{}
 			for i := range held {
 				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("retry-%d", i), 0, 75))
 				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 				expected[held[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
-				if cancelRetry {
+				if paired {
 					controls[i] = start("ExistingPinned", selectID(fmt.Sprintf("control-%d", i), 0, 75))
 					check(controls[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 					expected[controls[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
@@ -360,14 +414,52 @@ func TestPlannedTransition(t *testing.T) {
 				setRoute(target, 0)
 				run := held[phase]
 				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
-				var due time.Time
+				var due, firstStart time.Time
+				if pickup {
+					running := func() bool {
+						d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
+						if e != nil || len(d.PendingActivities) != 1 || attempts(run) != 1 {
+							return false
+						}
+						a := d.PendingActivities[0]
+						v := d.GetWorkflowExecutionInfo().GetVersioningInfo()
+						if a.GetState() != enums.PENDING_ACTIVITY_STATE_STARTED || a.GetAttempt() != 1 || a.GetLastWorkerIdentity() != "private-green" || a.GetLastStartedTime() == nil || v.GetBehavior() != enums.VERSIONING_BEHAVIOR_PINNED || v.GetDeploymentVersion().GetBuildId() != "green" {
+							return false
+						}
+						if firstStart.IsZero() {
+							firstStart = a.GetLastStartedTime().AsTime()
+						}
+						return firstStart.Equal(a.GetLastStartedTime().AsTime()) && time.Now().Before(firstStart.Add(executionLimit))
+					}
+					require.Eventually(t, running, 15*time.Second, 100*time.Millisecond, "green attempt one picked up")
+					owner = map[string]string{"go": "rust", "rust": "go"}[owner]
+					require.NoError(t, c.SwapMatching(ctx, owner))
+					verifyRoute(target, 0)
+					require.True(t, running())
+					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-running-%d", phase), 0, 75))
+					expected[blue.GetRunID()] = []string{"private-blue/1"}
+					record(phase*2+1, 0, blue, "blue", false)
+					require.True(t, running())
+					t.Logf("phase=%d owner=%s target=%q green started=%s blue completed during attempt one", phase, owner, target, firstStart)
+				}
 				pendingRun := func(run client.WorkflowRun, backoff bool, due *time.Time) bool {
 					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
 					if e != nil || len(d.PendingActivities) != 1 || attempts(run) != 1 {
 						return false
 					}
 					a := d.PendingActivities[0]
-					if a.GetState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || a.GetAttempt() != 2 || a.GetMaximumAttempts() != 2 || a.GetLastWorkerIdentity() != "private-green" || a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
+					maxAttempts := int32(2)
+					if startExpiry && run.GetRunID() == held[phase].GetRunID() {
+						maxAttempts = 4
+					}
+					if a.GetState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || a.GetAttempt() != 2 || a.GetMaximumAttempts() != maxAttempts || a.GetLastWorkerIdentity() != "private-green" {
+						return false
+					}
+					if pickup {
+						if a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_START_TO_CLOSE || time.Now().Before(firstStart.Add(executionLimit-time.Millisecond)) {
+							return false
+						}
+					} else if a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
 						return false
 					}
 					if !backoff {
@@ -384,25 +476,106 @@ func TestPlannedTransition(t *testing.T) {
 				}
 				var controlDue time.Time
 				pending := func(backoff bool) bool { return pendingRun(run, backoff, &due) }
-				if cancelRetry {
+				if paired {
 					control := controls[phase]
 					require.NoError(t, cli.SignalWorkflow(ctx, control.GetID(), control.GetRunID(), "release", true))
 					require.Eventually(t, func() bool { return pendingRun(control, true, &controlDue) }, 15*time.Second, 100*time.Millisecond)
 				}
-				require.Eventually(t, func() bool { return pending(true) }, 15*time.Second, 100*time.Millisecond, "scheduled retry")
+				retryWait := 15 * time.Second
+				if pickup {
+					retryWait += executionLimit
+				}
+				require.Eventually(t, func() bool { return pending(true) }, retryWait, 100*time.Millisecond, "scheduled retry")
 				stopGreen()
 				require.True(t, pending(true))
+				if pickup {
+					h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
+					require.NoError(t, e)
+					require.Empty(t, h.NextPageToken)
+					var id int64
+					for _, ev := range h.History.Events {
+						if ev.GetActivityTaskScheduledEventAttributes() != nil {
+							id = ev.GetEventId()
+						}
+					}
+					require.Positive(t, id)
+					rows := func() map[string]string {
+						return retryRows(ctx, t, db, desc.NamespaceInfo.Id, q, map[string]int64{run.GetRunID(): id}, map[string]client.WorkflowRun{run.GetRunID(): run}, map[string]time.Time{run.GetRunID(): due})
+					}
+					require.Eventually(t, func() bool { return pending(false) }, delay+5*time.Second, 250*time.Millisecond)
+					until := time.Now().Add(20 * time.Second)
+					for len(rows()) == 0 {
+						require.True(t, time.Now().Before(until), "retry row missing")
+						time.Sleep(250 * time.Millisecond)
+					}
+					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-after-timeout-%d", phase), 0, 75))
+					expected[blue.GetRunID()] = []string{"private-blue/1"}
+					record(phase*2+2, 0, blue, "blue", false)
+					require.True(t, pending(false))
+					require.Len(t, rows(), 1)
+					greenWorker = launch("green", false)
+					actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					until = time.Now().Add(30 * time.Second)
+					for len(rows()) != 0 {
+						require.True(t, time.Now().Before(until), "retry row not drained")
+						time.Sleep(250 * time.Millisecond)
+					}
+					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
+					require.NoError(t, e)
+					require.Empty(t, d.PendingActivities)
+					require.Never(t, func() bool { return attempts(run) != 2 }, 3*time.Second, 100*time.Millisecond)
+					_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d prior=START_TO_CLOSE drained=1\n", phase, run.GetID(), actual, attempts(run))
+					require.NoError(t, err)
+					continue
+				}
+				var snapshot map[string]string
+				scheduleIDs := map[string]int64{}
+				readRows := func() map[string]string {
+					control := controls[phase]
+					return retryRows(ctx, t, db, desc.NamespaceInfo.Id, q, scheduleIDs, map[string]client.WorkflowRun{run.GetRunID(): run, control.GetRunID(): control}, map[string]time.Time{run.GetRunID(): due, control.GetRunID(): controlDue})
+				}
+				waitRows := func(n int) map[string]string {
+					until := time.Now().Add(30 * time.Second)
+					for {
+						rows := readRows()
+						if len(rows) == n {
+							return rows
+						}
+						require.True(t, time.Now().Before(until), "expected %d persisted retries, got %v", n, rows)
+						time.Sleep(250 * time.Millisecond)
+					}
+				}
+				if queued {
+					for _, r := range []client.WorkflowRun{run, controls[phase]} {
+						h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(r)})
+						require.NoError(t, e)
+						for _, ev := range h.History.Events {
+							if ev.GetActivityTaskScheduledEventAttributes() != nil {
+								scheduleIDs[r.GetRunID()] = ev.GetEventId()
+							}
+						}
+						require.Positive(t, scheduleIDs[r.GetRunID()])
+					}
+					require.Eventually(t, func() bool { return pending(false) && pendingRun(controls[phase], false, &controlDue) }, delay+5*time.Second, 250*time.Millisecond)
+					snapshot = waitRows(2)
+					t.Logf("phase=%d durable retry rows before swap %v", phase, snapshot)
+				}
 				owner = map[string]string{"go": "rust", "rust": "go"}[owner]
 				require.NoError(t, c.SwapMatching(ctx, owner))
 				verifyRoute(target, 0)
-				require.True(t, pending(true), "swap must finish during backoff")
-				if cancelRetry {
+				require.True(t, pending(!queued))
+				if queued {
+					require.Equal(t, snapshot, readRows())
+					require.True(t, pendingRun(controls[phase], false, &controlDue))
+				}
+				if paired && !expiry {
 					require.NoError(t, cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()))
-					require.True(t, pending(true))
+					require.True(t, pending(!queued))
 					greenWorker = launch("green", true)
 					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_CANCELED)
 					stopGreen()
-					require.True(t, time.Now().Before(due))
+					require.Equal(t, !queued, time.Now().Before(due))
 					h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
 					require.NoError(t, e)
 					require.Empty(t, h.NextPageToken)
@@ -417,7 +590,7 @@ func TestPlannedTransition(t *testing.T) {
 							events = append(events, "scheduled")
 						}
 						if ev.GetWorkflowExecutionCancelRequestedEventAttributes() != nil {
-							require.True(t, ev.GetEventTime().AsTime().Before(due))
+							require.Equal(t, !queued, ev.GetEventTime().AsTime().Before(due))
 							events = append(events, "workflow-request")
 						}
 						if a := ev.GetActivityTaskCancelRequestedEventAttributes(); a != nil {
@@ -429,7 +602,7 @@ func TestPlannedTransition(t *testing.T) {
 							require.Equal(t, scheduled, a.GetScheduledEventId())
 							require.Equal(t, requested, a.GetLatestCancelRequestedEventId())
 							require.Zero(t, a.GetStartedEventId())
-							require.True(t, ev.GetEventTime().AsTime().Before(due))
+							require.Equal(t, !queued, ev.GetEventTime().AsTime().Before(due))
 							events = append(events, "activity-canceled")
 						}
 						if ev.GetWorkflowExecutionCanceledEventAttributes() != nil {
@@ -448,6 +621,62 @@ func TestPlannedTransition(t *testing.T) {
 					}
 				}
 				for i := 0; i < 2; i++ {
+					if expiry && i == 1 {
+						// Observe the timer in History before any green poller returns.
+						require.Eventually(t, func() bool {
+							d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
+							return e == nil && len(d.PendingActivities) == 0 && d.GetPendingWorkflowTask() != nil
+						}, closeLimit, 250*time.Millisecond, "expiry workflow task waiting")
+						h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
+						require.NoError(t, e)
+						require.Empty(t, h.NextPageToken)
+						var deadline, closeDeadline time.Time
+						timeoutType, label := enums.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, "schedule-to-close"
+						if startExpiry {
+							timeoutType, label = enums.TIMEOUT_TYPE_SCHEDULE_TO_START, "schedule-to-start"
+						}
+						var events []string
+						for _, ev := range h.History.Events {
+							if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
+								closeDeadline = ev.GetEventTime().AsTime().Add(a.GetScheduleToCloseTimeout().AsDuration())
+								if startExpiry {
+									require.Equal(t, activityDeadline, a.GetScheduleToCloseTimeout().AsDuration())
+									require.Equal(t, startLimit, a.GetScheduleToStartTimeout().AsDuration())
+									require.EqualValues(t, 4, a.GetRetryPolicy().GetMaximumAttempts())
+									deadline = due.Add(startLimit)
+								} else {
+									require.Equal(t, closeLimit, a.GetScheduleToCloseTimeout().AsDuration())
+									deadline = closeDeadline
+								}
+								events = append(events, "scheduled")
+							}
+							if a := ev.GetActivityTaskTimedOutEventAttributes(); a != nil {
+								require.Equal(t, scheduleIDs[run.GetRunID()], a.GetScheduledEventId())
+								require.Zero(t, a.GetStartedEventId())
+								require.Equal(t, enums.RETRY_STATE_TIMEOUT, a.GetRetryState())
+								f := a.GetFailure()
+								require.Equal(t, timeoutType, f.GetTimeoutFailureInfo().GetTimeoutType())
+								if startExpiry {
+									require.True(t, ev.GetEventTime().AsTime().Before(closeDeadline), "schedule-to-close must still have time remaining")
+								}
+								require.Equal(t, cause, f.GetCause().GetApplicationFailureInfo().GetType())
+								require.Equal(t, "planned rollback", f.GetCause().GetMessage())
+								require.False(t, ev.GetEventTime().AsTime().Before(deadline.Add(-time.Millisecond)))
+								events = append(events, label)
+							}
+							require.Nil(t, ev.GetActivityTaskStartedEventAttributes())
+							require.Nil(t, ev.GetActivityTaskCompletedEventAttributes())
+							require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
+							require.Nil(t, ev.GetActivityTaskCanceledEventAttributes())
+							require.Nil(t, ev.GetActivityTaskCancelRequestedEventAttributes())
+						}
+						require.Equal(t, []string{"scheduled", label}, events)
+						_, err = fmt.Fprintf(trace, "phase=%d expired=%s events=%v retry=TIMEOUT cause=%s\n", phase, run.GetID(), events, cause)
+						require.NoError(t, err)
+						pending = func(backoff bool) bool {
+							return !backoff && attempts(run) == 1 && pendingRun(controls[phase], false, &controlDue)
+						}
+					}
 					if i == 1 {
 						require.Eventually(t, func() bool { return pending(false) }, delay+5*time.Second, 250*time.Millisecond, "retry due with green offline")
 					}
@@ -456,23 +685,60 @@ func TestPlannedTransition(t *testing.T) {
 					expected[blue.GetRunID()] = []string{"private-blue/1"}
 					record(stage, 0, blue, "blue", false)
 					status := enums.WORKFLOW_EXECUTION_STATUS_RUNNING
-					if cancelRetry {
+					if paired && !expiry {
 						status = enums.WORKFLOW_EXECUTION_STATUS_CANCELED
 					}
 					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, status)
-					require.True(t, pending(i == 0))
-					t.Logf("stage=%d owner=%s target=%q backoff=%t due=%s blue completed with green offline", stage, owner, target, i == 0, due)
+					require.True(t, pending(!queued && i == 0))
+					t.Logf("stage=%d owner=%s target=%q backoff=%t due=%s blue completed with green offline", stage, owner, target, !queued && i == 0, due)
+				}
+				if expiry {
+					// Matching may discard an expired row before pollers return.
+					rows := readRows()
+					require.Equal(t, snapshot[controls[phase].GetRunID()], rows[controls[phase].GetRunID()])
+				} else if queued {
+					require.Equal(t, snapshot, readRows(), "both rows still queued before green resumes")
 				}
 				greenWorker = launch("green", false)
-				if cancelRetry {
-					canceled := run
+				if paired {
+					subject := run
+					if expiry {
+						check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_FAILED)
+					}
 					runControl := controls[phase]
 					actual := finish(runControl, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
-					require.Never(t, func() bool { return attempts(canceled) != 1 }, 3*time.Second, 100*time.Millisecond)
-					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(canceled)})
+					if queued {
+						waitRows(0)
+						_, err = fmt.Fprintf(trace, "phase=%d queued=2 unchangedAfterSwap=2 drained=2\n", phase)
+						require.NoError(t, err)
+					}
+					observe := 3 * time.Second
+					if startExpiry {
+						observe = delay + 3*time.Second
+					}
+					require.Never(t, func() bool { return attempts(subject) != 1 }, observe, 100*time.Millisecond)
+					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(subject)})
 					require.NoError(t, e)
 					require.Empty(t, d.PendingActivities)
-					_, err = fmt.Fprintf(trace, "phase=%d canceledCalls=%d control=%s calls=%d\n", phase, attempts(canceled), actual, attempts(runControl))
+					outcome := "canceled"
+					if expiry {
+						outcome = "expired"
+						h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(subject)})
+						require.NoError(t, e)
+						require.Empty(t, h.NextPageToken)
+						events := h.History.Events
+						require.NotEmpty(t, events)
+						failure := events[len(events)-1].GetWorkflowExecutionFailedEventAttributes().GetFailure().GetActivityFailureInfo()
+						require.NotNil(t, failure)
+						require.Equal(t, scheduleIDs[subject.GetRunID()], failure.GetScheduledEventId())
+						require.Equal(t, enums.RETRY_STATE_TIMEOUT, failure.GetRetryState())
+						for _, ev := range events {
+							if a := ev.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+								require.Equal(t, "private-green", a.GetIdentity())
+							}
+						}
+					}
+					_, err = fmt.Fprintf(trace, "phase=%d %sCalls=%d control=%s calls=%d\n", phase, outcome, attempts(subject), actual, attempts(runControl))
 					require.NoError(t, err)
 					continue
 				}
@@ -483,7 +749,7 @@ func TestPlannedTransition(t *testing.T) {
 			stopGreen()
 			mu.Lock()
 			defer mu.Unlock()
-			if cancelRetry {
+			if paired {
 				require.Len(t, expected, 8)
 			} else {
 				require.Len(t, expected, 6)
@@ -637,4 +903,41 @@ func TestPlannedTransition(t *testing.T) {
 		_, err = fmt.Fprintf(trace, "stage=%d pinned=blue new=green\n", i)
 		require.NoError(t, err)
 	}
+}
+
+// Read both Matching stores. A passed retry deadline alone does not prove enqueue.
+func retryRows(ctx context.Context, t *testing.T, db *pgx.Conn, ns, q string, scheduleIDs map[string]int64, runs map[string]client.WorkflowRun, deadlines map[string]time.Time) map[string]string {
+	t.Helper()
+	rows, e := db.Query(ctx, `SELECT store,task_queue_id,task_id,data FROM (
+ SELECT 'priority' AS store,task_queue_id,task_id,data FROM tasks UNION ALL
+ SELECT 'fair',task_queue_id,task_id,data FROM tasks_v2) t
+ WHERE position(convert_to($1::text,'UTF8') IN task_queue_id)>0 AND get_byte(task_queue_id,octet_length(task_queue_id)-1)=2`, q)
+	require.NoError(t, e)
+	defer rows.Close()
+	found := map[string]string{}
+	for rows.Next() {
+		var store string
+		var key, data []byte
+		var id int64
+		require.NoError(t, rows.Scan(&store, &key, &id, &data))
+		var task persistence.AllocatedTaskInfo
+		require.NoError(t, proto.Unmarshal(data, &task))
+		info := task.GetData()
+		run, ok := runs[info.GetRunId()]
+		if !ok {
+			continue
+		}
+		require.Equal(t, ns, info.GetNamespaceId())
+		require.Equal(t, run.GetID(), info.GetWorkflowId())
+		require.Equal(t, id, task.GetTaskId())
+		// A prior attempt can still be awaiting garbage collection.
+		if info.GetCreateTime().AsTime().Before(deadlines[run.GetRunID()].Add(-time.Millisecond)) {
+			continue
+		}
+		require.NotContains(t, found, run.GetRunID())
+		require.Equal(t, scheduleIDs[run.GetRunID()], info.GetScheduledEventId())
+		found[run.GetRunID()] = fmt.Sprintf("%s/%x/%d/%x", store, key, id, data)
+	}
+	require.NoError(t, rows.Err())
+	return found
 }

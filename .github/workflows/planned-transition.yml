@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [cancel-retry, retry, outage, rollback, ramp, promotion]
+        options: [start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
@@ -71,8 +71,27 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == cancel-retry ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 8
+            if [[ "$TRANSITION_SCOPE" == start-to-close ]]; then
+              test "$(wc -l < "$RESULTS/trace")" = 6
+              test "$(grep -c 'blue completed during attempt one' "$RESULTS/live.log")" = 2
+              test "$(grep -c 'worker=private-green calls=2 prior=START_TO_CLOSE drained=1' "$RESULTS/trace")" = 2
+              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
+            elif [[ "$TRANSITION_SCOPE" == queued-expiry || "$TRANSITION_SCOPE" == queued-start-timeout ]]; then
+              if [[ "$TRANSITION_SCOPE" == queued-start-timeout ]]; then
+                test "$(grep -Fc 'events=[scheduled schedule-to-start] retry=TIMEOUT' "$RESULTS/trace")" = 2
+              fi
+              test "$(wc -l < "$RESULTS/trace")" = 10
+              test "$(grep -c 'queued=2 unchangedAfterSwap=2 drained=2' "$RESULTS/trace")" = 2
+              test "$(grep -c 'retry=TIMEOUT cause=PlannedGreenFailure' "$RESULTS/trace")" = 2
+              test "$(grep -c 'expiredCalls=1 control=private-green calls=2' "$RESULTS/trace")" = 2
+              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
+            elif [[ "$TRANSITION_SCOPE" == cancel-retry || "$TRANSITION_SCOPE" == queued-cancel ]]; then
+              if [[ "$TRANSITION_SCOPE" == queued-cancel ]]; then
+                test "$(wc -l < "$RESULTS/trace")" = 10
+                test "$(grep -c 'queued=2 unchangedAfterSwap=2 drained=2' "$RESULTS/trace")" = 2
+              else
+                test "$(wc -l < "$RESULTS/trace")" = 8
+              fi
               test "$(grep -c 'blue completed with green offline' "$RESULTS/live.log")" = 4
               test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
               test "$(grep -c 'canceledCalls=1 control=private-green calls=2' "$RESULTS/trace")" = 2
