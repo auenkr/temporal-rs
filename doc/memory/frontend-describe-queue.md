@@ -328,3 +328,60 @@ after completing the fresh work. No stale token or execution appeared in
 the bounded probes, including the eight-second poll after fresh completion.
 This covers controlled routing and graceful replacement only. No runtime
 or default configuration change was indicated.
+
+## Activity FIFO gap, graceful handoff and fresh work
+
+[Run 53082539129](https://github.com/auenkr/temporal-rs/actions/runs/53082539129)
+passed candidate `7ec24149b` with driver `20e6ed322` on
+`wip/jan01-check-activity-gap`. Add EVALS_ACTIVITY_GAP=true to the gap
+restart fixture. Both pinned Go and Rust History jobs ran all four Matching
+pairings, returning to the original implementation after the first drain.
+Each of three workflows per case had its own normally routed workflow queue.
+Only the shared synthetic activity queue used the runner's child routing.
+Select the PostgreSQL child key with queue type byte 2 and check the stored
+allocation ID, workflow ID, run ID and scheduled event 5 before delivery.
+
+All eight cases produced the same observations. IDs 1 and 2 occupied child 1.
+ID 2 arrived first. Its token stayed live across replacement. Both Frontends
+reported 0/2 root/child hints and 2 in legacy and enhanced aggregates before
+and after replacement. The local identity disappeared on restart. After the
+blocking pickup and duplicate probe the public count reached zero, with only
+the root identity. Both tokens completed successfully. Each fresh write was
+ID 200001 and brought the public count from zero to one, then back to zero.
+
+| Stage | Lease | Durable ack | Stored count | Activity rows |
+| --- | --- | --- | --- | --- |
+| Gap before stop | 1 | 0 | 0 | 2 |
+| Reload and blocking pickup | 2 | 0 | 2 | 2 |
+| Public drain | 2 | 0 | 2 | 0 |
+| Graceful flush | 2 | 100000 | 0 | 0 |
+| Reopen | 3 | 100000 | 0 | 0 |
+| Fresh write | 3 | 100000 | 0 | 1 |
+| Final flush | 3 | 200001 | 0 | 0 |
+
+All 64 paired queue snapshots agreed. All 24 activities and 48 workflow
+tasks arrived on attempt one. Both listeners returned identical 11-event
+histories per run with contiguous IDs and correct scheduling, start,
+completion and close links. Original histories were rechecked after the fresh
+activity. No stale delivery appeared during the 8, 17 and 8 second deadline
+probes. This covers controlled placement and sequential graceful ownership.
+It makes no claim about sticky queues, crashes or unlimited observation.
+No service or production default changes were needed.
+
+### Schedule-to-start expiry in the activity FIFO gap
+
+[Focused Actions 53084110198](https://github.com/auenkr/temporal-rs/actions/runs/53084110198) passed candidate `c225fb43a` using runner driver `150bf63bc` and pinned Go `6f1263af4`. Set `EVALS_ACTIVITY_GAP_EXPIRY=true` alongside `EVALS_GAP_RESTART=true` and `EVALS_ACTIVITY_GAP=true` with the driver's private partition routing. The suite budget increases to 12 minutes for expiry. Go and Rust History each passed Go→Go, Go→Rust, Rust→Rust and Rust→Go Matching with both public Frontends. The synthetic child received IDs 1 and 2. The worker claimed 2 and held its token across graceful shutdown. Only ID 1 had a 30 second schedule-to-start deadline.
+
+Both Frontends returned equal protobuf histories at five events after shutdown and seven before replacement. Event 6 was ActivityTaskTimedOut linked to schedule 5 with started ID 0 and ScheduleToStart failure. Observed elapsed times were 30.0017–30.0030 seconds and retry state was Timeout. Event 7 scheduled the final workflow task. Start 8, completion 9 and workflow completion 10 closed the exact sequence. The neighbor and fresh run each had the ordinary 11 events on attempt one. Both listeners returned matching histories again after fresh work.
+
+All eight expired checkpoints retained two rows with ack 0 and stored count 2. All 16 initial Frontend snapshots showed root/child hints 0/2, legacy and enhanced totals 2 and no pollers. These initial counts are observations during reload. The eval requires convergence to zero on both listeners after the empty root poll, which returned neither the expired activity nor a duplicate neighbor. At that point rows were gone while persisted ack/count remained 0/2. Graceful flush advanced ack to 100000 with zero count and rows. Reopen stayed empty, fresh ID 200001 was the only row and the final flush reached ack 200001 with zero rows and count. Queue estimates can include expired work until Matching processes the backlog.
+
+This covers sequential graceful owners and bounded polls on disposable PostgreSQL queues. It does not establish behavior for crashes, overlapping owners or random partition selection. No service or default change was needed.
+
+### Workflow cancellation of the unstarted FIFO head
+
+[Focused Actions 53085831972](https://github.com/auenkr/temporal-rs/actions/runs/53085831972) passed candidate `74545324d` with driver `ff7058e27` and pinned Go `6f1263af4`. Enable `EVALS_ACTIVITY_GAP_CANCEL=true` with the private activity gap routing and `EVALS_GAP_RESTART=true`, `EVALS_ACTIVITY_GAP=true`. Leave expiry off. Go and Rust History each passed Go→Go, Go→Rust, Rust→Rust and Rust→Go Matching with sequential graceful owners on disposable PostgreSQL queues.
+
+With child task 2 claimed and its token held, Rust Frontend signaled the head workflow. Go Frontend returned workflow task 8 and Rust Frontend accepted its sole command requesting cancellation of activity schedule 5. Both listeners returned equal 12-event histories before shutdown. Request 10 linked to workflow task completion 9 and schedule 5. Cancellation 11 linked to request 10 and schedule 5 with started ID zero, identity `gap-cancel` and the pinned Go `ACTIVITY_ID_NOT_STARTED` payload. The workflow stayed open with task 12 scheduled while the replacement drained the stale rows. No poll returned the canceled task or a duplicate neighbor. Both listeners agreed on the final 15 events through completion 15, including after fresh work. The neighbor and fresh activity each completed on attempt one with 11 workflow history events.
+
+All eight cases showed public backlog 2 after cancellation despite stored count 0, ack 0 and two rows. After replacement both listeners still reported root/child 0/2 and legacy/enhanced 2 with no pollers. After the empty poll both reached zero and rows were gone while persisted count was 2 and ack 0. Graceful flush advanced ack to 100000 with zero count and rows. Reopening accepted fresh ID 200001 alone and final flush reached ack 200001, count 0 and zero rows. These observations cover bounded polls and controlled partition routing. No runtime or default changes were needed.
