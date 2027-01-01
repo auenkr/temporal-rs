@@ -68,7 +68,7 @@ jobs:
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
           for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
                       go_rust_failback rust_go_failback rust_rust_failback go_go_final go_rust_final rust_go_final \
-                      go_go_outage go_rust_outage rust_go_outage; do
+                      go_go_outage go_rust_outage rust_go_outage rust_rust_outage; do
             cp archival/restart.yaml "$DYNAMIC_CONFIG"
             printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
             writers=${pair%_global}
