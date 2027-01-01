@@ -429,8 +429,10 @@ func queryFrontend(ctx context.Context, client frontend.WorkflowServiceClient, l
 		cases["TemporalChangeVersion = 'handoff-2' AND TemporalScheduledById IS NULL"] = 1 - exists
 	}
 	// Pace each public list/count pair within the shared namespace quota.
-    for filter, count := range cases {
-        if removal { time.Sleep(300*time.Millisecond) }
+	for filter, count := range cases {
+		if removal {
+			time.Sleep(300 * time.Millisecond)
+		}
 		query := "ExecutionStatus = 'Running' AND " + filter
 		page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: query, PageSize: 10})
 		check(err)
