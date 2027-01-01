@@ -46,7 +46,10 @@ pub(super) fn client(config: &S3Archiver) -> Result<Client, ServiceError> {
     configured_client(config, credentials)
 }
 
-fn configured_client(config: &S3Archiver, credentials: Credentials) -> Result<Client, ServiceError> {
+fn configured_client(
+    config: &S3Archiver,
+    credentials: Credentials,
+) -> Result<Client, ServiceError> {
     let mut builder = Config::builder()
         .behavior_version_latest()
         .region(Region::new(config.region.clone()))
@@ -101,7 +104,10 @@ fn history_retry_is_operation_scoped() {
     assert_eq!(retry.max_attempts(), 3);
     let spec = retry.retry_spec().unwrap();
     assert!(spec.is_at_least(RetrySpec::V2_1));
-    assert_eq!(spec.non_throttling_initial_backoff(), Duration::from_secs(2));
+    assert_eq!(
+        spec.non_throttling_initial_backoff(),
+        Duration::from_secs(2)
+    );
     assert_eq!(
         retry.initial_backoff(),
         RetryConfig::standard().initial_backoff()

@@ -2,19 +2,24 @@
 //! survives a process change. Each transition compares the original bytes
 //! as well as the phase so a replaced decision cannot inherit a claim.
 use super::*;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::Connection;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use temporal_chasm::component_ref::ComponentRef;
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 
-fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequest) -> Result<WorkflowKey> {
+fn callback_target(
+    grant: &Grant,
+    request: &api::CompleteNexusOperationChasmRequest,
+) -> Result<WorkflowKey> {
     let invalid = || Error::invalid_argument("scheduler callback route mismatch");
     let decision = grant.decision.as_ref().ok_or_else(invalid)?;
     let start = decision.start_request.as_ref().ok_or_else(invalid)?;
     let token = request.completion.as_ref().ok_or_else(invalid)?;
     let route = ComponentRef::deserialize(&token.component_ref)?;
     let expected = temporal_chasm::nexus::generate_callback(
-        token.component_ref.clone(), &token.request_id, true,
+        token.component_ref.clone(),
+        &token.request_id,
+        true,
     );
     if route.key.namespace_id != decision.namespace_id
         || route.archetype_id != temporal_chasm::scheduler::archetype()
@@ -23,7 +28,11 @@ fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequ
     {
         return Err(invalid());
     }
-    Ok(WorkflowKey::new(&decision.namespace_id, &start.workflow_id, &grant.target_run))
+    Ok(WorkflowKey::new(
+        &decision.namespace_id,
+        &start.workflow_id,
+        &grant.target_run,
+    ))
 }
 
 pub(in crate::engine) async fn validate_callback_task(
@@ -35,12 +44,19 @@ pub(in crate::engine) async fn validate_callback_task(
     let (grant, _, phase) = snapshot(&mut db).await?;
     let mut target = callback_target(&grant, request)?;
     if phase == "resumed" {
-        let token = request.completion.as_ref().ok_or_else(|| Error::invalid_argument("missing callback"))?;
+        let token = request
+            .completion
+            .as_ref()
+            .ok_or_else(|| Error::invalid_argument("missing callback"))?;
         let route = ComponentRef::deserialize(&token.component_ref)?;
-        target.run_id = history::receipt(shard, &target, &route, &token.request_id).await?.0;
+        target.run_id = history::receipt(shard, &target, &route, &token.request_id)
+            .await?
+            .0;
     }
     if phase != "resumed" || target != *task {
-        return Err(Error::invalid_argument("scheduler callback target mismatch"));
+        return Err(Error::invalid_argument(
+            "scheduler callback target mismatch",
+        ));
     }
     Ok(())
 }
@@ -64,8 +80,10 @@ pub(in crate::engine) async fn routed_target(
     let decision = grant.decision.ok_or_else(invalid)?;
     let start = decision.start_request.ok_or_else(invalid)?;
     let target = WorkflowKey::new(decision.namespace_id, start.workflow_id, reserved);
-    if target.run_id != grant.target_run || target.namespace_id != reference.key.namespace_id
-        || start.request_id != completion.request_id {
+    if target.run_id != grant.target_run
+        || target.namespace_id != reference.key.namespace_id
+        || start.request_id != completion.request_id
+    {
         return Err(invalid());
     }
     let (_, expected) = history::receipt(shard, &target, reference, &start.request_id).await?;
@@ -99,7 +117,9 @@ async fn connect() -> Result<PgConnection> {
         .database("temporal_rust_history")
         .username(&env("POSTGRES_USER"))
         .password(&env("POSTGRES_PWD"));
-    PgConnection::connect_with(&options).await.map_err(unavailable)
+    PgConnection::connect_with(&options)
+        .await
+        .map_err(unavailable)
 }
 
 pub(super) async fn issue(grant: &Grant) -> Result<()> {
@@ -118,12 +138,11 @@ pub(super) async fn issue(grant: &Grant) -> Result<()> {
 }
 
 async fn snapshot(db: &mut PgConnection) -> Result<(Grant, Vec<u8>, String)> {
-    let (bytes, phase): (Vec<u8>, String) = sqlx::query_as(
-        "SELECT decision, phase FROM eval_scheduler_grant WHERE slot = 1",
-    )
-    .fetch_one(db)
-    .await
-    .map_err(unavailable)?;
+    let (bytes, phase): (Vec<u8>, String) =
+        sqlx::query_as("SELECT decision, phase FROM eval_scheduler_grant WHERE slot = 1")
+            .fetch_one(db)
+            .await
+            .map_err(unavailable)?;
     let grant = Grant::decode(bytes.as_slice())
         .map_err(|_| Error::internal("invalid scheduler decision"))?;
     Ok((grant, bytes, phase))
@@ -178,7 +197,16 @@ async fn race(grant: &Grant) -> Result<()> {
         .fetch_one(&mut *loser)
         .await
         .map_err(unavailable)?;
-    if confirm(loser, &observed.1, &grant.target_run, 1, i64::from(std::process::id()), loser_id).await? {
+    if confirm(
+        loser,
+        &observed.1,
+        &grant.target_run,
+        1,
+        i64::from(std::process::id()),
+        loser_id,
+    )
+    .await?
+    {
         return Err(Error::internal("losing scheduler claimant confirmed"));
     }
     let winner: i32 = sqlx::query_scalar(
@@ -190,7 +218,10 @@ async fn race(grant: &Grant) -> Result<()> {
     if winner == loser_id {
         return Err(Error::internal("scheduler claimant identity mismatch"));
     }
-    eprintln!("scheduler lease race {winner} {loser_id} {}", grant.target_run);
+    eprintln!(
+        "scheduler lease race {winner} {loser_id} {}",
+        grant.target_run
+    );
     Ok(())
 }
 
@@ -226,10 +257,11 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
     }
     if committed_fixture() {
         let owner = i64::from(std::process::id());
-        let winner: i32 = sqlx::query_scalar("SELECT winner FROM eval_scheduler_grant WHERE slot=1")
-            .fetch_one(&mut db)
-            .await
-            .map_err(unavailable)?;
+        let winner: i32 =
+            sqlx::query_scalar("SELECT winner FROM eval_scheduler_grant WHERE slot=1")
+                .fetch_one(&mut db)
+                .await
+                .map_err(unavailable)?;
         if to == "resumed" {
             if !confirm(&mut db, &bytes, &grant.target_run, 2, owner, winner).await? {
                 return Err(Error::invalid_argument("inactive scheduler claim"));
@@ -264,7 +296,10 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
         {
             return Err(Error::internal("scheduler lease fencing failed"));
         }
-        eprintln!("scheduler lease fenced {issuer} {owner} {}", grant.target_run);
+        eprintln!(
+            "scheduler lease fenced {issuer} {owner} {}",
+            grant.target_run
+        );
         return Ok(());
     }
     let updated = sqlx::query(
@@ -293,7 +328,9 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
     }
     if recovering() {
         if committed_fixture() {
-            return Err(Error::invalid_argument("missing committed scheduler target"));
+            return Err(Error::invalid_argument(
+                "missing committed scheduler target",
+            ));
         }
         advance(&grant, "rearmed", "resumed").await?;
     } else if committed_fixture() {

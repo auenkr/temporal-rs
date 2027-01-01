@@ -184,7 +184,8 @@ impl MutableState {
         {
             let (_, action) = temporal_chasm::nexus::unpack_callback_token(
                 _headers.get("temporal-callback-token")?,
-            ).ok()?;
+            )
+            .ok()?;
             return action.starts_with("sched-auto-").then_some(action);
         }
         (info.attempt > 1
