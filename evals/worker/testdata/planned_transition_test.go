@@ -9,6 +9,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+ "github.com/dgryski/go-farm"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
 	deployment "go.temporal.io/api/deployment/v1"
@@ -91,8 +92,8 @@ func TestPlannedTransition(t *testing.T) {
 		require.NoError(t, e)
 		current(build)
 	}
-	start := func(name string) client.WorkflowRun {
-		run, e := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: q}, name)
+	start := func(name,id string) client.WorkflowRun {
+		run, e := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID:id, TaskQueue:q,WorkflowIDReusePolicy:enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE}, name)
 		require.NoError(t, e)
 		return run
 	}
@@ -110,7 +111,7 @@ func TestPlannedTransition(t *testing.T) {
 			return info.GetStatus() == status && v.GetBehavior() == behavior && v.GetDeploymentVersion().GetDeploymentName() == fleet && v.GetDeploymentVersion().GetBuildId() == build
 		}, 30*time.Second, 250*time.Millisecond, "run %s expected %s %v %v", run.GetRunID(), build, behavior, status)
 	}
-	finish := func(run client.WorkflowRun, build string, behavior enums.VersioningBehavior, minTasks int) {
+	finish := func(run client.WorkflowRun, build string, behavior enums.VersioningBehavior, minTasks int) string {
 		wait, stop := context.WithTimeout(ctx, 45*time.Second)
 		defer stop()
 		var result string
@@ -129,17 +130,56 @@ func TestPlannedTransition(t *testing.T) {
 		}
 		require.GreaterOrEqual(t, count, minTasks)
 		t.Logf("run=%s build=%s completed_tasks=%d", run.GetRunID(), build, count)
+ return result
 	}
 	promote("blue")
-	var held [3]client.WorkflowRun
+ trace, err := os.Create(os.Getenv("RESULTS") + "/trace")
+	require.NoError(t, err)
+	defer trace.Close()
+	if os.Getenv("TRANSITION_SCOPE")=="ramp" {
+ // Pinned Go calcRampThreshold uses the workflow ID, independent of run ID.
+ threshold:=func(id string)float64{return 100*float64(farm.Fingerprint32([]byte(id)))/(1<<32)}
+ selectID:=func(prefix string,low,high float64)string{
+ for i:=0;i<10000;i++ {id:=fmt.Sprintf("%s-%d",prefix,i);v:=threshold(id);if low<v && v<=high{return id}}
+ t.Fatal("no ID in requested interval");return ""
+ }
+ verifyRamp:=func(pct float32){
+ current("blue")
+ require.Eventually(t,func()bool{
+ r,e:=matching.GetTaskQueueUserData(ctx,&m.GetTaskQueueUserDataRequest{NamespaceId:desc.NamespaceInfo.Id,TaskQueue:q,TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW});if e!=nil{return false}
+ d:=r.GetUserData().GetData().GetPerType()[int32(enums.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[fleet];cfg:=d.GetRoutingConfig()
+ return cfg.GetCurrentDeploymentVersion().GetBuildId()=="blue" && cfg.GetRampingDeploymentVersion().GetBuildId()=="green" && cfg.GetRampingVersionPercentage()==pct && d.GetVersions()["green"].GetStatus()==enums.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING
+ },45*time.Second,250*time.Millisecond,"green ramp %v",pct)
+ }
+ ramp:=func(pct float32){before,e:=svc.DescribeWorkerDeployment(ctx,&ws.DescribeWorkerDeploymentRequest{Namespace:ns,DeploymentName:fleet});require.NoError(t,e)
+ _,e=svc.SetWorkerDeploymentRampingVersion(ctx,&ws.SetWorkerDeploymentRampingVersionRequest{Namespace:ns,DeploymentName:fleet,BuildId:"green",Percentage:pct,Identity:"private-ramp",ConflictToken:before.ConflictToken});require.NoError(t,e);verifyRamp(pct)}
+ var blue,green [3]client.WorkflowRun
+ pin:=func(build string,runs *[3]client.WorkflowRun,low,high float64){for i:=range runs{id:=selectID(fmt.Sprintf("held-%s-%d",build,i),low,high);runs[i]=start("ExistingPinned",id);check(runs[i],build,enums.VERSIONING_BEHAVIOR_PINNED,enums.WORKFLOW_EXECUTION_STATUS_RUNNING)}}
+ pin("blue",&blue,0,37.5)
+ ramp(62.5);pin("green",&green,37.5,62.5)
+ ramp(37.5)
+ seen:=map[string]bool{}
+ record:=func(stage int,pct float32,run client.WorkflowRun,build string,pinned bool){
+ require.False(t,seen[run.GetRunID()]);seen[run.GetRunID()]=true
+ behavior,minTasks:=enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE,1
+ if pinned {behavior,minTasks=enums.VERSIONING_BEHAVIOR_PINNED,2;check(run,build,behavior,enums.WORKFLOW_EXECUTION_STATUS_RUNNING);require.NoError(t,cli.SignalWorkflow(ctx,run.GetID(),run.GetRunID(),"release",true))}
+ actual:=finish(run,build,behavior,minTasks)
+ _,e:=fmt.Fprintf(trace,"stage=%d ramp=%.1f pinned=%t id=%s threshold=%.8f worker=%s\n",stage,pct,pinned,run.GetID(),threshold(run.GetID()),actual);require.NoError(t,e)
+ }
+ // One stable ID per equal-width bucket, reused only after completion.
+ probes:=func(stage int,pct float32){for i:=0;i<16;i++ {low:=float64(i)*6.25;id:=selectID("ramp",low,low+6.25);build:="blue";if threshold(id)<=float64(pct){build="green"};record(stage,pct,start("NewUnpinned",id),build,false)}}
+ for stage,owner:=range []string{kind,kind,map[string]string{"go":"rust","rust":"go"}[kind]}{
+ if stage>0 {require.NoError(t,c.SwapMatching(ctx,owner));verifyRamp(37.5)}
+ record(stage,37.5,blue[stage],"blue",true);record(stage,37.5,green[stage],"green",true);probes(stage,37.5)
+ }
+ ramp(75);probes(3,75);return
+ }
+ 	var held [3]client.WorkflowRun
 	for i := range held {
-		held[i] = start("ExistingPinned")
+		held[i] = start("ExistingPinned",uuid.NewString())
 		check(held[i], "blue", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 	}
 	promote("green")
-	trace, err := os.Create(os.Getenv("RESULTS") + "/trace")
-	require.NoError(t, err)
-	defer trace.Close()
 	for i, owner := range []string{kind, kind, map[string]string{"go": "rust", "rust": "go"}[kind]} {
 		if i > 0 {
 			require.NoError(t, c.SwapMatching(ctx, owner))
@@ -149,7 +189,7 @@ func TestPlannedTransition(t *testing.T) {
 		check(run, "blue", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 		require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
 		finish(run, "blue", enums.VERSIONING_BEHAVIOR_PINNED, 2)
-		finish(start("NewUnpinned"), "green", enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE, 1)
+		finish(start("NewUnpinned",uuid.NewString()), "green", enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE, 1)
 		_, err = fmt.Fprintf(trace, "stage=%d pinned=blue new=green\n", i)
 		require.NoError(t, err)
 	}
