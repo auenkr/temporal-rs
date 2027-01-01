@@ -25,6 +25,13 @@ pub struct CurrentWorkflowConditionFailed {
 /// Every error a store can return. Variants map one to one to the Go error types callers switch on.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum PersistenceError {
+    /// Two concurrent writes failed. Like Go errors.Join, retain both typed
+    /// causes in store order, independent of their completion order.
+    #[error("{primary}\n{secondary}")]
+    Joined {
+        primary: Box<Self>,
+        secondary: Box<Self>,
+    },
     // go/common/persistence/data_interfaces.go
     #[error("{0}")]
     InvalidPersistenceRequest(String),
@@ -132,6 +139,7 @@ impl PersistenceError {
     /// The name of the Go type, as in metrics.
     pub fn go_type_name(&self) -> &'static str {
         match self {
+            Self::Joined { .. } => "errors.joinError",
             Self::InvalidPersistenceRequest(_) => "persistence.InvalidPersistenceRequestError",
             Self::AppendHistoryTimeout(_) => "persistence.AppendHistoryTimeoutError",
             Self::CurrentWorkflowConditionFailed(_) => {
@@ -211,6 +219,16 @@ impl From<PersistenceError> for ServiceError {
                 Self::data_loss(msg)
             }
             E::DeadlineExceeded(_) => Self::deadline_exceeded(msg),
+            // serviceerror.ToStatus uses the first typed cause in errors.Join
+            // order and replaces its message with the complete joined text.
+            E::Joined { primary, secondary } => {
+                let first = Self::from(*primary);
+                if matches!(first.kind(), temporal_common::error::ErrorKind::Unknown) {
+                    Self::from(*secondary).with_message(msg)
+                } else {
+                    first.with_message(msg)
+                }
+            }
             E::InvalidPersistenceRequest(_)
             | E::AppendHistoryTimeout(_)
             | E::CurrentWorkflowConditionFailed(_)

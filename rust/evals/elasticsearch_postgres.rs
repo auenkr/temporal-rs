@@ -47,7 +47,7 @@ impl Run {
             polls: 0,
         };
         {
-            for id in ["wf", "peer"] {
+            for id in ["123", "wf"] {
                 let started = Box::pin(run.api.start_workflow_execution(
                     api::StartWorkflowExecutionRequest {
                         namespace_id: LOCAL_NS.into(),
