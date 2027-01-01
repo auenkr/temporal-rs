@@ -4,7 +4,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
- "encoding/json"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -57,36 +57,52 @@ func main() {
 	page, err := client.GetDLQTasks(ctx, req, grpc.WaitForReady(true))
 	check(err)
 	if path := os.Getenv("PARTIAL_PATH"); path != "" {
-        var expectedTasks map[string]int64
-        check(json.Unmarshal([]byte(os.Getenv("PARTIAL_TASKS")), &expectedTasks))
-        start, err := strconv.Atoi(os.Getenv("PARTIAL_START")); check(err)
-        if len(page.DlqTasks)!=2-start {panic(page.String())}
-        var order []string
-        for i,e := range page.DlqTasks {
-            var t persistence.VisibilityTaskInfo
-            check(proto.Unmarshal(e.Payload.Blob.Data,&t))
-            id := t.WorkflowId+"~"+t.RunId
-            if e.Metadata.MessageId!=int64(start+i) || e.Payload.ShardId!=1 || t.TaskType!=enums.TASK_TYPE_VISIBILITY_START_EXECUTION || expectedTasks[id]!=t.TaskId || t.TaskId==0 {panic(page.String())}
-            delete(expectedTasks,id)
-            order=append(order,id)
-        }
-        last:=page.DlqTasks[len(page.DlqTasks)-1]
-        if start==0 {
-            raw,err:=proto.Marshal(last);check(err);check(os.WriteFile(path+".pb",raw,0600))
-            names,err:=json.Marshal(order);check(err);check(os.WriteFile(path+".json",names,0600))
-        } else {
-            raw,err:=os.ReadFile(path+".pb");check(err)
-            var saved common.HistoryDLQTask;check(proto.Unmarshal(raw,&saved))
-            if !proto.Equal(last,&saved) {panic("remaining DLQ payload changed across replacement")}
-        }
-        fmt.Printf("before merge message IDs %d..1 documents %v\n",start,order)
-        merge(ctx,key,page.DlqTasks[0].Metadata)
-        after,err:=client.GetDLQTasks(ctx,req);check(err)
-        if len(after.DlqTasks)!=1-start || (start==0 && !proto.Equal(after.DlqTasks[0],last)) {panic(after.String())}
-        fmt.Printf("after merge remaining=%d\n",len(after.DlqTasks))
-        return
-    }
-    if len(page.DlqTasks) != 1 {
+		var expectedTasks map[string]int64
+		check(json.Unmarshal([]byte(os.Getenv("PARTIAL_TASKS")), &expectedTasks))
+		start, err := strconv.Atoi(os.Getenv("PARTIAL_START"))
+		check(err)
+		if len(page.DlqTasks) != 2-start {
+			panic(page.String())
+		}
+		var order []string
+		for i, e := range page.DlqTasks {
+			var t persistence.VisibilityTaskInfo
+			check(proto.Unmarshal(e.Payload.Blob.Data, &t))
+			id := t.WorkflowId + "~" + t.RunId
+			if e.Metadata.MessageId != int64(start+i) || e.Payload.ShardId != 1 || t.TaskType != enums.TASK_TYPE_VISIBILITY_START_EXECUTION || expectedTasks[id] != t.TaskId || t.TaskId == 0 {
+				panic(page.String())
+			}
+			delete(expectedTasks, id)
+			order = append(order, id)
+		}
+		last := page.DlqTasks[len(page.DlqTasks)-1]
+		if start == 0 {
+			raw, err := proto.Marshal(last)
+			check(err)
+			check(os.WriteFile(path+".pb", raw, 0600))
+			names, err := json.Marshal(order)
+			check(err)
+			check(os.WriteFile(path+".json", names, 0600))
+		} else {
+			raw, err := os.ReadFile(path + ".pb")
+			check(err)
+			var saved common.HistoryDLQTask
+			check(proto.Unmarshal(raw, &saved))
+			if !proto.Equal(last, &saved) {
+				panic("remaining DLQ payload changed across replacement")
+			}
+		}
+		fmt.Printf("before merge message IDs %d..1 documents %v\n", start, order)
+		merge(ctx, key, page.DlqTasks[0].Metadata)
+		after, err := client.GetDLQTasks(ctx, req)
+		check(err)
+		if len(after.DlqTasks) != 1-start || (start == 0 && !proto.Equal(after.DlqTasks[0], last)) {
+			panic(after.String())
+		}
+		fmt.Printf("after merge remaining=%d\n", len(after.DlqTasks))
+		return
+	}
+	if len(page.DlqTasks) != 1 {
 		panic(fmt.Sprintf("expected one visibility message, got %v", page))
 	}
 	entry := page.DlqTasks[0]

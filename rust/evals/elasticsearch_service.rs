@@ -57,7 +57,8 @@ impl BulkTransport for Target {
                 .iter()
                 .filter(|r| {
                     std::env::var_os("ADMIN_MERGE").is_none()
-                        || r.id.starts_with("wf~") || r.id.starts_with("other~")
+                        || r.id.starts_with("wf~")
+                        || r.id.starts_with("other~")
                         || r.id.starts_with("123~")
                 })
                 .map(|r| r.version),
@@ -409,12 +410,21 @@ async fn service(settled: bool, outage: bool) {
         .get(&Category::VISIBILITY.id)
         .map(|s| convert::key_from_proto(s.exclusive_reader_high_watermark.as_ref()).task_id);
     if !settled && redrive.is_none() {
-        assert_eq!(starts.len(), if partial { 3 } else if outage || mapping { 2 } else { 1 });
+        assert_eq!(
+            starts.len(),
+            if partial {
+                3
+            } else if outage || mapping {
+                2
+            } else {
+                1
+            }
+        );
         println!(
             "PostgreSQL tasks={:?}",
             starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
         );
-        if outage && std::env::var_os("BOTH_STORES_DOWN").is_some() {
+        if database == "partial_seed" || (outage && std::env::var_os("BOTH_STORES_DOWN").is_some()) {
             db.metadata_manager()
                 .unwrap()
                 .create_namespace(
@@ -446,6 +456,10 @@ async fn service(settled: bool, outage: bool) {
     } else {
         assert!(starts.is_empty());
         assert!(old.is_some());
+    }
+    if database == "partial_seed" {
+        // Leave all three starts untouched for the first owner of each clone.
+        return;
     }
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -556,7 +570,14 @@ async fn service(settled: bool, outage: bool) {
         checkpoint(&db, starts.iter().map(|t| t.task_id).max().unwrap()).await;
         let versions = target.versions.lock().unwrap();
         for task in &starts {
-            assert_eq!(versions.iter().filter(|&&id| id==task.task_id).count(), if task.workflow_key.workflow_id=="123" {1} else {2});
+            assert_eq!(
+                versions.iter().filter(|&&id| id == task.task_id).count(),
+                if task.workflow_key.workflow_id == "123" {
+                    1
+                } else {
+                    2
+                }
+            );
         }
         println!("mapping DLQ checkpoint after two attempts");
     } else if outage {
@@ -619,4 +640,9 @@ async fn settled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unavailable() {
     service(false, true).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn prepare_partial_namespace() {
+    assert_eq!(std::env::var("HANDOFF_DB").unwrap(), "partial_seed");
+    service(false, false).await;
 }

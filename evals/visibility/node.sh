@@ -121,8 +121,8 @@ test "$(pg_primary -Atc 'SELECT count(*) FROM executions_visibility')" -eq 0
 pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' | diff -u results/pending.ids -
 both_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
 test "$both_range" -gt "$seed_range"
-(cd rust && HANDOFF_DB=partial_seed BOTH_STORES_DOWN=1 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
-  elasticsearch_service::unavailable -- --exact --nocapture 2>&1 | tee ../results/partial-outage.log)
+(cd rust && HANDOFF_DB=partial_seed RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+  elasticsearch_service::prepare_partial_namespace -- --exact --nocapture 2>&1 | tee ../results/partial-namespace.log)
 pg_primary -c 'DROP TRIGGER reject_visibility ON executions_visibility'
 
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
