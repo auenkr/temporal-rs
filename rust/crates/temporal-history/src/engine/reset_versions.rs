@@ -74,7 +74,7 @@ impl membership::Cache<RoutingInfoKey, RoutingInfo> for RoutingEntries {
 pub struct ResetVersions {
     client: Arc<Client>,
     routing: RoutingInfoCache,
-    checker: MembershipChecker,
+    pub(super) checker: MembershipChecker,
     history: Arc<dyn HistoryService>,
     signaled: Arc<Lru<(String, String), i64>>,
 }

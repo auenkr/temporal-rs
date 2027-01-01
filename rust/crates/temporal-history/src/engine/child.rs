@@ -6,20 +6,9 @@ use crate::workflow::event_loader::EventLoader;
 use temporal_persistence::manager::execution::is_workflow_execution_not_found;
 use temporal_proto::temporal::api::enums::v1::{ParentClosePolicy, WorkflowIdConflictPolicy};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
-use temporal_proto::temporal::api::workflow::v1::{
-    VersioningOverride, versioning_override::Override,
-};
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use temporal_proto::temporal::server::api::workflow::v1::{ParentExecutionInfo, RootExecutionInfo};
-
-pub(super) fn child_override(value: &VersioningOverride) -> Result<VersioningOverride> {
-    let normalized = temporal_worker_versioning::overrides::to_v32(value);
-    match normalized {
-        Some(value) if matches!(value.r#override, Some(Override::AutoUpgrade(true))) => Ok(value),
-        _ => Err(Error::NotPorted("versioned child start")),
-    }
-}
 
 pub(super) fn require_active(state: &MutableState, shard: &dyn ShardContext) -> Result<()> {
     if !state
@@ -270,11 +259,7 @@ impl WorkflowApi {
                 workflow_id: target_workflow_id.clone(),
                 workflow_type: a.workflow_type.clone(),
                 task_queue: a.task_queue.clone(),
-                versioning_override: a
-                    .versioning_override
-                    .as_ref()
-                    .map(child_override)
-                    .transpose()?,
+                versioning_override: a.versioning_override.clone(),
                 input: a.input.clone(),
                 header: a.header.clone(),
                 workflow_execution_timeout: a.workflow_execution_timeout,
@@ -670,8 +655,15 @@ impl WorkflowApi {
 
 impl WorkflowApi {
     /// A conflicting workflow ID is a durable parent event, not a retryable transfer error.
-    pub async fn child_already_exists(&self, task: &Task) -> Result<()> {
+    pub async fn child_start_failed(&self, task: &Task, error: ServiceError) -> Result<()> {
         use temporal_proto::temporal::api::enums::v1::StartChildWorkflowExecutionFailedCause;
+        let cause = if temporal_worker_versioning::membership::is_not_in_task_queue(&error) {
+            StartChildWorkflowExecutionFailedCause::InvalidVersioningOverride
+        } else if error.code() == tonic::Code::AlreadyExists {
+            StartChildWorkflowExecutionFailedCause::WorkflowAlreadyExists
+        } else {
+            return Err(error.into());
+        };
         let TaskKind::StartChildExecution {
             initiated_event_id,
             version,
@@ -703,11 +695,12 @@ impl WorkflowApi {
         else {
             return Err(Error::internal("invalid child initiation event"));
         };
-        state.add_start_child_workflow_failed(
-            *initiated_event_id,
-            StartChildWorkflowExecutionFailedCause::WorkflowAlreadyExists,
-            a,
-        )?;
+        if cause == StartChildWorkflowExecutionFailedCause::InvalidVersioningOverride
+            && a.versioning_override.is_none()
+        {
+            return Err(error.into());
+        }
+        state.add_start_child_workflow_failed(*initiated_event_id, cause, a)?;
         state.schedule_workflow_task()?;
         persist(lease, shard.as_ref()).await
     }

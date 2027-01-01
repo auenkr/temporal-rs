@@ -37,6 +37,10 @@ on:
         type: boolean
         description: Kill History after durable child completion before the parent RPC
         default: false
+      child_versions:
+        type: boolean
+        description: Include pinned and one-time overrides alongside auto-upgrade in child_swap
+        default: false
       child_auto:
         type: boolean
         description: Check explicit auto-upgrade overrides during child_swap
@@ -102,6 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        child_version: ${{ fromJSON(inputs.child_swap && inputs.child_versions && '["auto","targeted"]' || '[""]') }}
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
         history: ${{ fromJSON((inputs.external_reset || inputs.child_network || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
@@ -136,7 +141,8 @@ jobs:
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
-      REAPPLY_CHILD_AUTO: ${{ inputs.child_auto && inputs.child_swap && 'true' || 'false' }}
+      REAPPLY_CHILD_AUTO: ${{ (matrix.child_version == 'auto' || (inputs.child_auto && inputs.child_swap && matrix.child_version == '')) && 'true' || 'false' }}
+      REAPPLY_CHILD_TARGETED: ${{ matrix.child_version == 'targeted' && 'true' || 'false' }}
       REAPPLY_CHILD_NETWORK: ${{ inputs.child_network && 'true' || 'false' }}
       REAPPLY_CHILD_RESPONSE: ${{ inputs.child_response && 'true' || 'false' }}
       REAPPLY_CHILD_ACK: ${{ (inputs.child_response || inputs.child_ack) && 'true' || 'false' }}
@@ -185,8 +191,8 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          if [[ "$REAPPLY_CHILD_AUTO" == true ]]; then
-            rustfmt --edition 2024 --check crates/temporal-history/src/engine/command_attributes.rs
+          if [[ "$REAPPLY_CHILD_AUTO" == true || "$REAPPLY_CHILD_TARGETED" == true ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/{command_attributes,commands,workflow_task_completion,reset_versions,start,continuation}.rs
           fi
           cargo build --locked -p temporal-server --bin temporal-server
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then

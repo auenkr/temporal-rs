@@ -250,6 +250,7 @@ pub(super) fn validate_sequence(commands: &[Command]) -> Result<()> {
 }
 
 pub(super) struct Commands<'a> {
+    pub versions: Option<&'a super::reset_versions::ResetVersions>,
     pub search: Option<&'a HistorySearchAttributes>,
     pub shard: &'a dyn ShardContext,
     pub limits: &'a Limits,
@@ -820,8 +821,14 @@ impl Commands<'_> {
         if !self.state.is_running() {
             return Ok(None);
         }
-        let (event_id, next) =
-            super::continuation::prepare(self.shard, self.state, self.completed, command).await?;
+        let (event_id, next) = super::continuation::prepare(
+            self.shard,
+            self.state,
+            self.completed,
+            command,
+            self.versions,
+        )
+        .await?;
         self.next = Some(next);
         Ok(Some(event_id))
     }

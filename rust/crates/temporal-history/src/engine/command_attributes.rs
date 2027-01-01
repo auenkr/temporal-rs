@@ -360,7 +360,6 @@ pub(super) fn child(
             cause,
             temporal_worker_versioning::overrides::validate_structure(value),
         )?;
-        super::child::child_override(value)?;
     }
     let queue = command.task_queue.as_ref().map_or("", |q| &q.name);
     if command.inherit_build_id && info.assigned_build_id.is_empty() && queue != info.task_queue {

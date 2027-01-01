@@ -41,14 +41,17 @@ pub(super) async fn prepare(
     state: &mut MutableState,
     completed: i64,
     command: ContinueAsNewWorkflowExecutionCommandAttributes,
+    versions: Option<&super::reset_versions::ResetVersions>,
 ) -> Result<(i64, Box<MutableState>)> {
-    if state
-        .version_to_check_for_continue_as_new(&command)
-        .is_some()
-    {
-        return Err(Error::NotPorted(
-            "versioned continuation across task queues",
-        ));
+    let mut is_task_queue_in_version = None;
+    if let Some(version) = state.version_to_check_for_continue_as_new(&command) {
+        let versions = versions.ok_or_else(|| Error::unavailable("missing Matching client"))?;
+        let queue = command.task_queue.as_ref().expect("changed task queue");
+        let member = versions
+            .checker
+            .is_workflow_task_queue_in_version(state.namespace().id(), &queue.name, &version)
+            .await?;
+        is_task_queue_in_version = Some(member);
     }
     let parent_namespace = if state.has_parent() {
         let id = &state.execution_info().parent_namespace_id;
@@ -66,7 +69,7 @@ pub(super) async fn prepare(
         request_id: Uuid::new_v4().to_string(),
         parent_namespace,
         start_event: (*start_event).clone(),
-        is_task_queue_in_version: None,
+        is_task_queue_in_version,
     })?;
     Ok((event.event_id, Box::new(next)))
 }
