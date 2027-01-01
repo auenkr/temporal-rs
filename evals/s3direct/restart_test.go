@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,7 +44,8 @@ func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
 	transient := os.Getenv("ARCHIVE_MODE") == "transient"
 	verification := os.Getenv("ARCHIVE_MODE") == "verify"
-	preflight := os.Getenv("ARCHIVE_MODE") == "preflight"
+	inventory := os.Getenv("ARCHIVE_MODE") == "inventory"
+	preflight := os.Getenv("ARCHIVE_MODE") == "preflight" || inventory
 	handoff := os.Getenv("ARCHIVE_MODE") == "handoff" || preflight
 	conflict := os.Getenv("ARCHIVE_MODE") == "conflict" || handoff
 	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict
@@ -104,6 +107,9 @@ func TestS3DirectRestart(t *testing.T) {
 	objects := map[string][]byte{}
 	var trace, puts []string
 	var readFault string
+	var companionKey, outsideKey string
+	var companionPuts int
+	const sentinel = "out-of-scope fixture"
 	const outageDuration = 30 * time.Second
 	var outageStart time.Time
 	var restorationLag time.Duration
@@ -124,6 +130,31 @@ func TestS3DirectRestart(t *testing.T) {
 			if r.Method == "GET" {
 				prefix := r.URL.Query().Get("prefix")
 				w.Header().Set("Content-Type", "application/xml")
+				if inventory && r.URL.Query().Get("max-keys") == "1" && r.URL.Query().Get("delimiter") == "" {
+					mu.Lock()
+					defer mu.Unlock()
+					var keys []string
+					for name := range objects {
+						if strings.HasPrefix(name, prefix) {
+							keys = append(keys, name)
+						}
+					}
+					slices.Sort(keys)
+					token := r.URL.Query().Get("continuation-token")
+					for i, name := range keys {
+						if (i == 0 && token == "") || (i > 0 && token == "after/"+keys[i-1]) {
+							more := i+1 < len(keys) && !(i == 1 && readFault == "early-end")
+							fmt.Fprintf(w, "<ListBucketResult><Contents><Key>%s</Key></Contents><IsTruncated>%t</IsTruncated>", name, more)
+							if more && !(i == 1 && readFault == "no-token") {
+								fmt.Fprintf(w, "<NextContinuationToken>after/%s</NextContinuationToken>", name)
+							}
+							fmt.Fprint(w, "</ListBucketResult>")
+							return
+						}
+					}
+					w.WriteHeader(400)
+					return
+				}
 				fmt.Fprint(w, "<ListBucketResult>")
 				mu.Lock()
 				for name := range objects {
@@ -221,7 +252,15 @@ func TestS3DirectRestart(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		trace = append(trace, r.Method+index)
+		if inventory && key == outsideKey {
+			mu.Unlock()
+			t.Error("access outside inventory scope")
+			w.WriteHeader(403)
+			return
+		}
+		if !inventory || key != companionKey {
+			trace = append(trace, r.Method+index)
+		}
 		body, exists := objects[key]
 		if r.Method == "GET" && index == "1" && readFault != "" {
 			fault := readFault
@@ -237,7 +276,11 @@ func TestS3DirectRestart(t *testing.T) {
 			return
 		}
 		if r.Method == "PUT" {
-			puts = append(puts, index)
+			if inventory && key == companionKey {
+				companionPuts++
+			} else {
+				puts = append(puts, index)
+			}
 			if exists {
 				mu.Unlock()
 				w.WriteHeader(409)
@@ -344,6 +387,9 @@ func TestS3DirectRestart(t *testing.T) {
 		t.Logf("registered global namespace %s version %d", ns, version)
 	}
 	id := uuid.NewString()
+	if inventory {
+		id = "later-" + id
+	}
 	execution := &commonpb.WorkflowExecution{WorkflowId: id}
 	wait("start", func() bool {
 		resp, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
@@ -446,23 +492,62 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		t.Logf("Go replication peers, active PID %d, first archival writer %s PID %d", peerPID, first, servers.PIDs()["history"])
 	}
+	var companion *commonpb.WorkflowExecution
+	var companionLive *historypb.History
+	var companionBytes []byte
+	companionRun := uuid.NewString()
+	scope := fmt.Sprintf("archive/%s/history/", namespaceID)
+	if inventory {
+		companion = &commonpb.WorkflowExecution{WorkflowId: "earlier-" + uuid.NewString()}
+		wait("start companion", func() bool {
+			resp, err := service.StartWorkflowExecution(local, &wf.StartWorkflowExecutionRequest{
+				Namespace: ns, WorkflowId: companion.WorkflowId, RequestId: companionRun,
+				WorkflowType: &commonpb.WorkflowType{Name: "archive"},
+				TaskQueue:    &taskqueuepb.TaskQueue{Name: "archive"},
+			})
+			if err != nil {
+				return false
+			}
+			companion.RunId = resp.RunId
+			return true
+		})
+		companionRun = uuid.MustParse(companion.RunId).String()
+		mu.Lock()
+		companionKey = fmt.Sprintf("%s%s/%s/%d/0", scope, companion.WorkflowId, companionRun, version)
+		outsideKey = strings.TrimSuffix(scope, "/") + "-neighbor/0"
+		objects[outsideKey] = []byte(sentinel)
+		mu.Unlock()
+	}
 	sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
 CREATE TABLE gate (blocked boolean);
 INSERT INTO gate VALUES (true);
 CREATE FUNCTION reject_retention() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+ IF position(convert_to('%s','UTF8') in NEW.data)>0 AND (SELECT blocked FROM gate) THEN
+   RAISE EXCEPTION 'companion retention barrier';
+ END IF;
  IF position(convert_to('%s','UTF8') in NEW.data)>0 THEN
    PERFORM nextval('attempts');
    IF (SELECT blocked FROM gate) THEN RAISE EXCEPTION 'archive restart barrier'; END IF;
  END IF;
  RETURN NEW;
 END $$;
-CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION reject_retention();`, run))
+CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION reject_retention();`, companionRun, run))
+	if inventory {
+		_, err := service.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: companion, Reason: "companion"})
+		check(err)
+		wait("companion archive", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			companionBytes = bytes.Clone(objects[companionKey])
+			return len(companionBytes) > 0
+		})
+	}
 	wait("active termination", func() bool {
 		_, err := service.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "restart"})
 		return err == nil
 	})
-	read := func(skip bool) (*historypb.History, bool, error) {
+	readRun := func(execution *commonpb.WorkflowExecution, skip bool) (*historypb.History, bool, error) {
 		req := &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution, MaximumPageSize: 1, SkipArchival: skip}
 		history := &historypb.History{}
 		for page := 0; page < 20; page++ {
@@ -477,6 +562,15 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 			req.NextPageToken = resp.NextPageToken
 		}
 		return nil, false, fmt.Errorf("pagination did not terminate")
+	}
+	read := func(skip bool) (*historypb.History, bool, error) { return readRun(execution, skip) }
+	if inventory {
+		var archived bool
+		companionLive, archived, err = readRun(companion, true)
+		check(err)
+		if archived || len(companionLive.Events) != 3 {
+			t.Fatal("missing trusted companion history")
+		}
 	}
 	live, archived, err := read(true)
 	check(err)
@@ -528,7 +622,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Helper()
 		mu.Lock()
 		defer mu.Unlock()
-		if len(objects) != count {
+		if inventory {
+			if len(objects) != count+2 || companionPuts != 1 || !bytes.Equal(objects[companionKey], companionBytes) || string(objects[outsideKey]) != sentinel {
+				t.Fatal("companion or out-of-scope neighbor changed")
+			}
+		} else if len(objects) != count {
 			t.Fatalf("expected %d committed objects, got %d", count, len(objects))
 		}
 		parts := make([][]byte, count)
@@ -689,6 +787,65 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			if servers.PIDs()["history"] != 0 || second != cluster.Go {
 				return fmt.Errorf("expected quiescent Go handoff")
 			}
+			if inventory {
+				// Derive the expected keys from trusted runs, never from LIST itself.
+				keys := []string{companionKey}
+				for i := range 3 {
+					keys = append(keys, fmt.Sprintf("%s%d/%d", prefix, version, i))
+				}
+				query := url.Values{"list-type": {"2"}, "prefix": {scope}, "max-keys": {"1"}}
+				seen := map[string]bool{}
+				for i := 0; ; i++ {
+					resp, err := client.Get(store.URL + "/fixture?" + query.Encode())
+					if err != nil {
+						return err
+					}
+					var page struct {
+						Keys                  []string `xml:"Contents>Key"`
+						IsTruncated           *bool
+						NextContinuationToken string
+					}
+					err = xml.NewDecoder(resp.Body).Decode(&page)
+					resp.Body.Close()
+					if err != nil || resp.StatusCode != 200 || page.IsTruncated == nil || i >= len(keys) || len(page.Keys) != 1 || page.Keys[0] != keys[i] {
+						return fmt.Errorf("unexpected inventory page %d", i+1)
+					}
+					token := page.NextContinuationToken
+					if !*page.IsTruncated {
+						if i+1 != len(keys) || token != "" {
+							return fmt.Errorf("incomplete inventory after %d keys", i+1)
+						}
+						break
+					}
+					if token == "" || seen[token] || i+1 == len(keys) {
+						return fmt.Errorf("invalid continuation after %d keys", i+1)
+					}
+					seen[token] = true
+					query.Set("continuation-token", token)
+				}
+				resp, err := client.Get(store.URL + "/fixture/" + companionKey)
+				if err != nil {
+					return err
+				}
+				data, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				blob := &archiverpb.HistoryBlob{}
+				if err != nil || resp.StatusCode != 200 || codec.NewJSONPBEncoder().Decode(data, blob) != nil {
+					return fmt.Errorf("unreadable companion")
+				}
+				want := &archiverpb.HistoryBlobHeader{
+					Namespace: ns, NamespaceId: namespaceID, WorkflowId: companion.WorkflowId, RunId: companionRun,
+					FirstFailoverVersion: version, LastFailoverVersion: version, FirstEventId: 1, LastEventId: 3, EventCount: 3, IsLast: true,
+				}
+				got := &historypb.History{}
+				for _, batch := range blob.Body {
+					got.Events = append(got.Events, batch.GetEvents()...)
+				}
+				if !proto.Equal(blob.Header, want) || !proto.Equal(got, companionLive) {
+					return fmt.Errorf("companion differs from live history")
+				}
+				t.Log("listed four keys across four pages, verified earlier workflow before later workflow")
+			}
 			var fetched [][]byte
 			for i := 0; i < limit; i++ {
 				url := fmt.Sprintf("%s/fixture/%s%d/%d", store.URL, prefix, version, i)
@@ -714,17 +871,30 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if primary == "" {
 			t.Fatal("missing trusted history nodes")
 		}
-		for index, test := range []struct {
+		var companionState, companionQuery string
+		if inventory {
+			companionQuery = strings.ReplaceAll(rowQuery+";"+nodes, run, companionRun)
+			companionState = sql(companionQuery)
+			if !strings.Contains(companionState, "\"task_id\"") || !strings.Contains(companionState, "\"node_id\"") {
+				t.Fatal("missing companion task or nodes")
+			}
+		}
+		type refusal struct {
 			fault string
 			limit int
 			want  string
-		}{
+		}
+		cases := []refusal{
 			{"", 3, "part 2 differs"},
 			{"missing", 3, "part 1 HTTP 404"},
 			{"unavailable", 3, "part 1 HTTP 503"},
 			{"malformed", 3, "part 1 decode"},
 			{"", 2, "incomplete comparison"},
-		} {
+		}
+		if inventory {
+			cases = append(cases, refusal{"no-token", 3, "invalid continuation after 2 keys"}, refusal{"early-end", 3, "incomplete inventory after 2 keys"})
+		}
+		for index, test := range cases {
 			// Repair only after proving the content refusal. Exercise all
 			// remaining read failures against otherwise correct storage.
 			if index == 1 {
@@ -741,6 +911,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 				t.Fatalf("expected refusal %q, got %v", test.want, err)
 			}
 			stored, _ := snapshot(3)
+			if inventory && sql(companionQuery) != companionState {
+				t.Fatal("refused handoff changed companion task or history")
+			}
 			last := committed[2]
 			if index == 0 {
 				last = damaged
@@ -754,6 +927,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		// Never reuse a partial comparison when granting the handoff.
 		_, before := snapshot(3)
 		check(inspect(3))
+		if inventory && sql(companionQuery) != companionState {
+			t.Fatal("companion state changed during verification")
+		}
 		_, boundary = snapshot(3)
 		if boundary != before+" GET0 GET1 GET2" || sql(nodes) != primary || sql(rowQuery) != originalRow || sql("SELECT is_called FROM attempts") != "f" {
 			t.Fatal("incomplete verification or changed primary before Go start")
@@ -1027,8 +1203,26 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		t.Logf("%s to %s resumed both archived cursors at version %d", from, impl["frontend"], version)
 	}
+	checkCompanion := func() {
+		if !inventory {
+			return
+		}
+		wait("companion cleanup", func() bool {
+			_, _, err := readRun(companion, true)
+			return status.Code(err) == codes.NotFound && sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", companionRun)) == "0"
+		})
+		after, archived, err := readRun(companion, false)
+		check(err)
+		if !archived || !proto.Equal(after, companionLive) {
+			t.Fatal("companion archived history changed")
+		}
+		snapshot(3)
+		t.Logf("%s read exact companion archive after cleanup, neighbor unchanged", impl["frontend"])
+	}
+	checkCompanion()
 	goOriginal := traverse(version)
 	replace(cluster.Rust)
+	checkCompanion()
 	resume(cluster.Go, version, goOriginal)
 	rustOriginal := traverse(version)
 	replace(cluster.Go)
