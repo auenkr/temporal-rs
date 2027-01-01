@@ -84,7 +84,7 @@ jobs:
             export DBNAME="archive_restart_$pair" VISIBILITY_DBNAME="archive_restart_visibility_$pair"
             export RESULTS="$GITHUB_WORKSPACE/logs/$pair"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
-            (cd cmd/evals && "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$') | tee "$RUNNER_TEMP/$pair.log" || failed=1
+            "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || failed=1
             grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || failed=1
           done
           gofmt -d "$source"

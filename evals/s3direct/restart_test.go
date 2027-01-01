@@ -138,7 +138,7 @@ func TestS3DirectRestart(t *testing.T) {
 		defer mu.Unlock()
 		t.Logf("%s to %s requests %v", first, second, trace)
 	}()
-	template, err := os.ReadFile("../../../go/common/config/config_template_embedded.yaml")
+	template, err := os.ReadFile(filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "go/common/config/config_template_embedded.yaml"))
 	check(err)
 	if global {
 		template = bytes.Replace(template, []byte("enableGlobalNamespace: false"), []byte("enableGlobalNamespace: true"), 1)
