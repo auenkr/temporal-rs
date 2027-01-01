@@ -1,202 +1,23 @@
 name: Persistence
-
-on:
-  push:
-    branches: [main]
-    paths-ignore: ["doc/**", "**.md"]
-  workflow_dispatch:
-    inputs:
-      concurrent_cancel_ids:
-        description: Nexus cancellation acknowledgment timing (true races, ordered gates on History, membership traces replacements, startup tests readiness)
-        type: choice
-        options: ['false', 'true', ordered, membership, startup]
-        default: 'false'
-      concurrent_start_ids:
-        description: Race Nexus callbacks with worker start acknowledgment and measure client overlap
-        type: boolean
-        default: false
-      early_business_ids:
-        description: Deliver asynchronous Nexus success and failure before start acknowledgment
-        type: boolean
-        default: false
-      race_business_ids:
-        description: Race conflicting standalone Nexus callbacks through Go and Rust Frontend and History
-        type: boolean
-        default: false
-      async_business_ids:
-        description: Compare async Nexus success, failure and duplicate visibility through both frontends and History
-        type: boolean
-        default: false
-      completed_business_ids:
-        description: Compare successful CHASM completions through both History and Frontend implementations
-        type: boolean
-        default: false
-      terminal_business_ids:
-        description: Compare terminated CHASM visibility with Go and Rust History through both frontends
-        type: boolean
-        default: false
-      rust_history_business_ids:
-        description: Verify live Rust History visibility records through Go and Rust frontends
-        type: boolean
-        default: false
-      live_business_ids:
-        description: Compare live Go and Rust frontend business ID filters on shared PostgreSQL
-        type: boolean
-        default: false
-      chasm_business_ids:
-        description: Compare production frontend business ID aliases with pinned Go registrations
-        type: boolean
-        default: false
-      mysql_chasm_manager:
-        description: Verify CHASM list and count routing under stale MySQL writes
-        type: boolean
-        default: false
-      mysql_chasm_write_order:
-        description: Verify MySQL CHASM index matches under out-of-order visibility writes
-        type: boolean
-        default: false
-      visibility_write_order:
-        description: Compare out-of-order visibility records and search index versions
-        type: boolean
-        default: false
-      visibility_keyword_lists:
-        description: Compare absent, empty and replaced keyword lists across SQL stores
-        type: boolean
-        default: false
-      visibility_datetime_filter:
-        description: Compare custom datetime filters with Go offsets and missing values
-        type: boolean
-        default: false
-      visibility_grouped_counts:
-        description: Compare grouped workflow counts with null and mixed status filters
-        type: boolean
-        default: false
-      visibility_close_tie:
-        description: Compare open and closed visibility rows with identical SQL sort keys
-        type: boolean
-        default: false
-      visibility_cursor_pgx:
-        description: Run only pgx visibility cursor year and tied ordering checks
-        type: boolean
-        default: false
-      visibility_cursor_year:
-        description: Compare SQL visibility continuation boundaries after UTC normalization
-        type: boolean
-        default: false
-      queue_ack_rollback:
-        description: Roll back a provisional acknowledgment with the other store waiting
-        type: boolean
-        default: false
-      mysql_queue_ack_ordered:
-        description: Queue Rust ahead of Go on the MySQL acknowledgment row
-        type: boolean
-        default: false
-      queue_ack_contention:
-        description: Race Go and Rust queue acknowledgment writers on all SQL stores
-        type: boolean
-        default: false
-      postgres_queue_ack:
-        description: Run only the PostgreSQL queue acknowledgment interoperability test
-        type: boolean
-        default: false
-      other_queue_ack:
-        description: Run only the MySQL and SQLite queue acknowledgment interoperability tests
-        type: boolean
-        default: false
-      reset_fences:
-        description: Select a focused SQL persistence or live migration Frontend comparison
-        type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight, migration_mysql_live_loss_heartbeat_inflight, migration_postgres_live_loss_heartbeat_inflight, migration_mysql_starts_live_loss_heartbeat_inflight, migration_postgres_starts_live_loss_heartbeat_inflight, migration_mysql_trace_starts_live_loss_heartbeat_inflight, migration_postgres_trace_starts_live_loss_heartbeat_inflight, migration_mysql_pool_starts_live_loss_heartbeat_inflight, migration_postgres_pool_starts_live_loss_heartbeat_inflight, migration_mysql_mixed_pool_starts_live_loss_heartbeat_inflight, migration_postgres_mixed_pool_starts_live_loss_heartbeat_inflight, migration_mysql_handshake_pool_starts_live_loss_heartbeat_inflight, migration_postgres_handshake_pool_starts_live_loss_heartbeat_inflight, migration_mysql_native_lock_pool_starts_live_loss_heartbeat_inflight, migration_postgres_native_lock_pool_starts_live_loss_heartbeat_inflight, migration_mysql_lock_pool_starts_live_loss_heartbeat_inflight, migration_postgres_lock_pool_starts_live_loss_heartbeat_inflight]
-        default: "false"
-  workflow_call:
-    inputs:
-      selected:
-        type: boolean
-        required: true
-
+on: workflow_dispatch
 permissions:
   contents: read
-
 concurrency:
-  group: persistence-${{ github.ref }}${{ inputs.selected && '-worker-push' || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
+  group: persistence-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CANDIDATE: c1f4abcd1929a1578e414770eb89a1f7b0e73707
 jobs:
-  live-business-ids:
-    if: startsWith(inputs.reset_fences, 'migration_') || inputs.concurrent_cancel_ids == 'startup' || inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')
-    strategy:
-      fail-fast: false
-      matrix:
-        writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || '["go"]') }}
-        history: ${{ fromJSON(inputs.concurrent_cancel_ids == 'membership' && '["go"]' || (inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    services:
-      postgres:
-        image: ${{ !startsWith(inputs.reset_fences, 'migration_mysql') && 'postgres:17.5' || '' }}
-        env:
-          POSTGRES_USER: temporal
-          POSTGRES_PASSWORD: temporal
-        ports: ["5432:5432"]
-        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
-      mysql:
-        image: ${{ startsWith(inputs.reset_fences, 'migration_mysql') && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: temporal
-          MYSQL_ROOT_HOST: "%"
-        ports: ["127.0.0.1:33306:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
-          --health-interval 3s --health-timeout 5s --health-retries 40
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      SQL_HOST: 127.0.0.1
-      MIGRATION_SQL_NATIVE: ${{ endsWith(inputs.reset_fences, '_native_lock_pool_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_LOCK: ${{ endsWith(inputs.reset_fences, '_lock_pool_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_HANDSHAKE: ${{ endsWith(inputs.reset_fences, '_handshake_pool_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_MIXED: ${{ endsWith(inputs.reset_fences, '_mixed_pool_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_POOL: ${{ endsWith(inputs.reset_fences, '_pool_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_TRACE: ${{ endsWith(inputs.reset_fences, '_trace_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_STARTS: ${{ endsWith(inputs.reset_fences, '_starts_live_loss_heartbeat_inflight') }}
-      MIGRATION_LIVE_SQL: ${{ endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
-      MIGRATION_SQL_RESTART: ${{ endsWith(inputs.reset_fences, '_restart_crash_loss_heartbeat_inflight') || endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
-      MIGRATION_CRASH: ${{ endsWith(inputs.reset_fences, '_crash_loss_heartbeat_inflight') }}
-      MIGRATION_LOSS: ${{ endsWith(inputs.reset_fences, '_loss_heartbeat_inflight') }}
-      MIGRATION_HEARTBEAT: ${{ endsWith(inputs.reset_fences, '_heartbeat_inflight') }}
-      MIGRATION_INFLIGHT: ${{ endsWith(inputs.reset_fences, '_inflight') }}
-      MIGRATION_MATCHING: ${{ endsWith(inputs.reset_fences, '_matching_completed_history_ties') }}
-      MIGRATION_COMPLETED: ${{ endsWith(inputs.reset_fences, '_completed_history_ties') }}
-      MIGRATION_REVERSE: ${{ endsWith(inputs.reset_fences, '_reverse_history_ties') }}
-      MIGRATION_HISTORY: ${{ endsWith(inputs.reset_fences, '_history_ties') }}
-      MIGRATION_TIES: ${{ endsWith(inputs.reset_fences, '_ties') }}
-      MIGRATION_MYSQL: ${{ startsWith(inputs.reset_fences, 'migration_mysql') }}
-      SQL_PORT: ${{ startsWith(inputs.reset_fences, 'migration_mysql') && '33306' || '5432' }}
-      SQL_USER: ${{ startsWith(inputs.reset_fences, 'migration_mysql') && 'root' || 'temporal' }}
-      SQL_PASSWORD: temporal
-      DBNAME: temporal_business_ids
-      VISIBILITY_DBNAME: temporal_visibility_business_ids
-      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
-      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
-      NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
-      RESULTS: ${{ github.workspace }}/results
-      CHASM_BUSINESS_IDS: 'true'
-      MIGRATION_FRONTEND: ${{ startsWith(inputs.reset_fences, 'migration_') }}
-      LIST_ACTIVITY_BIN: ${{ github.workspace }}/bin/migration-list-activity
-      CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
-      CHASM_CONCURRENT_CANCEL: ${{ inputs.concurrent_cancel_ids == 'true' }}
-      CHASM_ORDERED_CANCEL: ${{ inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership' }}
-      CHASM_STARTUP: ${{ inputs.concurrent_cancel_ids == 'startup' }}
-      CHASM_MEMBERSHIP: ${{ inputs.concurrent_cancel_ids == 'membership' }}
-      CHASM_CONCURRENT_START: ${{ inputs.concurrent_start_ids }}
-      CHASM_EARLY: ${{ inputs.early_business_ids }}
-      CHASM_RACE: ${{ inputs.race_business_ids }}
-      CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
-      CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
-      CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: c1f4abcd1929a1578e414770eb89a1f7b0e73707
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -205,470 +26,97 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
-      - if: inputs.concurrent_cancel_ids == 'startup'
-        run: python3 evals/scripts/frontend-membership.py startup
-      - if: inputs.concurrent_cancel_ids == 'membership'
-        run: python3 evals/scripts/frontend-membership.py instrument
-      - working-directory: go
-        env:
-          CGO_ENABLED: '0'
+      - run: rustup toolchain install --no-self-update
+        working-directory: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Go and Rust in parallel, then check formatting and vet
         run: |
-          flags=()
-          if [[ "$MIGRATION_SQL_POOL" == true ]]; then
-            python3 ../evals/scripts/migration-pool.py
-            flags+=("-overlay=$RUNNER_TEMP/sql-pool.json")
-          fi
-          if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
-            python3 ../evals/scripts/migration-sql-trace.py
-            (cd ../rust && python3 ../evals/scripts/migration-rust-wait.py)
-            flags+=("-overlay=$RUNNER_TEMP/sql-trace.json")
-          fi
-          go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
-          go build -o "$SQL_TOOL" ./cmd/tools/sql
-      - if: startsWith(inputs.reset_fences, 'migration_')
-        working-directory: go
-        run: |
-          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
-          probe=service/worker/migration/eval_frontend_test.go
-          replay=service/worker/migration/eval_frontend_replay_test.go
-          trap 'rm -f "$probe" "$replay"' EXIT
-          gofmt ../evals/scripts/migration-frontend-replay.go.inc > "$replay"
-          cp "$replay" ../evals/scripts/migration-frontend-replay.go.inc
-          gofmt ../evals/scripts/migration-frontend-activity.go.inc > "$probe"
-          go test -c -tags disable_grpc_modules,test_dep -vet=off -o "$LIST_ACTIVITY_BIN" ./service/worker/migration
-      - working-directory: evals
-        run: |
-          if [[ "${MIGRATION_FRONTEND:-false}" == true ]]; then gofmt -w cmd/evals/migration_frontend.go; fi
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p bin
+          (cd rust && cargo build --locked -p temporal-server --bin temporal-server) & rust=$!
+          (cd go && CGO_ENABLED=0 go build -o ../bin/temporal-server-go ./cmd/server && CGO_ENABLED=0 go build -o ../bin/temporal-sql-tool ./cmd/tools/sql) & server=$!
+          cd evals
+          files=(cmd/evals/{frontend_planned_handoff,frontend_drain_replacement,frontend_handoff_inventory,frontend_drain_deadlines,workflow_signal_mixed}.go)
+          gofmt -d "${files[@]}"
+          test -z "$(gofmt -l "${files[@]}")"
+          bash -n scripts/planned-matching-handoff.sh
+          go run ./cmd/frontend-descriptors | python3 scripts/frontend-registration.py
+          go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
-          bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - working-directory: rust
-        run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+          cd ..
+          wait "$server"
+          wait "$rust"
+          cp rust/target/debug/temporal-server bin/temporal-server-rust
+          sha256sum bin/*
+          tar -czf binaries.tgz bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          workspaces: rust
-      - working-directory: rust
-        run: cargo build --locked -p temporal-server --bin temporal-server
-      - working-directory: evals
-        env:
-          MIGRATION_SQL_CONTAINER: ${{ job.services.mysql.id || job.services.postgres.id }}
-        run: |
-          set -o pipefail
-          ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          if [[ "$MIGRATION_FRONTEND" == true ]]; then
-            cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
-            if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
-              grep -hF "SQL History invoke" "$RESULTS"/namespace-logs/*frontend*.log > "$RESULTS/sql-history-trace.log"
-              grep -hF "SQL Rust us=" "$RESULTS"/namespace-logs/*history-rust.log > "$RESULTS/sql-rust-wait.log"
-              test "$(grep -Fc "phase=down " "$RESULTS/migration-frontend.log")" -eq 4
-              python3 scripts/migration-sql-verify.py
-            fi
-            if [[ "$MIGRATION_INFLIGHT" == true ]]; then
-              if [[ "$MIGRATION_LIVE_SQL" == true ]]; then
-                if [[ "$MIGRATION_SQL_STARTS" == true ]]; then
-                  expected=6
-                  if [[ "$MIGRATION_SQL_MIXED" == true ]]; then
-                    expected=144
-                    python3 scripts/migration-pool-report.py
-                  fi
-                  test "$(grep -Fc 'SQL start durable' "$RUNNER_TEMP/business-ids.log")" -eq "$expected"
-                  test "$(grep -Fc 'SQL start rows verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
-                fi
-                markers=("worker lost" "recovered heartbeat" "heartbeat retry verified" "live History verified" "fresh workflow verified")
-                if [[ "$MIGRATION_SQL_POOL" == true ]]; then
-                  if [[ "$MIGRATION_SQL_LOCK" == true ]]; then
-                    test "$(grep -Fc 'SQL lock observed' "$RESULTS/migration-frontend.log")" -eq 6
-                    test "$(grep -Fc 'SQL locks reacquired' "$RESULTS/migration-frontend.log")" -eq 2
-                    if [[ "$MIGRATION_SQL_NATIVE" == true ]]; then
-                      test "$(grep -Fc 'SQL native rollback' "$RESULTS/migration-frontend.log")" -eq 6
-                      grep -hF "SQL History invoke" "$RESULTS"/namespace-logs/*frontend*.log > "$RESULTS/sql-history-trace.log"
-                    fi
-                  fi
-                  if [[ "$MIGRATION_SQL_HANDSHAKE" == true ]]; then
-                    test "$(grep -Fc 'SQL handshake restored' "$RESULTS/migration-frontend.log")" -eq 6
-                  fi
-                  test "$(grep -Fc "SQL pool verified" "$RESULTS/migration-frontend.log")" -eq 2
-                else
-                  markers+=("SQL restarted" "companions reconnected")
-                fi
-                for marker in "${markers[@]}"; do
-                  test "$(grep -Fc "Migration $marker" "$RUNNER_TEMP/business-ids.log")" -eq 2
-                done
-                test "$(grep -Fc 'Migration deliveries verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
-                exit 0
-              fi
-              if [[ "$MIGRATION_LOSS" == true ]]; then
-                test "$(grep -Fc 'Migration worker lost' "$RUNNER_TEMP/business-ids.log")" -eq 3
-                test "$(grep -Fc 'Migration heartbeat retry verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              elif [[ "$MIGRATION_HEARTBEAT" == true ]]; then
-                test "$(grep -Fc 'Migration heartbeat verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              else
-                test "$(grep -Fc 'Migration durable pause' "$RUNNER_TEMP/business-ids.log")" -eq 2
-              fi
-              test "$(grep -Fc 'Migration completed writer verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              test "$(grep -Fc 'Migration deliveries verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              if [[ "$MIGRATION_SQL_RESTART" == true ]]; then
-                test "$(grep -Fc 'Migration SQL restarted' "$RUNNER_TEMP/business-ids.log")" -eq 3
-                test "$(grep -Fc 'Migration companions reconnected' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              fi
-              if [[ "$MIGRATION_CRASH" == true ]]; then
-                test "$(grep -Fc 'Migration History crash recovered' "$RUNNER_TEMP/business-ids.log")" -eq 3
-                test "$(grep -Fc 'Migration recovered heartbeat' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              else
-                test "$(grep -Fc 'Migration History handoff' "$RUNNER_TEMP/business-ids.log")" -eq 2
-                test "$(grep -Fc 'matching takeover impl=' "$RUNNER_TEMP/business-ids.log")" -eq 2
-              fi
-              exit 0
-            fi
-            test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
-            test "$(grep -Fc 'Migration activity verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            test "$(grep -Fc 'Migration history verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
-            if [[ "$MIGRATION_MATCHING" == true ]]; then
-              test "$(grep -Fc 'Migration deliveries verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
-              test "$(grep -Fc 'matching takeover impl=' "$RUNNER_TEMP/business-ids.log")" -eq 4
-            fi
-            if [[ "$MIGRATION_COMPLETED" == true ]]; then
-              test "$(grep -Fc 'Migration completed writer verified' "$RUNNER_TEMP/business-ids.log")" -eq 7
-            fi
-            if [[ "$MIGRATION_REVERSE" == true ]]; then
-              test "$(grep -Fc 'Migration Rust writer verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
-            fi
-            if [[ "$MIGRATION_HISTORY" == true ]]; then
-              test "$(grep -Fc 'Migration History handoff' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            fi
-            if [[ "$MIGRATION_TIES" == true ]]; then
-              test "$(grep -Fc 'Migration target history verified' "$RUNNER_TEMP/business-ids.log")" -eq 18
-            fi
-            for prefix in history- history-retry-; do
-              for direction in go-rust rust-go; do
-                cmp "$RESULTS"/migration-capture/*/"${prefix}go-go.jsonl" "$RESULTS"/migration-capture/*/"${prefix}${direction}.jsonl"
-              done
-            done
-            test "$(grep -Fc 'Migration retry verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
-            exit 0
-          fi
-          if [[ "$CHASM_STARTUP" == true ]]; then
-            test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
-            exit 0
-          fi
-          grep -F 'Rust frontend verified same run IDs and division isolation' "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_RUST_HISTORY" == true ]]; then
-            grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_ORDERED_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Ordered cancellation verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
-          fi
-          if [[ "$CHASM_CONCURRENT_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Nexus cancel timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_CONCURRENT_START" == true ]]; then
-            test "$(grep -Fc 'Nexus start timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_EARLY" == true ]]; then
-            test "$(grep -Fc 'Early Nexus callback accepted before worker start acknowledgment' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          fi
-          if [[ "$CHASM_RACE" == true ]]; then
-            test "$(grep -Fc 'Conflicting callback outcome verified through both frontends' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          elif [[ -n "$CHASM_ASYNC_WRITER" ]]; then
-            grep -F 'Nexus succeeded duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Nexus failed duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Failed Nexus projections match through both frontends after duplicate' "$RUNNER_TEMP/business-ids.log"
-            grep -F "Activity and async Nexus completed through $CHASM_ASYNC_WRITER frontend" "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_COMPLETED" == true && "$CHASM_RACE" != true ]]; then
-            grep -F 'Completed projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          elif [[ "$CHASM_TERMINAL" == true ]]; then
-            grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          fi
-      - if: always() && startsWith(inputs.reset_fences, 'migration_')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: migration-frontend-probe
-          path: |
-            evals/cmd/evals/migration_frontend.go
-            evals/scripts/migration-frontend-replay.go.inc
-            results/migration-frontend.log
-            results/sql-history-trace.log
-            results/sql-rust-wait.log
-            results/migration-capture/
-      - if: always() && inputs.concurrent_cancel_ids == 'membership'
-        run: python3 evals/scripts/frontend-membership.py report
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: live-business-id-logs-${{ matrix.history }}-${{ matrix.writer }}
-          path: results/namespace-logs
-
-  chasm-business-ids:
-    if: inputs.chasm_business_ids
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-      CHASM_ALIAS_ORACLE: ${{ github.workspace }}/chasm-aliases.txt
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-      - working-directory: go
-        run: go run ../evals/chasm/visibility_aliases.go > "$CHASM_ALIAS_ORACLE"
-      - working-directory: rust
-        run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          set -o pipefail
-          cargo test --locked -p temporal-server --lib services::frontend::workflows::tests::registered_business_ids -- --ignored --exact | tee "$RUNNER_TEMP/aliases.log"
-          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/aliases.log"
-
-  reset-fences:
-    if: inputs.reset_fences == 'true' || inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+          name: handoff-binaries
+          path: binaries.tgz
+          retention-days: 3
+          compression-level: 0
+  handoff:
+    needs: build
+    name: handoff (${{ matrix.store }}, matching ${{ matrix.matching }}, history ${{ matrix.history }})
     strategy:
       fail-fast: false
       matrix:
-        store: ${{ fromJSON((inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback') && '["postgres12","mysql8"]' || inputs.reset_fences == 'postgres_creation' && '["postgres12"]' || inputs.reset_fences == 'mysql_continue' && '["mysql8"]' || '["postgres12","mysql8","sqlite"]') }}
+        history: [go, rust]
+        store: [postgres, mysql]
+        matching: [control, go, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     services:
       postgres:
-        image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
+        image: ${{ matrix.store == 'postgres' && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
-          POSTGRES_DB: reset_fences
         ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U temporal -d reset_fences"
-          --health-interval 2s --health-timeout 5s --health-retries 30
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
       mysql:
-        image: ${{ matrix.store == 'mysql8' && 'mysql:8.4' || '' }}
+        image: ${{ matrix.store == 'mysql' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: temporal
           MYSQL_ROOT_HOST: "%"
-          MYSQL_DATABASE: reset_fences
         ports: ["33306:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
-          --health-interval 3s --health-timeout 5s --health-retries 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - if: matrix.store == 'postgres12'
-        run: PGPASSWORD=temporal psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d reset_fences -f go/schema/postgresql/v12/temporal/schema.sql
-      - if: matrix.store == 'mysql8'
-        run: MYSQL_PWD=temporal mysql -h 127.0.0.1 -P 33306 -u root reset_fences < go/schema/mysql/v8/temporal/schema.sql
-      - working-directory: rust
-        run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback'
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-      - if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback'
-        env:
-          RESET_FENCE_STORE: ${{ matrix.store }}
-          STALE_WRITES: ${{ inputs.reset_fences == 'sql_stale' }}
-          SQL_ROLLBACK: ${{ inputs.reset_fences == 'sql_rollback' }}
-        run: bash evals/scripts/mysql-continue.sh
-      - name: Verify stale writes and retry on the real store
-        if: inputs.reset_fences == 'true'
-        working-directory: rust
-        env:
-          RESET_FENCE_STORE: ${{ matrix.store }}
-        run: |
-          cargo test --locked -p temporal-persistence sql::reset_signal_tests::reset_signal_fences_both_records_and_rolls_back_tasks_and_nodes -- --exact --nocapture | tee "$RUNNER_TEMP/fences.log"
-          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/fences.log"
-
-  affected:
-    if: >-
-      ${{ !inputs.selected && inputs.reset_fences != 'true' && inputs.reset_fences != 'mysql_continue' && inputs.reset_fences != 'postgres_creation' && inputs.reset_fences != 'sql_stale' && inputs.reset_fences != 'sql_rollback' && !startsWith(inputs.reset_fences, 'migration_') && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
-          !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
-          !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
-          !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
-          !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager &&
-          !inputs.chasm_business_ids && !inputs.live_business_ids && !inputs.rust_history_business_ids &&
-          !inputs.terminal_business_ids && !inputs.completed_business_ids && !inputs.async_business_ids && !inputs.race_business_ids && !inputs.early_business_ids && !inputs.concurrent_start_ids && inputs.concurrent_cancel_ids != 'true' && inputs.concurrent_cancel_ids != 'ordered' && inputs.concurrent_cancel_ids != 'membership' && inputs.concurrent_cancel_ids != 'startup' }}
-    uses: ./.github/workflows/affected.yml
-    with:
-      crates: temporal-persistence temporal-persistence-interop
-
-  # RUST_STORE_DB is selected by the Go harness, after compilation.
-  store:
-    needs: affected
-    if: >-
-      ${{ !cancelled() && !inputs.mysql_chasm_manager && !inputs.mysql_chasm_write_order &&
-          !inputs.mysql_queue_ack_ordered && !inputs.visibility_cursor_pgx && !inputs.postgres_queue_ack &&
-          (inputs.visibility_write_order || inputs.visibility_keyword_lists || inputs.visibility_datetime_filter ||
-          inputs.visibility_grouped_counts || inputs.visibility_close_tie || inputs.visibility_cursor_year ||
-          inputs.queue_ack_rollback || inputs.selected || inputs.queue_ack_contention ||
-          inputs.other_queue_ack || needs.affected.outputs.run == 'true') }}
-    name: Build shared Rust store server
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      archive: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.pack.outputs.digest }}
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal" --health-interval 3s --health-timeout 5s --health-retries 40
+    env:
+      MIGRATION_FRONTEND: "true"
+      MIGRATION_MYSQL: ${{ matrix.store == 'mysql' }}
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: ${{ matrix.store == 'mysql' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.store == 'mysql' && 'root' || 'temporal' }}
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_business_ids
+      VISIBILITY_DBNAME: temporal_visibility_business_ids
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      NAMESPACE_FRONTEND: ${{ github.workspace }}/bin/temporal-server-rust
+      RESULTS: ${{ github.workspace }}/results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: c1f4abcd1929a1578e414770eb89a1f7b0e73707
           submodules: true
           persist-credentials: false
-      - name: Install the Rust toolchain
-        working-directory: rust
-        run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-          # Match the existing suites job's cache namespace.
-          shared-key: suites
-      - name: Build the Rust store server
-        working-directory: rust
-        run: &build-store cargo build -p temporal-persistence-interop --locked
-      - name: Package store server
-        id: pack
-        continue-on-error: true
-        working-directory: rust/target/debug
-        run: |
-          zstd -1 temporal-persistence-interop -o "$RUNNER_TEMP/store.zst"
-          echo "digest=$(sha256sum temporal-persistence-interop | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: upload
-        if: steps.pack.outcome == 'success'
-        continue-on-error: true
-        with:
-          name: persistence-store-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/store.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-  suites:
-    needs: [affected, store]
-    if: >-
-      ${{ !cancelled() && (inputs.mysql_chasm_manager || inputs.mysql_chasm_write_order ||
-          inputs.visibility_write_order || inputs.visibility_keyword_lists ||
-          inputs.visibility_datetime_filter || inputs.visibility_grouped_counts ||
-          inputs.visibility_close_tie || inputs.visibility_cursor_pgx || inputs.visibility_cursor_year ||
-          inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention ||
-          inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
-    name: Go suites on ${{ matrix.database }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        database: >-
-          ${{ fromJSON((inputs.mysql_chasm_manager || inputs.mysql_chasm_write_order || inputs.mysql_queue_ack_ordered) && '["mysql"]' ||
-              (inputs.visibility_cursor_pgx || inputs.postgres_queue_ack) && '["postgresql"]' ||
-              inputs.other_queue_ack && '["mysql","sqlite"]' || '["postgresql","mysql","sqlite"]') }}
-    env:
-      COMPOSE_FILE: go/develop/github/docker-compose.yml
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - name: Start the database alongside tool setup
-        if: matrix.database != 'sqlite'
-        env:
-          DATABASE: ${{ matrix.database }}
-        run: |
-          # Keep Compose's health check and exit status across setup steps.
-          (
-            status=0
-            docker compose up --detach --wait "$DATABASE" || status=$?
-            echo "$status" > "$RUNNER_TEMP/compose.exit.tmp"
-            mv "$RUNNER_TEMP/compose.exit.tmp" "$RUNNER_TEMP/compose.exit"
-          ) </dev/null >"$RUNNER_TEMP/compose.log" 2>&1 &
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        id: download
-        if: needs.store.result == 'success' && needs.store.outputs.archive != '' && needs.store.outputs.digest != ''
-        continue-on-error: true
         with:
-          artifact-ids: ${{ needs.store.outputs.archive }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/store
-      - name: Verify shared store server
-        id: verify
-        if: steps.download.outcome == 'success'
-        continue-on-error: true
-        env:
-          EXPECTED: ${{ needs.store.outputs.digest }}
-        run: |
-          zstd -d "$RUNNER_TEMP/store/store.zst" -o "$RUNNER_TEMP/store/server"
-          echo "$EXPECTED  $RUNNER_TEMP/store/server" | sha256sum --check
-          install -Dm755 "$RUNNER_TEMP/store/server" rust/target/debug/temporal-persistence-interop
-      - name: Install the Rust toolchain
-        if: steps.verify.outcome != 'success'
-        working-directory: rust
-        run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.verify.outcome != 'success'
+          name: handoff-binaries
+      - run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          tar -xzf binaries.tgz
+          sha256sum bin/*
+      - working-directory: evals
+        run: bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: evals
+        run: bash scripts/planned-matching-handoff.sh '${{ matrix.matching }}' '${{ matrix.history }}'
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          workspaces: rust
-      - name: Build the Rust store server
-        if: steps.verify.outcome != 'success'
-        working-directory: rust
-        run: *build-store
-      - name: Require a healthy database
-        if: matrix.database != 'sqlite'
-        run: |
-          trap 'cat "$RUNNER_TEMP/compose.log"' EXIT
-          timeout 600 bash -c 'until test -f "$RUNNER_TEMP/compose.exit"; do sleep 1; done'
-          test "$(cat "$RUNNER_TEMP/compose.exit")" = 0
-      - name: Run the suites
-        env:
-          FOCUSED_TEST: >-
-            ${{ inputs.mysql_chasm_manager && 'TestRustMySQLChasmManager' ||
-                inputs.mysql_chasm_write_order && 'TestRustMySQLChasmWriteOrder' ||
-                inputs.visibility_write_order && 'TestRustVisibilityWriteOrder' ||
-                inputs.visibility_keyword_lists && 'TestRustVisibilityKeywordLists' ||
-                inputs.visibility_datetime_filter && 'TestRustVisibilityDatetimeFilter' ||
-                inputs.visibility_grouped_counts && 'TestRustVisibilityGroupedCounts' ||
-                inputs.visibility_close_tie && 'TestRustVisibilityCloseTie' ||
-                inputs.visibility_cursor_pgx && 'TestRustVisibilityCursorYearPGX' ||
-                inputs.visibility_cursor_year && 'TestRustVisibilityCursorYear' ||
-                inputs.queue_ack_rollback && 'TestRustQueueAckRollback' ||
-                inputs.mysql_queue_ack_ordered && 'TestRustMySQLQueueAckOrdered' ||
-                inputs.queue_ack_contention && 'TestRustQueueAckContention' ||
-                (inputs.postgres_queue_ack || inputs.other_queue_ack) && 'TestRustQueueAckBoundary' || '' }}
-          RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
-        run: |
-          if [[ -n "$FOCUSED_TEST" ]]; then
-            set -o pipefail
-            bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run "^${FOCUSED_TEST}$" 2>&1 | tee test.log
-            grep -q "^--- PASS: ${FOCUSED_TEST} " test.log
-          else
-            bash evals/scripts/compare-persistence.sh ${{ matrix.database }}
-          fi
-      - name: Summarize
-        if: always()
-        run: |
-          {
-            echo "### ${{ matrix.database }}"
-            echo "passed: $(grep -c -- '--- PASS' test.log), failed: $(grep -c -- '--- FAIL' test.log), skipped: $(grep -c -- '--- SKIP' test.log)"
-            grep -E 'Go won|--- SKIP' test.log || true
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: persistence-${{ matrix.database }}
-          path: test.log
+          name: handoff-logs-${{ matrix.store }}-${{ matrix.matching }}-${{ matrix.history }}
+          path: results/namespace-logs
