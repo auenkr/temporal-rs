@@ -1,8 +1,5 @@
 name: Planned stock Go and journal Rust Worker handoffs
 on:
-  push:
-    branches: [t3/appointy-batch-progress-reporting]
-    paths: [.github/workflows/worker-planned-handoff.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,7 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [go-source, rust-source]
-        change: [stable, replace]
+        change: [stable, finish, reuse, replace]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:

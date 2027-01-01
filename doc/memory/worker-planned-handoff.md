@@ -188,3 +188,39 @@ refused the unexpected run. All four jobs verified zero replacements,
 exactly four original cancellation histories before and after refusal, two
 untouched exclusions and no dispatch to the new run. Go sources left the
 journal empty. Rust sources retained four confirmed intents without replay.
+
+## Same open workflow IDs with a different run
+
+The `replace` case reaps the first source at page two and captures the
+original full query and its cursor suffix. The SDK then signals the still
+pending target 1 to complete independently, awaits its result, and starts a
+new run under the same workflow ID. It scans both queries from the beginning
+again. The old cursor suffix and the fresh open query each contain seven
+matching workflow IDs, including target 1. Exactly one workflow/run pair
+changes. The full query includes closed executions, so its row count rises
+from 11 to 12. Only the open membership count is unchanged.
+
+Two probes address different observations. Substituting the fresh open set
+while retaining the original page evidence isolates the run-ID comparison.
+Replaying the complete, internally consistent earlier observations models a
+stale visibility read. The guard now checks the persisted execution status
+of each exact remaining run via History. A completed run with an empty
+cancellation request ID must still be refused. Missing History state or an
+RPC error also stops admission. The fixture controls the age of observations
+and does not measure natural visibility index delay.
+
+The full scan, cursor scan and per-run History reads happen at different
+times. Another actor can close or replace a run after its History read, or
+introduce a new matching run outside the checked set while visibility lags.
+The journal lock protects only the journal. Worker process fencing prevents
+new submissions by the reaped process but cannot serialize other clients or
+revoke requests already sent. Maintain an external admission fence through
+replacement startup and leave the replacement stopped on uncertain evidence.
+
+[Focused run 53070698769 at 0b0ab13de](https://github.com/auenkr/temporal-rs/actions/runs/53070698769)
+passed both source implementations and both stable controls. The changed
+cases each refused `page membership mismatch` and `remaining run no longer
+running` before replacement. Both had four saved and four visible successes,
+zero replacements and no further cancellation events. The new run and two
+exclusions stayed open. The stable controls passed 4/11 and 8/11 checkpoints,
+11/11 on attempt three, and SQL checks for 11 canceled and three completed.
