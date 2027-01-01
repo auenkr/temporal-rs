@@ -31,7 +31,7 @@ func EvalECS(ctx workflow.Context, service string, size int) error {
 }
 
 func TestPlannedCutover(t *testing.T) {
-	for _, mode := range []string{"clean", "unresolved", "supervisors", "children", "ambiguous-child", "startup", "shutdown"} {
+	for _, mode := range []string{"clean", "unresolved", "supervisors", "children", "ambiguous-child", "startup", "shutdown", "upgrade-active", "upgrade-released", "upgrade-ambiguous"} {
 		t.Run(mode, func(t *testing.T) { privateECS(t, "ecs", "ecs", false, mode) })
 	}
 }
@@ -141,20 +141,20 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 		}
 		require.Equal(t, 1, starts)
 	}
-	if mode == "children" || mode == "ambiguous-child" || mode == "startup" || mode == "shutdown" {
+	if mode == "children" || mode == "ambiguous-child" || mode == "startup" || mode == "shutdown" || strings.HasPrefix(mode,"upgrade-") {
 		exe, err := os.Executable()
 		require.NoError(t, err)
 		env := []string{"GO_PROBE=" + exe, "ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "FRONTEND=" + ts.GetFrontendHostPort(), "PRIVATE_NS=" + ts.GetDefaultNamespace()}
 		work := func(impl, id, target string, size int) {
 			to = impl
 			run := schedule(id, target, size)
-			if mode == "ambiguous-child" || id == "unknown-startup" || id == "unknown-shutdown" {
+			if mode == "ambiguous-child" || id == "unknown-startup" || id == "unknown-shutdown" || id=="legacy-unknown" {
 				require.ErrorContains(t, run.Get(ctx, nil), "unknown outcome")
 				return
 			}
 			check(run, 1, false)
 		}
-		if mode == "shutdown" {
+		if strings.HasPrefix(mode,"upgrade-"){upgradeSupervisor(t,ctx,addr,env,query,mode,work)}else if mode == "shutdown" {
 			shutdownBoundaries(t, ctx, root, addr, env, query, cluster, work)
 		} else if mode == "startup" {
 			startupBoundaries(t, ctx, addr, env, query, work)
@@ -164,7 +164,7 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		require.Zero(t, s.reads)
-		if mode == "shutdown" {
+		if mode=="upgrade-active"||mode=="upgrade-released"{require.Empty(t,s.writes);require.Equal(t,[]int{6,5,4,3},s.independent)}else if mode == "shutdown" {
 			require.Equal(t, []int{7}, s.writes)
 			require.Equal(t, []int{6, 5, 4, 3}, s.independent)
 		} else if mode == "startup" {

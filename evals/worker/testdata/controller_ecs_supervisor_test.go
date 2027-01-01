@@ -25,7 +25,10 @@ type supervisor struct {
 }
 
 func newSupervisor(t *testing.T, ctx context.Context, addr string, env ...string) *supervisor {
-	cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::supervise_cutover", "--nocapture")
+	return supervisorVersion(t,ctx,addr,"supervise_cutover",env...)
+}
+func supervisorVersion(t *testing.T,ctx context.Context,addr,version string,env ...string)*supervisor{
+ cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::"+version, "--nocapture")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Dir = t.TempDir()
 	lock := cmd.Dir + "/dispatch.lock"
@@ -74,7 +77,11 @@ func (s *supervisor) join() {
 	require.NoError(s.t, s.cmd.Wait())
 }
 func admissionTable(query func(string) string) {
-	query(`CREATE TABLE eval_releases(epoch bigint PRIMARY KEY,owner text NOT NULL); CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false,child_pid bigint CHECK(child_pid IS NULL OR child_pending)); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
+	legacyAdmissionTable(query)
+ query(`CREATE TABLE eval_releases(epoch bigint PRIMARY KEY,owner text NOT NULL)`)
+}
+func legacyAdmissionTable(query func(string)string){
+ query(`CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false,child_pid bigint CHECK(child_pid IS NULL OR child_pending)); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
 }
 func supervisedHandoff(t *testing.T, ctx context.Context, addr string, query func(string) string, cluster func(string), work func(*supervisor, int)) {
 	admissionTable(query)
