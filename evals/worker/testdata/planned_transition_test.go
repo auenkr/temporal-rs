@@ -31,9 +31,9 @@ import (
 	persistence "go.temporal.io/server/api/persistence/v1"
 	internalpb "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
- "google.golang.org/grpc/status"
- "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -45,7 +45,7 @@ func TestPlannedTransition(t *testing.T) {
 	probeRetry := combined && os.Getenv("PLANNED_UNDRAINED") == "true"
 	cleanup := combined && os.Getenv("PLANNED_PAIRED_CLEANUP") == "true"
 	require.False(t, cleanup && probeRetry)
- idle:=cleanup && os.Getenv("PLANNED_IDLE_UNLOAD")=="true"
+	idle := cleanup && os.Getenv("PLANNED_IDLE_UNLOAD") == "true"
 	controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
 	swapHistory := combined || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
 	historyMatrix := swapHistory || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history"
@@ -69,8 +69,10 @@ func TestPlannedTransition(t *testing.T) {
 	if cleanup {
 		limit = 8 * time.Minute
 	}
-	if idle {limit=20*time.Minute}
- ctx, cancel := context.WithTimeout(t.Context(), limit)
+	if idle {
+		limit = 20 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
 	heartbeat := historyMatrix || os.Getenv("TRANSITION_SCOPE") == "heartbeat"
@@ -264,9 +266,14 @@ func TestPlannedTransition(t *testing.T) {
 		require.NoError(t, w.Start())
 		return w
 	}
-	var greenWorker,blueWorker worker.Worker
- stopBlue:=func(){if blueWorker!=nil {blueWorker.Stop();blueWorker=nil}}
- defer stopBlue()
+	var greenWorker, blueWorker worker.Worker
+	stopBlue := func() {
+		if blueWorker != nil {
+			blueWorker.Stop()
+			blueWorker = nil
+		}
+	}
+	defer stopBlue()
 	stopGreen := func() {
 		if greenWorker != nil {
 			greenWorker.Stop()
@@ -279,7 +286,7 @@ func TestPlannedTransition(t *testing.T) {
 		if build == "green" {
 			greenWorker = w
 		} else {
-			blueWorker=w
+			blueWorker = w
 		}
 		require.Eventually(t, func() bool {
 			r, e := svc.DescribeWorkerDeploymentVersion(ctx, &ws.DescribeWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: fleet, BuildId: build}})
@@ -893,40 +900,52 @@ func TestPlannedTransition(t *testing.T) {
 						pairedQueue.wait(false)
 						pairedQueue.sample("acked")
 						if idle {
- require.True(t,pairedQueue.loaded());old:=matchingPID;lease:=pairedQueue.lease
- stopGreen();stopBlue()
- quiet:=time.Now()
- // No Matching calls or SDK pollers during the observation window.
- for _,seconds:=range []int{30,150,290,330}{
- time.Sleep(time.Until(quiet.Add(time.Duration(seconds)*time.Second)))
- require.True(t,pairedQueue.sample(fmt.Sprintf("quiet%d",seconds)));require.Equal(t,lease,pairedQueue.lease)
- }
- require.False(t,pairedQueue.loaded(),"green activity queue still loaded after %s",time.Since(quiet))
- verifyHistory();require.Equal(t,old,c.PIDs()["matching"])
- t.Logf("idle unload phase=%d matching=%s pid=%d quiet=%s remaining=%d",phase,matchingKind,old,time.Since(quiet),pairedQueue.remaining)
- blueWorker=launch("blue",false);greenWorker=launch("green",false)
- until:=time.Now().Add(20*time.Second);for !pairedQueue.loaded(){require.True(t,time.Now().Before(until),"green worker did not reopen queue");time.Sleep(250*time.Millisecond)}
- pairedQueue.backlog(0)
- require.Never(t,func()bool{return attempts(run)!=2 || attempts(companion)!=2},5*time.Second,100*time.Millisecond)
- require.True(t,pairedQueue.sample("reopened"));require.Greater(t,pairedQueue.lease,lease);verifyHistory()
- } else {
- time.Sleep(time.Until(delivered.Add(30 * time.Second)))
-						require.True(t, pairedQueue.sample("idle30"))
-						pairedQueue.backlog(0)
-						old := matchingPID
-						require.NoError(t, c.StopService("matching"))
-						_, statErr := os.Stat(fmt.Sprintf("/proc/%d", old))
-						require.True(t, os.IsNotExist(statErr))
-						require.True(t, pairedQueue.sample("stopped"))
-						require.NoError(t, c.StartMatchingReplacement(ctx, matchingKind, old))
-						matchingPID = c.PIDs()["matching"]
-						verifyHistory()
-						verifyRoute(target, 0)
-						pairedQueue.backlog(0)
-						require.Never(t, func() bool { return attempts(run) != 2 || attempts(companion) != 2 }, 5*time.Second, 100*time.Millisecond)
-						require.True(t, pairedQueue.sample("restarted"))
+							require.True(t, pairedQueue.loaded())
+							old := matchingPID
+							lease := pairedQueue.lease
+							stopGreen()
+							stopBlue()
+							quiet := time.Now()
+							// No Matching calls or SDK pollers during the observation window.
+							for _, seconds := range []int{30, 150, 290, 330} {
+								time.Sleep(time.Until(quiet.Add(time.Duration(seconds) * time.Second)))
+								require.True(t, pairedQueue.sample(fmt.Sprintf("quiet%d", seconds)))
+								require.Equal(t, lease, pairedQueue.lease)
+							}
+							require.False(t, pairedQueue.loaded(), "green activity queue still loaded after %s", time.Since(quiet))
+							verifyHistory()
+							require.Equal(t, old, c.PIDs()["matching"])
+							t.Logf("idle unload phase=%d matching=%s pid=%d quiet=%s remaining=%d", phase, matchingKind, old, time.Since(quiet), pairedQueue.remaining)
+							blueWorker = launch("blue", false)
+							greenWorker = launch("green", false)
+							until := time.Now().Add(20 * time.Second)
+							for !pairedQueue.loaded() {
+								require.True(t, time.Now().Before(until), "green worker did not reopen queue")
+								time.Sleep(250 * time.Millisecond)
+							}
+							pairedQueue.backlog(0)
+							require.Never(t, func() bool { return attempts(run) != 2 || attempts(companion) != 2 }, 5*time.Second, 100*time.Millisecond)
+							require.True(t, pairedQueue.sample("reopened"))
+							require.Greater(t, pairedQueue.lease, lease)
+							verifyHistory()
+						} else {
+							time.Sleep(time.Until(delivered.Add(30 * time.Second)))
+							require.True(t, pairedQueue.sample("idle30"))
+							pairedQueue.backlog(0)
+							old := matchingPID
+							require.NoError(t, c.StopService("matching"))
+							_, statErr := os.Stat(fmt.Sprintf("/proc/%d", old))
+							require.True(t, os.IsNotExist(statErr))
+							require.True(t, pairedQueue.sample("stopped"))
+							require.NoError(t, c.StartMatchingReplacement(ctx, matchingKind, old))
+							matchingPID = c.PIDs()["matching"]
+							verifyHistory()
+							verifyRoute(target, 0)
+							pairedQueue.backlog(0)
+							require.Never(t, func() bool { return attempts(run) != 2 || attempts(companion) != 2 }, 5*time.Second, 100*time.Millisecond)
+							require.True(t, pairedQueue.sample("restarted"))
 						}
- // A further persisted activity advances the same queue's deletion boundary.
+						// A further persisted activity advances the same queue's deletion boundary.
 						stopGreen()
 						greenWorker = launch("green", true)
 						sweep := sweeps[phase]
@@ -1462,7 +1481,7 @@ type cleanupQueue struct {
 	key              []byte
 	highPass, highID int64
 	remaining        int
- lease int64
+	lease            int64
 }
 
 func observePair(ctx context.Context, t *testing.T, db *pgx.Conn, matching m.MatchingServiceClient, ns, name string, pair map[string]string) *cleanupQueue {
@@ -1530,7 +1549,7 @@ func (c *cleanupQueue) sample(stage string) bool {
 	var lease int64
 	require.NoError(c.t, c.db.QueryRow(c.ctx, `SELECT range_id,data,ARRAY(SELECT task_id FROM `+tasks+` WHERE task_queue_id=$1 ORDER BY task_id) FROM `+meta+` WHERE task_queue_id=$1`, c.key).Scan(&lease, &raw, &ids))
 	c.remaining = len(ids)
- c.lease=lease
+	c.lease = lease
 	var info persistence.TaskQueueInfo
 	require.NoError(c.t, proto.Unmarshal(raw, &info))
 	require.Equal(c.t, c.ns, info.GetNamespaceId())
@@ -1562,14 +1581,16 @@ func (c *cleanupQueue) wait(clear bool) {
 }
 
 // Asking for a specific build could create its physical queue. Enumerate only active versions.
-func(c *cleanupQueue)loaded()bool{
- resp,err:=c.matching.DescribeTaskQueuePartition(c.ctx,&m.DescribeTaskQueuePartitionRequest{
- NamespaceId:c.ns,OnlyIfLoaded:true,
- TaskQueuePartition:&internalpb.TaskQueuePartition{TaskQueue:c.name,TaskQueueType:enums.TASK_QUEUE_TYPE_ACTIVITY,PartitionId:&internalpb.TaskQueuePartition_NormalPartitionId{}},
- Versions:&queuepb.TaskQueueVersionSelection{AllActive:true},
- })
- if status.Code(err)==codes.FailedPrecondition && strings.Contains(err.Error(),"partition was not loaded"){return false}
- require.NoError(c.t,err)
- _,ok:=resp.GetVersionsInfoInternal()["planned-fleet:green"]
- return ok
+func (c *cleanupQueue) loaded() bool {
+	resp, err := c.matching.DescribeTaskQueuePartition(c.ctx, &m.DescribeTaskQueuePartitionRequest{
+		NamespaceId: c.ns, OnlyIfLoaded: true,
+		TaskQueuePartition: &internalpb.TaskQueuePartition{TaskQueue: c.name, TaskQueueType: enums.TASK_QUEUE_TYPE_ACTIVITY, PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{}},
+		Versions:           &queuepb.TaskQueueVersionSelection{AllActive: true},
+	})
+	if status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), "partition was not loaded") {
+		return false
+	}
+	require.NoError(c.t, err)
+	_, ok := resp.GetVersionsInfoInternal()["planned-fleet:green"]
+	return ok
 }
