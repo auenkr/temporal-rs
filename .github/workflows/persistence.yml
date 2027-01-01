@@ -127,7 +127,7 @@ jobs:
       fail-fast: false
       matrix:
         writer: [postgres, mysql]
-        history: [go]
+        history: [go, rust]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -180,7 +180,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cfc656a08f9f86ac6fb563ab0b89002cca07454f
+          ref: 9826104f6eab1743ba7a8e90d32d8025e98ebb9d
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
