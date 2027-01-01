@@ -37,6 +37,22 @@ on:
         type: boolean
         description: Kill History after durable child completion before the parent RPC
         default: false
+      nexus_rejections:
+        type: boolean
+        description: Compare Nexus command workflow task failures before Go takeover
+        default: false
+      child_pre:
+        type: boolean
+        description: Hold transfer before child start and verify inherited versions with child_swap
+        default: false
+      child_versions:
+        type: boolean
+        description: Exercise pinned and one-time overrides in child_swap, optionally alongside child_auto
+        default: false
+      child_auto:
+        type: boolean
+        description: Check explicit auto-upgrade overrides during child_swap
+        default: false
       child_swap:
         type: boolean
         description: Replace History before child completion with retained and deleted parents
@@ -98,6 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        child_version: ${{ fromJSON(inputs.child_swap && inputs.child_versions && (inputs.child_auto && '["auto","targeted"]' || '["targeted"]') || '[""]') }}
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
         history: ${{ fromJSON((inputs.external_reset || inputs.child_network || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
@@ -129,9 +146,13 @@ jobs:
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
+      REAPPLY_NEXUS_REJECTIONS: ${{ inputs.nexus_rejections && 'true' || 'false' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
+      REAPPLY_CHILD_AUTO: ${{ (matrix.child_version == 'auto' || (inputs.child_auto && inputs.child_swap && matrix.child_version == '')) && 'true' || 'false' }}
+      REAPPLY_CHILD_TARGETED: ${{ matrix.child_version == 'targeted' && 'true' || 'false' }}
+      REAPPLY_CHILD_PRE: ${{ inputs.child_pre && inputs.child_swap && 'true' || 'false' }}
       REAPPLY_CHILD_NETWORK: ${{ inputs.child_network && 'true' || 'false' }}
       REAPPLY_CHILD_RESPONSE: ${{ inputs.child_response && 'true' || 'false' }}
       REAPPLY_CHILD_ACK: ${{ (inputs.child_response || inputs.child_ack) && 'true' || 'false' }}
@@ -159,7 +180,15 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           mkdir -p bin results
           go -C evals build -o ../bin/evals ./cmd/evals
+          if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
+            test -z "$(gofmt -d evals/cmd/evals/history_reapply_nexus.go | tee /dev/stderr)"
+          fi
           flags=()
+          if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
+            [[ "$REAPPLY_CHILD_NETWORK" == false && "$REAPPLY_CHILD_CRASH" == false && "$REAPPLY_CHILD_TARGETED" == false && "$REAPPLY_CHILD_AUTO" == false ]] || exit 1
+            python3 evals/scripts/child-pre-transfer.py
+            flags+=("-overlay=$RESULTS/child-overlay.json")
+          fi
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
             [[ "$REAPPLY_CHILD_SWAP" == false && "$REAPPLY_CHILD_REDIRECT" == false ]] || exit 1
             go -C evals test ./cmd/evals -run ^TestChildSenderResults$ -count=1
@@ -181,6 +210,12 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/commands.rs
+          fi
+          if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
+            git restore crates/temporal-server/src/services/history/transfer.rs
+          fi
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
             git restore crates/temporal-server/src/services/history/transfer.rs crates/temporal-client/src/history.rs
           fi
@@ -244,7 +279,13 @@ jobs:
           fi
           if [[ "$REAPPLY_CHILD_REDIRECT" == true ]]; then children=2; fi
           if [[ "$REAPPLY_CHILD_RETENTION" == true ]]; then removed=2; fi
-          if [[ "$REAPPLY_CHILD_SWAP" == true ]]; then
+          if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
+            for target in GO_SERVER RUST_SERVER; do
+              for mode in inherited explicit absent; do
+                test "$(grep -c "^child pre-transfer verified target=$target mode=$mode " "$RESULTS/reapply.trace")" = 1
+              done
+            done
+          elif [[ "$REAPPLY_CHILD_SWAP" == true ]]; then
             children=$((children+4))
             removed=$((removed+2))
             for target in GO_SERVER RUST_SERVER; do
@@ -346,6 +387,9 @@ jobs:
           gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_external,reapply_child,reapply_network,reapply_network_test,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/child,engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,callbacks/update,chasm,options,reset,time_skipping}}.rs)
           (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset,workflow/mutable_state/mod}.rs)
+          if [[ "$REAPPLY_CHILD_AUTO" == true || "$REAPPLY_CHILD_TARGETED" == true ]]; then
+            (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/engine/{command_attributes,commands,workflow_task_completion,reset_versions,start,continuation}.rs)
+          fi
           test ! -s results/format.patch
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

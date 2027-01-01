@@ -306,6 +306,7 @@ impl WorkflowApi {
         if failure.is_none() {
             let limits = Limits::new(&self.dynamic, &namespace);
             let mut commands = Commands {
+                versions: self.reset_versions.as_deref(),
                 search: self.search.as_deref(),
                 shard: shard.as_ref(),
                 limits: &limits,
