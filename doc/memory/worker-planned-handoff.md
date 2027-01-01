@@ -40,3 +40,30 @@ stores only the actual next SDK page and its tokens for Rust attempt two.
 No intent or count is synthesized. The Worker still rejects missing first
 pages under its normal journal rules. On timeout or uncertain commit keep
 pollers stopped and reconcile the journal before any further action.
+
+## Focused Actions evidence
+
+[Run 53065297608 at ce5807366](https://github.com/auenkr/temporal-rs/actions/runs/53065297608)
+used stock Go 6f1263af4e13f70502187053004d4680d582e043 and the real Rust
+server with `worker-batch`. Both directions passed. Public running counts
+were 2/11 with zero failures and the stopped ledger contained those two
+runs. Attempt two completed the other nine. Public completion was 11/11
+with zero failures. Each selected history had one cancellation. Both
+controls stayed open until SDK cleanup. Each SQL check verified 14
+executions, current rows, histories and visibility rows, 11 canceled and
+three completed. Go to Rust consumed the sealed page with nine confirmed
+Rust intents. Rust to Go retained just the two confirmed source intents.
+
+Before authorization, both jobs rejected duplicate membership, a missing
+reap and conflicting progress. The Go-source test also supplied a false
+cursor consistently across observations and saw durable History reject it.
+The Rust-source test temporarily cleared confirmation in the isolated
+journal and verified refusal before restoring the two confirmed records.
+The launcher bounds the guard subprocess at eight seconds. A separate
+post-run lock contention test in each job forced the four-second Rust
+timeout against a seven-second SQL lock, with a six-second shell watchdog.
+[The initial run](https://github.com/auenkr/temporal-rs/actions/runs/53064420614)
+passed the scheduled SDK checks but contacted the stopped History service
+before the timeout probe reached the database. The check now acquires the
+journal lock first. The table locks cover the journal schema's three tables
+and can delay unrelated writers. Use a dedicated database for this check.
