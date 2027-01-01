@@ -755,3 +755,42 @@ runs passed on the same commit. All eight calls returned Unavailable with
 live contexts and four History invocations each. With 800/5000 ms budgets,
 MySQL took 506/493 ms for Go and 323/348 ms for Rust. PostgreSQL took
 483/517 ms for Go and 326/307 ms for Rust. No production change was needed.
+
+## Transaction lock waits after connection acquisition
+
+From frozen `8a222862f`, focused [MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53091361841)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53092405322)
+passed at `30bb03c3a`. Use `migration_mysql_lock_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_lock_pool_starts_live_loss_heartbeat_inflight`.
+
+The disposable database gets six dedicated rows in `eval_branch_lock`,
+one per implementation and phase. An independent transaction takes a row
+with SELECT FOR UPDATE. History-only build hooks update that row after
+BEGIN in the new-branch transaction. The observer requires a matching
+MySQL performance_schema record wait blocked by the holder connection or
+a PostgreSQL UPDATE waiting on a lock with the holder in pg_blocking_pids.
+The driver stops directing new transactions to that row before releasing
+the holder with ROLLBACK. No Temporal table is altered. SQL remains live.
+
+| SQL | History | Released while pending, OK ms | DeadlineExceeded ms | Retry OK ms | Canceled ms | Retry OK ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| MySQL | Go | 52 | 800 | 4 | 35 | 4 |
+| MySQL | Rust | 48 | 800 | 9 | 35 | 9 |
+| PostgreSQL | Go | 46 | 800 | 4 | 35 | 4 |
+| PostgreSQL | Rust | 52 | 800 | 6 | 45 | 9 |
+
+All 12 waits were observed before release, expiry or cancellation. Each
+fixture row showed one committed update, including after client expiry and
+cancellation. The branch transaction can outlive the RPC. This counter
+alone cannot identify which attempt created the execution because branch
+append and execution creation can commit separately. Identical workflow and
+request IDs on retry and replay yielded consistent run IDs. SQL found one
+execution per workflow with next_event_id 4. Each history preserved its
+start and scheduling events through termination and matched on reread.
+
+All four heartbeat recoveries and fresh workflows succeeded. The final
+checks acquired all four pool connections together and independently
+relocked all fixture rows with FOR UPDATE NOWAIT. The fixture table was
+then dropped. Single observations include synchronization overhead and do
+not test deadlock victim selection or engine lock timeout policies. These
+runs exposed no Rust discrepancy. Production settings remain unchanged.
