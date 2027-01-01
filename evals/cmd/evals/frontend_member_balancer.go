@@ -28,6 +28,8 @@ type memberBalancer struct {
 	routed [2]atomic.Int64
 	start  *wf.StartWorkflowExecutionRequest
 	run    string
+	next   atomic.Uint64
+	loss   atomic.Pointer[memberLoss]
 }
 
 func newMemberBalancer(ns string) (*memberBalancer, func(), error) {
@@ -41,17 +43,20 @@ func newMemberBalancer(ns string) (*memberBalancer, func(), error) {
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{Protocols: protocols}
 	targets := []string{cluster.FrontendAddress, signalRustAddress}
-	var next atomic.Uint64
 	server := &http.Server{Protocols: protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		first := int((next.Add(1) - 1) % 2)
+		first := int((b.next.Add(1) - 1) % 2)
 		for offset := range targets {
 			i := (first + offset) % 2
 			if !memberListenerServing(r.Context(), targets[i]) {
 				continue
 			}
-			b.routed[i].Add(1)
 			proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: targets[i]})
 			proxy.Transport = transport
+			if fault := b.loss.Swap(nil); fault != nil {
+				fault.interrupt(w, r, i, proxy, &b.routed[i])
+				return
+			}
+			b.routed[i].Add(1)
 			proxy.ServeHTTP(w, r)
 			return
 		}

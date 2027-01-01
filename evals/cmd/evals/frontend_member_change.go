@@ -230,6 +230,11 @@ func changingMemberPages(ctx context.Context, ns string, clients [2]admin.AdminS
 		if err := lb.finish(ctx); err != nil {
 			return err
 		}
+		if os.Getenv("EVALS_MEMBER_LOSS") == "true" {
+			if err := lb.verifyInterruptions(ctx, ns); err != nil {
+				return err
+			}
+		}
 	}
 	fmt.Println("Membership mutation and sequential failover verified")
 	return nil
