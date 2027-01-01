@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	admin "go.temporal.io/server/api/adminservice/v1"
 	common "go.temporal.io/server/api/common/v1"
 	enums "go.temporal.io/server/api/enums/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
@@ -44,7 +45,7 @@ func main() {
 	}
 	expected, err := strconv.ParseInt(os.Args[1], 10, 64)
 	check(err)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	check(err)
@@ -63,12 +64,16 @@ func main() {
 	if entry.Payload.ShardId != 1 || task.TaskType != enums.TASK_TYPE_VISIBILITY_START_EXECUTION || task.TaskId != expected || task.WorkflowId != "wf" || task.RunId != os.Args[2] {
 		panic(task.String())
 	}
-	_, err = client.AddTasks(ctx, &history.AddTasksRequest{ShardId: 1, Tasks: []*history.AddTasksRequest_Task{{CategoryId: 4, Blob: entry.Payload.Blob}}})
-	check(err)
-	deleted, err := client.DeleteDLQTasks(ctx, &history.DeleteDLQTasksRequest{DlqKey: key, InclusiveMaxTaskMetadata: entry.Metadata})
-	check(err)
-	if deleted.MessagesDeleted != 1 {
-		panic(deleted.String())
+	if os.Getenv("ADMIN_MERGE") == "1" {
+		merge(ctx, key, entry.Metadata)
+	} else {
+		_, err = client.AddTasks(ctx, &history.AddTasksRequest{ShardId: 1, Tasks: []*history.AddTasksRequest_Task{{CategoryId: 4, Blob: entry.Payload.Blob}}})
+		check(err)
+		deleted, err := client.DeleteDLQTasks(ctx, &history.DeleteDLQTasksRequest{DlqKey: key, InclusiveMaxTaskMetadata: entry.Metadata})
+		check(err)
+		if deleted.MessagesDeleted != 1 {
+			panic(deleted.String())
+		}
 	}
 	page, err = client.GetDLQTasks(ctx, req)
 	check(err)
@@ -76,4 +81,34 @@ func main() {
 		panic(page.String())
 	}
 	fmt.Printf("re-enqueued visibility task %d for %s and removed DLQ message %d\n", task.TaskId, task.RunId, entry.Metadata.MessageId)
+}
+
+func merge(ctx context.Context, key *common.HistoryDLQKey, last *common.HistoryDLQTaskMetadata) {
+	conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer conn.Close()
+	client := admin.NewAdminServiceClient(conn)
+	result, err := client.MergeDLQTasks(ctx, &admin.MergeDLQTasksRequest{DlqKey: key, InclusiveMaxTaskMetadata: last}, grpc.WaitForReady(true))
+	check(err)
+	if len(result.JobToken) == 0 {
+		panic("empty merge token")
+	}
+	for {
+		job, err := client.DescribeDLQJob(ctx, &admin.DescribeDLQJobRequest{JobToken: result.JobToken})
+		fmt.Printf("Admin merge job %v err=%v\n", job, err)
+		if err == nil {
+			switch job.OperationState {
+			case enums.DLQ_OPERATION_STATE_COMPLETED:
+				if !proto.Equal(job.DlqKey, key) || job.OperationType != enums.DLQ_OPERATION_TYPE_MERGE || job.MessagesProcessed != 1 || job.LastProcessedMessageId != last.MessageId || job.MaxMessageId != last.MessageId {
+					panic(job.String())
+				}
+				return
+			case enums.DLQ_OPERATION_STATE_RUNNING:
+			default:
+				panic(job.String())
+			}
+		}
+		check(ctx.Err())
+		time.Sleep(time.Second)
+	}
 }
