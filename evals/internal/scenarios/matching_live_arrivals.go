@@ -103,7 +103,10 @@ func (b *reconnectBatch) replaceWithArrivals(ctx context.Context, pending map[st
 		defer close(joined)
 		l.done <- l.produce(producer, b, finish)
 	}()
-	defer func() { cancel(); <-joined }()
+	defer func() {
+		cancel()
+		<-joined
+	}()
 	if err := l.barrier(ctx, b.queue, "before"); err != nil {
 		return err
 	}

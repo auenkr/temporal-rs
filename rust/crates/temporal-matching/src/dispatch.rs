@@ -575,7 +575,10 @@ mod tests {
                 }
                 Some(t) => {
                     assert!((0..1_000_000_000).contains(&t.nanos));
-                    assert_eq!(crate::clock::proto_nanos(&t) < now, seconds < 0 || nanos < 0);
+                    assert_eq!(
+                        crate::clock::proto_nanos(&t) < now,
+                        seconds < 0 || nanos < 0
+                    );
                     println!("expiry {} {}", t.seconds, t.nanos);
                 }
             }
