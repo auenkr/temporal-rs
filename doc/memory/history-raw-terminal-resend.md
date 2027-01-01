@@ -1545,3 +1545,51 @@ arbitrary parallel completions, already running pending activities, earlier
 unresolved work, child or cron chains, competing owners, or all task types.
 The SQL checks target stale activity and user-timer work, not every internal
 queue insertion. No shared Worker or receiver retry behavior changed.
+
+## Delayed cancellation with parallel results and earlier unresolved work
+
+Use the n64wavedlshapeworkp sender-first options for pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` and the sequential mixed path.
+The [baseline comparison](https://github.com/auenkr/temporal-rs/actions/runs/53167946943)
+at `b92ae8636251c5e06daa11936d5bddfaaa3b87c0` passed Go and reproduced
+Rust rejecting the parallel schedule as invalid cancellation history.
+Rust stalled at 8/25 with all 63 extra gates observed. The [changed Rust
+run](https://github.com/auenkr/temporal-rs/actions/runs/53168848553) at
+`0fbbc85620e8706fd6740b68c926de8ae1c66c0e` passed the same workload and
+both focused delayed_cancel_ tests. Go was not repeated after the Rust-only
+change. The final commit applies the runner's formatting and restores manual
+dispatch with the two additional opt-in choices.
+
+The probes each use private activity queues. Complete the second activity
+before the first while the next workflow task is pending, then request
+cancellation. Cases 7 and 69 produced 23 events. Cases 8 and 70 also retained
+a first-attempt transient activity start with a heartbeat, an unstarted
+activity and an earlier timer, producing 26 events. One pair was gated and
+one followed the 64 blocked workflows. The relay suppresses HIGH history
+and activity sync for these synthetic workflows.
+
+CancelReplay tracks the schedules awaiting results by event ID. Reuse the
+parallel activity validator to check attempts and both links of each result.
+Retain the actual workflow task schedule across results and cancellation.
+Unresolved rows must match their original task batch and version. A transient
+start requires a retry policy, worker identity, valid request UUID, ordered
+schedule/start/heartbeat/close timestamps and heartbeat details. Reject a
+start in the closing batch. Rebuild without dispatch and compare the complete
+pending maps before writing. Count pending work across batches.
+
+Both Go and changed Rust saw 6/6, 12/12 and 18/18 during the wave holds.
+At partial recovery both reached 57/57 under the 4194336 ceiling. Go wire
+and durable LOW were 4194307/4194307, Rust 4194329/3147664. Peak failed reads
+per extra gate were 12 and 8 respectively. Both covered all 87 same-pair
+histories through 4194390 with durable next 4194391 before and after relay
+reconnect. Direct duplicate delivery on both sides of reconnect retained
+exact histories, current ownership, unchanged SQL row versions and equal
+activity and timer protobufs. Insert triggers saw no activity transfer,
+activity retry/timeout or user timer for those runs. The retry chain still
+passed exact 11/5/5, ID reuse and drain checks.
+
+Scope remains forced delayed standalone canceled roots. Results are paired
+start/completion batches before the next workflow task starts. Buffered
+parallel completions during a running task, pending retries or backoff,
+starts without heartbeat evidence and competing owners are not covered.
+The trigger checks are limited to the listed task types.

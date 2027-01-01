@@ -341,12 +341,6 @@ jobs:
         if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
-      - name: Report cancellation replay formatting
-        if: contains(inputs.fixture, '-n64wavedlshapeworkp-')
-        run: |
-          rustup component add rustfmt
-          rustfmt --edition 2024 rust/crates/temporal-history/src/engine/replication/state/remote.rs
-          git diff -- rust/crates/temporal-history/src/engine/replication/state/remote.rs
       - name: Verify delayed cancellation links and counts
         if: contains(inputs.fixture, '-n64wavedlshapework-') || contains(inputs.fixture, '-n64wavedlshapeworkp-')
         working-directory: rust

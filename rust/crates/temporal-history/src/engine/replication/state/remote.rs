@@ -1702,9 +1702,11 @@ impl CancelReplay {
                 phase.check_completion(done)?;
                 let closing = end.event_type() == EventType::WorkflowExecutionCanceled;
                 let work = if closing { commands } else { &batch[1..] };
-                if !closing && work.first().is_some_and(|e| {
-                    e.event_type() == EventType::WorkflowExecutionCancelRequested
-                }) {
+                if !closing
+                    && work.first().is_some_and(|e| {
+                        e.event_type() == EventType::WorkflowExecutionCancelRequested
+                    })
+                {
                     // A cancellation buffered behind a running workflow task.
                     let [request, schedule] = work else {
                         return Err(invalid());
@@ -1725,7 +1727,10 @@ impl CancelReplay {
                 for event in work {
                     match event.event_type() {
                         EventType::WorkflowTaskScheduled
-                            if !closing && event.event_id == end.event_id && self.results.is_empty() => {
+                            if !closing
+                                && event.event_id == end.event_id
+                                && self.results.is_empty() =>
+                        {
                             WorkflowTaskScheduledEventAttributes::of(event)?;
                             return Ok(TaskStart);
                         }
@@ -1741,7 +1746,10 @@ impl CancelReplay {
                                 return Err(invalid());
                             }
                             self.timers += 1;
-                            if !closing && work.len() == 1 && !snapshot.timer_infos.contains_key(&timer.timer_id) {
+                            if !closing
+                                && work.len() == 1
+                                && !snapshot.timer_infos.contains_key(&timer.timer_id)
+                            {
                                 return Ok(TimerFire);
                             }
                             if snapshot.timer_infos.get(&timer.timer_id).is_none_or(|row| {
@@ -1767,9 +1775,13 @@ impl CancelReplay {
                             } else if work.len() == 1 {
                                 return Ok(ActivityStart(event.event_id));
                             } else {
-                                let heartbeat = attrs.heartbeat_timeout.as_ref()
-                                    .is_some_and(|d| d.seconds > 0 || (d.seconds == 0 && d.nanos > 0));
-                                self.results.insert(event.event_id, (attrs.retry_policy.clone(), heartbeat));
+                                let heartbeat = attrs.heartbeat_timeout.as_ref().is_some_and(|d| {
+                                    d.seconds > 0 || (d.seconds == 0 && d.nanos > 0)
+                                });
+                                self.results.insert(
+                                    event.event_id,
+                                    (attrs.retry_policy.clone(), heartbeat),
+                                );
                             }
                         }
                         _ => return Err(invalid()),
@@ -1779,7 +1791,8 @@ impl CancelReplay {
                     return Ok(Parallel(None));
                 }
                 let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
-                if !closing || !self.results.is_empty()
+                if !closing
+                    || !self.results.is_empty()
                     || end.event_id != last
                     || close.workflow_task_completed_event_id != done.event_id
                     || self.requested != info.cancel_requested
@@ -1809,16 +1822,11 @@ impl CancelReplay {
                 Ok(TaskStart)
             }
             (ActivityStart(_) | ActivityCompletion(_, _) | Parallel(_), [first, ..])
-                if !matches!(phase, Parallel(_)) || first.event_type() == EventType::ActivityTaskStarted =>
+                if !matches!(phase, Parallel(_))
+                    || first.event_type() == EventType::ActivityTaskStarted =>
             {
                 let mut completed = 0;
-                phase.completed_activity(
-                    batch,
-                    previous,
-                    last,
-                    &mut completed,
-                    &mut self.results,
-                )
+                phase.completed_activity(batch, previous, last, &mut completed, &mut self.results)
             }
             (Start, [_, _]) | (TaskStart | InputReceived(_), [_])
                 if batch.last().is_some_and(|e| {
