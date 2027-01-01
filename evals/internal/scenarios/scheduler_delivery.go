@@ -124,9 +124,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	wantStatus := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	var wantFailure *failurepb.Failure
 	outcome, order, _ := strings.Cut(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "-")
+	rustContinuation := strings.HasSuffix(order, "-rustcan")
+	order = strings.TrimSuffix(order, "-rustcan")
 	retrying := outcome == "retry_success" || outcome == "retry_failure"
 	mixedContinuation := outcome == "retry_success" && (order == "retry-can" || order == "can-retry")
-	if order != "" && !mixedContinuation && (!retrying || (order != "go-rust" && order != "rust-go")) {
+	if (rustContinuation && !mixedContinuation) || (order != "" && !mixedContinuation && (!retrying || (order != "go-rust" && order != "rust-go"))) {
 		return fmt.Errorf("invalid scheduler retry order %q", order)
 	}
 	if retrying {
@@ -539,6 +541,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		for index, author := range authors {
 			hop := index + 1
 			retryHop := retrying && !(order == "can-retry" && hop == 1 || order == "retry-can" && hop == 2)
+			if routed && rustContinuation {
+				author = cluster.Rust
+				if retryHop {
+					author = cluster.Go
+				}
+			}
 			err := run(author, func(_ schedulerpb.SchedulerServiceClient) error {
 				previous := terminalRun
 				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}

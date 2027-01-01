@@ -204,7 +204,7 @@ impl MutableState {
         .then(|| info.workflow_id.clone())
     }
 
-    pub(in crate::workflow::mutable_state) fn retry_scheduler_callbacks(
+    pub(in crate::workflow::mutable_state) fn inherited_scheduler_callbacks(
         &self,
     ) -> Result<Vec<common::Callback>> {
         if !self.chasm_nodes.contains_key("Callbacks") {
@@ -353,8 +353,9 @@ impl MutableState {
             }
             if self.is_running()
                 || (self.scheduler_grant_chain()
-                    && self.execution_state().status() == Status::Failed
-                    && self.execution_info().has_retry_policy
+                    && (self.execution_state().status() == Status::ContinuedAsNew
+                        || (self.execution_state().status() == Status::Failed
+                            && self.execution_info().has_retry_policy))
                     && self.execution_info().cron_schedule.is_empty()
                     && !self.execution_info().new_execution_run_id.is_empty()
                     && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
