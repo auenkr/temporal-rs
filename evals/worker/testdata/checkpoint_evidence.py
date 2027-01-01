@@ -1,4 +1,5 @@
 """Reconcile only exact runs against journal ownership and public History."""
+import os
 from checkpoint_checks import arm, before, ids, job, json, ns, read, rows, selected
 
 fixture = read('fixture')
@@ -19,8 +20,8 @@ targets = {run: ns+'-'+name for name,run in ids.items() if name.startswith('targ
 assert foreign in targets
 
 
-def classify(run, history, owners):
-    if not history:
+def classify(run, history, owners, *, complete=True):
+    if not complete or not history:
         return 'unknown'
     events = history['events']
     start = events[0]['workflowExecutionStartedEventAttributes']
@@ -55,6 +56,17 @@ for frontend in ('go','rust'):
             assert histories[run] == read(run), run
     assert classify(new,histories[new],owned) == 'remaining'
     assert classify(old,histories[new],owned) == 'unknown'
+    if os.environ.get('PAGED_HISTORY') == 'true':
+        prefix = load('partial')
+        ends = load('ends')
+        original = read(old)['events']
+        assert len(ends) >= 2 and ends == sorted(ends) and ends[-1] == len(original)
+        assert 0 < ends[0] < len(original) and prefix['events'] == original[:ends[0]]
+        cancel, = [i for i,event in enumerate(original) if 'workflowExecutionCancelRequestedEventAttributes' in event]
+        assert cancel >= ends[0]
+        assert classify(old,prefix,{},complete=False) == 'unknown'
+        histories[old] = prefix
+        print(frontend, 'page ends', ends, 'cancel event', cancel+1, 'interrupted page 2')
     reports = []
     for recovered in (False,True):
         if recovered:
@@ -63,7 +75,7 @@ for frontend in ('go','rust'):
             assert classify(old,histories[old],{}) == 'unknown'
         report = {k:[] for k in ('confirmed','unknown','remaining','external')}
         for run in targets:
-            report[classify(run,histories.get(run),owned)].append(run)
+            report[classify(run,histories.get(run),owned,complete=run != old or recovered)].append(run)
         assert set(report['confirmed']) == set(owned) - (set() if recovered else {old})
         assert report['unknown'] == ([] if recovered else [old])
         assert report['external'] == [foreign]

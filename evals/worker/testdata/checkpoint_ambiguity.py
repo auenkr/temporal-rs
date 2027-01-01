@@ -1,5 +1,7 @@
 """Stage conflicting evidence, then run two fenced, read-only SDK clients."""
 from checkpoint_status import edit
+from pathlib import Path
+import os
 
 # Set up only after capturing the original four effects. Never infer a run
 # from visibility order. Use the exact SDK handles from fixture creation.
@@ -62,7 +64,13 @@ edit(main, 'c, err := client.DialContext(ctx, opts)', '''
     c, err := client.DialContext(ctx, opts)''')
 edit(main, 'out:=filepath.Join(dir,"rust-status")', '''out:=filepath.Join(dir,"rust-status")
         if os.Getenv("GO_READER")=="true"{out=filepath.Join(dir,"go-status")}''')
-edit(main, 'if _,err:=collect(ctx,c,out,ns+"-"+name,id);err!=nil{return err}\n        }', '''
+if os.environ.get('PAGED_HISTORY') == 'true':
+    edit(main, '"go.temporal.io/sdk/client"', '"go.temporal.io/sdk/client"\n    common "go.temporal.io/api/common/v1"')
+    edit(main, 'if blocked.Load() && id==fixture["original"]', 'if blocked.Load() && id==fixture["original"] && len(r.NextPageToken)>0')
+    edit(main, 'if _,err:=collect(ctx,c,out,ns+"-"+name,id);err!=nil{return err}',
+         Path(__file__).with_name('checkpoint_pages.go.inc').read_text())
+else:
+    edit(main, 'if _,err:=collect(ctx,c,out,ns+"-"+name,id);err!=nil{return err}\n        }', '''
             if id==fixture["original"] {
                 blocked.Store(true)
                 short,stop:=context.WithTimeout(ctx,time.Second)

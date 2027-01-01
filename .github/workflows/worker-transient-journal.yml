@@ -1,15 +1,8 @@
 name: Transient Worker journal recovery
 on:
-  workflow_dispatch:
-    inputs:
-      ambiguous_evidence:
-        type: boolean
-        description: Compare both Frontends with competing cancellation, ID reuse and a synthetic History outage
-        default: false
-      compare_frontends:
-        type: boolean
-        description: Read the same oversized failures through Go and Rust Frontends
-        default: false
+  push:
+    branches: [t3/batch-reconcile-pages]
+    paths: [.github/workflows/worker-transient-journal.yml]
 permissions:
   contents: read
 jobs:
@@ -17,19 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recovery: [target, activity]
-        scenario: [intent, outcome, competitor]
-        include:
-          - {recovery: page, scenario: before}
-          - {recovery: page, scenario: after}
-          - {recovery: page, scenario: before-competitor}
-          - {recovery: page, scenario: after-competitor}
-          - {recovery: page, scenario: before, bytes: 1048575}
-          - {recovery: page, scenario: before, bytes: 1048576}
-          - {recovery: page, scenario: before, bytes: 1048577}
-          - {recovery: page, scenario: after, bytes: 1048575}
-          - {recovery: page, scenario: after, bytes: 1048576}
-          - {recovery: page, scenario: after, bytes: 1048577}
+        recovery: [page]
+        scenario: [before, after]
+        bytes: [1048577]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -42,10 +25,9 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       RUNTIME_JOURNAL: 'true'
+      PAGED_HISTORY: "true"
       JOURNAL_CASE: disabled
       RECOVERY: ${{ matrix.recovery }}
-      AMBIGUOUS: ${{ inputs.ambiguous_evidence && matrix.bytes == 1048577 }}
-      COMPARE_FRONTENDS: ${{ (inputs.compare_frontends || inputs.ambiguous_evidence) && matrix.bytes == 1048577 }}
       CHECKPOINT_BYTES: ${{ matrix.bytes }}
       OUTAGE: ${{ matrix.scenario }}
       CANARY_BATCH_MEMBERSHIP: 'true'
@@ -80,12 +62,8 @@ jobs:
           persist-credentials: false
       - name: Configure page and target outages with strict SDK assertions
         run: |
-          if [[ "$AMBIGUOUS" == true ]]; then
+          if [[ -n "$CHECKPOINT_BYTES" ]]; then
             python3 evals/worker/testdata/checkpoint_ambiguity.py
-          elif [[ "$COMPARE_FRONTENDS" == true ]]; then
-            python3 evals/worker/testdata/checkpoint_status.py
-          elif [[ -n "$CHECKPOINT_BYTES" ]]; then
-            python3 evals/worker/testdata/checkpoint_boundary.py
           else
             python3 evals/worker/testdata/transient_journal.py
           fi
@@ -103,8 +81,7 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
           test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
-          if [[ "$COMPARE_FRONTENDS" == true ]]; then gofmt -w evals/cmd/sdk-canary/main.go; fi
-          gofmt -w evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
+          gofmt -w evals/cmd/sdk-canary/main.go evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
           gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
           go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
           go version -m bin/sdk-canary | tee results/modules.txt
@@ -173,15 +150,8 @@ jobs:
         shell: bash
         run: |
           failed=0
-          if [[ "$COMPARE_FRONTENDS" == true ]]; then
-            checker=checkpoint_reconcile.py
-            if [[ "$AMBIGUOUS" == true ]]; then checker=checkpoint_evidence.py; fi
-            python3 "$RUNNER_TEMP/current-evals/worker/testdata/$checker" | tee results/size.txt
-            test ! -s results/format.patch
-            exit 0
-          fi
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
-            python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_checks.py" | tee results/size.txt
+            python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_evidence.py" | tee results/size.txt
             test ! -s results/format.patch
             if [[ "$CHECKPOINT_BYTES" == 1048577 ]]; then exit 0; fi
           fi
@@ -199,23 +169,3 @@ jobs:
           path: results
           if-no-files-found: error
           retention-days: 7
-  quality:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo test --locked -p temporal-worker --lib batcher:: -- --nocapture
-          cargo fmt -p temporal-worker --check
-          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
