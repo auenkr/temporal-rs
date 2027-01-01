@@ -1,6 +1,7 @@
 //! Cassandra persistence for Matching and shard ownership.
 
 mod connection;
+mod execution;
 mod factory;
 mod nexus;
 mod replication;

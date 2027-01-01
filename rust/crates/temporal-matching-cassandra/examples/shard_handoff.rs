@@ -22,10 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     let factory = CassandraFactory::with_cluster(session, "alpha");
-    assert!(matches!(
-        factory.new_execution_store(),
-        Err(PersistenceError::Unimplemented(_))
-    ));
+    factory.new_execution_store()?;
     assert!(matches!(
         factory.new_queue_v2(),
         Err(PersistenceError::Unimplemented(_))

@@ -49,7 +49,7 @@ impl DataStoreFactory for CassandraFactory {
         )))
     }
     fn new_execution_store(&self) -> Result<Arc<dyn ExecutionStore>> {
-        Err(unsupported("execution store"))
+        Ok(Arc::new(execution::Executions(self.session.clone())))
     }
     fn new_queue(&self, kind: i32) -> Result<Arc<dyn Queue>> {
         if kind != NAMESPACE_REPLICATION_QUEUE_TYPE {
