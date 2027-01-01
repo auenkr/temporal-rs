@@ -62,7 +62,8 @@ func TestPlannedTransition(t *testing.T) {
 	matching := m.NewMatchingServiceClient(conn)
 	// Force subsequent tasks through the normal queue, including after a swap.
 	worker.SetStickyWorkflowCacheSize(0)
-	retry := os.Getenv("TRANSITION_SCOPE") == "retry"
+	cancelRetry:=os.Getenv("TRANSITION_SCOPE")=="cancel-retry"
+ retry := cancelRetry || os.Getenv("TRANSITION_SCOPE") == "retry"
 	const delay = 35 * time.Second
 	const cause = "PlannedGreenFailure"
 	outage := retry || os.Getenv("TRANSITION_SCOPE") == "outage"
@@ -100,12 +101,14 @@ func TestPlannedTransition(t *testing.T) {
 			}
 			options := workflow.ActivityOptions{TaskQueue: q, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: activityDeadline}
 			if retry {
-				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
+				options.WaitForCancellation=cancelRetry
+ options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
 			}
 			ctx = workflow.WithActivityOptions(ctx, options)
 			var actual string
 			if err := workflow.ExecuteActivity(ctx, "RouteActivity").Get(ctx, &actual); err != nil {
-				return "", err
+				if cancelRetry && ctx.Err()!=nil && temporal.IsCanceledError(err){return "",temporal.NewCanceledError()}
+ return "", err
 			}
 			return actual, nil
 		}
@@ -337,12 +340,18 @@ func TestPlannedTransition(t *testing.T) {
 		}
 		if retry {
 			ramp(75)
-			var held [2]client.WorkflowRun
+			var held, controls [2]client.WorkflowRun
 			expected := map[string][]string{}
 			for i := range held {
 				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("retry-%d", i), 0, 75))
 				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 				expected[held[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
+ if cancelRetry {
+ controls[i]=start("ExistingPinned",selectID(fmt.Sprintf("control-%d",i),0,75))
+ check(controls[i],"green",enums.VERSIONING_BEHAVIOR_PINNED,enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+ expected[controls[i].GetRunID()]=[]string{"private-green/1","private-green/2"}
+ expected[held[i].GetRunID()]=[]string{"private-green/1"}
+ }
 			}
 			owner := kind
 			for phase, target := range []string{"green", ""} {
@@ -350,7 +359,7 @@ func TestPlannedTransition(t *testing.T) {
 				run := held[phase]
 				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
 				var due time.Time
-				pending := func(backoff bool) bool {
+ pendingRun:=func(run client.WorkflowRun,backoff bool,due *time.Time)bool{
 					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
 					if e != nil || len(d.PendingActivities) != 1 || attempts(run) != 1 {
 						return false
@@ -360,45 +369,87 @@ func TestPlannedTransition(t *testing.T) {
 						return false
 					}
 					if !backoff {
-						return a.GetNextAttemptScheduleTime() == nil && !time.Now().Before(due)
+						return a.GetNextAttemptScheduleTime() == nil && !time.Now().Before(*due)
 					}
 					if a.GetNextAttemptScheduleTime() == nil {
 						return false
 					}
 					next := a.GetNextAttemptScheduleTime().AsTime()
 					if due.IsZero() {
-						due = next
+						*due = next
 					}
-					return next.Equal(due) && time.Now().Before(due)
+					return next.Equal(*due) && time.Now().Before(*due)
 				}
-				require.Eventually(t, func() bool { return pending(true) }, 15*time.Second, 100*time.Millisecond, "scheduled retry")
+				var controlDue time.Time
+ pending:=func(backoff bool)bool{return pendingRun(run,backoff,&due)}
+ if cancelRetry {
+ control:=controls[phase]
+ require.NoError(t,cli.SignalWorkflow(ctx,control.GetID(),control.GetRunID(),"release",true))
+ require.Eventually(t,func()bool{return pendingRun(control,true,&controlDue)},15*time.Second,100*time.Millisecond)
+ }
+ require.Eventually(t, func() bool { return pending(true) }, 15*time.Second, 100*time.Millisecond, "scheduled retry")
 				stopGreen()
 				require.True(t, pending(true))
 				owner = map[string]string{"go": "rust", "rust": "go"}[owner]
 				require.NoError(t, c.SwapMatching(ctx, owner))
 				verifyRoute(target, 0)
 				require.True(t, pending(true), "swap must finish during backoff")
-				for i := 0; i < 2; i++ {
-					if i == 1 {
+				if cancelRetry {
+ require.NoError(t,cli.CancelWorkflow(ctx,run.GetID(),run.GetRunID()))
+ require.True(t,pending(true))
+ greenWorker=launch("green",true)
+ check(run,"green",enums.VERSIONING_BEHAVIOR_PINNED,enums.WORKFLOW_EXECUTION_STATUS_CANCELED)
+ stopGreen()
+ require.True(t,time.Now().Before(due))
+ h,e:=svc.GetWorkflowExecutionHistory(ctx,&ws.GetWorkflowExecutionHistoryRequest{Namespace:ns,Execution:execution(run)})
+ require.NoError(t,e);require.Empty(t,h.NextPageToken)
+ var scheduled,requested int64
+ var events []string
+ for _,ev:=range h.History.Events {
+ if a:=ev.GetWorkflowTaskCompletedEventAttributes();a!=nil {require.Equal(t,"private-green",a.GetIdentity())}
+ if ev.GetActivityTaskScheduledEventAttributes()!=nil {scheduled=ev.GetEventId();events=append(events,"scheduled")}
+ if ev.GetWorkflowExecutionCancelRequestedEventAttributes()!=nil {require.True(t,ev.GetEventTime().AsTime().Before(due));events=append(events,"workflow-request")}
+ if a:=ev.GetActivityTaskCancelRequestedEventAttributes();a!=nil {require.Equal(t,scheduled,a.GetScheduledEventId());requested=ev.GetEventId();events=append(events,"activity-request")}
+ if a:=ev.GetActivityTaskCanceledEventAttributes();a!=nil {require.Equal(t,scheduled,a.GetScheduledEventId());require.Equal(t,requested,a.GetLatestCancelRequestedEventId());require.Zero(t,a.GetStartedEventId());require.True(t,ev.GetEventTime().AsTime().Before(due));events=append(events,"activity-canceled")}
+ if ev.GetWorkflowExecutionCanceledEventAttributes()!=nil {events=append(events,"workflow-canceled")}
+ require.Nil(t,ev.GetActivityTaskStartedEventAttributes());require.Nil(t,ev.GetActivityTaskCompletedEventAttributes());require.Nil(t,ev.GetActivityTaskFailedEventAttributes());require.Nil(t,ev.GetActivityTaskTimedOutEventAttributes())
+ }
+ require.Equal(t,[]string{"scheduled","workflow-request","activity-request","activity-canceled","workflow-canceled"},events)
+ _,err=fmt.Fprintf(trace,"phase=%d canceled=%s events=%v\n",phase,run.GetID(),events);require.NoError(t,err)
+ pending=func(backoff bool)bool{return attempts(run)==1 && time.Now().Before(due)==backoff && pendingRun(controls[phase],backoff,&controlDue)}
+ }
+ for i := 0; i < 2; i++ {
+ if i == 1 {
 						require.Eventually(t, func() bool { return pending(false) }, delay+5*time.Second, 250*time.Millisecond, "retry due with green offline")
 					}
 					stage := phase*2 + i + 1
 					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-retry-%d", stage), 0, 75))
 					expected[blue.GetRunID()] = []string{"private-blue/1"}
 					record(stage, 0, blue, "blue", false)
-					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
-					require.True(t, pending(i == 0))
+					status:=enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+ if cancelRetry {status=enums.WORKFLOW_EXECUTION_STATUS_CANCELED}
+ check(run,"green",enums.VERSIONING_BEHAVIOR_PINNED,status)
+ require.True(t, pending(i == 0))
 					t.Logf("stage=%d owner=%s target=%q backoff=%t due=%s blue completed with green offline", stage, owner, target, i == 0, due)
 				}
 				greenWorker = launch("green", false)
-				actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+				if cancelRetry {
+ canceled:=run
+ runControl:=controls[phase]
+ actual:=finish(runControl,"green",enums.VERSIONING_BEHAVIOR_PINNED,2)
+ require.Never(t,func()bool{return attempts(canceled)!=1},3*time.Second,100*time.Millisecond)
+ d,e:=svc.DescribeWorkflowExecution(ctx,&ws.DescribeWorkflowExecutionRequest{Namespace:ns,Execution:execution(canceled)});require.NoError(t,e);require.Empty(t,d.PendingActivities)
+ _,err=fmt.Fprintf(trace,"phase=%d canceledCalls=%d control=%s calls=%d\n",phase,attempts(canceled),actual,attempts(runControl));require.NoError(t,err)
+ continue
+ }
+ actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
 				_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d failure=%s\n", phase, run.GetID(), actual, attempts(run), cause)
 				require.NoError(t, err)
 			}
 			stopGreen()
 			mu.Lock()
 			defer mu.Unlock()
-			require.Len(t, expected, 6)
+			if cancelRetry {require.Len(t,expected,8)}else{require.Len(t,expected,6)}
 			require.Equal(t, expected, observed)
 			return
 		}
