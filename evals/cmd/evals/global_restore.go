@@ -326,13 +326,17 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if mode == "wait-progress" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "wait_progress" {
 		// The wait driver owns Worker startup and must reap it before replacement.
 		services := []string{"matching", "history"}
-		if c.name == os.Getenv("EVALS_WAIT_RUST_HISTORY") {
+		placement := os.Getenv("EVALS_WAIT_RUST_HISTORY")
+		if c.name == placement || (placement == "both" && (c.name == "active" || c.name == "standby")) {
 			peer, err := c.launch(ctx, os.Getenv("RUST_SERVER"), "wait-rust-history", "history")
 			if err != nil {
 				return err
 			}
 			c.peers = append(c.peers, peer)
 			services = []string{"matching"}
+			if _, err := verifiedExecutable(peer.Process.Pid, "rust"); err != nil {
+				return err
+			}
 			fmt.Printf("Rust History cluster=%s pid=%d\n", c.name, peer.Process.Pid)
 		}
 		peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "wait-peers", services...)
