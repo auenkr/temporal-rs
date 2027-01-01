@@ -1,7 +1,6 @@
 name: History namespace handover
 on:
-  push:
-    branches: [t3/appointy-history-low-backlog]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
