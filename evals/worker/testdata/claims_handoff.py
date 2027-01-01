@@ -15,6 +15,8 @@ assert arm in ('gggg', 'gggr') and os.environ['MEMBERSHIP_CHANGE'] == 'stable'
 base = Path(os.environ['RESULTS']) / arm
 probe = os.environ['CLAIMS_PROBE']
 dual = os.getenv("RESTORE_ORDER")
+delayed = os.getenv('DELAY_SOURCE_EXIT') == 'true'
+assert not delayed or dual
 if dual:
     import dual_handoff as journal
 
@@ -80,13 +82,37 @@ def start():
             f'-h 127.0.0.1 -p 55439 -k {directory}', 'start'], check=True)
 
 
-def cutover(current, epoch, root, launcher):
+def confirm_exit(pid, epoch, root, launcher):
     wait(root / 'claims.request', launcher)
-    source = json.loads((base / ('before.json' if epoch == 1 else 'replacement.json')).read_text())['worker']
-    pid = json.loads((root / 'reaped.json').read_text())
-    assert pid == source['pid'] and not Path(f'/proc/{pid}').exists()
+    assert json.loads((root / 'reaped.json').read_text()) == pid and not Path(f'/proc/{pid}').exists()
     point = json.loads((root / 'stopped.json').read_text())
     assert point['Visible'] == point['SuccessCount'] == 4 * epoch
+
+
+def paused(pid, root, launcher):
+    proc = Path(f'/proc/{pid}')
+    deadline = time.monotonic() + 2
+    while True:
+        fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+        assert int(fields[1]) == launcher.pid and launcher.poll() is None
+        if fields[0] == 'T':
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert not any((root / name).exists() for name in ('reaped.json', 'replacement.json', 'claims.launch'))
+    return fields[19]  # /proc stat field 22, process start time
+
+
+def cutover(current, epoch, root, launcher):
+    wait(root / ('pause.request' if delayed else 'claims.request'), launcher)
+    source = json.loads((base / ('before.json' if epoch == 1 else 'replacement.json')).read_text())['worker']
+    pid = source['pid']
+    if delayed:
+        birth = paused(pid, root, launcher)
+        partial = json.loads((root / 'partial.json').read_text())
+        assert partial['Visible'] == partial['SuccessCount'] == 4 * epoch
+    else:
+        confirm_exit(pid, epoch, root, launcher)
     replacement = root / 'replacement.json'
     state = 'SELECT owner,epoch,backend FROM eval_admission'
     before = sql(state)
@@ -94,7 +120,12 @@ def cutover(current, epoch, root, launcher):
     assert int(number) == epoch and not replacement.exists()
     # A synthetic reservation has no provider request. Only its creator can
     # prove this and resolve it, after the old supervisor and Worker are joined.
-    sql("INSERT INTO eval_ecs_claims VALUES ('fixture','canary','never-sent')")
+    if delayed:
+        # The external launcher owns this child. Model its registration in
+        # the disposable admission row, with no other claim masking the PID.
+        assert sql(f"UPDATE eval_admission SET child_pending=true,child_pid={pid} WHERE owner='{owner}' AND epoch={epoch} AND NOT child_pending AND child_pid IS NULL RETURNING epoch") == number
+    else:
+        sql("INSERT INTO eval_ecs_claims VALUES ('fixture','canary','never-sent')")
     peer = Supervisor()
     if dual:
         plan = base.parent / ("plan.json" if epoch == 1 else "later-plan.json")
@@ -106,9 +137,11 @@ def cutover(current, epoch, root, launcher):
     peer.join()
     assert not replacement.exists()
     if dual == "journal-first":
-        journal.refuse(plan, offline=True)
+        if not delayed:
+            journal.refuse(plan, offline=True)
         journal.restore(saved)
-        journal.refuse(plan, offline=False)
+        if not delayed:
+            journal.refuse(plan, offline=False)
         assert journal.snapshot() == saved and not replacement.exists()
     start()
     assert sql(state) == before
@@ -118,7 +151,29 @@ def cutover(current, epoch, root, launcher):
     recovery.expect('denied', 'recover')
     assert sql(state) == before and not replacement.exists()
     assert sql('SELECT count(*) FROM eval_releases') == str(epoch - 1)
-    assert sql("DELETE FROM eval_ecs_claims WHERE target='fixture' AND owner='canary' AND operation='never-sent' RETURNING target") == 'fixture'
+    if delayed:
+        if dual == 'claims-first':
+            journal.restore(saved)
+        pending = f"owner='{owner}' AND epoch={epoch} AND child_pending AND child_pid={pid}"
+        for _ in range(2):
+            assert paused(pid, root, launcher) == birth
+            assert sql(f'SELECT epoch FROM eval_admission WHERE {pending}') == number
+            assert sql('SELECT count(*) FROM eval_ecs_claims') == '0'
+            recovery.expect('denied', 'recover')
+            successor.expect('denied', 'acquire')
+            assert journal.snapshot() == saved
+            time.sleep(0.25)
+        assert paused(pid, root, launcher) == birth
+        print(f'{dual} epoch={epoch} live suspended PID={pid} blocked after restoration', flush=True)
+        (root / 'allow.kill').touch(exist_ok=False)
+        confirm_exit(pid, epoch, root, launcher)
+        recovery.expect('denied', 'recover')
+        successor.expect('denied', 'acquire')
+        assert not replacement.exists() and sql(state) == before
+        assert sql(f'UPDATE eval_admission SET child_pending=false,child_pid=NULL WHERE {pending} RETURNING epoch') == number
+        print(f'epoch={epoch} explicitly resolved reaped PID={pid}', flush=True)
+    else:
+        assert sql("DELETE FROM eval_ecs_claims WHERE target='fixture' AND owner='canary' AND operation='never-sent' RETURNING target") == 'fixture'
     successor.expect('denied', 'acquire')
     recovery.expect('ok', 'recover')
     successor.expect('ok', 'acquire')
@@ -127,7 +182,7 @@ def cutover(current, epoch, root, launcher):
     recovery.expect('already-released', 'recover')
     recovery.join()
     assert sql(state) == after and sql(f'SELECT owner FROM eval_releases WHERE epoch={epoch}') == owner
-    if dual == "claims-first":
+    if dual == "claims-first" and not delayed:
         journal.refuse(plan, offline=True)
         assert not replacement.exists()
         journal.restore(saved)
