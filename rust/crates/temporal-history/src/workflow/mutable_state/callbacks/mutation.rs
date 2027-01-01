@@ -164,6 +164,13 @@ impl MutableState {
             .ok_or_else(unsupported)
     }
 
+    pub(in crate::workflow::mutable_state) fn scheduler_grant_chain(&self) -> bool {
+        cfg!(feature = "eval-scheduler-chain")
+            && std::env::var("EVALS_CLAIM_COMMITTED").as_deref() == Ok("1")
+            && std::env::var("EVALS_CLAIM_POSTGRES").as_deref() == Ok("1")
+            && self.execution_info().workflow_id.starts_with("chain-reverse-retry-grant-")
+    }
+
     // A retry gets a new registration key, but the scheduler still identifies
     // the original buffered start by workflow ID in its completion token.
     pub(crate) fn inherited_scheduler_id(
@@ -174,9 +181,7 @@ impl MutableState {
         let info = self.execution_info();
         let state = self.execution_state();
         #[cfg(feature = "eval-scheduler-chain")]
-        if std::env::var("EVALS_CLAIM_COMMITTED").as_deref() == Ok("1")
-            && std::env::var("EVALS_CLAIM_POSTGRES").as_deref() == Ok("1")
-            && info.workflow_id.starts_with("chain-reverse-retry-grant-")
+        if self.scheduler_grant_chain()
             && !info.first_execution_run_id.is_empty()
             && info.first_execution_run_id != state.run_id
             && state.create_request_id == request_id
@@ -213,11 +218,13 @@ impl MutableState {
             let Some(Variant::Nexus(nexus)) = &callback.variant else {
                 return Err(unsupported());
             };
-            super::scheduler_token(
-                self.namespace().id(),
-                &self.execution_info().workflow_id,
-                &nexus.header,
-            )?;
+            let inherited = self.inherited_scheduler_id(&state.request_id, &nexus.header);
+            let key = if self.scheduler_grant_chain() {
+                inherited.as_deref().unwrap_or(&state.request_id)
+            } else {
+                &self.execution_info().workflow_id
+            };
+            super::scheduler_token(self.namespace().id(), key, &nexus.header)?;
             result.push(common::Callback {
                 links: callback.links.clone(),
                 variant: Some(common::callback::Variant::Nexus(common::callback::Nexus {
@@ -340,7 +347,14 @@ impl MutableState {
             if state.status() != CallbackStatus::Standby {
                 return Err(unsupported());
             }
-            if self.is_running() {
+            if self.is_running()
+                || (self.scheduler_grant_chain()
+                    && self.execution_state().status() == Status::Failed
+                    && self.execution_info().has_retry_policy
+                    && self.execution_info().cron_schedule.is_empty()
+                    && !self.execution_info().new_execution_run_id.is_empty()
+                    && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
+            {
                 self.callback_workflow_task = true;
                 return Ok(true);
             }

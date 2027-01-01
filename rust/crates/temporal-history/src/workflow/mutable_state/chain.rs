@@ -353,7 +353,9 @@ impl MutableState {
         let keeps_session =
             stays_on_queue && input.initiator != ContinueAsNewInitiator::CronSchedule;
         let timed_out = previous.execution_state().status() == Status::TimedOut;
-        let completion_callbacks = if is_retry && timed_out {
+        let failed_grant = previous.execution_state().status() == Status::Failed
+            && previous.scheduler_grant_chain();
+        let completion_callbacks = if is_retry && (timed_out || failed_grant) {
             previous.retry_scheduler_callbacks()?
         } else {
             Vec::new()

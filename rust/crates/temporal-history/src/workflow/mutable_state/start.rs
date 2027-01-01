@@ -117,12 +117,27 @@ impl MutableState {
             let retry = event.initiator() == ContinueAsNewInitiator::Retry
                 && event.attempt > 1
                 && !event.continued_execution_run_id.is_empty();
+            let grant_action = if retry && self.scheduler_grant_chain() {
+                let Some(temporal_proto::temporal::api::common::v1::callback::Variant::Nexus(nexus)) =
+                    event.completion_callbacks[0].variant.as_ref()
+                else {
+                    return Err(Error::invalid_argument("invalid scheduler retry callback"));
+                };
+                let action = nexus.header.get("temporal-callback-token")
+                    .and_then(|token| temporal_chasm::nexus::unpack_callback_token(token).ok())
+                    .map(|(_, action)| action)
+                    .filter(|action| action.starts_with("sched-auto-"))
+                    .ok_or_else(|| Error::invalid_argument("invalid scheduler retry token"))?;
+                Some(action)
+            } else {
+                None
+            };
             self.start_callbacks = Some(super::chasm::StartCallbacks::for_run(
                 &self.execution_info.namespace_id,
                 request_id,
                 start_event.event_time,
                 &event.completion_callbacks,
-                retry.then_some(execution.workflow_id.as_str()),
+                grant_action.as_deref().or_else(|| retry.then_some(execution.workflow_id.as_str())),
             )?);
         }
         let propagated = event.time_skipping_state_propagation.as_ref();

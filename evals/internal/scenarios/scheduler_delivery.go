@@ -497,9 +497,18 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	if err := source(false); err != nil {
 		return err
 	}
+	routed := original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" && strings.HasPrefix(id, "chain-reverse-retry-grant-")
+	if routed {
+		env.Cluster.SchedulerGrantPostgres = true
+		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
+	}
 	if continued {
+		author := cluster.Go
+		if routed && retrying {
+			author = cluster.Rust
+		}
 		for hop := 1; hop <= 2; hop++ {
-			err := run(cluster.Go, func(_ schedulerpb.SchedulerServiceClient) error {
+			err := run(author, func(_ schedulerpb.SchedulerServiceClient) error {
 				previous := terminalRun
 				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}
 				var failed *failurepb.Failure
@@ -551,7 +560,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return fmt.Errorf("intermediate callback triggered %v: %v", cb, err)
 				}
 				targetCount++
-				fmt.Printf("scheduler continuation %s -> %s events=%d pending\n", previous, terminalRun, len(events))
+				fmt.Printf("scheduler continuation %s -> %s events=%d pending author=%s attempt=%d\n", previous, terminalRun, len(events), author, attrs.GetAttempt())
 				return schedulerTargetCount(ctx, ns, id, targetCount)
 			})
 			if err != nil {
@@ -608,10 +617,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
 	}
 	owners := []string{original, original, cluster.Go}
-	routed := original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" && strings.HasPrefix(id, "chain-reverse-retry-grant-")
 	if routed {
-		env.Cluster.SchedulerGrantPostgres = true
-		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
 		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
 		if continued {
 			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Rust, cluster.Go}
