@@ -1,6 +1,6 @@
 use super::*;
-use crate::workflow::retry::{is_retryable, retry_start_to_close};
 use temporal_proto::temporal::api::common::v1::RetryPolicy;
+use crate::workflow::retry::{is_retryable, retry_start_to_close};
 use temporal_proto::temporal::api::enums::v1::{
     ContinueAsNewInitiator, ParentClosePolicy, RetryState,
     SignalExternalWorkflowExecutionFailedCause as SignalCause, TimeoutType,
@@ -9,6 +9,7 @@ use temporal_proto::temporal::api::enums::v1::{
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskCompletedEventAttributes,
+    ActivityTaskFailedEventAttributes,
     ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes,
     ChildWorkflowExecutionStartedEventAttributes, ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
@@ -135,16 +136,11 @@ impl RootBatch {
         let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
         if attrs.workflow_task_completed_event_id != task
             || attrs.activity_id.is_empty()
-            || attrs
-                .activity_type
-                .as_ref()
-                .is_none_or(|ty| ty.name.is_empty())
+            || attrs.activity_type.as_ref().is_none_or(|ty| ty.name.is_empty())
             || attrs.session_options.is_some()
             || attrs.use_workflow_build_id
         {
-            return Err(Error::invalid_argument(
-                "invalid completed activity schedule",
-            ));
+            return Err(Error::invalid_argument("invalid completed activity schedule"));
         }
         Ok(())
     }
@@ -152,26 +148,28 @@ impl RootBatch {
     fn check_attempt(
         attrs: &ActivityTaskStartedEventAttributes,
         policy: Option<&RetryPolicy>,
+        heartbeat: bool,
     ) -> Result<()> {
         match (attrs.attempt, attrs.last_failure.as_ref(), policy) {
             (1, None, _) => Ok(()),
             (2, Some(failure), Some(policy))
                 if (policy.maximum_attempts == 0 || policy.maximum_attempts >= attrs.attempt)
                     && application_failure(Some(failure))
-                    && is_retryable(Some(failure), &policy.non_retryable_error_types) =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::invalid_argument(
-                "invalid completed activity attempt",
-            )),
+                    && is_retryable(Some(failure), &policy.non_retryable_error_types) => Ok(()),
+            (3, Some(failure), Some(policy))
+                if heartbeat
+                    && (policy.maximum_attempts == 0 || policy.maximum_attempts >= attrs.attempt)
+                    && matches!(failure.failure_info.as_ref(), Some(FailureInfo::TimeoutFailureInfo(info))
+                        if info.timeout_type() == TimeoutType::Heartbeat && info.last_heartbeat_details.is_none())
+                    && is_retryable(Some(failure), &policy.non_retryable_error_types) => Ok(()),
+            _ => Err(Error::invalid_argument("invalid completed activity attempt")),
         }
     }
 
     fn parallel_result(
         start: &HistoryEvent,
         done: &HistoryEvent,
-        outstanding: &mut std::collections::BTreeMap<i64, Option<RetryPolicy>>,
+        outstanding: &mut std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
     ) -> Result<()> {
         let picked = ActivityTaskStartedEventAttributes::of(start)?;
         let result = ActivityTaskCompletedEventAttributes::of(done)?;
@@ -182,10 +180,9 @@ impl RootBatch {
         {
             return Err(Error::invalid_argument("invalid parallel activity result"));
         }
-        let policy = outstanding
-            .remove(&picked.scheduled_event_id)
+        let (policy, heartbeat) = outstanding.remove(&picked.scheduled_event_id)
             .ok_or_else(|| Error::invalid_argument("unknown parallel activity schedule"))?;
-        Self::check_attempt(picked, policy.as_ref())
+        Self::check_attempt(picked, policy.as_ref(), heartbeat)
     }
 
     // A retry-enabled activity can persist its start together with its
@@ -196,7 +193,7 @@ impl RootBatch {
         previous: Option<&Stored<HistoryEvent>>,
         last: i64,
         completed: &mut i64,
-        outstanding: &mut std::collections::BTreeMap<i64, Option<RetryPolicy>>,
+        outstanding: &mut std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid completed activity chain");
         match (self, batch) {
@@ -211,10 +208,10 @@ impl RootBatch {
                     }
                     Self::check_activity_schedule(schedule, done.event_id)?;
                     let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+                    let heartbeat = attrs.heartbeat_timeout.as_ref()
+                        .is_some_and(|d| d.seconds > 0 || (d.seconds == 0 && d.nanos > 0));
                     if !names.insert(&attrs.activity_id)
-                        || outstanding
-                            .insert(schedule.event_id, attrs.retry_policy.clone())
-                            .is_some()
+                        || outstanding.insert(schedule.event_id, (attrs.retry_policy.clone(), heartbeat)).is_some()
                     {
                         return Err(invalid());
                     }
@@ -258,10 +255,9 @@ impl RootBatch {
                 WorkflowTaskScheduledEventAttributes::of(next)?;
                 // The history builder moves completions behind starts on flush.
                 // Match by schedule and assigned start ID, independent of order.
-                let split = events
-                    .iter()
-                    .position(|event| event.event_type() == EventType::ActivityTaskCompleted)
-                    .ok_or_else(invalid)?;
+                let split = events.iter().position(|event| {
+                    event.event_type() == EventType::ActivityTaskCompleted
+                }).ok_or_else(invalid)?;
                 let (inputs, results) = events.split_at(split);
                 let mut picked = std::collections::BTreeMap::new();
                 for start in inputs {
@@ -310,13 +306,31 @@ impl RootBatch {
                 if attrs.scheduled_event_id != schedule {
                     return Err(invalid());
                 }
-                let event = previous
-                    .filter(|e| e.event_id == schedule)
-                    .ok_or_else(invalid)?;
-                let policy = ActivityTaskScheduledEventAttributes::of(event)?
-                    .retry_policy
-                    .as_ref();
-                Self::check_attempt(attrs, policy)?;
+                let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
+                let policy = ActivityTaskScheduledEventAttributes::of(event)?.retry_policy.as_ref();
+                Self::check_attempt(attrs, policy, false)?;
+                // Exhaustion persists the final start and failure together.
+                // The workflow may handle that failure and still complete.
+                if let [failed, task] = rest
+                    && failed.event_type() == EventType::ActivityTaskFailed
+                    && task.event_type() == EventType::WorkflowTaskScheduled
+                {
+                    let policy = policy.ok_or_else(invalid)?;
+                    let terminal = ActivityTaskFailedEventAttributes::of(failed)?;
+                    if attrs.attempt < 2
+                        || attrs.attempt != policy.maximum_attempts
+                        || terminal.retry_state() != RetryState::MaximumAttemptsReached
+                        || terminal.scheduled_event_id != schedule
+                        || terminal.started_event_id != start.event_id
+                        || !application_failure(terminal.failure.as_ref())
+                        || !is_retryable(terminal.failure.as_ref(), &policy.non_retryable_error_types)
+                    {
+                        return Err(invalid());
+                    }
+                    WorkflowTaskScheduledEventAttributes::of(task)?;
+                    *completed += 1;
+                    return Ok(Self::TaskStart);
+                }
                 let next = Self::ActivityCompletion(schedule, start.event_id);
                 if rest.is_empty() {
                     Ok(next)
@@ -340,13 +354,7 @@ impl RootBatch {
             | (Self::TaskStart | Self::InputReceived(_), [_])
             | (Self::TaskCompletion | Self::InputCompletion(_), [_, _]) => {
                 let next = self.validate(batch, WorkflowExecutionStatus::Completed, last, "")?;
-                if matches!(
-                    next,
-                    Self::TaskStart
-                        | Self::TaskCompletion
-                        | Self::InputCompletion(_)
-                        | Self::Closed
-                ) {
+                if matches!(next, Self::TaskStart | Self::TaskCompletion | Self::InputCompletion(_) | Self::Closed) {
                     Ok(next)
                 } else {
                     Err(invalid())
@@ -354,6 +362,43 @@ impl RootBatch {
             }
             _ => Err(invalid()),
         }
+    }
+
+    fn propagated_activity(
+        prior: &[Vec<Stored<HistoryEvent>>],
+        batch: &[Stored<HistoryEvent>],
+        last: i64,
+        successor: &str,
+    ) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid propagated activity failure");
+        let [.., commands, outcome, _] = prior else {
+            return Err(invalid());
+        };
+        let ([_, schedule], [_, failed, _], [_, close]) =
+            (commands.as_slice(), outcome.as_slice(), batch)
+        else {
+            return Err(invalid());
+        };
+        let scheduled = ActivityTaskScheduledEventAttributes::of(schedule)?;
+        let activity = ActivityTaskFailedEventAttributes::of(failed)?;
+        let end = WorkflowExecutionFailedEventAttributes::of(close)?;
+        let failure = end.failure.as_ref().ok_or_else(invalid)?;
+        let Some(FailureInfo::ActivityFailureInfo(link)) = failure.failure_info.as_ref() else {
+            return Err(invalid());
+        };
+        let retry = if successor.is_empty() { RetryState::RetryPolicyNotSet } else { RetryState::InProgress };
+        if end.retry_state() != retry
+            || failure.cause.as_deref() != activity.failure.as_ref()
+            || link.scheduled_event_id != schedule.event_id
+            || link.started_event_id != activity.started_event_id
+            || link.activity_id != scheduled.activity_id
+            || link.activity_type != scheduled.activity_type
+            || link.identity != activity.identity
+            || link.retry_state != activity.retry_state
+        {
+            return Err(invalid());
+        }
+        Self::TaskCompletion.validate(batch, WorkflowExecutionStatus::Failed, last, successor)
     }
 
     fn closed_update(
@@ -1910,16 +1955,27 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("invalid snapshot update evidence"));
             }
         }
-        let completed_activities = status == WorkflowExecutionStatus::Completed
+        let propagated = status == WorkflowExecutionStatus::Failed
+            && info.activity_count == 1
+            && info.signal_count == 0
+            && snapshot.signal_requested_ids.is_empty();
+        let retry_head = propagated && linked && info.has_retry_policy && attempts_left;
+        let retry_end = successor && !linked && !child && !scheduled && !pending_work
+            && !update && outgoing.is_none() && !info.cancel_requested
+            && info.has_retry_policy && info.attempt == 2 && info.activity_count == 0
+            && info.signal_count == 0 && snapshot.signal_requested_ids.is_empty()
+            && info.user_timer_count == 0 && info.child_execution_count == 0
+            && status == WorkflowExecutionStatus::Completed && last.event_id == 5;
+        let completed_activities = (status == WorkflowExecutionStatus::Completed || propagated)
             && info.activity_count > 0
             && !pending_work
             && !fork
             && !child
             && !successor
-            && !linked
+            && (!linked || retry_head)
             && !scheduled
             && !update
-            && !info.has_retry_policy
+            && (!info.has_retry_policy || retry_head)
             && info.attempt == 1
             && !info.cancel_requested
             && info.signal_count >= 0
@@ -1988,15 +2044,13 @@ impl WorkflowApi {
         // promotion. Never use this exception to replace a current owner.
         let delayed_root = forced
             && !fork
-            && !linked
+            && (!linked || (retry_head && completed_activities))
             && !child
-            && !successor
-            && (completed_activities
-                || matches!(
-                    (status, last.event_id),
-                    (WorkflowExecutionStatus::Terminated, 3)
-                        | (WorkflowExecutionStatus::Completed, 5)
-                ))
+            && (!successor || retry_end)
+            && (completed_activities || retry_end || matches!(
+                (status, last.event_id),
+                (WorkflowExecutionStatus::Terminated, 3) | (WorkflowExecutionStatus::Completed, 5)
+            ))
             && namespace.active_cluster_name() == services.clusters.current_cluster_name()
             && namespace.immediately_follows_version(last.version);
         if !namespace.is_global()
@@ -2007,9 +2061,7 @@ impl WorkflowApi {
                 .cluster_names()
                 .iter()
                 .any(|name| name == services.clusters.current_cluster_name())
-            || (!delayed_root
-                && last.version != namespace.failover_version()
-                && (!linked || successor))
+            || (!delayed_root && last.version != namespace.failover_version() && (!linked || successor))
             || services
                 .clusters
                 .cluster_name_for_failover_version(true, last.version)
@@ -2116,7 +2168,12 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if completed_activities {
+                phase = if completed_activities && propagated
+                    && phase == RootBatch::TaskCompletion
+                    && batch.last().is_some_and(|event| event.event_id == last.event_id)
+                {
+                    RootBatch::propagated_activity(&batches, &batch, last.event_id, &info.new_execution_run_id)?
+                } else if completed_activities {
                     phase.completed_activity(
                         &batch,
                         batches.last().and_then(|prior| prior.last()),
@@ -2462,15 +2519,27 @@ impl WorkflowApi {
                 break;
             }
         }
-        if completed_activities
-            && (!outstanding.is_empty() || completed_count != info.activity_count)
-        {
+        if completed_activities && (!outstanding.is_empty() || completed_count != info.activity_count) {
             return Err(Error::invalid_argument("snapshot activity count mismatch"));
         }
         if expected != snapshot.next_event_id {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        if delayed_root && (retry_head || retry_end) {
+            if !matching_retry_policy(info, start) || start.attempt != info.attempt
+                || !start.cron_schedule.is_empty()
+                || (retry_head && (start.initiator() != ContinueAsNewInitiator::Unspecified
+                    || start.continued_failure.is_some()))
+                || (retry_end && (start.initiator() != ContinueAsNewInitiator::Retry
+                    || start.continued_execution_run_id != info.first_execution_run_id
+                    || start.first_workflow_task_backoff != info.retry_initial_interval
+                    || !matches!(start.continued_failure.as_ref().and_then(|f| f.failure_info.as_ref()),
+                        Some(FailureInfo::ActivityFailureInfo(_)))))
+            {
+                return Err(Error::invalid_argument("invalid delayed activity retry chain"));
+            }
+        }
         let signaled = signaled || (completed_activities && info.signal_count > 0);
         let mut signal_ids = std::collections::HashSet::new();
         let mut external_ids = std::collections::HashSet::new();
@@ -2693,7 +2762,7 @@ impl WorkflowApi {
                     namespace.failover_version(),
                 )
                 .await?;
-                if !older && last.version != namespace.failover_version() {
+                if !older && last.version != namespace.failover_version() && !(delayed_root && retry_head) {
                     return Err(Error::NotPorted("stale snapshot without newer owner"));
                 }
             }
@@ -2880,6 +2949,9 @@ impl WorkflowApi {
             } else {
                 None
             };
+            if delayed_root && retry_end && prior.is_none() {
+                return Err(Error::unavailable("missing delayed retry predecessor"));
+            }
             if indirect_update && prior.is_none() {
                 verify_update_middle(
                     remote.as_ref(),
@@ -2970,6 +3042,19 @@ impl WorkflowApi {
                             && failed.failure.is_some()
                             && failed.failure == start.continued_failure
                             && follows_cron_failure(prior_start, start)
+                    }
+                    WorkflowExecutionStatus::Failed if delayed_root && retry_end => {
+                        let loader = crate::engine::updates::loader(shard.as_ref());
+                        let close = loader.completion_event(&predecessor).await?;
+                        let failed = WorkflowExecutionFailedEventAttributes::of(&close)?;
+                        previous.parent_workflow_id.is_empty()
+                            && previous.base_execution_info.is_none()
+                            && previous.activity_count == 1
+                            && previous.attempt == 1
+                            && matching_retry_policy(previous, start)
+                            && failed.retry_state() == RetryState::InProgress
+                            && failed.new_execution_run_id == execution.run_id
+                            && failed.failure == start.continued_failure
                     }
                     WorkflowExecutionStatus::Failed if child_retry || pending_retry => {
                         let loader = crate::engine::updates::loader(shard.as_ref());

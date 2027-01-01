@@ -718,3 +718,135 @@ attempts beyond two remain outside the validated path.
 | Rust → Go | 3145843 / 3145870 | 3145824 / 3145833 |
 | Go → Rust | 4194387 / 4194414 | 4194387 / 4194400 |
 | Rust → Rust | 3145845 / 3145862 | 3145840 / 3145859 |
+
+## Mixed buffer with a real heartbeat timeout on attempt two
+
+[Focused Actions run 53076856806](https://github.com/auenkr/temporal-rs/actions/runs/53076856806)
+passed eight isolated cases at `f0334633c` against Go `6f1263af4`. Select
+`low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-mixed-retry-heartbeat-{2to4,4to2}`.
+
+Schedule 6 used three attempts and a four-second heartbeat timeout. With
+task 11 held and the first signal buffered, attempt one failed with the
+binary TransientMixed application failure. Attempt two sent one binary
+heartbeat and stopped responding. The server timer triggered the retry.
+PostgreSQL activity_info_maps showed the application failure on attempt two
+and the Server failure `activity Heartbeat timeout` on attempt three. Both
+reads retained exact heartbeat details and a heartbeat timestamp. Attempt
+three received the same bytes with its new token. The retry timeout itself
+has no embedded heartbeat details. The final start only records the latest
+failure, so checking the earlier database state is essential.
+
+The buffered start and event 14 recorded attempt three by mixed-heartbeat-worker
+with the Heartbeat timeout. Rust checks the schedule's heartbeat configuration,
+attempt limit and retry exclusions. No terminal activity failure or timeout
+appeared. The six-event flush preserved both signal IDs and linked results.
+Each receiver matched all 22 events, next ID 23, Completed and no pending
+work. Two duplicate deliveries preserved stored rows and the newer current
+run. Every reconnect reached readiness. Ownership guards remain unchanged.
+This covers the parallel activity path with a heartbeat timeout as the latest
+failure. Other timeout kinds and later attempts remain unverified.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145835 / 3145852 | 3145835 / 3145854 |
+| Rust → Go | 3145835 / 3145862 | 3145835 / 3145844 |
+| Go → Rust | 4194399 / 4194416 | 4194399 / 4194408 |
+| Rust → Rust | 3145871 / 3145888 | 3145851 / 3145870 |
+
+## Workflow handles exhausted activity retries
+
+[Focused Actions run 53078093410](https://github.com/auenkr/temporal-rs/actions/runs/53078093410)
+passed all eight isolated cases at `19b4ccf02` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-{2to4,4to2}`.
+
+Both attempts returned retryable application failures. Schedule 5 permitted
+two attempts. Start 6 carried the first failure in LastFailure and identified
+the second worker. Failure 7 linked to 5 and 6 with MaximumAttemptsReached.
+The final failure contained distinct binary details and a worker-supplied
+UpstreamFailure cause. The workflow checked that exact failure on its next
+poll and returned the cause's binary details as its recovery result at 11.
+The earlier attempt's failure and the final error's nested cause are separate.
+
+Rust checks the attempt against the original policy, retryability, terminal
+retry state, activity links and following workflow task before accepting the
+handled failure. Ownership and linkage guards are unchanged. This covers a
+single activity exhausting two attempts with application errors. Timeout
+exhaustion and unhandled workflow failures are outside this case.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145814 / 3145831 | 3145838 / 3145861 |
+| Rust → Go | 3145814 / 3145841 | 3145794 / 3145803 |
+| Go → Rust | 4194358 / 4194375 | 4194358 / 4194371 |
+| Rust → Rust | 3145814 / 3145831 | 3145794 / 3145803 |
+
+All receivers matched the full history and payloads, reported Completed and
+next ID 12, and had no pending activities, workflow tasks or buffered events.
+Both duplicate deliveries preserved stored rows and the newer current run
+after ID reuse. Reconnect readiness passed for every pairing.
+
+## Exhausted activity propagates to a failed workflow
+
+[Focused Actions run 53078994157](https://github.com/auenkr/temporal-rs/actions/runs/53078994157)
+passed all eight isolated cases at `2b9030974` against Go `6f1263af4`. Select
+`low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-propagate-{2to4,4to2}`.
+The completed prefix selects the existing activity suite. The propagate
+suffix makes the workflow fail instead of returning a recovery result.
+
+Activity failure 7 reported MaximumAttemptsReached for schedule 5 and start
+6. The worker received that failure and wrapped it in ActivityFailureInfo.
+Workflow failure 11 referenced task completion 10, reported RetryPolicyNotSet
+and had no successor. The receiver checks the wrapper's activity ID, type,
+worker identity, schedule, start, retry state and exact nested cause against
+the prior activity events. The binary TransientBootstrap and UpstreamFailure
+details survive intact. The first attempt's failure remains on start 6.
+
+The delayed root exception retains the ownership, failover and linkage gates.
+This failed case covers one exhausted activity, no signals and no workflow
+retry policy. It does not establish recovery for a retrying workflow chain.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145814 / 3145835 | 3145794 / 3145817 |
+| Rust → Go | 3145810 / 3145837 | 3145814 / 3145823 |
+| Go → Rust | 4194358 / 4194379 | 4194358 / 4194371 |
+| Rust → Rust | 3145864 / 3145881 | 3145831 / 3145840 |
+
+Every receiver matched all 11 events and returned Failed with next ID 12.
+No pending work remained. Two duplicate deliveries preserved row versions,
+the failed history and the newer current run after workflow ID reuse. All
+eight cases regained readiness on reconnect.
+
+## Delayed workflow retry after exhausted activity attempts
+
+[Focused Actions run 53080226636](https://github.com/auenkr/temporal-rs/actions/runs/53080226636)
+passed all eight isolated cases at `f841c3a2f` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-propagate-chain-{2to4,4to2}`.
+
+The activity exhausted two attempts. Workflow failure 11 wrapped the exact
+activity failure and binary upstream cause, reported InProgress and named
+the successor. The next run started on attempt two with Retry initiator,
+one-second backoff, matching policy, first and previous run IDs and exact
+continued failure. Its task completed with a distinct binary result at event 5.
+
+The relay withheld ten HIGH history tasks per case, tracking each run's tip
+separately including the new-run batch. Both forced LOW snapshots were held
+until promotion with neither run in receiver SQL. Use the second LOW task
+as the readiness target. Install the linked failed predecessor with
+BypassCurrent. The completed retry requires the stored predecessor, matching
+forward link, version, failure and policy before BrandNew creation. Both
+require no competing current owner and immediate prior namespace ownership
+for delayed delivery. Successor-first recovery is outside this evidence.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145888 / 3145919 | 3145837 / 3145850 |
+| Rust → Go | 3145867 / 3145894 | 3145817 / 3145826 |
+| Go → Rust | 4194381 / 4194398 | 4194381 / 4194394 |
+| Rust → Rust | 3145853 / 3145880 | 3145817 / 3145826 |
+
+All receivers matched both histories and database statuses with no pending
+activities, buffered events or workflow tasks. Current-only reads returned
+the completed successor. Replaying each captured snapshot before and after
+workflow ID reuse preserved row versions, both histories and the newer owner.
+Every reconnect regained readiness. Longer chains remain unverified.

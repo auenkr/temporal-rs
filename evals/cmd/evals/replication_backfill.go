@@ -576,6 +576,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var freeEnd, marker int64
 	var suppressed []int64
 	var suppressedTip, snapshotTip int64
+	chain := os.Getenv("RAW_WORKFLOW_RETRY") == "true"
+	tips := map[string]int64{}
+	var rootRun, nextRun string
+	var tailTip int64
 	var heldFrames []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
@@ -774,11 +778,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 								return fmt.Errorf("invalid bootstrap HIGH batch")
 							}
 							for _, event := range history.Events {
+								if chain {
+									if event.EventId != tips[h.RunId]+1 {
+										return fmt.Errorf("retry HIGH gap run=%s event=%d tips=%v", h.RunId, event.EventId, tips)
+									}
+									tips[h.RunId] = event.EventId
+									continue
+								}
 								if event.EventId != suppressedTip+1 {
 									return fmt.Errorf("bootstrap HIGH gap at %d", event.EventId)
 								}
 								suppressedTip = event.EventId
 							}
+						}
+						if chain && h.NewRunEvents != nil {
+							var start historypb.History
+							if proto.Unmarshal(h.NewRunEvents.Data, &start) != nil || len(start.Events) != 1 || start.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != h.RunId {
+								return fmt.Errorf("invalid linked retry HIGH")
+							}
+							tips[h.NewRunId] = 1
 						}
 					}
 					suppressed = append(suppressed, task.SourceTaskId)
@@ -842,8 +860,27 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						if batch.Priority != heldPriority || task.Priority != heldPriority || raw.Priority != heldPriority || !snapshot.GetIsForceReplication() || !raw.IsForceReplication || raw.TaskId != task.SourceTaskId || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId || len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != "active" {
 							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
 						}
+						if chain && r.firstID.Load() != 0 {
+							if raw.RunId != nextRun || task.SourceTaskId <= r.firstID.Load() {
+								return fmt.Errorf("unexpected retry LOW run=%s tips=%v", raw.RunId, tips)
+							}
+							data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
+								NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
+								IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
+							})
+							if err != nil {
+								return err
+							}
+							tailTip = snapshot.WorkflowState.NextEventId - 1
+							r.reverseReport(rawReport{Kind: "tail-state", Page: data})
+							r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
+							continue
+						}
 						if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
 							snapshotTip = snapshot.WorkflowState.NextEventId - 1
+							if chain {
+								rootRun, nextRun = raw.RunId, snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId
+							}
 							if os.Getenv("RAW_BOOTSTRAP") == "true" {
 								data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
 									NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
@@ -855,6 +892,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 								r.reverseReport(rawReport{Kind: "snapshot", Page: data})
 							}
 							fmt.Printf("live LOW snapshot held id=%d run=%s\n", task.SourceTaskId, raw.RunId)
+							if chain {
+								continue
+							}
 							r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: raw.RunId})
 						}
 					}
@@ -1176,6 +1216,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" {
 				count := 2
 				if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
+					if chain {
+						suppressedTip = tips[rootRun]
+						if len(tips) != 2 || tailTip != tips[nextRun] || tailTip == 0 {
+							return fmt.Errorf("wrong retry HIGH tips %v tail=%d", tips, tailTip)
+						}
+					}
 					if suppressedTip != snapshotTip || len(suppressed) == 0 {
 						return fmt.Errorf("withheld HIGH tip %d differs from LOW %d", suppressedTip, snapshotTip)
 					}
