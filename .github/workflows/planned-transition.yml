@@ -4,14 +4,14 @@ on:
     inputs:
       scope:
         type: choice
-        options: [heartbeat-history-combined, heartbeat-history-swap, heartbeat-history, heartbeat, start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
+        options: [idle-cleanup, paired-cleanup, undrained-retry, heartbeat-history-combined, heartbeat-history-swap, heartbeat-history, heartbeat, start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: ${{ (inputs.scope == 'idle-cleanup' || inputs.scope == 'paired-cleanup') && 55 || 40 }}
     services:
       postgres:
         image: postgres:17.5
@@ -64,6 +64,11 @@ jobs:
       - name: Verify pinned and new workflow delivery across graceful swaps
         working-directory: evals
         run: |
+          case "$TRANSITION_SCOPE" in
+            idle-cleanup) export PLANNED_IDLE_UNLOAD=true; exec bash scripts/planned-paired-cleanup.sh ;;
+            paired-cleanup) exec bash scripts/planned-paired-cleanup.sh ;;
+            undrained-retry) exec bash scripts/planned-undrained.sh ;;
+          esac
           root="$RESULTS"
           cases=(go rust)
           if [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
