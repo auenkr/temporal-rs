@@ -1,0 +1,126 @@
+# Direct CHASM method evidence
+
+The original follow-up covers the 22 rows without a prior citation in the
+[core service audit](core-parity.md). The original production baseline was
+`52050a59d6000f02494306739e541dd0c78eb695` and the Go submodule is
+`6f1263af4e13f70502187053004d4680d582e043`.
+
+## Strict parity after the fixes
+
+[53150187400](https://github.com/auenkr/temporal-rs/actions/runs/53150187400)
+on `281eb73cf39b3fe5a59ac47116d789bb0d5667a7` passed all **22 direct
+successes**, including the prior 17 controls. There were no rejection-only,
+blocked or divergent methods in this fixture. Each owner passed seven recovery
+checks. The 13 existing standalone retry tests passed. The [artifact](https://github.com/auenkr/temporal-rs/actions/runs/53150187400/artifacts/18405554262)
+supplied the [Go trace](core-parity/chasm-fixed/go.jsonl),
+[Rust trace](core-parity/chasm-fixed/rust.jsonl) and [status sets](core-parity/chasm-fixed/methods.tsv).
+The current comparator requires OK for every method and identical expected
+error sets for both owners. The previous traces remain under `core-parity/chasm`.
+
+| Former difference | Checks now required from both owners |
+|---|---|
+| StartActivityExecution | One-hour delay, execution time, next delivery and no retry interval across restart. A second three-second delay reaches a real queue poll no earlier than requested and completes. |
+| PauseActivityExecution | Pause the unpolled first dispatch, observe paused attempt one and no next delivery before and after restart. Preserve retry pause coverage. |
+| UpdateActivityExecutionOptions | Change the queue and then set a 20-second heartbeat timeout on a paused retry. Verify the returned timeout and persisted value after reset and restart. |
+| PatchSchedule | Replay the same pause request. Verify notes, paused state, update time and conflict token 2 in SQL, including after restart. |
+| DescribeSchedule | Read an independent active schedule, delete it, then require FailedPrecondition and exactly `schedule closed`. |
+
+The new patch path supports isolated pause. Immediate triggers retain the
+existing feature guard. This evidence does not cover arbitrary patches,
+running-attempt option edits, or mixed-owner recovery. The runtime changes
+are limited to the CHASM scheduler and standalone activity paths. The public
+Frontend and classic scheduler are unchanged.
+
+[Inventory and timer run 53151700502](https://github.com/auenkr/temporal-rs/actions/runs/53151700502)
+on `5271fb159` verified the 342 cited RPC rows and 44 owner-method status
+sets byte for byte after runner formatting. The added standalone retry test
+passed for resume at 30 and 90 seconds around a 60-second delay. It checks
+old-stamp rejection, timer versus immediate delivery and the pickup deadline
+five seconds after the later of resume and original delivery. The manual
+CHASM workflow includes this test in its standalone retry filter.
+
+## Original results before fixes
+
+[Run 53149038829](https://github.com/auenkr/temporal-rs/actions/runs/53149038829)
+at `94e86f37adc1b90de5f58c2c7f9503067c9a276a` passed the differential gate.
+Both owners passed all five recovery checks. Of 22 methods, 17 had direct
+success without an observed difference, five had a confirmed divergence,
+zero had rejection-only evidence and zero were blocked. Divergence takes
+precedence when the same method also succeeded on a narrower input.
+Only PatchSchedule lacked a Rust success. A green gate requires these known
+differences to reproduce. Review and update expectations when fixing them.
+
+The [ledger](core-parity/rpc.tsv) retains the original classification for each method.
+[Go trace](core-parity/chasm/go.jsonl), [Rust trace](core-parity/chasm/rust.jsonl)
+and [status sets](core-parity/chasm/methods.tsv) are copied from the
+[artifact](https://github.com/auenkr/temporal-rs/actions/runs/53149038829/artifacts/18405457199)
+with digest `sha256:1fd0f9b571b219829dd90eef38cb2fa6da85662a99bda1dced962c12d490b9c7`.
+
+| Service | Direct successes without observed differences | State and error controls |
+|---|---|---|
+| ActivityService | DescribeActivityExecution, ResetActivityExecution, UnpauseActivityExecution, RequestCancelActivityExecution, PollActivityExecution, DeleteActivityExecution | Fail an eager task into a one-minute retry. Pause attempt two, change its queue, reset to attempt one with KeepPaused. Verify pause across restart, unpause, cancel, check failure outcome and canceled status, delete and require NotFound. |
+| ConcurrencyService | Batch, Wait | Missing release returns NotFound. Reserve the only slot, commit alongside a missing slot, wait for zero tokens, replay commit after restart, release twice and require one wake token. |
+| NexusOperationService | StartNexusOperation, PollNexusOperation, RequestCancelNexusOperation, DescribeNexusOperation | Replay start, reject conflict, poll for the async token, replay and conflict cancellation, verify acknowledged cancellation and running operation across restart. Reject malformed long poll token. |
+| SchedulerService | CreateSchedule, DeleteSchedule, CreateSentinel, CreateFromMigrationState, MigrateToWorkflow | Duplicate create, hidden sentinel and reservation collisions. Verify paused SQL root with token 37, closed migration source and stable legacy owner after restart. Closed migration replay returns FailedPrecondition. |
+
+## Reproduction
+
+For the original divergence gate use revision `3a963264f`. For strict parity run [CHASM method evidence](../../.github/workflows/chasm-methods.yml)
+on the tested branch in GitHub Actions. Manual dispatch requires the workflow
+to be registered on the default branch. The runner adds the
+[scenario](../../evals/core-parity/chasm.go.inc) to the eval harness and
+selects only that scenario. Both server binaries use their normal builds.
+Go Frontend, Matching and Worker stay fixed. The only dynamic override is
+[signal with start from workflow](../../evals/config/nexus-direct.yaml).
+
+Each History owner gets separate disposable PostgreSQL default and visibility
+databases. The client calls History on 127.0.0.1 port 7234 with retries disabled,
+checks the peer and History executable, then reconnects after a graceful
+same-language History restart with a new PID. All IDs and queues are synthetic.
+The Nexus worker uses a task queue endpoint. This does not test cross-language
+takeover, public Frontend routing, crashes, external endpoints or other stores.
+
+The `chasm-methods` artifact contains per-owner JSONL traces (method, peer,
+phase, PID, status and message), scenario output, service logs and the
+[comparator](../../evals/core-parity/check_chasm.py) summary `methods.tsv`.
+The workflow requires both scenario exits and the exact per-method status
+sets. A status match alone cannot establish the state checks. The additional
+HistoryService.CancelNexusOperation negative controls inside the Nexus fixture
+are outside the 22-method denominator.
+
+## Controls and diagnostic history
+
+[53147363149](https://github.com/auenkr/temporal-rs/actions/runs/53147363149)
+on `3e8a3eef2` failed. A one-hour start delay blocked the rest of the Rust
+activity chain. The first delete followed a pause that succeeded only on Go,
+so its different Describe errors were insufficient to isolate that difference.
+[53148359836](https://github.com/auenkr/temporal-rs/actions/runs/53148359836)
+on `e75cf9bee` repeated deletion on independent active schedules and confirmed
+the difference. Its Go scenario passed. Rust stopped the activity family on
+first-dispatch pause. These exploratory runs are not green comparisons.
+
+## Reproducers for runtime owners
+
+Use fresh UUIDs for business and request IDs. The method names below refer
+to History-hosted CHASM services. All requests include the actual namespace
+ID and the corresponding public request where applicable.
+
+| Method | Controlled input | Pinned Go | Default Rust |
+|---|---|---|---|
+| ActivityService.StartActivityExecution | Type probe, private queue, one attempt, 1 minute start-to-close, 2 hours schedule-to-close, no callbacks or links, 1 hour start delay | OK with started flag and run ID | Unimplemented, `standalone activity requires immediate dispatch without callbacks or links` |
+| ActivityService.PauseActivityExecution | Start with no delay on a fresh unpolled queue, replay the start request, pause that exact run before retry | OK | Unimplemented, `pause outside standalone retry` |
+| ActivityService.UpdateActivityExecutionOptions | On a paused retry after a successful task_queue.name change, set heartbeat_timeout to 20 seconds | OK with updated timeout | Unimplemented, `standalone timer or policy update` |
+| SchedulerService.PatchSchedule | Create an active hourly ALLOW_ALL start-workflow schedule, then send `Pause="audit pause"` | OK, paused with those notes in SQL, still paused after restart | Unimplemented, `Not yet implemented`, still active in Describe and SQL across restart |
+| SchedulerService.DescribeSchedule | After restart create a separate active schedule, check the target and unpaused state, Delete successfully and immediately Describe the same ID | FailedPrecondition, `schedule closed` | NotFound, `scheduler not found for ID: <id>` |
+
+Inspect Rust History `src/engine/standalone.rs` for start restrictions,
+`src/workflow/mutable_state/standalone.rs` for retry-only pause and
+`src/engine/scheduler.rs` for closed schedule lookup. The original static dispatch
+entry for PatchSchedule was behind `eval-scheduler-chain` in
+`src/handler/scheduler.rs`. The default-build response is the relevant
+result here. The fixture does not enable that feature.
+
+[Inventory run 53149595627](https://github.com/auenkr/temporal-rs/actions/runs/53149595627)
+on `3be71e348` verified the citations and reproduced the updated 342-row
+RPC table and the 44 owner-method status sets byte for byte from the
+checked-in evidence. Both workflows are manual after verification.

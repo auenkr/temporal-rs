@@ -28,7 +28,7 @@ pub mod outbound;
 pub use completion::handle_completion;
 mod generator;
 mod operator;
-pub use operator::{matching_times, update};
+pub use operator::{Change, matching_times, update};
 mod listing;
 mod migration;
 pub use listing::list_info;

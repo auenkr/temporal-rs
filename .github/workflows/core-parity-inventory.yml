@@ -1,0 +1,31 @@
+name: Core parity inventory
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - run: python3 evals/core-parity/audit.py inventory
+      - run: |
+          cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
+          cp doc/memory/core-parity/chasm-fixed/*.jsonl inventory/
+          python3 evals/core-parity/check_chasm.py inventory
+          cmp inventory/methods.tsv doc/memory/core-parity/chasm-fixed/methods.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: core-parity
+          path: inventory
+          if-no-files-found: error
+          retention-days: 30

@@ -51,6 +51,48 @@ pub(super) fn matches(
     Ok(times)
 }
 
+#[derive(Clone, Copy)]
+pub enum Change<'a> {
+    Replace(&'a UpdateScheduleRequest),
+    Pause { request_id: &'a str, notes: &'a str },
+}
+
+impl<'a> Change<'a> {
+    pub fn request_id(self) -> &'a str {
+        match self {
+            Self::Replace(request) => &request.request_id,
+            Self::Pause { request_id, .. } => request_id,
+        }
+    }
+
+    pub fn apply(
+        self,
+        ctx: &mut MutableContext<'_>,
+        root: Handle<Scheduler>,
+    ) -> Result<(), ServiceError> {
+        match self {
+            Self::Replace(request) => update(ctx, root, request),
+            Self::Pause { notes, .. } => {
+                let s = ctx.data_mut(root)?;
+                if s.workflow_migration.is_some() {
+                    return Err(ServiceError::unavailable(
+                        "schedule has a pending migration to workflow; please retry later",
+                    ));
+                }
+                let state = s
+                    .schedule
+                    .as_mut()
+                    .ok_or_else(|| ServiceError::internal("missing schedule"))?
+                    .state
+                    .get_or_insert_default();
+                state.paused = true;
+                state.notes = notes.to_owned();
+                finish_change(ctx, root, format!("paused via API: {notes}"))
+            }
+        }
+    }
+}
+
 pub fn update(
     ctx: &mut MutableContext<'_>,
     root: Handle<Scheduler>,
@@ -136,12 +178,20 @@ pub fn update(
             visibility::replace_memo(ctx, vis, memo.fields.clone())?;
         }
     }
+    ctx.data_mut(root)?.schedule = Some(schedule);
+    finish_change(ctx, root, "updated via API".into())
+}
+
+fn finish_change(
+    ctx: &mut MutableContext<'_>,
+    root: Handle<Scheduler>,
+    event: String,
+) -> Result<(), ServiceError> {
     let now = to_proto_timestamp(ctx.now());
     let s = ctx.data_mut(root)?;
-    s.schedule = Some(schedule);
     s.info.get_or_insert_default().update_time = Some(now);
     s.conflict_token = s.conflict_token.wrapping_add(1);
-    completion::log(ctx, root, "updated via API".into())?;
+    completion::log(ctx, root, event)?;
     let generator = ctx
         .component(root, ComponentField::<Generator>::new("Generator"))?
         .ok_or_else(|| ServiceError::internal("missing generator"))?;

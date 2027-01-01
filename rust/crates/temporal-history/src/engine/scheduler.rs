@@ -46,7 +46,7 @@ pub(crate) enum Operation<'a> {
     Trigger(&'a str, i32),
     Create(&'a SchedulerMigrationState, &'a str),
     Describe(&'a mut DescribeScheduleResponse),
-    Update(&'a public::UpdateScheduleRequest),
+    Update(temporal_chasm::scheduler::Change<'a>),
     Times(
         &'a public::ListScheduleMatchingTimesRequest,
         &'a mut public::ListScheduleMatchingTimesResponse,
@@ -123,6 +123,13 @@ impl WorkflowApi {
                     return pointer.release();
                 }
                 if let Operation::Update(request) = op {
+                    if sentinel
+                        && matches!(request, temporal_chasm::scheduler::Change::Pause { .. })
+                    {
+                        return Err(Error::unavailable(
+                            "schedule is a sentinel; please retry after sentinel expires",
+                        ));
+                    }
                     if sentinel {
                         return Err(Error::not_found(format!(
                             "scheduler not found for ID: {id}"
@@ -220,6 +227,9 @@ impl WorkflowApi {
                 }
                 let repeated = state.has_request_id(&request_id);
                 if let Operation::Describe(response) = op {
+                    if closed && !sentinel {
+                        return Err(ServiceError::failed_precondition("schedule closed").into());
+                    }
                     if sentinel || !running {
                         return Err(Error::not_found(format!(
                             "scheduler not found for ID: {id}"

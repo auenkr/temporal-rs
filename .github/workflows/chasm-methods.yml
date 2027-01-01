@@ -1,0 +1,88 @@
+name: CHASM method evidence
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      FRONTEND_IMPL: go
+      WORKER_IMPL: go
+      MATCHING_IMPL: go
+      EVALS_SCENARIO: chasm_methods
+      DYNAMIC_CONFIG: config/nexus-direct.yaml
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      - name: Compile isolated scenario
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p bin results
+          gofmt evals/core-parity/chasm.go.inc > results/chasm_methods.go
+          cp results/chasm_methods.go evals/internal/scenarios/
+          sed -i '/selected := scenarios.All/a\ if os.Getenv("EVALS_SCENARIO")=="chasm_methods" {selected=[]scenarios.Scenario{scenarios.CHASMMethods(impl["history"])}}' evals/cmd/evals/main.go
+          grep -F 'scenarios.CHASMMethods' evals/cmd/evals/main.go
+          go -C evals build -o ../bin/evals ./cmd/evals
+      - name: Build pinned Go and default Rust
+        run: |
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd rust
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - name: Compare isolated History owners
+        working-directory: evals
+        shell: bash
+        run: |
+          failed=0
+          for owner in go rust; do
+            export HISTORY_IMPL=$owner
+            suffix=baseline
+            if [[ $owner == rust ]]; then suffix=rust_history; fi
+            export DBNAME=temporal_$suffix VISIBILITY_DBNAME=temporal_visibility_$suffix
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$owner" -iterations 1 -out "../results/$owner.json" -logs "../results/$owner" 2>&1 | tee "../results/$owner.trace" || failed=1
+          done
+          python3 core-parity/check_chasm.py ../results || failed=1
+          exit "$failed"
+      - name: Check standalone retry timers
+        working-directory: rust
+        run: "cargo test --locked -p temporal-history --lib standalone_retry::"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: chasm-methods
+          path: results
+          retention-days: 30

@@ -1,6 +1,7 @@
 //! The CHASM scheduler shares the History endpoint and shard owner.
 use super::HistoryHandler;
 use crate::engine::scheduler::Operation;
+use temporal_chasm::scheduler::Change;
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateFromMigrationStateRequest, CreateFromMigrationStateResponse, CreateSentinelRequest,
     CreateSentinelResponse, DescribeScheduleRequest, DescribeScheduleResponse,
@@ -52,8 +53,12 @@ impl SchedulerService for HistoryHandler {
             .frontend_request
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
-        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Update(f))
-            .await?;
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &f.schedule_id,
+            Operation::Update(Change::Replace(f)),
+        )
+        .await?;
         Ok(Response::new(pb::UpdateScheduleResponse {
             frontend_response: Some(Default::default()),
         }))
@@ -174,11 +179,11 @@ impl SchedulerService for HistoryHandler {
         Ok(Response::new(CreateFromMigrationStateResponse {}))
     }
 
-    #[cfg(feature = "eval-scheduler-chain")]
-    async fn patch_schedule(&self,request:Request<temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::PatchScheduleRequest>)->Result<Response<temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::PatchScheduleResponse>,Status>{
-        use temporal_proto::temporal::api::schedule::v1::{
-            SchedulePatch, TriggerImmediatelyRequest,
-        };
+    async fn patch_schedule(
+        &self,
+        request: Request<pb::PatchScheduleRequest>,
+    ) -> Result<Response<pb::PatchScheduleResponse>, Status> {
+        use temporal_proto::temporal::api::schedule::v1::SchedulePatch;
         let req = request.into_inner();
         let f = req
             .frontend_request
@@ -188,37 +193,48 @@ impl SchedulerService for HistoryHandler {
             .patch
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing patch"))?;
-        let policy = patch
-            .trigger_immediately
-            .as_ref()
-            .ok_or_else(|| Status::unimplemented("requires an immediate trigger"))?
-            .overlap_policy;
-        if f.request_id.is_empty()
-            || *patch
-                != (SchedulePatch {
-                    trigger_immediately: Some(TriggerImmediatelyRequest {
-                        // Both Frontends stamp immediate triggers. Go generates the start from History time.
-                        scheduled_time: patch
-                            .trigger_immediately
-                            .as_ref()
-                            .and_then(|t| t.scheduled_time),
-                        overlap_policy: policy,
-                    }),
+        let op = if !patch.pause.is_empty()
+            && *patch
+                == (SchedulePatch {
+                    pause: patch.pause.clone(),
                     ..Default::default()
-                })
-        {
+                }) {
+            Operation::Update(Change::Pause {
+                request_id: &f.request_id,
+                notes: &patch.pause,
+            })
+        } else {
+            #[cfg(not(feature = "eval-scheduler-chain"))]
             return Err(Status::unimplemented(
-                "only isolated immediate triggers are supported",
+                "only isolated pause patches are supported",
             ));
-        }
-        self.scheduler_reservation(
-            &req.namespace_id,
-            &f.schedule_id,
-            Operation::Trigger(&f.request_id, policy),
-        )
-        .await?;
-        Ok(Response::new(temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::PatchScheduleResponse{frontend_response:Some(Default::default())}))
+            #[cfg(feature = "eval-scheduler-chain")]
+            {
+                let trigger = patch
+                    .trigger_immediately
+                    .as_ref()
+                    .ok_or_else(|| Status::unimplemented("requires an immediate trigger"))?;
+                if f.request_id.is_empty()
+                    || *patch
+                        != (SchedulePatch {
+                            trigger_immediately: Some(trigger.clone()),
+                            ..Default::default()
+                        })
+                {
+                    return Err(Status::unimplemented(
+                        "only isolated immediate triggers are supported",
+                    ));
+                }
+                Operation::Trigger(&f.request_id, trigger.overlap_policy)
+            }
+        };
+        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, op)
+            .await?;
+        Ok(Response::new(pb::PatchScheduleResponse {
+            frontend_response: Some(Default::default()),
+        }))
     }
+
     async fn delete_schedule(
         &self,
         request: Request<pb::DeleteScheduleRequest>,

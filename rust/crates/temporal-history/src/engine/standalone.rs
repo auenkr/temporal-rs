@@ -141,7 +141,7 @@ impl WorkflowApi {
                     "standalone timer ahead of namespace ownership",
                 ));
             }
-            if !state.standalone_retry_due(task.visibility_time)? {
+            if !state.standalone_dispatch_due(task.visibility_time)? {
                 lease.release()?;
                 return Ok(None);
             }
@@ -869,15 +869,14 @@ impl WorkflowApi {
                 "missing standalone activity start fields",
             ));
         }
-        if !start.completion_callbacks.is_empty()
-            || !start.links.is_empty()
-            || start
-                .start_delay
-                .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
+        if !start.completion_callbacks.is_empty() || !start.links.is_empty() {
+            return Err(Error::NotPorted("standalone activity callbacks or links"));
+        }
+        if start
+            .start_delay
+            .is_some_and(|d| d.seconds < 0 || !(0..1_000_000_000).contains(&d.nanos))
         {
-            return Err(Error::NotPorted(
-                "standalone activity requires immediate dispatch without callbacks or links",
-            ));
+            return Err(Error::invalid_argument("invalid StartDelay"));
         }
         let pointer = self
             .cache
@@ -1153,6 +1152,7 @@ impl WorkflowApi {
                         !matches!(
                             path,
                             "taskQueue.name"
+                                | "heartbeatTimeout"
                                 | "priority"
                                 | "priority.priorityKey"
                                 | "priority.fairnessKey"
