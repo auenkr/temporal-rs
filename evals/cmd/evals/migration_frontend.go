@@ -21,11 +21,12 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // Capture page one from each live Frontend and resume it on the other.
-// History, Matching, Worker and the visibility database stay in place.
+// Optional History swaps use the Go Frontend for the membership barrier.
 func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" ||
 		os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
@@ -45,14 +46,30 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	defer tick.Stop()
 	for phase, impl := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if phase > 0 {
-			before := c.PIDs()
-			if err := c.SwapNamespaceFrontend(ctx, impl); err != nil {
-				return err
+			roles := []string{"frontend"}
+			if os.Getenv("MIGRATION_HISTORY") == "true" {
+				roles = []string{"history", "frontend"}
+				if impl == cluster.Go {
+					slices.Reverse(roles)
+				}
 			}
-			after := c.PIDs()
-			for service, pid := range before {
-				if (service == "frontend") != (after[service] != pid) {
-					return fmt.Errorf("unexpected process change %v -> %v", before, after)
+			for _, role := range roles {
+				before := c.PIDs()
+				swap := c.SwapNamespaceFrontend
+				if role == "history" {
+					swap = c.SwapHistory
+				}
+				if err := swap(ctx, impl); err != nil {
+					return fmt.Errorf("migration %s to %s: %w", role, impl, err)
+				}
+				after := c.PIDs()
+				for service, pid := range before {
+					if after[service] == 0 || (service == role) != (after[service] != pid) {
+						return fmt.Errorf("unexpected process change %v -> %v", before, after)
+					}
+				}
+				if role == "history" {
+					fmt.Printf("Migration History handoff to=%s pid=%d->%d\n", impl, before[role], after[role])
 				}
 			}
 		}
@@ -95,27 +112,79 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := wait(query, 0); err != nil {
 				return err
 			}
-			for i := 0; i < 7; i++ {
+			reverse := os.Getenv("MIGRATION_REVERSE") == "true"
+			var input, details *commonpb.Payloads
+			var identity string
+			if reverse {
+				identity = "migration-writer-" + ns
+				payload := func(label string) *commonpb.Payloads {
+					return &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte(label + "\x00\xff" + ns)}}}
+				}
+				input, details = payload("start"), payload("terminate")
+			}
+			// Close the excluded control under Go before Rust writes the selected runs.
+			order := []int{0, 1, 2, 3, 4, 5, 6}
+			if reverse {
+				order = []int{6, 0, 1, 2, 3, 4, 5}
+			}
+			for _, i := range order {
+				if reverse && i == 0 {
+					if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+						return err
+					}
+				}
 				id, kind := fmt.Sprintf("migration-%d", i), "MigrationSeed"
+				if ties {
+					id = fmt.Sprintf("migration-%d", [...]int{5, 1, 4, 2, 0, 3, 6}[i])
+				}
 				if i == 6 {
 					kind = "ExcludedSeed"
 				}
 				started, err := api.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
-					Namespace: ns, WorkflowId: id, RequestId: uuid.NewString(),
+					Namespace: ns, WorkflowId: id, RequestId: uuid.NewString(), Input: input, Identity: identity,
 					WorkflowType: &commonpb.WorkflowType{Name: kind}, TaskQueue: &taskqueuepb.TaskQueue{Name: "unpolled-migration"},
 					WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
 				})
 				if err != nil {
 					return err
 				}
-				if i == 6 {
+				if i != 6 {
+					expected[id] = started.RunId
+				} else if !reverse {
 					continue
 				}
-				expected[id] = started.RunId
 				if ties || i%2 == 0 {
-					_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, Reason: "migration fixture"})
+					_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, Reason: "migration fixture", Details: details, Identity: identity})
 					if err != nil {
 						return err
+					}
+				}
+				if reverse {
+					h, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}})
+					if err != nil {
+						return err
+					}
+					events := h.GetHistory().GetEvents()
+					if len(events) != 3 || len(h.NextPageToken) != 0 || events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+						return fmt.Errorf("unexpected writer history for %s: %v", id, h)
+					}
+					start, end := events[0].GetWorkflowExecutionStartedEventAttributes(), events[2].GetWorkflowExecutionTerminatedEventAttributes()
+					if start.GetWorkflowId() != id || start.GetOriginalExecutionRunId() != started.RunId || start.GetWorkflowType().GetName() != kind || start.GetIdentity() != identity || end.GetIdentity() != identity || end.GetReason() != "migration fixture" || !proto.Equal(start.GetInput(), input) || !proto.Equal(end.GetDetails(), details) {
+						return fmt.Errorf("writer payload or identity mismatch for %s: %v", id, h)
+					}
+					if i != 6 {
+						dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
+						if err := os.MkdirAll(dir, 0700); err != nil {
+							return err
+						}
+						data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(h.History)
+						if err != nil {
+							return err
+						}
+						if err := os.WriteFile(filepath.Join(dir, "rust-writer-"+started.RunId+".pb"), data, 0600); err != nil {
+							return err
+						}
+						fmt.Printf("Migration Rust writer verified pid=%d workflow=%s run=%s\n", c.PIDs()["history"], id, started.RunId)
 					}
 				}
 			}
@@ -128,6 +197,11 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			}
 			if err := wait(query+" AND ExecutionStatus = 'Terminated'", int64(terminated)); err != nil {
 				return err
+			}
+			if reverse {
+				if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+					return err
+				}
 			}
 			if ties {
 				desc, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
@@ -376,8 +450,7 @@ var (
 	tiedClose = tiedStart.Add(987654 * time.Microsecond)
 )
 
-// Rewrite only the six private visibility projections after their close writes.
-// The scheduled listing workflow uses real history and never acts on these IDs.
+// Tie projection timestamps after the close writes, preserving real History keys.
 func tieMigrationRows(ctx context.Context, ns string, expected map[string]string) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
 		return fmt.Errorf("tied migration rows require disposable visibility")
@@ -388,17 +461,15 @@ func tieMigrationRows(ctx context.Context, ns string, expected map[string]string
 	}
 	var sql strings.Builder
 	sql.WriteString("BEGIN;\n")
-	for i, suffix := range []string{"ff", "09", "b0", "0a", "a9", "10"} {
+	for i := 0; i < 6; i++ {
 		id := fmt.Sprintf("migration-%d", i)
-		old, err := uuid.Parse(expected[id])
+		run, err := uuid.Parse(expected[id])
 		if err != nil {
 			return err
 		}
-		run := "12345678-1234-4123-8123-0000000000" + suffix
-		fmt.Fprintf(&sql, `UPDATE executions_visibility SET start_time='%s', execution_time='%s', close_time='%s', run_id='%s', root_run_id='%s'
+		fmt.Fprintf(&sql, `UPDATE executions_visibility SET start_time='%s', execution_time='%s', close_time='%s'
 WHERE namespace_id='%s' AND workflow_id='%s' AND run_id='%s' AND workflow_type_name='MigrationSeed' AND close_time IS NOT NULL;
-`, tiedStart.Format(time.DateTime+".000000"), tiedStart.Format(time.DateTime+".000000"), tiedClose.Format(time.DateTime+".000000"), run, run, namespace, id, old)
-		expected[id] = run
+`, tiedStart.Format(time.DateTime+".000000"), tiedStart.Format(time.DateTime+".000000"), tiedClose.Format(time.DateTime+".000000"), namespace, id, run)
 	}
 	sql.WriteString("COMMIT;\n")
 	var cmd *exec.Cmd

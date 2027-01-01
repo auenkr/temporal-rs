@@ -213,3 +213,80 @@ All 12 six-row captures had SHA-256
 No Rust change was indicated. Scheduling uses real Temporal history on
 private queues. The synthetic target IDs exist only in visibility, so this
 fixture cannot verify target history lookup or replication delivery.
+
+## Real target histories after interrupted listing
+
+Commit `3e88dd1b6` supersedes the synthetic UUID fixture above. Both `_ties`
+selectors now retain every server-issued run ID and root run ID. They start
+workflow suffixes in order `5 1 4 2 0 3`, wait for six terminations, then tie
+only visibility timestamps. History keeps the original event times. The
+private listing worker reads the append-only capture after page-two retry
+and completion. For each unique pair it calls SDK GetWorkflowHistory through
+the active Frontend with the explicit run ID. The start event must match the
+workflow ID, original run ID and MigrationSeed type. The final event must be
+a termination with reason `migration fixture`.
+
+| Backend | Focused run | Target lookups | SHA-256 of each of six captures |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53055480935](https://github.com/auenkr/temporal-rs/actions/runs/53055480935) | 18 passed | `1528c7f405836d1e00ab72498aade5acdd1b6f2b692bf087e919649134427e63` |
+| PostgreSQL 17.5 | [53056213585](https://github.com/auenkr/temporal-rs/actions/runs/53056213585) | 18 passed | `3f43ac6ea7344a680f139aced09b4fc318a8c02976898a62ff30c012a4af06b3` |
+
+Go to Go, Go to Rust and Rust to Go each resolved all six three-event
+histories once per retry case. Both stores returned `5 1 | 4 | 2 0 3 | empty`
+without duplicates. Compare captures within one seeded database because
+independent runs allocate different IDs. Pinned Go supplied History in all
+cases. No Rust discrepancy surfaced. This checks read-only target resolution
+and excludes replication delivery and timestamp equality with History.
+
+## Sequential History and Frontend handoffs
+
+At `e5be8d83c`, `migration_mysql_history_ties` and
+`migration_postgres_history_ties` extend the real-target fixture. Run them
+sequentially on one branch. The original `_ties` selectors retain Go History.
+
+| Backend | Focused Actions run | History PIDs Go → Rust → Go | Target reads |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53057048586](https://github.com/auenkr/temporal-rs/actions/runs/53057048586) | 6411 → 6664 → 6873 | 18 |
+| PostgreSQL 17.5 | [53057586015](https://github.com/auenkr/temporal-rs/actions/runs/53057586015) | 6813 → 7152 → 7441 | 18 |
+
+After page two returns without reporting completion, swap History first on
+the way to Rust and Frontend first on the way back. This keeps Go Frontend
+available for the History membership barrier. SwapHistory waits for process
+exit and ring removal before reusing the address, then verifies the binary.
+Only the requested PID may change at each step. Both directions retained
+activity 21 and its cursor through start-to-close timeout and attempt two.
+
+Per backend the pinned Go control saved six deterministic History protobufs
+in `migration-frontend-probe`. After Go → Rust, Rust History served all six
+through Rust Frontend. After Rust → Go, replacement Go History served them
+through Go Frontend. All 24 post-handoff reads matched their respective
+control byte for byte, including start identities and terminal events. The
+six ordered capture files per backend were identical with no duplicates.
+No Rust discrepancy surfaced. The targets were originally closed by Go.
+Only visibility timestamps were tied. These private-queue checks exercise
+listing recovery and target reads without replication delivery.
+
+## Rust-written targets recovered by Go and Rust
+
+At `bffeb99cd`, dispatch `migration_mysql_reverse_history_ties` and
+`migration_postgres_reverse_history_ties` sequentially. The Go Frontend first
+creates and terminates one excluded control with pinned Go History, then
+routes all six selected starts and terminations to Rust History. Both writers
+must preserve the requested caller identity, binary start input and terminal
+details (including NUL and 0xff), workflow ID, original run ID, type and
+reason. Each history contains start, workflow task scheduled and termination.
+The probe saves deterministic `rust-writer-*.pb` snapshots before releasing
+Rust ownership. Only visibility timestamps are tied after Go takes over.
+
+| Backend | Actions | History PIDs from Rust writer through Go → Rust → Go | Workflow suffixes by page |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53058370216](https://github.com/auenkr/temporal-rs/actions/runs/53058370216) | 6397 → 6455 → 6660 → 6850 | 0 5 / 4 / 1 2 3 / empty |
+| PostgreSQL 17.5 | [53058875315](https://github.com/auenkr/temporal-rs/actions/runs/53058875315) | 6615 → 6688 → 6977 → 7270 | 1 2 / 5 / 3 0 4 / empty |
+
+All 36 post-retry reads matched the corresponding original Rust snapshot.
+Both mixed transitions also matched the pinned Go recovery snapshots in full.
+Each store produced six identical ordered JSONL captures with no duplicate
+or excluded target. Fresh run IDs determine ordering within each store.
+No Rust discrepancy surfaced. The target writer used Go Frontend. The
+listing retries switched both services sequentially on private queues and
+captured files only, without replication delivery.

@@ -106,7 +106,7 @@ on:
       reset_fences:
         description: Select a focused SQL persistence or live migration Frontend comparison
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties]
         default: "false"
   workflow_call:
     inputs:
@@ -152,6 +152,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       SQL_HOST: 127.0.0.1
+      MIGRATION_REVERSE: ${{ endsWith(inputs.reset_fences, '_reverse_history_ties') }}
+      MIGRATION_HISTORY: ${{ endsWith(inputs.reset_fences, '_history_ties') }}
       MIGRATION_TIES: ${{ endsWith(inputs.reset_fences, '_ties') }}
       MIGRATION_MYSQL: ${{ startsWith(inputs.reset_fences, 'migration_mysql') }}
       SQL_PORT: ${{ startsWith(inputs.reset_fences, 'migration_mysql') && '33306' || '5432' }}
@@ -230,6 +232,15 @@ jobs:
             test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
             test "$(grep -Fc 'Migration activity verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
             test "$(grep -Fc 'Migration history verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
+            if [[ "$MIGRATION_REVERSE" == true ]]; then
+              test "$(grep -Fc 'Migration Rust writer verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
+            fi
+            if [[ "$MIGRATION_HISTORY" == true ]]; then
+              test "$(grep -Fc 'Migration History handoff' "$RUNNER_TEMP/business-ids.log")" -eq 2
+            fi
+            if [[ "$MIGRATION_TIES" == true ]]; then
+              test "$(grep -Fc 'Migration target history verified' "$RUNNER_TEMP/business-ids.log")" -eq 18
+            fi
             for prefix in history- history-retry-; do
               for direction in go-rust rust-go; do
                 cmp "$RESULTS"/migration-capture/*/"${prefix}go-go.jsonl" "$RESULTS"/migration-capture/*/"${prefix}${direction}.jsonl"
