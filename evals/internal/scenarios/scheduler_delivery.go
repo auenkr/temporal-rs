@@ -12,6 +12,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
@@ -424,8 +425,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	// Inspect the actual source callback independently of the receiver.
 	var token *tokenpb.NexusOperationCompletion
 	var backoff *callbackpb.CallbackState
+	continued := os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "continue"
+	terminalRun := start.RunId
+	targetCount := 1
 	source := func(closed bool) error {
-		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+start.WorkflowId, "-v", "rid="+start.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+start.WorkflowId, "-v", "rid="+terminalRun)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader("SELECT encode(data,'hex') FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid) AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');")
 		data, err := cmd.CombinedOutput()
@@ -439,7 +443,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		nexus := cb.GetCallback().GetNexus()
 		raw, key, err := chasm.UnpackNexusCallbackToken(nexus.GetHeader()["temporal-callback-token"])
 		actual := &persistencepb.ChasmComponentRef{}
-		if err != nil || proto.Unmarshal(raw, actual) != nil || actual.NamespaceId != ns || actual.BusinessId != id || actual.RunId == "" || actual.RunId != root.RunId || actual.ArchetypeId != root.ArchetypeId || len(actual.ComponentPath) != 0 || key != start.RequestId || cb.RequestId != key || nexus.GetUrl() != chasm.NexusCompletionHandlerURL {
+		if err != nil || proto.Unmarshal(raw, actual) != nil || actual.NamespaceId != ns || actual.BusinessId != id || actual.RunId == "" || actual.RunId != root.RunId || actual.ArchetypeId != root.ArchetypeId || len(actual.ComponentPath) != 0 || key != start.RequestId || cb.RequestId == "" || (terminalRun == start.RunId && cb.RequestId != key) || nexus.GetUrl() != chasm.NexusCompletionHandlerURL {
 			return fmt.Errorf("invalid source callback %v ref %v", cb, actual)
 		}
 		if !closed {
@@ -463,6 +467,51 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	if err := source(false); err != nil {
 		return err
+	}
+	if continued {
+		for hop := 1; hop <= 2; hop++ {
+			err := run(cluster.Go, func(_ schedulerpb.SchedulerServiceClient) error {
+				previous := terminalRun
+				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}
+				if err := blocker.sendCommands(ctx, previous, &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+						ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+							WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: input,
+						},
+					},
+				}); err != nil {
+					return err
+				}
+				events, err := blocker.history(ctx, previous)
+				if err != nil || len(events) == 0 {
+					return fmt.Errorf("missing continuation history: %v", err)
+				}
+				terminalRun = events[len(events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+				if terminalRun == "" || terminalRun == previous || terminalRun == start.RunId {
+					return fmt.Errorf("invalid continuation from %s to %s", previous, terminalRun)
+				}
+				first, err := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, terminalRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				attrs := first.GetWorkflowExecutionStartedEventAttributes()
+				if err != nil || attrs.GetContinuedExecutionRunId() != previous || attrs.GetFirstExecutionRunId() != start.RunId || len(attrs.GetCompletionCallbacks()) != 1 {
+					return fmt.Errorf("invalid successor start %v: %v", attrs, err)
+				}
+				_, inv, last, err := schedulerCallbackRows(ctx, ns, id)
+				if err != nil || len(inv.BufferedStarts) != 1 || !proto.Equal(inv.BufferedStarts[0], start) || last.Success != nil || last.Failure != nil {
+					return fmt.Errorf("premature continuation result %v %v: %v", inv, last, err)
+				}
+				cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, start.WorkflowId, previous))
+				if err != nil || cb.GetStatus() != callbackpb.CALLBACK_STATUS_STANDBY || cb.GetAttempt() != 0 {
+					return fmt.Errorf("intermediate callback triggered %v: %v", cb, err)
+				}
+				targetCount++
+				fmt.Printf("scheduler continuation %s -> %s events=%d pending\n", previous, terminalRun, len(events))
+				return schedulerTargetCount(ctx, ns, id, targetCount)
+			})
+			if err != nil {
+				return fmt.Errorf("continuation %d: %w", hop, err)
+			}
+		}
 	}
 	var finished *schedulespb.BufferedStart
 	receiver := func() error {
@@ -518,6 +567,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		env.Cluster.SchedulerGrantPostgres = true
 		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
 		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
+		if continued {
+			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Rust, cluster.Go}
+		}
 		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Go}
 		}
@@ -536,6 +588,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
 		limited := routed && phase == 2 && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		linkProbe := ""
+		if routed && continued && (phase == 2 || phase == 3) {
+			linkProbe = []string{"missing-link", "stale-link"}[phase-2]
+			env.Cluster.SchedulerClaimPhase = linkProbe
+		}
 		env.Cluster.SchedulerReceiptOnePage = limited
 		if outage && phase < recoveryPhase {
 			env.Cluster.UnavailableCompletion = start.RequestId
@@ -561,7 +618,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 				}
 				if !early {
-					if err := complete(start.WorkflowId, start.RunId); err != nil {
+					if err := complete(start.WorkflowId, terminalRun); err != nil {
 						return err
 					}
 				}
@@ -662,6 +719,15 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				if wantFailure != nil {
 					duplicate.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Failure{Failure: wantFailure}
 				}
+				if linkProbe != "" {
+					_, err := history.CompleteNexusOperationChasm(ctx, &duplicate)
+					message := map[string]string{"missing-link": "missing scheduler run link", "stale-link": "inconsistent scheduler run link"}[linkProbe]
+					if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != message {
+						return fmt.Errorf("expected %s: %v", linkProbe, err)
+					}
+					fmt.Printf("scheduler rejected %s for %s\n", linkProbe, terminalRun)
+					return check()
+				}
 				if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); err != nil {
 					return fmt.Errorf("duplicate on %s: %w", owner, err)
 				}
@@ -707,12 +773,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			if err := check(); err != nil {
 				return err
 			}
-			if err := singleSchedulerTarget(ctx, ns, id); err != nil {
+			if err := schedulerTargetCount(ctx, ns, id, targetCount); err != nil {
 				return err
 			}
 			if phase == len(owners)-1 {
 				if os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
-					iter := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, start.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					iter := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, terminalRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 					var count, signals, completions int
 					for iter.HasNext() {
 						event, err := iter.Next()
@@ -743,7 +809,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if wantStatus == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT {
 						base = 3
 					}
-					if fmt.Sprint(count) != os.Getenv("SCHEDULER_RECEIPT_EVENTS") || signals != count-base || completions != 1 {
+					expected := os.Getenv("SCHEDULER_RECEIPT_EVENTS")
+					if continued {
+						expected = "5"
+					}
+					if fmt.Sprint(count) != expected || signals != count-base || completions != 1 {
 						return fmt.Errorf("unexpected receipt events=%d signals=%d completions=%d", count, signals, completions)
 					}
 					fmt.Printf("scheduler receipt original=%s events=%d signals=%d completions=%d\n", original, count, signals, completions)
@@ -767,6 +837,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		})
 		env.Cluster.UnavailableCompletion = ""
 		env.Cluster.SchedulerReceiptOnePage = false
+		if linkProbe != "" {
+			env.Cluster.SchedulerClaimPhase = ""
+		}
 		if err != nil {
 			return fmt.Errorf("delivery %s phase %d: %w", owner, phase, err)
 		}
