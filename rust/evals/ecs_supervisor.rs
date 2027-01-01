@@ -9,7 +9,10 @@ async fn supervise_cutover() {
     local.try_lock().unwrap();
     let owner = uuid::Uuid::new_v4().to_string();
     let mut db = connect(addr).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3),initialize_receipts(&mut db)).await.expect("receipt initialization timed out").expect("incompatible supervisor layout");
+    tokio::time::timeout(Duration::from_secs(3), initialize_receipts(&mut db))
+        .await
+        .expect("receipt initialization timed out")
+        .expect("incompatible supervisor layout");
     let mut epoch = 0_i64;
     let report = |status: &str| {
         println!("supervisor={status}");
@@ -200,12 +203,20 @@ async fn release_epoch(
 
 // Add only the missing journal. Never synthesize a receipt from a free slot,
 // reset ownership, or create an empty replacement for missing claim state.
-async fn initialize_receipts(db: &mut PgConnection) -> Result<(),sqlx::Error> {
-    let mut tx=db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(127129, 1)").execute(&mut *tx).await?;
+async fn initialize_receipts(db: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(127129, 1)")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT singleton,epoch,owner,backend,child_pending,child_pid FROM eval_admission WHERE singleton").fetch_one(&mut *tx).await?;
-    sqlx::query("SELECT target,owner,operation FROM eval_ecs_claims LIMIT 0").execute(&mut *tx).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS eval_releases(epoch bigint PRIMARY KEY,owner text NOT NULL)").execute(&mut *tx).await?;
+    sqlx::query("SELECT target,owner,operation FROM eval_ecs_claims LIMIT 0")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS eval_releases(epoch bigint PRIMARY KEY,owner text NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await?;
     let compatible=sqlx::query_scalar::<_,bool>(r#"
         SELECT count(*)=2 AND bool_and(a.attnotnull AND (
             (a.attname='epoch' AND a.atttypid='bigint'::regtype AND EXISTS (
@@ -213,6 +224,8 @@ async fn initialize_receipts(db: &mut PgConnection) -> Result<(),sqlx::Error> {
             OR (a.attname='owner' AND a.atttypid='text'::regtype)))
         FROM pg_attribute a WHERE a.attrelid='eval_releases'::regclass AND a.attnum>0 AND NOT a.attisdropped
     "#).fetch_one(&mut *tx).await?;
-    if !compatible{return Err(sqlx::Error::Protocol("unexpected receipt table".into()));}
+    if !compatible {
+        return Err(sqlx::Error::Protocol("unexpected receipt table".into()));
+    }
     tx.commit().await
 }
