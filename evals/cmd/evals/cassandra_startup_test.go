@@ -44,8 +44,9 @@ const (
 
 func startupActivityOptions(ctx workflow.Context) workflow.Context {
 	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 2 * time.Minute,
-		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 3},
+		// Cassandra can lose and regain its quorum in between.
+		StartToCloseTimeout: 7 * time.Minute,
+		RetryPolicy:       &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 3},
 	})
 }
 
@@ -312,7 +313,7 @@ func startupScenario(t *testing.T, ctx context.Context, c *restoreCluster, sdk c
 
 	queue := &taskqueuepb.TaskQueue{Name: name + "-standalone"}
 	standalone, err := c.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{Namespace: ns, ActivityId: name, RequestId: uuid.NewString(), Identity: "startup",
-		ActivityType: &commonpb.ActivityType{Name: "standalone"}, TaskQueue: queue, StartToCloseTimeout: durationpb.New(4 * time.Minute)})
+		ActivityType: &commonpb.ActivityType{Name: "standalone"}, TaskQueue: queue, StartToCloseTimeout: durationpb.New(9 * time.Minute)})
 	require.NoError(t, err)
 	poll, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()

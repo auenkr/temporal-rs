@@ -97,6 +97,10 @@ func (r *cassandraCombined) launch(process string) (*exec.Cmd, []string) {
 	require.True(r.t, ok, process)
 	services := strings.Split(names, "+")
 	binary := map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}[version]
+	if process == "rust:worker" {
+		// Ordinary builds have no Worker.
+		binary = os.Getenv("RUST_WORKER")
+	}
 	require.NotEmpty(r.t, binary)
 	r.launches++
 	label := fmt.Sprintf("%02d-%s-%s", r.launches, version, names)
@@ -249,6 +253,33 @@ func (r *cassandraCombined) repeatedTasks(name string) {
 	require.Equal(r.t, []string{"WorkflowExecutionStarted", "WorkflowTaskScheduled", "WorkflowTaskStarted", "WorkflowTaskCompleted", "WorkflowExecutionCompleted"}, events)
 }
 
+// startupWorker runs the workflows of startupScenario. Its activity reports
+// when it starts, and then waits for its release.
+func (r *cassandraCombined) startupWorker() (client.Client, chan string, chan struct{}) {
+	r.t.Helper()
+	started, release := make(chan string, 4), make(chan struct{})
+	sdk, err := client.NewLazyClient(client.Options{HostPort: r.c.address, Namespace: "startup"})
+	require.NoError(r.t, err)
+	r.t.Cleanup(sdk.Close)
+	w := worker.New(sdk, startupQueue, worker.Options{})
+	w.RegisterWorkflow(startupParent)
+	w.RegisterWorkflow(startupChild)
+	w.RegisterWorkflow(startupTarget)
+	w.RegisterActivity(startupFlaky)
+	w.RegisterActivityWithOptions(func(ctx context.Context) error {
+		started <- activity.GetInfo(ctx).WorkflowExecution.ID
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, activity.RegisterOptions{Name: "held"})
+	require.NoError(r.t, awaitRestore(r.ctx, "SDK worker started", func(context.Context) error { return w.Start() }))
+	r.t.Cleanup(w.Stop)
+	return sdk, started, release
+}
+
 func summarize(t *testing.T, header, row string) {
 	t.Helper()
 	t.Log(row)
@@ -280,27 +311,7 @@ func TestCassandraCombined(t *testing.T) {
 	// This also creates the cluster row and the system namespace.
 	deploy(first)
 
-	started, release := make(chan string, 4), make(chan struct{})
-	sdk, err := client.NewLazyClient(client.Options{HostPort: r.c.address, Namespace: "startup"})
-	require.NoError(t, err)
-	defer sdk.Close()
-	w := worker.New(sdk, startupQueue, worker.Options{})
-	w.RegisterWorkflow(startupParent)
-	w.RegisterWorkflow(startupChild)
-	w.RegisterWorkflow(startupTarget)
-	w.RegisterActivity(startupFlaky)
-	w.RegisterActivityWithOptions(func(ctx context.Context) error {
-		started <- activity.GetInfo(ctx).WorkflowExecution.ID
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}, activity.RegisterOptions{Name: "held"})
-	require.NoError(t, awaitRestore(ctx, "SDK worker started", func(context.Context) error { return w.Start() }))
-	defer w.Stop()
-
+	sdk, started, release := r.startupWorker()
 	r.repeatedTasks("repeated-first")
 	events := startupScenario(t, ctx, r.c, sdk, "exchange", nil, started, release, func(stage string) {
 		if stage == "return" {
