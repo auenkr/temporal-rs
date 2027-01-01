@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -19,6 +20,7 @@ import (
 	workflow "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	serverqueue "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -294,6 +296,31 @@ func (g *handoffActivityGroup) checkActivities(ctx context.Context, ns string, m
 	return nil
 }
 
+// Count the runs' stored transfer tasks. History deletes executed tasks at its
+// next checkpoint. Until then, a new owner may execute them again.
+func (g *handoffActivityGroup) transferTasks(ctx context.Context, db *sql.DB) (int, error) {
+	rows, err := db.QueryContext(ctx, "SELECT data FROM transfer_tasks")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return 0, err
+		}
+		var info persistence.TransferTaskInfo
+		if err := proto.Unmarshal(raw, &info); err != nil {
+			return 0, err
+		}
+		if g.runs[info.RunId] != nil {
+			n++
+		}
+	}
+	return n, rows.Err()
+}
+
 // One explicit submission after both inventories match.
 func (g *handoffActivityGroup) replay(ctx context.Context, p handoffProbe, ns string, manifest map[string][]string, saved []byte, closed bool, apis []wf.WorkflowServiceClient, send func(*wf.ShutdownWorkerRequest) error) error {
 	if err := g.checkActivities(ctx, ns, manifest, closed, apis...); err != nil {
@@ -352,9 +379,6 @@ func (g *handoffActivityGroup) finish(ctx context.Context, ns string, first, pee
 			return err
 		}
 	}
-	if err := g.register(ctx, ns, peer, sticky, key, enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY); err != nil {
-		return err
-	}
 	respond := func(task *wf.PollWorkflowTaskQueueResponse, commands ...*cmd.Command) error {
 		_, err := first.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
 			Namespace: ns, TaskToken: task.TaskToken, Identity: identity, WorkerInstanceKey: key, Commands: commands,
@@ -363,40 +387,60 @@ func (g *handoffActivityGroup) finish(ctx context.Context, ns string, first, pee
 		})
 		return err
 	}
-	finished := map[string]bool{}
+	// Matching lets a sticky workflow poll take an older task from the normal
+	// queue. Bind every run before polling the sticky workflow queue, so that
+	// each delivery below has one possible source.
+	if err := g.register(ctx, ns, peer, sticky, key, enums.TASK_QUEUE_TYPE_ACTIVITY); err != nil {
+		return err
+	}
+	rebound := map[string]bool{}
 	for range count {
 		task, err := g.pollWorkflow(ctx, ns, peer, g.q, key, identity)
 		if err != nil {
 			return err
 		}
-		ex := task.WorkflowExecution
-		if finished[ex.RunId] {
-			return fmt.Errorf("duplicate workflow task run=%s", ex.RunId)
+		if rebound[task.WorkflowExecution.RunId] {
+			return fmt.Errorf("duplicate workflow task run=%s", task.WorkflowExecution.RunId)
 		}
+		rebound[task.WorkflowExecution.RunId] = true
 		if err := respond(task); err != nil {
 			return err
 		}
-		activity, err := g.pollActivity(ctx, ns, peer, sticky, key, identity, handoffBound)
+	}
+	if err := g.register(ctx, ns, peer, sticky, key, enums.TASK_QUEUE_TYPE_WORKFLOW); err != nil {
+		return err
+	}
+	moved := map[string]bool{}
+	for range count {
+		task, err := g.pollActivity(ctx, ns, peer, sticky, key, identity, handoffBound)
 		if err != nil {
 			return err
 		}
-		if err := complete(activity); err != nil {
+		if moved[task.WorkflowExecution.RunId] {
+			return fmt.Errorf("duplicate session activity run=%s", task.WorkflowExecution.RunId)
+		}
+		moved[task.WorkflowExecution.RunId] = true
+		if err := complete(task); err != nil {
 			return err
 		}
-		last, err := g.pollWorkflow(ctx, ns, peer, sticky, key, identity)
+	}
+	finished := map[string]bool{}
+	for range count {
+		task, err := g.pollWorkflow(ctx, ns, peer, sticky, key, identity)
 		if err != nil {
 			return err
 		}
-		if !proto.Equal(activity.WorkflowExecution, ex) || !proto.Equal(last.WorkflowExecution, ex) {
-			return fmt.Errorf("session crossed runs workflow=%v activity=%v last=%v", ex, activity.WorkflowExecution, last.WorkflowExecution)
+		ex := task.WorkflowExecution
+		if finished[ex.RunId] {
+			return fmt.Errorf("duplicate final workflow task run=%s", ex.RunId)
 		}
-		if err := respond(last, &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}); err != nil {
+		finished[ex.RunId] = true
+		if err := respond(task, &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}); err != nil {
 			return err
 		}
 		if err := g.checkHistory(ctx, ns, ex, key, first, peer); err != nil {
 			return err
 		}
-		finished[ex.RunId] = true
 	}
 	// Retire the fresh worker normally. It has no runs left.
 	if err := shutdownOK(ctx, peer, &wf.ShutdownWorkerRequest{
@@ -405,7 +449,7 @@ func (g *handoffActivityGroup) finish(ctx context.Context, ns string, first, pee
 	}); err != nil {
 		return err
 	}
-	fmt.Printf("Handoff activities verified versioned=%t runs=%d ordinary=%d session=%d\n", g.worker != nil, len(finished), len(seen), len(finished))
+	fmt.Printf("Handoff activities verified versioned=%t runs=%d ordinary=%d session=%d\n", g.worker != nil, len(finished), len(seen), len(moved))
 	return nil
 }
 

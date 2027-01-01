@@ -6,7 +6,7 @@ concurrency:
   group: persistence-${{ github.ref }}
   cancel-in-progress: false
 env:
-  CANDIDATE: d9f53cc0bc4e5d063e66e84b9d9cbc8392a4edf7
+  CANDIDATE: 44f23c649cee5964498ab80361bb87638aa004f1
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d9f53cc0bc4e5d063e66e84b9d9cbc8392a4edf7
+          ref: 44f23c649cee5964498ab80361bb87638aa004f1
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -102,7 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d9f53cc0bc4e5d063e66e84b9d9cbc8392a4edf7
+          ref: 44f23c649cee5964498ab80361bb87638aa004f1
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -166,7 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d9f53cc0bc4e5d063e66e84b9d9cbc8392a4edf7
+          ref: 44f23c649cee5964498ab80361bb87638aa004f1
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c

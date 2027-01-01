@@ -18,14 +18,17 @@ export DYNAMIC_CONFIG=config/session-loss.yaml
 log="$RUNNER_TEMP/planned-handoff-history.log"
 ../bin/evals namespace-smoke | tee "$log"
 expect() { test "$(grep -c "$2" "$log")" = "$1" || { echo "expected $1 lines: $2" >&2; exit 1; }; }
-# Two groups, each refused before and after the History replacement.
-expect 4 '^Handoff refused .* sends=0$'
-expect 4 '^Handoff activities refused .* sends=0$'
-expect 1 '^Handoff stranded '
+# Two rounds of two groups, each refused before and after History is replaced.
+expect 8 '^Handoff refused .* sends=0$'
+expect 8 '^Handoff activities refused .* sends=0$'
+expect 1 '^Handoff stranded settled=false '
+expect 1 '^Handoff stranded settled=true '
 expect 1 '^Handoff active matching='
-expect 2 '^Handoff activities verified versioned=false runs=16 ordinary=16 session=16$'
-expect 2 '^Handoff activities verified versioned=true runs=16 ordinary=16 session=16$'
+expect 3 '^Handoff activities verified versioned=false runs=16 ordinary=16 session=16$'
+expect 3 '^Handoff activities verified versioned=true runs=16 ordinary=16 session=16$'
 expect 1 '^Handoff activities verified versioned=false runs=2 ordinary=2 session=2$'
 expect 1 '^Handoff activities verified versioned=true runs=2 ordinary=2 session=2$'
-expect 1 '^Handoff sequential verified runs=68 activities=136 '
-expect 1 "^Handoff History replaced=2 owner=$history\$"
+expect 1 '^Handoff sequential verified runs=100 activities=200 '
+# Three replacements end on the other implementation, except in the Go control.
+case "$1/$history" in control/go|*/rust) final=go ;; *) final=rust ;; esac
+expect 1 "^Handoff History replaced=3 owner=$final\$"
