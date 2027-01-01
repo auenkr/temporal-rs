@@ -19,6 +19,7 @@ const (
 	// Leave one final task to trigger a separate, uncontended deletion.
 	cleanupPause = 16 * time.Second
 	refillTasks  = batchPollers + 1
+	refillAfter  = batchTasks - batchPollers
 )
 
 type cleanupProbe struct {
@@ -122,20 +123,20 @@ func (b *reconnectBatch) snapshot(ctx context.Context, pending map[string]client
 }
 
 func (b *reconnectBatch) afterWave(ctx context.Context, wave int, pending map[string]client.WorkflowRun) error {
-	const refillWave = batchTasks/batchPollers - 2
+	const refillWave = refillAfter/batchPollers - 1
 	if wave == refillWave {
 		if err := waitForGCInterval(ctx); err != nil {
 			return err
 		}
-		if err := b.appendRuns(ctx, refillTasks); err != nil {
+		if err := b.appendRuns(ctx, b.refillCount()); err != nil {
 			return err
 		}
-		for _, run := range b.runs[batchTasks:] {
+		for _, run := range b.runs[b.initialCount():] {
 			pending[run.GetID()] = run
 		}
 	}
 	if wave == refillWave+1 && b.fair == nil {
-		for _, run := range b.runs[batchTasks:] {
+		for _, run := range b.runs[b.initialCount():] {
 			if pending[run.GetID()] == nil {
 				return errors.New("refill delivered before original FIFO backlog")
 			}

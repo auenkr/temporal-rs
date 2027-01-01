@@ -296,6 +296,17 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		if pollPair == "rust-go" {
 			next = cluster.Rust
 		}
+		if batch != nil && batch.fair != nil && batch.fair.restore {
+			// Read before the replacement can write anything. For this
+			// comparison cover both same-language and both mixed restores.
+			if err := batch.checkAck(ctx, "departed", 0, 1); err != nil {
+				return err
+			}
+			if pollPair == "rust-rust" {
+				next = cluster.Rust
+			}
+			fmt.Printf("counter restore pair=%s replacement=%s\n", pollPair, next)
+		}
 		rejoin := func(pid int) error {
 			if err := peer.ReplaceMatchingPeer(next, pid); err != nil {
 				return err
