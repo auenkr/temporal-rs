@@ -33,6 +33,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	apis := []wf.WorkflowServiceClient{goAPI, rustAPI}
 	kind, scheduled := enums.TASK_QUEUE_TYPE_WORKFLOW, int64(2)
 	activity := os.Getenv("EVALS_ACTIVITY_GAP") == "true"
+	expiry := activity && os.Getenv("EVALS_ACTIVITY_GAP_EXPIRY") == "true"
 	if activity {
 		kind, scheduled = enums.TASK_QUEUE_TYPE_ACTIVITY, 5
 	}
@@ -54,7 +55,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 		runs[i] = &common.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: res.RunId}
 		if activity {
-			if err := gapWorkflowTask(ctx, apis[i%2], ns, workflowQueues[i], runs[i], q); err != nil {
+			if err := gapWorkflowTask(ctx, apis[i%2], ns, workflowQueues[i], runs[i], q, expiry && i == 0); err != nil {
 				return err
 			}
 		}
@@ -135,13 +136,42 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		impl, identities := owner, map[string]bool{"local": true}
 		if stage == "reloaded" {
 			impl, identities = next, map[string]bool{}
-			if err := c.SwapMatching(ctx, next); err != nil {
+			if expiry {
+				pid := c.PIDs()["matching"]
+				if err := c.StopService("matching"); err != nil {
+					return err
+				}
+				if err := gapExpiryHistory(ctx, ns, runs[0], apis, 5); err != nil {
+					return err
+				}
+				if err := awaitRestoreFor(ctx, gapExpiryDelay+30*time.Second, "expiry without Matching", func(call context.Context) error {
+					return gapExpiryHistory(call, ns, runs[0], apis, 7)
+				}); err != nil {
+					return err
+				}
+				if err := durable("expired", true); err != nil {
+					return err
+				}
+				if err := c.StartMatchingReplacement(ctx, next, pid); err != nil {
+					return err
+				}
+			} else if err := c.SwapMatching(ctx, next); err != nil {
 				return err
 			}
 			for _, api := range apis {
 				if err := waitForQueuePeer(ctx, ns, api); err != nil {
 					return err
 				}
+			}
+			if expiry {
+				for i, api := range apis {
+					s, err := readQueueSnapshot(ctx, api, ns, q.Name, kind)
+					if err != nil || len(s.pollers) != 0 || s.hints[0] != 0 || s.hints[1] < 0 || s.hints[1] > 2 {
+						return fmt.Errorf("expiry reload snapshot %+v: %v", s, err)
+					}
+					fmt.Printf("Gap reload frontend=%d %+v\n", i, s)
+				}
+				break
 			}
 		}
 		hints, err := awaitMultipart(ctx, ns, impl, q.Name, apis, kind, 2, identities, false)
@@ -152,12 +182,15 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 			return err
 		}
 	}
-	head, err := poll(0, "root")
-	if err != nil {
-		return err
-	}
-	if err := durable("head", false); err != nil {
-		return err
+	var head []byte
+	if !expiry {
+		head, err = poll(0, "root")
+		if err != nil {
+			return err
+		}
+		if err := durable("head", false); err != nil {
+			return err
+		}
 	}
 	// Give a reloaded copy of the later task a poller while its token is live.
 	emptyPoll := func(timeout time.Duration) error {
@@ -183,15 +216,23 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if _, err := awaitMultipart(ctx, ns, next, q.Name, apis, kind, 0, map[string]bool{"root": true}, false); err != nil {
 		return err
 	}
+	if expiry {
+		if err := durable("reloaded", false); err != nil {
+			return err
+		}
+	}
 	if err := durable("drained", false); err != nil {
 		return err
 	}
 	complete := func(i int, token []byte) error {
+		if expiry && i == 0 {
+			return gapWorkflowTask(ctx, rustAPI, ns, workflowQueues[i], runs[i], nil, true)
+		}
 		if activity {
 			if _, err := apis[i%2].RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: token}); err != nil {
 				return err
 			}
-			return gapWorkflowTask(ctx, apis[1-i%2], ns, workflowQueues[i], runs[i], nil)
+			return gapWorkflowTask(ctx, apis[1-i%2], ns, workflowQueues[i], runs[i], nil, false)
 		}
 		command := &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}
 		if _, err := apis[i%2].RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Commands: []*cmd.Command{command}}); err != nil {
@@ -200,6 +241,9 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		return nil
 	}
 	checkHistory := func(i int) error {
+		if expiry && i == 0 {
+			return gapExpiryHistory(ctx, ns, runs[i], apis, 10)
+		}
 		if activity {
 			return verifyDrainedHistory(ctx, ns, runs[i], apis)
 		}
@@ -293,14 +337,20 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 
 // Workflow tasks use separate private queues with ordinary routing. Only the
 // scheduled activity participates in the child partition handoff.
-func gapWorkflowTask(ctx context.Context, api wf.WorkflowServiceClient, ns string, queue *tq.TaskQueue, run *common.WorkflowExecution, activityQueue *tq.TaskQueue) error {
+func gapWorkflowTask(ctx context.Context, api wf.WorkflowServiceClient, ns string, queue *tq.TaskQueue, run *common.WorkflowExecution, activityQueue *tq.TaskQueue, expire bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	started := int64(9)
+	if expire {
+		started = 8
+	}
 	command := &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}
 	if activityQueue != nil {
 		started = 3
 		a := &cmd.ScheduleActivityTaskCommandAttributes{ActivityId: "probe", ActivityType: &common.ActivityType{Name: "gap"}, TaskQueue: activityQueue, StartToCloseTimeout: durationpb.New(3 * time.Minute)}
+		if expire {
+			a.ScheduleToStartTimeout = durationpb.New(gapExpiryDelay)
+		}
 		command = &cmd.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}
 	}
 	task, err := api.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: "gap-workflow"})
@@ -309,4 +359,48 @@ func gapWorkflowTask(ctx context.Context, api wf.WorkflowServiceClient, ns strin
 	}
 	_, err = api.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: task.TaskToken, Commands: []*cmd.Command{command}})
 	return err
+}
+
+const gapExpiryDelay = 30 * time.Second
+
+func gapExpiryHistory(ctx context.Context, ns string, run *common.WorkflowExecution, apis []wf.WorkflowServiceClient, size int) error {
+	want := []enums.EventType{
+		enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+		enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, enums.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+		enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+		enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+	}
+	var first *wf.GetWorkflowExecutionHistoryResponse
+	for _, api := range apis {
+		res, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: run})
+		events := res.GetHistory().GetEvents()
+		if err != nil || len(events) != size || len(res.NextPageToken) != 0 || first != nil && !proto.Equal(first.History, res.History) {
+			return fmt.Errorf("expiry history %v expected %d events got %d: %v", run, size, len(events), err)
+		}
+		for i, event := range events {
+			if event.EventId != int64(i+1) || event.EventType != want[i] {
+				return fmt.Errorf("unexpected expiry event %v", event)
+			}
+		}
+		a := events[4].GetActivityTaskScheduledEventAttributes()
+		if a.GetActivityId() != "probe" || a.GetWorkflowTaskCompletedEventId() != 4 || a.GetScheduleToStartTimeout().AsDuration() != gapExpiryDelay {
+			return fmt.Errorf("unexpected activity schedule %v", a)
+		}
+		if size >= 7 {
+			t := events[5].GetActivityTaskTimedOutEventAttributes()
+			elapsed := events[5].EventTime.AsTime().Sub(events[4].EventTime.AsTime())
+			if t.GetScheduledEventId() != 5 || t.GetStartedEventId() != 0 || t.GetFailure().GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_SCHEDULE_TO_START || elapsed < gapExpiryDelay-time.Millisecond {
+				return fmt.Errorf("unexpected expiry after %v: %v", elapsed, t)
+			}
+			if first == nil && size == 7 {
+				fmt.Printf("Gap expiry run=%s elapsed=%s retry=%s\n", run.RunId, elapsed, t.GetRetryState())
+			}
+		}
+		if size == 10 && (events[7].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 7 || events[8].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 8 || events[9].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 9) {
+			return fmt.Errorf("unexpected completion links for %v", run)
+		}
+		first = res
+	}
+	return nil
 }

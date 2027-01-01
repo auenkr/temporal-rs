@@ -29,7 +29,11 @@ import (
 )
 
 func namespaceSmoke() (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	timeout := 6 * time.Minute
+	if os.Getenv("EVALS_ACTIVITY_GAP_EXPIRY") == "true" {
+		timeout = 12 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	env, err := serverEnvironment()
 	if err != nil {
