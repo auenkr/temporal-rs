@@ -364,6 +364,41 @@ impl RootBatch {
         }
     }
 
+    fn propagated_activity(
+        prior: &[Vec<Stored<HistoryEvent>>],
+        batch: &[Stored<HistoryEvent>],
+        last: i64,
+    ) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid propagated activity failure");
+        let [.., commands, outcome, _] = prior else {
+            return Err(invalid());
+        };
+        let ([_, schedule], [_, failed, _], [_, close]) =
+            (commands.as_slice(), outcome.as_slice(), batch)
+        else {
+            return Err(invalid());
+        };
+        let scheduled = ActivityTaskScheduledEventAttributes::of(schedule)?;
+        let activity = ActivityTaskFailedEventAttributes::of(failed)?;
+        let end = WorkflowExecutionFailedEventAttributes::of(close)?;
+        let failure = end.failure.as_ref().ok_or_else(invalid)?;
+        let Some(FailureInfo::ActivityFailureInfo(link)) = failure.failure_info.as_ref() else {
+            return Err(invalid());
+        };
+        if end.retry_state() != RetryState::RetryPolicyNotSet
+            || failure.cause.as_deref() != activity.failure.as_ref()
+            || link.scheduled_event_id != schedule.event_id
+            || link.started_event_id != activity.started_event_id
+            || link.activity_id != scheduled.activity_id
+            || link.activity_type != scheduled.activity_type
+            || link.identity != activity.identity
+            || link.retry_state != activity.retry_state
+        {
+            return Err(invalid());
+        }
+        Self::TaskCompletion.validate(batch, WorkflowExecutionStatus::Failed, last, "")
+    }
+
     fn closed_update(
         batch: &[Stored<HistoryEvent>],
         prior: &[Vec<Stored<HistoryEvent>>],
@@ -1918,7 +1953,11 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("invalid snapshot update evidence"));
             }
         }
-        let completed_activities = status == WorkflowExecutionStatus::Completed
+        let propagated = status == WorkflowExecutionStatus::Failed
+            && info.activity_count == 1
+            && info.signal_count == 0
+            && snapshot.signal_requested_ids.is_empty();
+        let completed_activities = (status == WorkflowExecutionStatus::Completed || propagated)
             && info.activity_count > 0
             && !pending_work
             && !fork
@@ -2120,7 +2159,12 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if completed_activities {
+                phase = if completed_activities && propagated
+                    && phase == RootBatch::TaskCompletion
+                    && batch.last().is_some_and(|event| event.event_id == last.event_id)
+                {
+                    RootBatch::propagated_activity(&batches, &batch, last.event_id)?
+                } else if completed_activities {
                     phase.completed_activity(
                         &batch,
                         batches.last().and_then(|prior| prior.last()),

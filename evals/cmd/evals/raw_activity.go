@@ -39,6 +39,8 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	}
 	input, result, output := payload(1), payload(2), payload(3)
 	var terminal *failure.Failure
+	propagate := os.Getenv("RAW_ACTIVITY_PROPAGATE") == "true"
+	var propagated *failure.Failure
 	respond := func(cmd ...*command.Command) error {
 		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
@@ -54,9 +56,20 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 			if failed.GetRetryState() != api.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(failed.GetFailure(), terminal) {
 				return fmt.Errorf("workflow did not receive exhausted activity: %v", failed)
 			}
-			// Handle the failure by returning its binary cause details to the caller.
-			output = failed.Failure.Cause.GetApplicationFailureInfo().Details
-			cmd[0].GetCompleteWorkflowExecutionCommandAttributes().Result = output
+			if propagate {
+				propagated = &failure.Failure{Message: "activity failed", Source: "bootstrap-workflow", Cause: failed.Failure, FailureInfo: &failure.Failure_ActivityFailureInfo{
+					ActivityFailureInfo: &failure.ActivityFailureInfo{
+						ScheduledEventId: failed.ScheduledEventId, StartedEventId: failed.StartedEventId, Identity: failed.Identity,
+						ActivityType: &common.ActivityType{Name: "binary"}, ActivityId: "bootstrap", RetryState: failed.RetryState,
+					},
+				}}
+				cmd[0] = &command.Command{CommandType: api.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
+					FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: propagated},
+				}}
+			} else {
+				output = failed.Failure.Cause.GetApplicationFailureInfo().Details
+				cmd[0].GetCompleteWorkflowExecutionCommandAttributes().Result = output
+			}
 		}
 		_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
 			Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: cmd,
@@ -174,7 +187,16 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		}
 	}
 	last := want.Events[len(want.Events)-1]
-	if completed == 0 || taskSchedule <= completed || last.GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != taskDone || !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), output) {
+	if completed == 0 || taskSchedule <= completed {
+		return nil, fmt.Errorf("missing activity outcome or follow-up task")
+	}
+	if propagate {
+		end := last.GetWorkflowExecutionFailedEventAttributes()
+		if end.GetWorkflowTaskCompletedEventId() != taskDone || end.GetRetryState() != api.RETRY_STATE_RETRY_POLICY_NOT_SET || end.GetNewExecutionRunId() != "" || !proto.Equal(end.GetFailure(), propagated) {
+			return nil, fmt.Errorf("wrong propagated failure %v", end)
+		}
+		fmt.Printf("bootstrap propagated workflow=%d task=%d retry=%v cause=%s\n", last.EventId, taskDone, end.RetryState, end.Failure.Cause.Cause.GetApplicationFailureInfo().Type)
+	} else if last.GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != taskDone || !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), output) {
 		return nil, fmt.Errorf("missing binary activity or workflow result")
 	}
 	fmt.Printf("bootstrap binary activity schedule=%d start=%d result=%d workflow=%d\n", scheduled, picked, completed, last.EventId)

@@ -107,11 +107,13 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 	wantStatus := api.WORKFLOW_EXECUTION_STATUS_TERMINATED
 	if last.GetWorkflowExecutionCompletedEventAttributes() != nil {
 		wantStatus = api.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	} else if last.GetWorkflowExecutionFailedEventAttributes() != nil {
+		wantStatus = api.WORKFLOW_EXECUTION_STATUS_FAILED
 	}
 	var newer *common.WorkflowExecution
 	var newerHistory *events.History
 	for replay := 0; replay <= 2; replay++ {
-		if replay == 2 && wantStatus == api.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+		if replay == 2 && (wantStatus == api.WORKFLOW_EXECUTION_STATUS_COMPLETED || wantStatus == api.WORKFLOW_EXECUTION_STATUS_FAILED) {
 			req := smokeStartRequest(b.name)
 			req.WorkflowId = b.run.WorkflowId
 			req.WorkflowIdReusePolicy = api.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
