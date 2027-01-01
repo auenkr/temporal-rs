@@ -1009,12 +1009,17 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			}
 			runPreflight(fault, false)
 			if inventory {
-				if reason, ok := map[string]string{
-					"": "event mismatch", "missing": "service error", "unavailable": "service error",
-					"malformed": "EOF", "no-token": "incomplete pagination",
-					"early-end": "missing run or part", "omit-run": "missing run or part",
-				}[fault]; ok {
-					runLive(fault, reason)
+				switch fault {
+				case "":
+					runLive(fault, "event mismatch")
+				case "missing", "unavailable":
+					runLive(fault, "service error")
+				case "malformed":
+					runLive(fault, "EOF")
+				case "no-token":
+					runLive(fault, "incomplete pagination")
+				case "early-end", "omit-run":
+					runLive(fault, "missing run or part")
 				}
 			}
 			mu.Lock()
