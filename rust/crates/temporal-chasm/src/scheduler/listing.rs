@@ -263,6 +263,30 @@ pub fn describe_hourly(
     )
 }
 
+fn merge_recent(
+    invoker: &temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::InvokerState,
+    recent: &mut Vec<ScheduleActionResult>,
+) {
+    for b in &invoker.buffered_starts {
+        if b.run_id.is_empty() {
+            continue;
+        }
+        recent.push(ScheduleActionResult {
+            schedule_time: b.actual_time,
+            actual_time: b.start_time,
+            start_workflow_result: Some(WorkflowExecution {
+                workflow_id: b.workflow_id.clone(),
+                run_id: b.run_id.clone(),
+            }),
+            start_workflow_status: b
+                .completed
+                .as_ref()
+                .map_or(WorkflowExecutionStatus::Running as i32, |c| c.status),
+        });
+    }
+    recent.sort_by_key(|a| from_proto_timestamp(a.actual_time.as_ref()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,28 +398,4 @@ mod tests {
         }
         assert_eq!(rows, 255);
     }
-}
-
-fn merge_recent(
-    invoker: &temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::InvokerState,
-    recent: &mut Vec<ScheduleActionResult>,
-) {
-    for b in &invoker.buffered_starts {
-        if b.run_id.is_empty() {
-            continue;
-        }
-        recent.push(ScheduleActionResult {
-            schedule_time: b.actual_time,
-            actual_time: b.start_time,
-            start_workflow_result: Some(WorkflowExecution {
-                workflow_id: b.workflow_id.clone(),
-                run_id: b.run_id.clone(),
-            }),
-            start_workflow_status: b
-                .completed
-                .as_ref()
-                .map_or(WorkflowExecutionStatus::Running as i32, |c| c.status),
-        });
-    }
-    recent.sort_by_key(|a| from_proto_timestamp(a.actual_time.as_ref()));
 }
