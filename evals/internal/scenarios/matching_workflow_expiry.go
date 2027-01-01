@@ -118,7 +118,7 @@ func (e *Env) workflowExpiry(ctx context.Context, ns, pair string, peer *cluster
 		req := &wf.UpdateWorkflowExecutionRequest{
 			Namespace: e.Namespace, WorkflowExecution: &common.WorkflowExecution{WorkflowId: b.target.GetID(), RunId: b.target.GetRunID()},
 			WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
-			Request: &updatepb.Request{Meta: &updatepb.Meta{UpdateId: updateID}, Input: &updatepb.Input{Name: "expiry"}},
+			Request:    &updatepb.Request{Meta: &updatepb.Meta{UpdateId: updateID}, Input: &updatepb.Input{Name: "expiry"}},
 		}
 		// The History long poll can return before the deletion interval.
 		for {
