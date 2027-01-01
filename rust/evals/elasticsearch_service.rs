@@ -36,7 +36,8 @@ use temporal_searchattribute::{
     testing::{TestMapper, TestMapperProvider, TestProvider},
 };
 use temporal_server::services::history::{
-    ElasticsearchVisibility, ShardController, build_with_elasticsearch, build_with_elasticsearch_secondary,
+    ElasticsearchVisibility, ShardController, build_with_elasticsearch,
+    build_with_elasticsearch_secondary,
 };
 const NS: &str = "07f740a0-f6bb-4157-a30f-22063109b9e6";
 const INDEX: &str = "temporal_visibility_v1_eval_history_rust";
@@ -322,10 +323,10 @@ async fn service(settled: bool, outage: bool) {
     let dlq = std::env::var_os("MAPPING_DLQ").is_some();
     let single = std::env::var_os("SINGLE_HISTORY").is_some();
     let database = match (single, dlq) {
-        (true,true) => "single_rust_dlq",
-        (true,false) => "single_rust",
-        (false,true) => "mapping_dlq",
-        (false,false) => "history_eval",
+        (true, true) => "single_rust_dlq",
+        (true, false) => "single_rust",
+        (false, true) => "mapping_dlq",
+        (false, false) => "history_eval",
     };
     let mut cfg = config(database);
     temporal_common::log::init(&cfg.log).unwrap();
@@ -352,12 +353,20 @@ async fn service(settled: bool, outage: bool) {
         .data_stores
         .insert("primary".into(), primary);
     if single {
-        cfg.persistence.data_stores.insert("primary".into(),DataStore {
-            elasticsearch: Some(temporal_config::elasticsearch::Config {
-                indices: [("visibility".into(), "temporal_visibility_v1_eval_single_rust".into())].into(),
+        cfg.persistence.data_stores.insert(
+            "primary".into(),
+            DataStore {
+                elasticsearch: Some(temporal_config::elasticsearch::Config {
+                    indices: [(
+                        "visibility".into(),
+                        "temporal_visibility_v1_eval_single_rust".into(),
+                    )]
+                    .into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }), ..Default::default()
-        });
+            },
+        );
     }
     let db = managers(&cfg).await;
     let starts = pending(&db).await;
@@ -416,7 +425,17 @@ async fn service(settled: bool, outage: bool) {
         .build()
         .unwrap();
     let target = Arc::new(Target {
-        http: HttpBulkTransport::new(client.clone(), (if single { "http://127.0.0.1:19201" } else { NODE }).parse().unwrap(), true),
+        http: HttpBulkTransport::new(
+            client.clone(),
+            (if single {
+                "http://127.0.0.1:19201"
+            } else {
+                NODE
+            })
+            .parse()
+            .unwrap(),
+            true,
+        ),
         versions: Mutex::default(),
     });
     let services = Arc::new(Startup {
