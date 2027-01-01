@@ -141,6 +141,11 @@ impl QueueConfig {
         }
     }
 
+    /// Only typed settings use the fallback. Queue identity keeps the raw wire value.
+    pub(crate) fn settings_task_type(&self) -> TaskQueueType {
+        self.task_type
+    }
+
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
