@@ -595,8 +595,8 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				require.Zero(t, completions)
 				require.Equal(t, map[string]int{
 					fmt.Sprintf("workflow/%s/%d", run.GetRunID(), prefixEvents[2].EventId): 1,
-					"activity/"+run.GetRunID()+"/"+info.ActivityID: 1,
-					"execute/"+run.GetRunID()+"/"+info.ActivityID: 1,
+					"activity/" + run.GetRunID() + "/" + info.ActivityID:                   1,
+					"execute/" + run.GetRunID() + "/" + info.ActivityID:                    1,
 				}, deliveries)
 				// Deliberately bypass SDK shutdown while the activity is blocked.
 				os.Exit(74)

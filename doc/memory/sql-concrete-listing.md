@@ -400,3 +400,32 @@ types in order, the activity ID and four encoded payloads matched Go. The
 artifact retains complete histories. Independent runs have their own IDs
 and times. No Rust discrepancy surfaced. This covers graceful handoff with
 a live worker inside the heartbeat timeout, excluding worker loss or expiry.
+
+## Worker loss after a confirmed heartbeat
+
+At `391a4bacc`, dispatch `migration_mysql_loss_heartbeat_inflight` and
+`migration_postgres_loss_heartbeat_inflight` sequentially. The live-worker
+and unpolled selectors keep their previous behavior. Each job includes a
+pinned Go worker-loss control with no service replacement. The new workflow
+allows two attempts with a 30-second heartbeat and 100-second start-to-close
+timeout. The first worker confirms the binary heartbeat through Describe,
+checks one delivery and invocation with no completion, saves the run ID and
+five-event prefix, then exits with status 74 while the handler is blocked.
+
+| Backend | Actions | Go → Rust run | Rust → Go run |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53066996261](https://github.com/auenkr/temporal-rs/actions/runs/53066996261) | 01a2cecf-e68f-73f4-97c1-d61cd8bf56e8 | 02635169-8da3-403e-9d05-92cc97f6fa76 |
+| PostgreSQL 17.5 | [53067843929](https://github.com/auenkr/temporal-rs/actions/runs/53067843929) | 01a2ced6-6772-7b9b-8116-5b2cab464fe9 | bf074cea-2397-4598-89fe-c4d1c5b36192 |
+
+Before polling, the new worker verifies the original worker identity,
+started state, attempt one and saved progress through the replacement
+services. It attaches to the same run and waits for Temporal's timer.
+All four swaps and both controls received the exact binary progress through
+SDK GetHeartbeatDetails on attempt two. Each retry had one delivery, one
+invocation and one successful completion. The recorded activity start
+identified attempt two with a prior heartbeat timeout. The original five
+events were unchanged. The final 11-event sequence, activity ID and four
+encoded payloads matched the corresponding Go control. No Rust discrepancy
+surfaced. The test covers worker loss with graceful sequential service
+replacement and private queues. It does not exercise service crashes or
+external activity side effects.
