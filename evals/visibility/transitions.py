@@ -70,6 +70,11 @@ def companions(db, config, n, language):
     path.write_text(config.read_text().replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
     with (base.results / f'{db}-companions-{n}-{language}.log').open('w') as log:
         with base.services(path, log, 'matching', 'frontend', rust=language == 'rust') as proc:
+            # Of two servers that create the first metadata row at once, in Go too, one exits.
+            deadline = time.monotonic() + 45
+            while not metadata_row(db):
+                assert time.monotonic() < deadline and proc.poll() is None, log.name
+                time.sleep(.2)
             yield
             assert proc.poll() is None, log.name
 
@@ -220,6 +225,9 @@ def registration_case(first, second):
                 operate('remove', 'local', 'StartTime')
                 operate('remove', '', 'StartTime')
                 stored()
+                # By default, servers notice a changed registration within a minute. Until then
+                # History rejects the new attributes.
+                time.sleep(65)
                 helper('route', doc, 'registered', 5)
                 until(lambda: counts() == [5, 5] and state(db)[1:] == (0, 0))
                 found = []
@@ -227,7 +235,6 @@ def registration_case(first, second):
                     es(f'/{index}/_refresh', port=19200 + 2*i)
                     found.append(es(f'/{index}/_count?q=EvalCount:5', port=19200 + 2*i)['count'])
                 assert found == [1, 1], found
-                # By default, servers notice a changed registration within a minute.
                 retype(db, indexes[1], 'EvalCount=Keyword')
                 time.sleep(65)
                 helper('route', doc, 'conflict', 6)
@@ -327,7 +334,8 @@ def main():
                     start = time.monotonic()
                     # The cases share no state. Report every failure of a run, and fail it.
                     try:
-                        answers.setdefault(case, []).append((args, case(*args)))
+                        trace = case(*args)
+                        answers.setdefault(case, []).append((args, trace))
                     except Exception:
                         traceback.print_exc()
                         broken.append((case.__name__, args))
