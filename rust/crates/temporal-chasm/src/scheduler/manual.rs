@@ -3,8 +3,10 @@
 //! resumable Backfiller component and must never silently truncate.
 use super::*;
 use temporal_proto::temporal::{
-    api::{enums::v1::ScheduleOverlapPolicy, schedule::v1::SchedulePatch,
-          workflowservice::v1::ListScheduleMatchingTimesRequest},
+    api::{
+        enums::v1::ScheduleOverlapPolicy, schedule::v1::SchedulePatch,
+        workflowservice::v1::ListScheduleMatchingTimesRequest,
+    },
     server::api::schedule::v1::BufferedStart,
 };
 use uuid::Uuid;
@@ -30,28 +32,34 @@ pub(super) fn enqueue(
     patch: &SchedulePatch,
 ) -> Result<(), ServiceError> {
     let requests = patch.backfill_request.len() + usize::from(patch.trigger_immediately.is_some());
-    if requests == 0 { return Ok(()); }
+    if requests == 0 {
+        return Ok(());
+    }
     if requests > 100 {
-        return Err(ServiceError::failed_precondition("too many concurrent backfillers"));
+        return Err(ServiceError::failed_precondition(
+            "too many concurrent backfillers",
+        ));
     }
     let inv = ctx.component(root, invoker::INVOKER)?.ok_or_else(invalid)?;
     let now = ctx.now();
     let s = ctx.data(root)?;
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
     active::fixed_period(schedule).ok_or_else(invalid)?;
-    let default = schedule.policies.as_ref().ok_or_else(invalid)?.overlap_policy;
+    let default = schedule
+        .policies
+        .as_ref()
+        .ok_or_else(invalid)?
+        .overlap_policy;
     let existing = active::pending(&ctx.as_context(), root)?.len();
     let limit = match ctx.scheduler_tweakables().max_buffer_size {
         n if n > 0 => MAX_ACTIONS.min((n as usize).saturating_sub(existing)),
         _ => MAX_ACTIONS,
     };
-    let overflow = || ServiceError::failed_precondition("manual schedule batch exceeds available capacity");
+    let overflow =
+        || ServiceError::failed_precondition("manual schedule batch exceeds available capacity");
     let mut starts = Vec::new();
     let mut append = |at, id: Uuid| -> Result<(), ServiceError> {
-        let mut b = active::start(s, s.conflict_token, at)?;
-        b.manual = true;
-        b.request_id = b.request_id.replacen("sched-auto-", &format!("sched-{id}-"), 1);
-        starts.push(b);
+        starts.push(active::buffered_start(s, s.conflict_token, at, Some(id))?);
         Ok(())
     };
     let mut left = limit;
@@ -63,20 +71,26 @@ pub(super) fn enqueue(
     }
     for range in &patch.backfill_request {
         check_policy(range.overlap_policy, default)?;
-        let (Some(start),Some(end)) = (range.start_time,range.end_time) else {
+        let (Some(start), Some(end)) = (range.start_time, range.end_time) else {
             return Err(ServiceError::invalid_argument("missing backfill range"));
         };
         // Go's first Backfiller pass subtracts one millisecond from the start.
         let after = from_proto_timestamp(Some(&start)) - chrono::Duration::milliseconds(1);
         let query = ListScheduleMatchingTimesRequest {
-            start_time: Some(to_proto_timestamp(after)), end_time: Some(end), ..Default::default()
+            start_time: Some(to_proto_timestamp(after)),
+            end_time: Some(end),
+            ..Default::default()
         };
-        let times = operator::matches(s, &query, left+1)?;
+        let times = operator::matches(s, &query, left + 1)?;
         left = left.checked_sub(times.len()).ok_or_else(overflow)?;
         let id = Uuid::new_v4();
-        for time in times { append(from_proto_timestamp(Some(&time)), id)?; }
+        for time in times {
+            append(from_proto_timestamp(Some(&time)), id)?;
+        }
     }
-    if starts.is_empty() { return Ok(()); }
+    if starts.is_empty() {
+        return Ok(());
+    }
     let i = ctx.data_mut(inv)?;
     i.last_processed_time = Some(to_proto_timestamp(now));
     i.buffered_starts.extend(starts);
@@ -86,13 +100,23 @@ pub(super) fn enqueue(
 // Manual requests have their own backfill identity and can predate creation.
 // Reconstruct the target from the schedule, never dispatch an arbitrary ID.
 pub(super) fn valid(s: &SchedulerState, b: &BufferedStart) -> bool {
-    let Some(ids) = b.request_id.strip_prefix("sched-") else {return false;};
-    let Some((id, suffix)) = ids.split_at_checked(36) else {return false;};
-    let Some(time) = b.actual_time else {return false;};
-    b.manual && b.overlap_policy==ALLOW_ALL && b.nominal_time==Some(time)
-        && b.desired_time.is_none_or(|v| v==time)
+    let Some(ids) = b.request_id.strip_prefix("sched-") else {
+        return false;
+    };
+    let Some((id, suffix)) = ids.split_at_checked(36) else {
+        return false;
+    };
+    let Some(time) = b.actual_time else {
+        return false;
+    };
+    b.manual
+        && b.overlap_policy == ALLOW_ALL
+        && b.nominal_time == Some(time)
+        && b.desired_time.is_none_or(|v| v == time)
         && Uuid::parse_str(id).is_ok()
-        && suffix.strip_prefix('-').is_some_and(|v| Uuid::parse_str(v).is_ok())
+        && suffix
+            .strip_prefix('-')
+            .is_some_and(|v| Uuid::parse_str(v).is_ok())
         && active::start(s, s.conflict_token, from_proto_timestamp(Some(&time)))
-            .is_ok_and(|expected| expected.workflow_id==b.workflow_id)
+            .is_ok_and(|expected| expected.workflow_id == b.workflow_id)
 }

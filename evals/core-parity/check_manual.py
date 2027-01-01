@@ -6,9 +6,9 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 counts = {
-    "seed": dict(CreateSchedule=1, PatchSchedule=2, DescribeSchedule=2, UpdateSchedule=1),
-    "takeover": dict(PatchSchedule=3, UpdateSchedule=3, DescribeSchedule=4),
-    "return": dict(PatchSchedule=4, UpdateSchedule=2, DescribeSchedule=4),
+    "seed": dict(CreateSchedule=2, PatchSchedule=3, DescribeSchedule=2, UpdateSchedule=1),
+    "takeover": dict(PatchSchedule=4, UpdateSchedule=3, DescribeSchedule=4),
+    "return": dict(PatchSchedule=5, UpdateSchedule=2, DescribeSchedule=4),
 }
 errors = {
     "seed": [],

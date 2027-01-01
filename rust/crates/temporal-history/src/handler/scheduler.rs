@@ -197,15 +197,24 @@ impl SchedulerService for HistoryHandler {
         if patch.time_skipping_config.is_some() {
             return Err(Status::unimplemented("scheduler time skipping"));
         }
-        let op = Operation::Update(Change::Patch {request_id: &f.request_id, patch});
+        let op = Operation::Update(Change::Patch {
+            request_id: &f.request_id,
+            patch,
+        });
         // Keep the existing feature-only callback path for tracked triggers.
         #[cfg(feature = "eval-scheduler-chain")]
         let op = if let Some(trigger) = &patch.trigger_immediately
-            && !f.request_id.is_empty() && f.schedule_id.starts_with("chain-buffer-")
-            && *patch == (SchedulePatch { trigger_immediately: Some(trigger.clone()), ..Default::default() })
-        {
+            && !f.request_id.is_empty()
+            && f.schedule_id.starts_with("chain-buffer-")
+            && *patch
+                == (SchedulePatch {
+                    trigger_immediately: Some(trigger.clone()),
+                    ..Default::default()
+                }) {
             Operation::Trigger(&f.request_id, trigger.overlap_policy)
-        } else { op };
+        } else {
+            op
+        };
         self.scheduler_reservation(&req.namespace_id, &f.schedule_id, op)
             .await?;
         Ok(Response::new(pb::PatchScheduleResponse {

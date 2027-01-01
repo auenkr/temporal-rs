@@ -55,7 +55,9 @@ impl SideEffectTaskHandler for Execute {
 }
 
 pub fn period(schedule: &Schedule) -> Option<i64> {
-    if schedule.state.as_ref()?.paused || schedule.policies.as_ref()?.overlap_policy != ScheduleOverlapPolicy::AllowAll as i32 {
+    if schedule.state.as_ref()?.paused
+        || schedule.policies.as_ref()?.overlap_policy != ScheduleOverlapPolicy::AllowAll as i32
+    {
         return None;
     }
     fixed_period(schedule)
@@ -218,6 +220,16 @@ pub(super) fn start(
     start_token: i64,
     fire: chrono::DateTime<chrono::Utc>,
 ) -> Result<BufferedStart, ServiceError> {
+    buffered_start(s, start_token, fire, None)
+}
+
+pub(super) fn buffered_start(
+    s: &SchedulerState,
+    start_token: i64,
+    fire: chrono::DateTime<chrono::Utc>,
+    backfill_id: Option<Uuid>,
+) -> Result<BufferedStart, ServiceError> {
+    let source = backfill_id.map_or_else(|| "auto".to_owned(), |id| id.to_string());
     let Action::StartWorkflow(target) = s
         .schedule
         .as_ref()
@@ -236,7 +248,8 @@ pub(super) fn start(
         nominal_time: at,
         actual_time: at,
         desired_time: at,
-        request_id: format!("sched-auto-{}", Uuid::new_v5(&Uuid::nil(), key.as_bytes())),
+        manual: backfill_id.is_some(),
+        request_id: format!("sched-{source}-{}", Uuid::new_v5(&Uuid::nil(), key.as_bytes())),
         workflow_id: format!(
             "{}-{}",
             target.workflow_id,
@@ -405,8 +418,8 @@ fn waiting(b: &BufferedStart) -> bool {
 }
 
 /// The starts without a result. Go may have buffered them, and may have tried them before.
-/// Fails if there is anything else in the invoker, or if a start is not an action of the
-/// current spec that the generator has passed.
+/// Automatic actions must follow the generator watermark. Manual actions can
+/// precede creation and must match the configured target and backfill ID format.
 pub(super) fn pending<'a>(
     ctx: &Context<'a>,
     root: Handle<Scheduler>,
@@ -419,14 +432,15 @@ pub(super) fn pending<'a>(
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let supported = |b: &BufferedStart| {
         if b.manual {
-            return waiting(b) && manual::valid(s,b);
+            return waiting(b) && manual::valid(s, b);
         }
         let (Some(time), Some(created)) = (b.actual_time, info.create_time) else {
             return false;
         };
         let fire = from_proto_timestamp(Some(&time));
         // Go leaves the desired time empty.
-        automatic && waiting(b)
+        automatic
+            && waiting(b)
             && time.nanos == 0
             && time.seconds.rem_euclid(interval) == 0
             && fire > from_proto_timestamp(Some(&created))
@@ -470,7 +484,9 @@ pub(super) fn request(
     b: &BufferedStart,
 ) -> Result<StartWorkflowExecutionRequest, ServiceError> {
     if b.manual {
-        if !waiting(b) || !manual::valid(s, b) { return Err(invalid()); }
+        if !waiting(b) || !manual::valid(s, b) {
+            return Err(invalid());
+        }
         return start_request(s, b, Vec::new()).map_err(|e| ServiceError::internal(e.to_string()));
     }
     // Each limited action advances the token. A start keeps the one from when it was buffered,

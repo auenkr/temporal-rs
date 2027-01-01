@@ -76,7 +76,9 @@ impl PureTaskHandler for Generate {
         if !manual_only {
             return super::outbound::generate(ctx, root, h, invoker);
         }
-        let ready = due || settled(ctx.data(invoker)?) || (state.paused && active::pending(&ctx.as_context(), root).is_ok());
+        let ready = due
+            || settled(ctx.data(invoker)?)
+            || (state.paused && active::pending(&ctx.as_context(), root).is_ok());
         #[cfg(feature = "eval-scheduler-chain")]
         let ready = ready || outbound::pending_retry(s, ctx.data(invoker)?);
         if !manual_only || s.sentinel || s.closed || s.workflow_migration.is_some() || !ready {
