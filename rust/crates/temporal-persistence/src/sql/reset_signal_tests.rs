@@ -1171,7 +1171,10 @@ async fn user_data_boundary(store: &SqlExecutionStore, dir: &std::path::Path) {
     use super::user_data;
     let ns = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
     wait_for_gate(&dir.join("241.start")).await;
-    for (step, version) in [i64::MAX, i64::MAX, i64::MAX, i64::MIN].into_iter().enumerate() {
+    for (step, version) in [i64::MAX, i64::MAX, i64::MAX, i64::MIN]
+        .into_iter()
+        .enumerate()
+    {
         let mut request = UpdateTaskQueueUserDataRequest {
             namespace_id: ns.into(),
             ..Default::default()
@@ -1238,15 +1241,17 @@ async fn metadata_boundaries(store: &SqlExecutionStore, dir: &std::path::Path) {
             let blob = DataBlob::proto3([20 + step as u8]);
             std::fs::write(gate.with_extension("ready"), []).unwrap();
             let result = match kind {
-                0 => namespaces
-                    .update_namespace(&UpdateNamespaceRequest {
-                        id: id.into(),
-                        name: "boundary".into(),
-                        namespace: blob,
-                        notification_version: version,
-                        is_global: false,
-                    })
-                    .await,
+                0 => {
+                    namespaces
+                        .update_namespace(&UpdateNamespaceRequest {
+                            id: id.into(),
+                            name: "boundary".into(),
+                            namespace: blob,
+                            notification_version: version,
+                            is_global: false,
+                        })
+                        .await
+                }
                 1 => clusters
                     .save_cluster_metadata(&SaveClusterMetadataRequest {
                         cluster_name: "boundary".into(),
@@ -1255,16 +1260,18 @@ async fn metadata_boundaries(store: &SqlExecutionStore, dir: &std::path::Path) {
                     })
                     .await
                     .map(|saved| assert!(saved)),
-                _ => endpoints
-                    .create_or_update_nexus_endpoint(
-                        version,
-                        &NexusEndpoint {
-                            id: id.into(),
-                            version: if step == 0 { version - 1 } else { version },
-                            data: blob,
-                        },
-                    )
-                    .await,
+                _ => {
+                    endpoints
+                        .create_or_update_nexus_endpoint(
+                            version,
+                            &NexusEndpoint {
+                                id: id.into(),
+                                version: if step == 0 { version - 1 } else { version },
+                                data: blob,
+                            },
+                        )
+                        .await
+                }
             };
             let outcome = match result {
                 Ok(()) => "ok",
