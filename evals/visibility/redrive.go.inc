@@ -1,0 +1,79 @@
+// Runner-only client for the History RPCs used by a DLQ merge.
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	common "go.temporal.io/server/api/common/v1"
+	enums "go.temporal.io/server/api/enums/v1"
+	history "go.temporal.io/server/api/historyservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		panic("runner only")
+	}
+	// Queue V2 retains the last physical row even when the logical queue is empty.
+	if os.Args[1] == "depth" {
+		raw, err := hex.DecodeString(os.Args[2])
+		check(err)
+		var q persistence.Queue
+		check(proto.Unmarshal(raw, &q))
+		last, err := strconv.ParseInt(os.Args[3], 10, 64)
+		check(err)
+		if len(q.Partitions) != 1 || q.Partitions[0] == nil {
+			panic(q.String())
+		}
+		fmt.Println(last + 1 - q.Partitions[0].MinMessageId)
+		return
+	}
+	expected, err := strconv.ParseInt(os.Args[1], 10, 64)
+	check(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer conn.Close()
+	client := history.NewHistoryServiceClient(conn)
+	key := &common.HistoryDLQKey{TaskCategory: 4, SourceCluster: "active", TargetCluster: "active"}
+	req := &history.GetDLQTasksRequest{DlqKey: key, PageSize: 2}
+	page, err := client.GetDLQTasks(ctx, req, grpc.WaitForReady(true))
+	check(err)
+	if len(page.DlqTasks) != 1 {
+		panic(fmt.Sprintf("expected one visibility message, got %v", page))
+	}
+	entry := page.DlqTasks[0]
+	var task persistence.VisibilityTaskInfo
+	check(proto.Unmarshal(entry.Payload.Blob.Data, &task))
+	if entry.Payload.ShardId != 1 || task.TaskType != enums.TASK_TYPE_VISIBILITY_START_EXECUTION || task.TaskId != expected || task.WorkflowId != "wf" || task.RunId != os.Args[2] {
+		panic(task.String())
+	}
+	_, err = client.AddTasks(ctx, &history.AddTasksRequest{ShardId: 1, Tasks: []*history.AddTasksRequest_Task{{CategoryId: 4, Blob: entry.Payload.Blob}}})
+	check(err)
+	deleted, err := client.DeleteDLQTasks(ctx, &history.DeleteDLQTasksRequest{DlqKey: key, InclusiveMaxTaskMetadata: entry.Metadata})
+	check(err)
+	if deleted.MessagesDeleted != 1 {
+		panic(deleted.String())
+	}
+	page, err = client.GetDLQTasks(ctx, req)
+	check(err)
+	if len(page.DlqTasks) != 0 {
+		panic(page.String())
+	}
+	fmt.Printf("re-enqueued visibility task %d for %s and removed DLQ message %d\n", task.TaskId, task.RunId, entry.Metadata.MessageId)
+}
