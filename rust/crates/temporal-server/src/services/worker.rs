@@ -354,6 +354,15 @@ async fn build_global(
         Err(std::env::VarError::NotPresent) => global,
         Err(e) => return Err(e.to_string()),
     };
+    let global = match std::env::var("TEMPORAL_WORKER_MIGRATION_WAIT_CLUSTER") {
+        Ok(remote) => {
+            let scope = std::env::var("TEMPORAL_WORKER_MIGRATION_WATERMARK_NAMESPACE")
+                .map_err(|_| "migration waits require a watermark namespace".to_string())?;
+            global.with_migration_waits(&scope, &remote, shared.clients.history())?
+        }
+        Err(std::env::VarError::NotPresent) => global,
+        Err(e) => return Err(e.to_string()),
+    };
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_METADATA").as_deref() == Ok("1") {
         global.with_migration_metadata(temporal_worker::global::migration::Metadata::new(
             shared.namespaces.clone(),

@@ -236,3 +236,20 @@ async fn rejects_out_of_scope() {
     }
     assert_eq!(history.0.lock().unwrap().1, 0);
 }
+
+#[tokio::test]
+async fn scoped_waits_reject_other_targets_before_reading() {
+    let history = Arc::new(History::default());
+    let queues = crate::global::isolation::wait_queues(NS,history.clone());
+    assert_eq!(queues.len(),3);
+    for (queue,registry) in queues {
+        for name in registry.activity_names().filter(|name|name.ends_with("WaitReplication")) {
+            for (ns,remote) in [(NS,"other"),("other","remote")] {
+                let p=json!({"Namespace":ns,"RemoteCluster":remote,"ShardCount":1});
+                let result=registry.dispatch_for_test(context(queue,name),Some(value::single(value::json(&p)))).await.unwrap();
+                assert!(result.is_err());
+            }
+        }
+    }
+    assert_eq!(history.0.lock().unwrap().1,0);
+}

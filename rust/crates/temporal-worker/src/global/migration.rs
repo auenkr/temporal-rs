@@ -41,6 +41,7 @@ pub enum Reads {
 pub struct Bindings {
     pub(super) reads: Option<Reads>,
     pub(super) watermarks: Option<Arc<dyn Activities>>,
+    pub(super) waits: Option<Arc<dyn Activities>>,
     pub(super) metadata: Option<Arc<dyn Activities>>,
     pub(super) seed: Option<Arc<dyn Activities>>,
     pub(super) target: Option<Arc<dyn Activities>>,
@@ -84,6 +85,7 @@ impl Bindings {
         Ok(Self {
             reads: None,
             watermarks: None,
+            waits: None,
             metadata: None,
             seed: None,
             target: None,
