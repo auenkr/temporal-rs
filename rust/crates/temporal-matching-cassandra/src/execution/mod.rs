@@ -16,6 +16,7 @@ mod tasks;
 
 pub(super) struct Executions(pub(super) Arc<Session>);
 
+const DLQ:&str="shard_id=? AND type=5 AND namespace_id=10000000-6000-f000-f000-000000000000 AND workflow_id=? AND run_id=30000000-6000-f000-f000-000000000000 AND visibility_ts=946684800000";
 const CURRENT: Uuid = Uuid::from_u128(0x30000000_0000_f000_f000_000000000001);
 const KEY: &str = "shard_id=? AND type=1 AND namespace_id=? AND workflow_id=? AND run_id=? AND visibility_ts=946684800000 AND task_id=-10";
 const COLUMNS: &str = "shard_id,type,namespace_id,workflow_id,run_id,visibility_ts,task_id";
@@ -416,32 +417,36 @@ impl ExecutionStore for Executions {
         )
         .await
     }
-    async fn put_replication_task_to_dlq(&self, _: &PutReplicationTaskToDlqRequest) -> Result<()> {
-        Err(unsupported("replication DLQ"))
+    async fn put_replication_task_to_dlq(&self,r:&PutReplicationTaskToDlqRequest)->Result<()>{
+        self.0.query_unpaged("INSERT INTO executions (shard_id,type,namespace_id,workflow_id,run_id,visibility_ts,task_id,replication,replication_encoding) VALUES (?,5,10000000-6000-f000-f000-000000000000,?,30000000-6000-f000-f000-000000000000,946684800000,?,?,?)",
+            (r.shard_id,&r.source_cluster_name,r.task_id,&r.task_info.data,r.task_info.encoding_type.as_str())).await.map_err(unavailable)?;
+        Ok(())
     }
-    async fn get_replication_tasks_from_dlq(
-        &self,
-        _: &GetReplicationTasksFromDlqRequest,
-    ) -> Result<GetHistoryTasksResponse> {
-        Err(unsupported("replication DLQ"))
+    async fn get_replication_tasks_from_dlq(&self,r:&GetReplicationTasksFromDlqRequest)->Result<GetHistoryTasksResponse>{
+        let q=&r.request;
+        let args=vec![Int(q.shard_id),Text(r.source_cluster_name.clone()),BigInt(q.inclusive_min_task_key.task_id),BigInt(q.exclusive_max_task_key.task_id)];
+        let (result,next_page_token)=self.page(format!("SELECT task_id,replication,replication_encoding FROM executions WHERE {DLQ} AND task_id>=? AND task_id<?"),args,q.batch_size,&q.next_page_token).await?;
+        let rows=result.into_rows_result().map_err(unavailable)?;
+        let mut tasks=Vec::new();
+        for row in rows.rows::<(i64,Vec<u8>,String)>().map_err(unavailable)?{
+            let (id,data,encoding)=row.map_err(unavailable)?;
+            tasks.push(HistoryTask{key:Key::immediate(id),blob:DataBlob::from_row(data,&encoding)});
+        }
+        Ok(GetHistoryTasksResponse{tasks,next_page_token})
     }
-    async fn delete_replication_task_from_dlq(
-        &self,
-        _: &DeleteReplicationTaskFromDlqRequest,
-    ) -> Result<()> {
-        Err(unsupported("replication DLQ"))
+    async fn delete_replication_task_from_dlq(&self,r:&DeleteReplicationTaskFromDlqRequest)->Result<()>{
+        self.0.query_unpaged(format!("DELETE FROM executions WHERE {DLQ} AND task_id=?"),(r.request.shard_id,&r.source_cluster_name,r.request.task_key.task_id)).await.map_err(unavailable)?;
+        Ok(())
     }
-    async fn range_delete_replication_task_from_dlq(
-        &self,
-        _: &RangeDeleteReplicationTaskFromDlqRequest,
-    ) -> Result<()> {
-        Err(unsupported("replication DLQ"))
+    async fn range_delete_replication_task_from_dlq(&self,r:&RangeDeleteReplicationTaskFromDlqRequest)->Result<()>{
+        let q=&r.request;
+        self.0.query_unpaged(format!("DELETE FROM executions WHERE {DLQ} AND task_id>=? AND task_id<?"),(q.shard_id,&r.source_cluster_name,q.inclusive_min_task_key.task_id,q.exclusive_max_task_key.task_id)).await.map_err(unavailable)?;
+        Ok(())
     }
-    async fn is_replication_dlq_empty(
-        &self,
-        _: &GetReplicationTasksFromDlqRequest,
-    ) -> Result<bool> {
-        Err(unsupported("replication DLQ"))
+    async fn is_replication_dlq_empty(&self,r:&GetReplicationTasksFromDlqRequest)->Result<bool>{
+        // Go deliberately ignores the upper bound on this existence probe.
+        let rows=self.0.query_unpaged(format!("SELECT task_id FROM executions WHERE {DLQ} AND task_id>=? LIMIT 1"),(r.request.shard_id,&r.source_cluster_name,r.request.inclusive_min_task_key.task_id)).await.map_err(unavailable)?.into_rows_result().map_err(unavailable)?;
+        Ok(rows.rows_num()==0)
     }
     async fn append_history_nodes(&self, r: &AppendHistoryNodesRequest) -> Result<()> {
         self.append_node(r).await

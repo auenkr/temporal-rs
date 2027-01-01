@@ -48,6 +48,19 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "${{ inputs.shards }}" != "true" ]]; then cargo fmt -p temporal-matching-cassandra --check; fi
           test -z "$(gofmt -l ../evals/matching/testdata/cassandra/cluster_test.go)"
+      - if: inputs.shards
+        working-directory: rust
+        run: |
+          cargo fmt -p temporal-matching-cassandra
+          gofmt -w ../evals/history/testdata/cassandra/queue_test.go
+      - if: inputs.shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: formatted-cassandra
+          path: |
+            evals/history/testdata/cassandra/queue_test.go
+            rust/crates/temporal-matching-cassandra/src
+            rust/crates/temporal-matching-cassandra/examples
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -74,7 +87,7 @@ jobs:
           docker exec -i "$CASSANDRA" cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
       - if: inputs.shards
         working-directory: rust
-        run: cargo build --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff
+        run: cargo build --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff --example queue_handoff
       - name: Cross-read shard ownership and race conditional creation
         if: inputs.shards
         working-directory: go
@@ -86,12 +99,17 @@ jobs:
         env:
           RUST_EXECUTION: ${{ github.workspace }}/rust/target/debug/examples/execution_handoff
         run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/execution_test.go
+      - if: inputs.shards
+        working-directory: go
+        env:
+          RUST_QUEUES: ${{ github.workspace }}/rust/target/debug/examples/queue_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/queue_test.go
       - if: ${{ !cancelled() && inputs.shards }}
         working-directory: rust
         run: |
-          cargo clippy --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff -- -D warnings
+          cargo clippy --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff --example queue_handoff -- -D warnings
           cargo fmt -p temporal-matching-cassandra --check
-          test -z "$(gofmt -l ../evals/history/testdata/cassandra/shard_test.go ../evals/history/testdata/cassandra/execution_test.go)"
+          test -z "$(gofmt -l ../evals/history/testdata/cassandra/shard_test.go ../evals/history/testdata/cassandra/execution_test.go ../evals/history/testdata/cassandra/queue_test.go)"
       - if: ${{ !cancelled() && inputs.shards }}
         working-directory: rust
         env:

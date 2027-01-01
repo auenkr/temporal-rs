@@ -23,10 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     let factory = CassandraFactory::with_cluster(session, "alpha");
     factory.new_execution_store()?;
-    assert!(matches!(
-        factory.new_queue_v2(),
-        Err(PersistenceError::Unimplemented(_))
-    ));
+    factory.new_queue_v2()?;
     let store = factory.new_shard_store()?;
     assert_eq!(store.cluster_name(), "alpha");
     let manager = ShardManager::new(store.clone(), Calls::default());

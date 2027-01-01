@@ -58,7 +58,7 @@ impl DataStoreFactory for CassandraFactory {
         Ok(self.store(Schema::Classic))
     }
     fn new_queue_v2(&self) -> Result<Arc<dyn QueueV2>> {
-        Err(unsupported("queue v2"))
+        Ok(Arc::new(queue_v2::Queues(self.session.clone())))
     }
     fn new_cluster_metadata_store(&self) -> Result<Arc<dyn ClusterMetadataStore>> {
         Ok(Arc::new(cluster::CassandraCluster::new(
