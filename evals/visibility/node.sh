@@ -89,6 +89,10 @@ pg_primary -c "CREATE TABLE schema_version (version_partition int, db_name text,
 pg_history -q -f go/schema/postgresql/v12/temporal/schema.sql
 schema_version=$(ls -d go/schema/postgresql/v12/temporal/versioned/v* | sort -V | tail -1)
 pg_history -c "CREATE TABLE schema_version (version_partition int, db_name text, curr_version text); INSERT INTO schema_version VALUES (0, 'history_eval', '${schema_version##*/v}')"
+pg_history -c 'CREATE DATABASE partial_seed TEMPLATE history_eval'
+PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d partial_seed -c "UPDATE schema_version SET db_name='partial_seed'"
+(cd rust && PARTIAL_SEED=1 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
+  shard::tests::queues::elasticsearch_history::seed_pending_visibility -- --exact --nocapture | tee ../results/partial-seed.log)
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
   shard::tests::queues::elasticsearch_history::seed_pending_visibility -- --exact --nocapture | tee ../results/history-seed.log)
 pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' >results/pending.ids
@@ -111,17 +115,19 @@ FOR EACH ROW EXECUTE FUNCTION reject_visibility();
 SQL
 (cd rust && BOTH_STORES_DOWN=1 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::unavailable -- --exact --nocapture 2>&1 | tee ../results/history-both-down.log)
-grep -F 'both tasks retained' results/history-both-down.log
+grep -F 'all tasks retained' results/history-both-down.log
 test "$(pg_primary -Atc 'SELECT last_value FROM rejected_writes')" -ge 2
 test "$(pg_primary -Atc 'SELECT count(*) FROM executions_visibility')" -eq 0
 pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' | diff -u results/pending.ids -
 both_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
 test "$both_range" -gt "$seed_range"
+(cd rust && HANDOFF_DB=partial_seed RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+  elasticsearch_service::prepare_partial_namespace -- --exact --nocapture 2>&1 | tee ../results/partial-namespace.log)
 pg_primary -c 'DROP TRIGGER reject_visibility ON executions_visibility'
 
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::unavailable -- --exact --nocapture 2>&1 | tee ../results/history-outage.log)
-grep -F 'both tasks retained' results/history-outage.log
+grep -F 'all tasks retained' results/history-outage.log
 pg_primary -Atc 'SELECT _version FROM executions_visibility WHERE status=1 ORDER BY _version' >results/primary.ids
 diff -u results/pending.ids results/primary.ids
 pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' | diff -u results/pending.ids -

@@ -69,14 +69,14 @@ def clone(source, name):
     sql(name, f"UPDATE schema_version SET db_name='{name}'")
 
 
-def es(path, body=None):
+def es(path, body=None, missing=False):
     conn = http.client.HTTPConnection('127.0.0.1', 19200, timeout=15)
     try:
         conn.request('GET' if body is None else 'PUT', path, None if body is None else json.dumps(body),
                      {'Content-Type': 'application/json'})
         response = conn.getresponse()
         data = json.loads(response.read())
-        assert response.status == 200, data
+        assert response.status == (404 if missing else 200), data
         return data
     finally:
         conn.close()
@@ -95,6 +95,8 @@ def state(db):
       FROM shards WHERE shard_id=1""").split('|')
     depth = 0
     if last:
+        if db.startswith("partial_") and last != "0":
+            assert last == "1", (db, last)
         depth = int(subprocess.check_output([tmp / 'visibility-redrive', 'depth', metadata, last]))
     return int(owner), int(pending), depth
 
@@ -138,9 +140,17 @@ def services(config, log, *names):
     assert proc.returncode == 0, (proc.returncode, log.name)
 
 
+def merge_env(db, phase):
+    env = dict(ADMIN_MERGE='1' if db.startswith(('admin_', 'partial_')) else '0')
+    if db.startswith('partial_'):
+        env.update(PARTIAL_PATH=str(results / db), PARTIAL_TASKS=json.dumps(failures),
+                   PARTIAL_START='0' if phase == 'redrive' else '1')
+    return env
+
+
 def go_owner(db, index, phase, log, previous, expected):
     config = go_config(db, index, phase)
-    admin = phase == 'redrive' and db.startswith('admin_')
+    admin = phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_'))
     names = ['history', 'matching', 'frontend', 'worker'] if admin else ['history']
     with services(config, log, *names) as proc:
         redriven = False
@@ -148,12 +158,12 @@ def go_owner(db, index, phase, log, previous, expected):
         while time.monotonic() < deadline:
             assert proc.poll() is None, f'Go History exited, see {log.name}'
             owner, pending, dlq = state(db)
-            if phase == 'redrive' and owner > previous and not redriven:
-                assert dlq == 1 and not (fixture_items() if admin else items)
+            if phase in ('redrive', 'remaining') and owner > previous and not redriven:
+                assert dlq == expected[1] + 1 and not (fixture_items() if admin else items)
                 assert admin or pending == 0
                 subprocess.run([tmp / 'visibility-redrive', bad_version, bad.split('~')[1]],
                                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=100,
-                               env=dict(os.environ, ADMIN_MERGE='1' if admin else '0'))
+                               env=dict(os.environ, **merge_env(db, phase)))
                 redriven = True
                 continue
             if owner > previous and (pending, dlq) == expected and (phase != 'reject' or len(items) >= 3):
@@ -166,7 +176,7 @@ def go_owner(db, index, phase, log, previous, expected):
 
 
 def fixture_items():
-    return [item for item in items if item[0] in (good, bad)]
+    return [item for item in items if item[0] in (good, bad, neighbor, *failures)]
 
 
 def run(language, index, phase, expected, handoff=None):
@@ -181,7 +191,7 @@ def run(language, index, phase, expected, handoff=None):
             env = dict(os.environ, SINGLE_HISTORY='1', RUST_MIN_STACK='16777216')
             if handoff:
                 env['HANDOFF_DB'] = handoff
-            if phase == 'redrive':
+            if phase in ('redrive', 'remaining'):
                 env.update(REDRIVE_TASK=bad_version, REDRIVE_RUN=bad.split('~')[1])
             if phase == 'reject':
                 env['MAPPING_REJECT'] = '1'
@@ -189,8 +199,8 @@ def run(language, index, phase, expected, handoff=None):
                 env['MAPPING_DLQ'] = '1'
             test = 'settled' if phase.endswith('settled') else 'recover'
             companion = nullcontext()
-            if phase == 'redrive' and db.startswith('admin_'):
-                env['ADMIN_MERGE'] = '1'
+            if phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_')):
+                env.update(merge_env(db, phase))
                 companion = services(go_config(db, index, phase), log, 'matching', 'frontend', 'worker')
             with companion:
                 subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
@@ -201,6 +211,18 @@ def run(language, index, phase, expected, handoff=None):
     if db.startswith('admin_') and phase in ('redrive', 'settled'):
         items[:] = fixture_items()
     assert owner > before and (pending, dlq) == expected
+    if db.startswith('partial_'):
+        if phase == 'dlq':
+            assert items.count((neighbor, 201, None)) == 1 and len(items) == 5
+            for doc in failures:
+                assert items.count((doc, 400, 'mapper_parsing_exception')) == 2
+        elif phase == 'settled':
+            assert not fixture_items()
+        else:
+            order = json.loads((results / f'{db}.json').read_text())
+            assert set(order) == set(failures)
+            assert fixture_items() == [(order[int(phase == 'remaining')], 201, None)]
+        return phase, pending, dlq
     if phase.endswith('settled'):
         assert not items
     elif phase in ('repair', 'redrive'):
@@ -263,6 +285,39 @@ def replace_owner(first, second, prefix='handoff'):
     return trace
 
 
+def partial_merge(first, second):
+    db = f'partial_{first}_{second}'
+    index = 'temporal_visibility_v1_eval_' + db
+    clone('partial_seed', db)
+    sql(db, 'TRUNCATE cluster_membership')
+    es('/' + index, {'mappings': mapping(False)})
+    trace = [run(first, index, 'dlq', (0, 2), db)]
+    peer = es(f'/{index}/_doc/{neighbor}')
+    assert peer['_version'] == seed[neighbor]
+    es('/' + index + '/_mapping', mapping(True))
+    repaired = {}
+    for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
+        trace.append(run(owner, index, phase, (0, depth), db))
+        order = json.loads((results / f'{db}.json').read_text())
+        doc = order[1-depth]
+        hit = es(f'/{index}/_doc/{doc}')
+        assert hit['_version'] > failures[doc]
+        assert hit['_source']['VisibilityTaskKey'] == f"1~{hit['_version']}"
+        assert hit['_source']['WorkflowId'] == doc.split('~')[0]
+        repaired[doc] = hit
+        assert es(f'/{index}/_doc/{neighbor}') == peer
+        if depth:
+            assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
+    trace.append(run(first, index, 'settled', (0, 0), db))
+    for doc, hit in {neighbor: peer, **repaired}.items():
+        assert es(f'/{index}/_doc/{doc}') == hit
+    return trace
+
+
+seed = {doc: int(task) for doc, task in (row.split() for row in (results / 'partial.ids').read_text().splitlines())}
+neighbor, = [doc for doc in seed if doc.startswith('123~')]
+failures = {doc: task for doc, task in seed.items() if doc != neighbor}
+assert len(failures) == 2
 good_version, bad_version = (results / 'pending.ids').read_text().splitlines()
 good, bad = sql('visibility_eval', "SELECT workflow_id || '~' || trim(run_id) FROM executions_visibility ORDER BY _version").splitlines()
 with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder:
@@ -280,5 +335,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go')]:
             assert replace_owner(first, second, 'admin') == baseline
         print('AdminService merge handoff parity', baseline)
+        baseline = partial_merge('go', 'go')
+        for first, second in [('go', 'rust'), ('rust', 'go')]:
+            assert partial_merge(first, second) == baseline
+        print('Bounded AdminService merge handoff parity', baseline)
     finally:
         recorder.shutdown()

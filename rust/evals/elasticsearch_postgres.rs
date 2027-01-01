@@ -2,9 +2,15 @@
 impl Run {
     pub(super) async fn postgres_run() -> Self {
         use temporal_persistence::{sql::SqlFactory, store::DataStoreFactory};
+        let partial = std::env::var_os("PARTIAL_SEED").is_some();
         let sql = temporal_config::Sql {
             plugin_name: "postgres12".into(),
-            database_name: "history_eval".into(),
+            database_name: if partial {
+                "partial_seed"
+            } else {
+                "history_eval"
+            }
+            .into(),
             user: "postgres".into(),
             password: "disposable".into(),
             connect_addr: "127.0.0.1:5432".into(),
@@ -47,7 +53,10 @@ impl Run {
             polls: 0,
         };
         {
-            for id in ["123", "wf"] {
+            for id in ["123", "wf", "other"]
+                .into_iter()
+                .take(if partial { 3 } else { 2 })
+            {
                 let started = Box::pin(run.api.start_workflow_execution(
                     api::StartWorkflowExecutionRequest {
                         namespace_id: LOCAL_NS.into(),
@@ -72,7 +81,24 @@ impl Run {
             }
         }
         let tasks = run.persisted(Category::VISIBILITY).await;
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), if partial { 3 } else { 2 });
+        if partial {
+            let rows = tasks
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{}~{} {}\n",
+                        t.workflow_key.workflow_id, t.workflow_key.run_id, t.task_id
+                    )
+                })
+                .collect::<String>();
+            std::fs::write(
+                std::path::PathBuf::from(std::env::var_os("NODE_RESULTS").unwrap())
+                    .join("partial.ids"),
+                rows,
+            )
+            .unwrap();
+        }
         let wf = tasks
             .iter()
             .find(|t| t.workflow_key.workflow_id == "wf")
