@@ -290,3 +290,113 @@ or excluded target. Fresh run IDs determine ordering within each store.
 No Rust discrepancy surfaced. The target writer used Go Frontend. The
 listing retries switched both services sequentially on private queues and
 captured files only, without replication delivery.
+
+## Completed workflows written through Rust Frontend and Rust History
+
+At `740d57273`, dispatch `migration_mysql_completed_history_ties` and
+`migration_postgres_completed_history_ties` sequentially. Both executable
+paths are checked before the private Go SDK worker creates workflows.
+Pinned Go Frontend and History run the excluded control. Rust Frontend and
+History then run six selected workflows with an actual TransformSeed activity.
+Matching and SDK workers stay Go. Eager activity execution is disabled.
+
+| Backend | Actions | Rust writer Frontend / History PIDs | Recovery History PIDs Go → Rust → Go |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53059781209](https://github.com/auenkr/temporal-rs/actions/runs/53059781209) | 7218 / 7136 | 7244 → 7462 → 7650 |
+| PostgreSQL 17.5 | [53060541273](https://github.com/auenkr/temporal-rs/actions/runs/53060541273) | 7352 / 7254 | 7414 → 7711 → 8002 |
+
+Each Rust run matched the Go control's 11 event types in order, activity ID,
+and encoded workflow input, activity input, activity output and completion
+result. Each payload was independently checked against its expected binary
+value, including NUL and 0xff. The probe verifies the actual run and workflow
+IDs, task queue, activity attempt and event references for each run.
+
+All 36 post-retry reads matched deterministic serialization of the same
+run's complete pre-handoff History protobuf. This measures persisted events
+as returned by the API, without comparing physical SQL blob encodings.
+Each backend produced six identical capture files in tied visibility order
+with no duplicate targets. No Rust discrepancy surfaced. The workflow
+uses private queues and file capture only. No replication delivery occurs.
+
+## Rust Matching alongside Rust Frontend and History
+
+At `f0daa9911`, run `migration_mysql_matching_completed_history_ties` and
+`migration_postgres_matching_completed_history_ties` sequentially. The worker
+uses private namespace-specific queues. After the Go control worker exits,
+replace Matching, History and Frontend in that order, checking executable
+identity before polling. After Rust seed completion, restore Go in reverse
+order. Repeat those sequential replacements during the interrupted listings.
+
+| Backend | Actions | Rust writer Frontend / History / Matching PIDs | Matching recovery Go → Rust → Go |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53061486096](https://github.com/auenkr/temporal-rs/actions/runs/53061486096) | 7880 / 7813 / 7798 | 8000 → 8171 → 8466 |
+| PostgreSQL 17.5 | [53062230174](https://github.com/auenkr/temporal-rs/actions/runs/53062230174) | 7744 / 7624 / 7609 | 7934 → 8218 → 8669 |
+
+On each backend, Go SDK interceptors counted nonempty poll replies by run
+and workflow task started event ID or activity ID. The activity handler
+counted invocations independently. After worker shutdown the exact expected
+map matched, with two workflow tasks, one activity delivery and one execution
+per run for the Go control and all six Rust seeds. The 11-event sequence
+and four binary payloads matched Go. All 18 recovered histories per store
+matched the Rust originals, and all six ordered capture files per store
+were identical. No Rust discrepancy surfaced. Delivery counts cover the
+seed workers' polling lifetime. The listing probe separately expects the
+intentional page-two timeout and retry. No shared polling or replication
+delivery was used.
+
+## In-flight handoff after durable scheduling and before pickup
+
+At `ea75a87c8`, dispatch `migration_mysql_inflight` and
+`migration_postgres_inflight` sequentially. Each disposable cluster first
+runs an uninterrupted pinned Go control. A workflow-only Go SDK worker on a
+private queue then records event 5 (ActivityTaskScheduled) with eager pickup
+disabled. After the worker stops, the probe reads `tasks` and `tasks_v2`
+for that queue and decodes AllocatedTaskInfo. Exactly one row must match
+the workflow ID, run ID and scheduled event ID before any replacement.
+The first process received one workflow task and no activity deliveries.
+
+| Store | Actions | Go → Rust run | Rust → Go run |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53063403693](https://github.com/auenkr/temporal-rs/actions/runs/53063403693) | 01a2ceb2-101c-7323-af48-53089d128b99 | 91c6305c-e382-4244-b278-abbd49301018 |
+| PostgreSQL 17.5 | [53063979785](https://github.com/auenkr/temporal-rs/actions/runs/53063979785) | 01a2ceb6-68a2-7dea-a47b-d16b7020e865 | 6a15bd64-b877-4227-a965-31c0607534c3 |
+
+Matching, History and Frontend switch one at a time toward Rust and in
+reverse order toward Go. The driver checks all three executables before
+starting a fresh worker. It attaches by original run ID without starting
+another workflow. All four runs preserved the first five events and matched
+the Go control's 11-event sequence, activity ID and four binary payloads.
+Each replacement worker received one activity on attempt one, executed it
+once and received one final workflow task. Each history contained one
+activity completion and one workflow completion. The artifact retains
+`.run`, `.before.pb` and `.after.pb` per direction. No lost task, duplicate
+delivery or Rust discrepancy surfaced. This covers graceful replacement
+before pickup, excluding recovery of an already executing activity.
+
+## Live activity heartbeat across three-service handoffs
+
+At `90b1751b4`, dispatch `migration_mysql_heartbeat_inflight` and
+`migration_postgres_heartbeat_inflight` sequentially. The original `_inflight`
+selectors still test an unpolled activity. Each new job runs a pinned Go
+control on its own queue, then keeps one SDK process and activity invocation
+alive per direction. The activity records binary progress and blocks. A
+ready marker follows observation of the started activity and its heartbeat
+in DescribeWorkflowExecution. The driver replaces the three services one
+at a time, verifies the replacement executables and releases the SDK probe.
+Before allowing completion, the probe reads the same run through the new
+owner and checks the heartbeat bytes, heartbeat and start timestamps,
+worker identity, activity ID, started state and attempt one. No heartbeat
+is reissued to populate the replacement. The token stays in memory.
+
+| Backend | Actions | Go → Rust run | Rust → Go run |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53064926859](https://github.com/auenkr/temporal-rs/actions/runs/53064926859) | 01a2cec0-dfaa-7c7c-a06f-8dceb7d6b8e8 | 935abc89-bf98-4d04-8a57-b87238723a3c |
+| PostgreSQL 17.5 | [53065849601](https://github.com/auenkr/temporal-rs/actions/runs/53065849601) | 01a2cec5-ff1c-7eb8-a92c-3e5e775cd954 | e6f90dfd-062c-4006-b6ff-7c18e313e309 |
+
+All four swaps retained the poll token through the SDK handler and successful
+completion RPC. Each run had two workflow task deliveries, one activity
+delivery, one invocation and one successful completion. Every event visible
+before replacement was protobuf-equal in the final history. All 11 event
+types in order, the activity ID and four encoded payloads matched Go. The
+artifact retains complete histories. Independent runs have their own IDs
+and times. No Rust discrepancy surfaced. This covers graceful handoff with
+a live worker inside the heartbeat timeout, excluding worker loss or expiry.

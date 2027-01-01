@@ -38,7 +38,10 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 		rows  []migrationTarget
 		token []byte
 	}
+	inflight := os.Getenv("MIGRATION_INFLIGHT") == "true"
 	ties := os.Getenv("MIGRATION_TIES") == "true"
+	var held heldMigration
+	defer held.cancel()
 	var first page
 	var baseline []migrationTarget
 	expected := map[string]string{}
@@ -47,8 +50,11 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	for phase, impl := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if phase > 0 {
 			roles := []string{"frontend"}
-			if os.Getenv("MIGRATION_HISTORY") == "true" {
+			if inflight || os.Getenv("MIGRATION_HISTORY") == "true" {
 				roles = []string{"history", "frontend"}
+				if inflight || os.Getenv("MIGRATION_MATCHING") == "true" {
+					roles = []string{"matching", "history", "frontend"}
+				}
 				if impl == cluster.Go {
 					slices.Reverse(roles)
 				}
@@ -58,6 +64,8 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 				swap := c.SwapNamespaceFrontend
 				if role == "history" {
 					swap = c.SwapHistory
+				} else if role == "matching" {
+					swap = c.SwapMatching
 				}
 				if err := swap(ctx, impl); err != nil {
 					return fmt.Errorf("migration %s to %s: %w", role, impl, err)
@@ -112,96 +120,29 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := wait(query, 0); err != nil {
 				return err
 			}
-			reverse := os.Getenv("MIGRATION_REVERSE") == "true"
-			var input, details *commonpb.Payloads
-			var identity string
-			if reverse {
-				identity = "migration-writer-" + ns
-				payload := func(label string) *commonpb.Payloads {
-					return &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte(label + "\x00\xff" + ns)}}}
-				}
-				input, details = payload("start"), payload("terminate")
-			}
-			// Close the excluded control under Go before Rust writes the selected runs.
-			order := []int{0, 1, 2, 3, 4, 5, 6}
-			if reverse {
-				order = []int{6, 0, 1, 2, 3, 4, 5}
-			}
-			for _, i := range order {
-				if reverse && i == 0 {
-					if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
-						return err
-					}
-				}
-				id, kind := fmt.Sprintf("migration-%d", i), "MigrationSeed"
-				if ties {
-					id = fmt.Sprintf("migration-%d", [...]int{5, 1, 4, 2, 0, 3, 6}[i])
-				}
-				if i == 6 {
-					kind = "ExcludedSeed"
-				}
-				started, err := api.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
-					Namespace: ns, WorkflowId: id, RequestId: uuid.NewString(), Input: input, Identity: identity,
-					WorkflowType: &commonpb.WorkflowType{Name: kind}, TaskQueue: &taskqueuepb.TaskQueue{Name: "unpolled-migration"},
-					WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
-				})
-				if err != nil {
-					return err
-				}
-				if i != 6 {
-					expected[id] = started.RunId
-				} else if !reverse {
-					continue
-				}
-				if ties || i%2 == 0 {
-					_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, Reason: "migration fixture", Details: details, Identity: identity})
-					if err != nil {
-						return err
-					}
-				}
-				if reverse {
-					h, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}})
-					if err != nil {
-						return err
-					}
-					events := h.GetHistory().GetEvents()
-					if len(events) != 3 || len(h.NextPageToken) != 0 || events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
-						return fmt.Errorf("unexpected writer history for %s: %v", id, h)
-					}
-					start, end := events[0].GetWorkflowExecutionStartedEventAttributes(), events[2].GetWorkflowExecutionTerminatedEventAttributes()
-					if start.GetWorkflowId() != id || start.GetOriginalExecutionRunId() != started.RunId || start.GetWorkflowType().GetName() != kind || start.GetIdentity() != identity || end.GetIdentity() != identity || end.GetReason() != "migration fixture" || !proto.Equal(start.GetInput(), input) || !proto.Equal(end.GetDetails(), details) {
-						return fmt.Errorf("writer payload or identity mismatch for %s: %v", id, h)
-					}
-					if i != 6 {
-						dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
-						if err := os.MkdirAll(dir, 0700); err != nil {
-							return err
-						}
-						data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(h.History)
-						if err != nil {
-							return err
-						}
-						if err := os.WriteFile(filepath.Join(dir, "rust-writer-"+started.RunId+".pb"), data, 0600); err != nil {
-							return err
-						}
-						fmt.Printf("Migration Rust writer verified pid=%d workflow=%s run=%s\n", c.PIDs()["history"], id, started.RunId)
-					}
-				}
-			}
-			if err := wait("", 7); err != nil {
+		}
+		if inflight {
+			if err := conn.Close(); err != nil {
 				return err
 			}
-			terminated := 3
-			if ties {
-				terminated = 6
-			}
-			if err := wait(query+" AND ExecutionStatus = 'Terminated'", int64(terminated)); err != nil {
+			if err := inflightMigrationPhase(ctx, c, ns, impl, phase, &held); err != nil {
 				return err
 			}
-			if reverse {
-				if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+			continue
+		}
+		if phase == 0 {
+			if os.Getenv("MIGRATION_COMPLETED") == "true" {
+				if err := completedMigrationSeeds(ctx, c, ns, expected); err != nil {
 					return err
 				}
+				if err := wait("", 7); err != nil {
+					return err
+				}
+				if err := wait(query+" AND ExecutionStatus = 'Completed'", 6); err != nil {
+					return err
+				}
+			} else if err := terminatedMigrationSeeds(ctx, c, ns, expected, api, wait, query, ties); err != nil {
+				return err
 			}
 			if ties {
 				desc, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
@@ -486,6 +427,265 @@ WHERE namespace_id='%s' AND workflow_id='%s' AND run_id='%s' AND workflow_type_n
 	cmd.Stdin = strings.NewReader(sql.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("tie visibility timestamps: %w: %s", err, out)
+	}
+	return nil
+}
+
+func terminatedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string, expected map[string]string, api wf.WorkflowServiceClient, wait func(string, int64) error, query string, ties bool) error {
+	reverse := os.Getenv("MIGRATION_REVERSE") == "true"
+	var input, details *commonpb.Payloads
+	var identity string
+	if reverse {
+		identity = "migration-writer-" + ns
+		payload := func(label string) *commonpb.Payloads {
+			return &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte(label + "\x00\xff" + ns)}}}
+		}
+		input, details = payload("start"), payload("terminate")
+	}
+	// Close the excluded control under Go before Rust writes the selected runs.
+	order := []int{0, 1, 2, 3, 4, 5, 6}
+	if reverse {
+		order = []int{6, 0, 1, 2, 3, 4, 5}
+	}
+	for _, i := range order {
+		if reverse && i == 0 {
+			if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+				return err
+			}
+		}
+		id, kind := fmt.Sprintf("migration-%d", i), "MigrationSeed"
+		if ties {
+			id = fmt.Sprintf("migration-%d", [...]int{5, 1, 4, 2, 0, 3, 6}[i])
+		}
+		if i == 6 {
+			kind = "ExcludedSeed"
+		}
+		started, err := api.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+			Namespace: ns, WorkflowId: id, RequestId: uuid.NewString(), Input: input, Identity: identity,
+			WorkflowType: &commonpb.WorkflowType{Name: kind}, TaskQueue: &taskqueuepb.TaskQueue{Name: "unpolled-migration"},
+			WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
+		})
+		if err != nil {
+			return err
+		}
+		if i != 6 {
+			expected[id] = started.RunId
+		} else if !reverse {
+			continue
+		}
+		if ties || i%2 == 0 {
+			_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, Reason: "migration fixture", Details: details, Identity: identity})
+			if err != nil {
+				return err
+			}
+		}
+		if reverse {
+			h, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}})
+			if err != nil {
+				return err
+			}
+			events := h.GetHistory().GetEvents()
+			if len(events) != 3 || len(h.NextPageToken) != 0 || events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+				return fmt.Errorf("unexpected writer history for %s: %v", id, h)
+			}
+			start, end := events[0].GetWorkflowExecutionStartedEventAttributes(), events[2].GetWorkflowExecutionTerminatedEventAttributes()
+			if start.GetWorkflowId() != id || start.GetOriginalExecutionRunId() != started.RunId || start.GetWorkflowType().GetName() != kind || start.GetIdentity() != identity || end.GetIdentity() != identity || end.GetReason() != "migration fixture" || !proto.Equal(start.GetInput(), input) || !proto.Equal(end.GetDetails(), details) {
+				return fmt.Errorf("writer payload or identity mismatch for %s: %v", id, h)
+			}
+			if i != 6 {
+				dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					return err
+				}
+				data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(h.History)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(dir, "rust-writer-"+started.RunId+".pb"), data, 0600); err != nil {
+					return err
+				}
+				fmt.Printf("Migration Rust writer verified pid=%d workflow=%s run=%s\n", c.PIDs()["history"], id, started.RunId)
+			}
+		}
+	}
+	if err := wait("", 7); err != nil {
+		return err
+	}
+	terminated := 3
+	if ties {
+		terminated = 6
+	}
+	if err := wait(query+" AND ExecutionStatus = 'Terminated'", int64(terminated)); err != nil {
+		return err
+	}
+	if reverse {
+		if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func completedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string, expected map[string]string) error {
+	dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	matching := os.Getenv("MIGRATION_MATCHING") == "true"
+	roles := []string{"frontend", "history"}
+	if matching {
+		roles = append(roles, "matching")
+	}
+	for _, writer := range []string{cluster.Go, cluster.Rust} {
+		if writer == cluster.Rust {
+			if matching {
+				if err := c.SwapMatching(ctx, cluster.Rust); err != nil {
+					return err
+				}
+			}
+			if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+				return err
+			}
+			if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
+				return err
+			}
+		}
+		pids := c.PIDs()
+		binary := os.Getenv("GO_SERVER")
+		if writer == cluster.Rust {
+			binary = os.Getenv("NAMESPACE_FRONTEND")
+		}
+		want, err := os.Stat(binary)
+		if err != nil {
+			return err
+		}
+		for _, role := range roles {
+			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pids[role]))
+			if err != nil || !os.SameFile(want, actual) {
+				return fmt.Errorf("unexpected %s %s pid %d", writer, role, pids[role])
+			}
+		}
+		fmt.Printf("Migration completed seed writer=%s frontend=%d history=%d matching=%d\n", writer, pids["frontend"], pids["history"], pids["matching"])
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+writer)
+		out, err := cmd.CombinedOutput()
+		fmt.Print(string(out))
+		if err != nil {
+			return fmt.Errorf("%s completed seeds: %w", writer, err)
+		}
+	}
+	if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+		return err
+	}
+	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	if matching {
+		if err := c.SwapMatching(ctx, cluster.Go); err != nil {
+			return err
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "completed.json"))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, &expected)
+}
+
+// Verify all three owners before polling or releasing a held activity.
+func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl string, phase int, held *heldMigration) error {
+	dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	binary := os.Getenv("GO_SERVER")
+	if impl == cluster.Rust {
+		binary = os.Getenv("NAMESPACE_FRONTEND")
+	}
+	want, err := os.Stat(binary)
+	if err != nil {
+		return err
+	}
+	pids := c.PIDs()
+	for _, role := range []string{"frontend", "history", "matching"} {
+		actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pids[role]))
+		if err != nil || !os.SameFile(want, actual) {
+			return fmt.Errorf("unexpected %s %s pid %d", impl, role, pids[role])
+		}
+	}
+	fmt.Printf("Inflight owner=%s frontend=%d history=%d matching=%d\n", impl, pids["frontend"], pids["history"], pids["matching"])
+	if os.Getenv("MIGRATION_HEARTBEAT") == "true" {
+		return held.phase(ctx, dir, ns, impl, phase)
+	}
+	stages := [][]string{{"control", "pause-go-rust"}, {"finish-go-rust", "pause-rust-go"}, {"finish-rust-go"}}
+	for _, stage := range stages[phase] {
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
+		out, err := cmd.CombinedOutput()
+		fmt.Print(string(out))
+		if err != nil {
+			return fmt.Errorf("inflight %s: %w", stage, err)
+		}
+	}
+	return nil
+}
+
+// The SDK process owns its token throughout. Only readiness and release markers
+// cross the process boundary, after the pending heartbeat has been observed.
+type heldMigration struct {
+	cmd  *exec.Cmd
+	done chan error
+	gate string
+}
+
+func (h *heldMigration) cancel() {
+	if h.cmd != nil {
+		_ = h.cmd.Process.Kill()
+		<-h.done
+	}
+}
+
+func (h *heldMigration) phase(ctx context.Context, dir, ns, impl string, phase int) error {
+	if phase > 0 {
+		if err := os.WriteFile(h.gate+".release", nil, 0600); err != nil {
+			return err
+		}
+		err := <-h.done
+		h.cmd = nil
+		if err != nil || phase == 2 {
+			return err
+		}
+	}
+	for _, stage := range [][]string{{"control", "go-rust"}, {"rust-go"}}[phase] {
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=150s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stdout
+		if stage == "control" {
+			if err := cmd.Run(); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		h.cmd, h.done, h.gate = cmd, make(chan error, 1), filepath.Join(dir, ns+"-"+stage)
+		go func() { h.done <- cmd.Wait() }()
+		for {
+			select {
+			case err := <-h.done:
+				h.cmd = nil
+				return fmt.Errorf("%s exited before heartbeat: %v", stage, err)
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				if _, err := os.Stat(h.gate + ".ready"); err == nil {
+					return nil
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }
