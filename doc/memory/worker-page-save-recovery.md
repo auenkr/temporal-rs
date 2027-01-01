@@ -231,3 +231,34 @@ and lost-acknowledgement cases, both Frontends yielded three confirmed and
 one unknown before restoration, then four confirmed and zero unknown. Six
 remaining and one external stayed fixed. All fifteen histories agreed, with
 no reader mutation or additional Worker dispatch. No runtime fix was needed.
+
+## Cross-Frontend History continuations
+
+`cross_frontend_history` defaults off and implies the paged and ambiguous
+fixtures for both oversized cases. This mode uses three successive Frontend
+processes with unchanged Worker, History and Matching PIDs. The initial Go
+reader saves only the interrupted prefix and token for the original target.
+The Rust reader obtains its own interrupted prefix and resumes Go's token.
+A fresh Go Frontend then serves the remainder of Rust's read. Readers use
+identical namespace, workflow ID, original run ID, filter and page size.
+There is no fallback to an initial read or the newer run.
+
+Each source directory holds the prefix and the assembled history for the
+read it initiated. `issued.json` and `consumed.json` record a digest of the
+opaque token and the latter identifies the destination. The synthetic client
+passes each token in a temporary mode-0600 file and removes it on import.
+Never infer cross-Frontend support by comparing independently issued tokens.
+Validate the actual continuation, contiguous events and exhausted token
+against the complete pre-reuse snapshot. These checks concern a closed run
+with stable Go History and the same external fence. They do not cover an
+active run, History replacement or token lifetime across upgrades.
+
+[Run 53087934965](https://github.com/auenkr/temporal-rs/actions/runs/53087934965)
+passed at `3e3b678106bb692d9af822d9692a4b47decfeffa`. For rollback and lost
+acknowledgement, Rust consumed Go's token and Go consumed Rust's token.
+All four reads resumed after event two and ended at `[2, 3, 4, 6, 7, 9, 9]`
+with cancellation event five on page four. Each interrupted report kept one
+unknown and three confirmed. Recovery yielded four confirmed, zero unknown,
+six remaining and one external. All fifteen histories matched, including
+the original and replacement as separate runs. The read allowlist and four
+Worker dispatches held. No Rust compatibility change was warranted.
