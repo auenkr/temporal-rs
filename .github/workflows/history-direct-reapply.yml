@@ -40,7 +40,7 @@ on:
       nexus_rejections:
         type: choice
         description: Compare Nexus command failures, optionally with worker delivery
-        options: ['false', 'true', delivery]
+        options: ['false', 'true', delivery, delivery-cross]
         default: 'false'
       child_pre:
         type: boolean
@@ -117,7 +117,7 @@ jobs:
       matrix:
         child_version: ${{ fromJSON(inputs.child_swap && inputs.child_versions && (inputs.child_auto && '["auto","targeted"]' || '["targeted"]') || '[""]') }}
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON((inputs.nexus_rejections == 'delivery' || inputs.external_reset || inputs.child_network || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((startsWith(inputs.nexus_rejections, 'delivery') || inputs.external_reset || inputs.child_network || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -147,8 +147,9 @@ jobs:
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
-      REAPPLY_NEXUS_REJECTIONS: ${{ inputs.nexus_rejections == 'true' || inputs.nexus_rejections == 'delivery' }}
-      REAPPLY_NEXUS_DELIVERY: ${{ inputs.nexus_rejections == 'delivery' }}
+      REAPPLY_NEXUS_REJECTIONS: ${{ inputs.nexus_rejections == 'true' || startsWith(inputs.nexus_rejections, 'delivery') }}
+      REAPPLY_NEXUS_DELIVERY: ${{ startsWith(inputs.nexus_rejections, 'delivery') }}
+      REAPPLY_NEXUS_CROSS: ${{ inputs.nexus_rejections == 'delivery-cross' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
@@ -249,6 +250,10 @@ jobs:
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
           if [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
             grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
+            if [[ "$REAPPLY_NEXUS_CROSS" == true ]]; then
+              test "$(grep -c '^Nexus missing endpoint rejected ' "$RESULTS/reapply.trace")" = 2
+              test "$(grep -c '^Nexus namespace isolation verified ' "$RESULTS/reapply.trace")" = 6
+            fi
             for target in GO_SERVER RUST_SERVER; do
               grep -Fx "Nexus delivery verified target=$target buffered=false events=13" "$RESULTS/reapply.trace"
               grep -Fx "Nexus delivery verified target=$target buffered=true events=12" "$RESULTS/reapply.trace"

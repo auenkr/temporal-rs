@@ -321,9 +321,9 @@ impl Commands<'_> {
                     .target
                     .as_ref()
                     .and_then(|target| target.variant.as_ref());
-                if !matches!(target, Some(Variant::Worker(worker)) if worker.namespace_id == ns.id() && !worker.task_queue.is_empty())
+                if !matches!(target, Some(Variant::Worker(worker)) if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty())
                 {
-                    return Err(Error::NotPorted("nonlocal Nexus workflow target").into());
+                    return Err(Error::NotPorted("unsupported Nexus workflow target").into());
                 }
                 return self.commit_nexus_schedule(attrs, entry.id);
             }

@@ -26,15 +26,42 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, target string, buffered, synchronous bool) error {
+func missingNexusEndpoint(ctx context.Context, client wf.WorkflowServiceClient, name, owner string) error {
+	start := smokeStartRequest(name)
+	resp, err := client.StartWorkflowExecution(ctx, start)
+	if err != nil {
+		return err
+	}
+	run := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: resp.RunId}
+	task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: start.TaskQueue, Identity: start.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+		return fmt.Errorf("missing endpoint poll: %v", err)
+	}
+	missing := "missing-" + uuid.NewString()
+	cmd := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION, Attributes: &command.Command_ScheduleNexusOperationCommandAttributes{
+		ScheduleNexusOperationCommandAttributes: &command.ScheduleNexusOperationCommandAttributes{Endpoint: missing, Service: "test", Operation: "echo"},
+	}}
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: start.Identity, Commands: []*command.Command{cmd}})
+	if status.Code(err) != codes.InvalidArgument || !strings.HasSuffix(status.Convert(err).Message(), fmt.Sprintf("endpoint %q not found", missing)) {
+		return fmt.Errorf("missing endpoint status: %v", err)
+	}
+	h, err := fullLocalHistory(ctx, client, name, run)
+	if err != nil || len(h.GetEvents()) != 5 || h.Events[3].GetWorkflowTaskFailedEventAttributes().GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES || h.Events[4].GetWorkflowTaskScheduledEventAttributes() == nil {
+		return fmt.Errorf("missing endpoint history %v: %v", h, err)
+	}
+	fmt.Printf("Nexus missing endpoint rejected owner=%s\n", owner)
+	return nil
+}
+
+func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, sourceID, workerName, target string, buffered, synchronous bool) error {
 	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
 	defer cancel()
 	client := active.workflow
-	start, worker := smokeStartRequest(name), smokeStartRequest(name)
+	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
 	endpoint := worker.TaskQueue.Name
 	created, err := operator.NewOperatorServiceClient(active.conn).CreateNexusEndpoint(ctx, &operator.CreateNexusEndpointRequest{
 		Spec: &nexus.EndpointSpec{Name: endpoint, Target: &nexus.EndpointTarget{Variant: &nexus.EndpointTarget_Worker_{
-			Worker: &nexus.EndpointTarget_Worker{Namespace: name, TaskQueue: endpoint},
+			Worker: &nexus.EndpointTarget_Worker{Namespace: workerName, TaskQueue: endpoint},
 		}}},
 	})
 	if err != nil {
@@ -76,14 +103,27 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return fmt.Errorf("schedule linkage %v", scheduled)
 	}
 	fmt.Printf("Nexus scheduled request=%s\n", scheduled.RequestId)
+	if workerName != name {
+		call, stop := context.WithTimeout(ctx, 2*time.Second)
+		wrong, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: "isolated-negative-control"})
+		stop()
+		if (err != nil && status.Code(err) != codes.DeadlineExceeded) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
+			return fmt.Errorf("unexpected source namespace poll %v: %v", wrong, err)
+		}
+		_, err = client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: workerName, Execution: run})
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("source execution visible in worker namespace: %v", err)
+		}
+		fmt.Printf("Nexus namespace isolation verified source=%s worker=%s endpoint=%s\n", name, workerName, endpoint)
+	}
 	pollNexus := func() (*wf.PollNexusTaskQueueResponse, error) {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		defer stop()
-		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
 	}
 	retry := func(job *wf.PollNexusTaskQueueResponse) error {
 		_, err := client.RespondNexusTaskFailed(ctx, &wf.RespondNexusTaskFailedRequest{
-			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Namespace: workerName, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
 		})
 		return err
@@ -111,7 +151,7 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 			success.Variant = &nexus.StartOperationResponse_SyncSuccess{SyncSuccess: &nexus.StartOperationResponse_Sync{Payload: payload}}
 		}
 		_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
-			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Namespace: workerName, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Response: &nexus.Response{Variant: &nexus.Response_StartOperation{StartOperation: success}},
 		})
 		if err != nil {
@@ -136,7 +176,7 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return err
 	}
 	ref, err := commonnexus.NewCallbackTokenGenerator().DecodeCompletion(token)
-	if err != nil || ref.GetRequestId() != scheduled.RequestId || ref.GetRunId() != run.RunId {
+	if err != nil || ref.GetNamespaceId() != sourceID || ref.GetWorkflowId() != run.WorkflowId || ref.GetRequestId() != scheduled.RequestId || ref.GetRunId() != run.RunId {
 		return fmt.Errorf("invalid callback reference: %v", err)
 	}
 	if err := awaitRestoreFor(ctx, 15*time.Second, "Nexus async retry started", func(call context.Context) error {
@@ -200,7 +240,7 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		}
 		job = again
 		_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
-			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Namespace: workerName, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Response: &nexus.Response{Variant: &nexus.Response_CancelOperation{CancelOperation: &nexus.CancelOperationResponse{}}},
 		})
 		if err != nil {

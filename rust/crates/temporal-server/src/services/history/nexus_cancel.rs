@@ -171,10 +171,8 @@ pub(super) async fn dispatch(
     if spec.name.is_empty() {
         return failed(CallError::endpoint_not_registered());
     }
-    if workflow
-        && !matches!(target, Some(Variant::Worker(worker)) if worker.namespace_id == source.id())
-    {
-        return Err(Error::NotPorted("nonlocal workflow Nexus endpoint").into());
+    if workflow && !matches!(target, Some(Variant::Worker(_))) {
+        return Err(Error::NotPorted("external workflow Nexus endpoint").into());
     }
     let minimum = nexus_operation::MIN_OUTBOUND_REQUEST_TIMEOUT
         .get(config)
