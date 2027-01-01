@@ -93,11 +93,11 @@ func main() {
 			}
 		}
 		fmt.Printf("before merge message IDs %d..1 documents %v\n", start, order)
-		if os.Getenv("ACTIVE_JOB")=="1" {
-            activeMerge(ctx,key,last.Metadata,path,start)
-        } else {
-            merge(ctx, key, page.DlqTasks[0].Metadata)
-        }
+		if os.Getenv("ACTIVE_JOB") == "1" {
+			activeMerge(ctx, key, last.Metadata, path, start)
+		} else {
+			merge(ctx, key, page.DlqTasks[0].Metadata)
+		}
 		after, err := client.GetDLQTasks(ctx, req)
 		check(err)
 		if len(after.DlqTasks) != 1-start || (start == 0 && !proto.Equal(after.DlqTasks[0], last)) {
@@ -166,37 +166,47 @@ func merge(ctx context.Context, key *common.HistoryDLQKey, last *common.HistoryD
 
 // Submit once. Both History owners must observe the same running job at the barrier.
 func activeMerge(ctx context.Context, key *common.HistoryDLQKey, last *common.HistoryDLQTaskMetadata, path string, start int) {
-    conn,err:=grpc.NewClient("127.0.0.1:7233",grpc.WithTransportCredentials(insecure.NewCredentials()))
-    check(err)
-    defer conn.Close()
-    client:=admin.NewAdminServiceClient(conn)
-    if start==0 {
-        result,err:=client.MergeDLQTasks(ctx,&admin.MergeDLQTasksRequest{DlqKey:key,InclusiveMaxTaskMetadata:last,BatchSize:1},grpc.WaitForReady(true))
-        check(err)
-        if len(result.JobToken)==0 {panic("empty active job token")}
-        check(os.WriteFile(path+".job",result.JobToken,0600))
-    }
-    token,err:=os.ReadFile(path+".job");check(err)
-    released:=false
-    for {
-        check(ctx.Err())
-        job,err:=client.DescribeDLQJob(ctx,&admin.DescribeDLQJobRequest{JobToken:token})
-        fmt.Printf("active job %x owner=%d job=%v err=%v\n",token,start,job,err)
-        if err==nil {
-            if !proto.Equal(job.DlqKey,key) || job.OperationType!=enums.DLQ_OPERATION_TYPE_MERGE || job.MaxMessageId!=1 {panic(job.String())}
-            switch job.OperationState {
-            case enums.DLQ_OPERATION_STATE_RUNNING:
-                if _,err:=os.Stat(path+".waiting");err==nil && !released && job.MessagesProcessed==1 && job.LastProcessedMessageId==0 {
-                    if start==0 {return}
-                    check(os.WriteFile(path+".release",nil,0600))
-                    released=true
-                }
-            case enums.DLQ_OPERATION_STATE_COMPLETED:
-                if !released || job.MessagesProcessed!=2 || job.LastProcessedMessageId!=1 {panic(job.String())}
-                return
-            default: panic(job.String())
-            }
-        }
-        time.Sleep(500*time.Millisecond)
-    }
+	conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer conn.Close()
+	client := admin.NewAdminServiceClient(conn)
+	if start == 0 {
+		result, err := client.MergeDLQTasks(ctx, &admin.MergeDLQTasksRequest{DlqKey: key, InclusiveMaxTaskMetadata: last, BatchSize: 1}, grpc.WaitForReady(true))
+		check(err)
+		if len(result.JobToken) == 0 {
+			panic("empty active job token")
+		}
+		check(os.WriteFile(path+".job", result.JobToken, 0600))
+	}
+	token, err := os.ReadFile(path + ".job")
+	check(err)
+	released := false
+	for {
+		check(ctx.Err())
+		job, err := client.DescribeDLQJob(ctx, &admin.DescribeDLQJobRequest{JobToken: token})
+		fmt.Printf("active job %x owner=%d job=%v err=%v\n", token, start, job, err)
+		if err == nil {
+			if !proto.Equal(job.DlqKey, key) || job.OperationType != enums.DLQ_OPERATION_TYPE_MERGE || job.MaxMessageId != 1 {
+				panic(job.String())
+			}
+			switch job.OperationState {
+			case enums.DLQ_OPERATION_STATE_RUNNING:
+				if _, err := os.Stat(path + ".waiting"); err == nil && !released && job.MessagesProcessed == 1 && job.LastProcessedMessageId == 0 {
+					if start == 0 {
+						return
+					}
+					check(os.WriteFile(path+".release", nil, 0600))
+					released = true
+				}
+			case enums.DLQ_OPERATION_STATE_COMPLETED:
+				if !released || job.MessagesProcessed != 2 || job.LastProcessedMessageId != 1 {
+					panic(job.String())
+				}
+				return
+			default:
+				panic(job.String())
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
