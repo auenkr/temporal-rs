@@ -1163,3 +1163,55 @@ middle while pair 2 advanced. The disconnected Rust stream had no fresh wire
 ACK at the final outage sample. After restoration both readers covered their
 own tasks and both histories matched before and after relay reconnect. The
 11/5/5 retry chain, duplicate replay across ID reuse and drain also passed.
+
+## Eight unrelated delayed LOW workflows on the blocked shard pair
+
+Branch `t3/appointy-history-low-backlog` starts at batch 11
+`52050a59d6000f02494306739e541dd0c78eb695`. The opt-in `-first-progress-b8-`
+cases interleave one separate-pair control after the first of eight same-pair
+workflows. Each has a unique ID and termination reason. The relay withholds
+ordinary HIGH history. After both sequential handoffs, the source generates
+each LOW task once while the middle history is unavailable. The harness checks
+strictly increasing same-pair IDs, exact current histories, and independent
+wire and persisted reader coverage. Existing progress choices keep one probe
+per pair.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53145516770)
+at `8e5429f09a7128bccd29a968d0ec3ad7206b4536` passed both sender-first Go
+controls. Both Rust receivers timed out at 1/8 after 90 seconds. On 2→4 the
+last sample at 89777 ms still had cursor 3146005. On 4→2 the sample at
+89249 ms had cursor 3145971. Both saw the last task 4194311 and the separate
+reader at 4194305. Reconnecting after one success kept replaying the same
+unacknowledged prefix.
+
+[Focused verification](https://github.com/auenkr/temporal-rs/actions/runs/53146599363)
+at `3b5f11ffb65fd20c1c4bf770024c35cd481d8449` passed the two failing cases
+and eight additional cases. The two passing Go controls were retained from
+baseline. Entries give the first complete 8/8 observation in milliseconds
+after enqueue and the durable blocked cursor at that sample. These include
+polling, separate-pair coverage and history reads, so they are not individual
+import latencies. Roles are sender/receiver after replacement.
+
+| Final roles | First replacement | 2→4 ms / cursor | 4→2 ms / cursor |
+| --- | --- | --- | --- |
+| Go/Go | Sender | 3785 / 3145997 | 3620 / 3145971 |
+| Go/Go | Receiver | 1359 / 3145975 | 1432 / 3146041 |
+| Rust/Go | Sender | 2426 / 3146002 | 1346 / 3145971 |
+| Rust/Go | Receiver | 3796 / 3146021 | 1414 / 3145997 |
+| Go/Rust | Sender | 2425 / 3146024 | 2731 / 3145967 |
+| Go/Rust | Receiver | 2791 / 3145988 | 2608 / 3145971 |
+
+Rust now shares the existing two-second admission window across independent
+delayed snapshots in the same namespace, checking the deadline within batches
+and after namespace lookup. Success never extends the deadline. An in-flight
+write may finish. Further snapshots of the blocked workflow stay deferred.
+No new ACK is sent until normal redelivery succeeds. All 12 passing cases
+kept the blocked cursor at the missing middle while the separate reader
+covered 4194304. After restoration and again after reconnect, both readers
+covered every probe and all histories matched. The 11/5/5-event retry chain,
+links, ID reuse, duplicate replay and drain passed.
+
+This demonstrates progress for eight closed workflows behind one transient
+failure. A longer prefix than fits the window may still delay its tail. It
+does not establish unbounded fairness, concurrent ownership, multiple blocked
+workflows or progress across other task types.
