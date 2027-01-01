@@ -37,8 +37,11 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 		b.fair = &fairCleanup{keys: make(map[string]string), levels: make(map[string]cleanupLevel)}
 		b.fair.weighted = os.Getenv("MATCHING_WEIGHTED_CLEANUP") == "true"
 		b.fair.restore = os.Getenv("MATCHING_COUNTER_RESTORE") == "true"
+		if os.Getenv("MATCHING_COUNTER_EVICTION") == "true" {
+			b.fair.eviction = &counterEviction{}
+		}
 	}
-	if err := b.appendRuns(ctx, batchTasks); err != nil {
+	if err := b.appendRuns(ctx, b.initialCount()); err != nil {
 		return nil, err
 	}
 	seen := make(map[string]string)
@@ -80,7 +83,7 @@ func (b *reconnectBatch) appendRuns(ctx context.Context, count int) error {
 	for range count {
 		id := uuid.NewString()
 		if b.fair != nil {
-			if b.fair.restore && len(b.runs) == batchTasks-1 {
+			if b.fair.restore && len(b.runs) == b.initialCount()-1 {
 				// The writer samples top keys after a write, once the normal
 				// one-minute timer (10% jitter) has fired. Leave one write.
 				select {
@@ -203,7 +206,11 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 			}
 		}
 	}
-	if len(b.runs) != batchTasks && b.cleanup == nil || b.cleanup != nil && len(b.runs) != batchTasks+refillTasks {
+	want := b.initialCount()
+	if b.cleanup != nil {
+		want += b.refillCount()
+	}
+	if len(b.runs) != want {
 		return fmt.Errorf("unexpected batch size %d", len(b.runs))
 	}
 	fmt.Printf("batch drain pair=%s trial=%s receipts=%d since_join_ms=%d\n", pair, os.Getenv("MATCHING_RECONNECT_TRIAL"), len(b.runs), time.Since(joined).Milliseconds())
