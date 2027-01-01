@@ -1083,3 +1083,41 @@ progress never passed the outstanding task. All jobs recovered exact 11/5/5
 events and links, preserved current history through duplicate replay and ID
 reuse, drained pending work, rejected stale readiness and reconnected. No
 production change was needed. Concurrent owners remain outside this evidence.
+
+## Opposite-direction handoffs and Rust restart controls
+
+[Actions 53092360581](https://github.com/auenkr/temporal-rs/actions/runs/53092360581)
+passed 12 isolated cases at `238574e47`. The `-cross-` choices send the two
+roles to opposite languages. The `rust-pair` choice with `swap-rust-rust-source`
+restarts both Rust processes. Each row names the sender first in each pair.
+Persisted values and blocked IDs follow the actual order of handoffs.
+
+| Sender/receiver | First | Layout | Persisted 1 / 2 | Blocked 1 / 2 | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- |
+| Go/Rust → Rust/Go | sender | 2→4 | 3145881 / 3145882 | 3145881 / 3145883 | 4194304 |
+| Go/Rust → Rust/Go | sender | 4→2 | 3145837 / 3145838 | 3145837 / 3145839 | 4194304 |
+| Go/Rust → Rust/Go | receiver | 2→4 | 3145903 / 3145903 | 3145905 / 3145905 | 4194304 |
+| Go/Rust → Rust/Go | receiver | 4→2 | 3145884 / 3145885 | 3145885 / 3145885 | 4194304 |
+| Rust/Go → Go/Rust | sender | 2→4 | 3145909 / 3145909 | 3145909 / 3145909 | 4194308 |
+| Rust/Go → Go/Rust | sender | 4→2 | 3145859 / 3145859 | 3145859 / 3145859 | 3145860 |
+| Rust/Go → Go/Rust | receiver | 2→4 | 3145855 / 3145855 | 3145855 / 3145855 | 4194304 |
+| Rust/Go → Go/Rust | receiver | 4→2 | 3145889 / 3145889 | 3145889 / 3145889 | 4194308 |
+| Rust/Rust → Rust/Rust | sender | 2→4 | 3145872 / 3145872 | 3145873 / 3145873 | 4194304 |
+| Rust/Rust → Rust/Rust | sender | 4→2 | 3145836 / 3145836 | 3145837 / 3145837 | 4194304 |
+| Rust/Rust → Rust/Rust | receiver | 2→4 | 3145852 / 3145852 | 3145853 / 3145853 | 4194304 |
+| Rust/Rust → Rust/Rust | receiver | 4→2 | 3145870 / 3145870 | 3145871 / 3145871 | 4194304 |
+
+All 24 handoffs verified the old executable and clean exit before starting its
+replacement. Each required the original outstanding ID on a newer stream while
+middle history remained unavailable. The fixture gated reads without injecting
+tasks or advancing cursors. The Go receiver could install the newest and oldest
+while the Rust receiver initially left all runs absent. A Rust replacement
+preserved both runs already installed by Go. All-Rust controls kept all three
+absent until restoration. Wire LOW and persisted ACKs stayed at or below the
+outstanding ID. The 4→2 Rust/Go sender-first case reconnected with LOW only one
+past the final target, even though HIGH was 4194304. Check both independently.
+
+All cases recovered exact 11/5/5-event histories and links, preserved the
+current run through duplicate replay and ID reuse, drained work and rejected
+stale readiness before reconnect. No production change was needed. This covers
+sequential ownership and transient source unavailability only.
