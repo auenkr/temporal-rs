@@ -14,10 +14,10 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/tasktoken"
+	health "google.golang.org/grpc/health/grpc_health_v1"
 	"io"
 	"net/http"
 	"os"
-	health "google.golang.org/grpc/health/grpc_health_v1"
 	"strconv"
 	"strings"
 	"time"
@@ -43,15 +43,22 @@ func main() {
 		panic("runner only")
 	}
 	// Queue V2 retains the last physical row even when the logical queue is empty.
-	if os.Args[1]=="ready" {
-        ctx,cancel:=context.WithTimeout(context.Background(),45*time.Second);defer cancel()
-        conn,err:=grpc.NewClient("127.0.0.1:17233",grpc.WithTransportCredentials(insecure.NewCredentials()));check(err);defer conn.Close()
-        for {
-            reply,err:=health.NewHealthClient(conn).Check(ctx,&health.HealthCheckRequest{Service:"temporal.api.workflowservice.v1.WorkflowService"},grpc.WaitForReady(true));check(err)
-            if reply.Status==health.HealthCheckResponse_SERVING {return};time.Sleep(100*time.Millisecond)
-        }
-    }
-    if os.Args[1] == "query" {
+	if os.Args[1] == "ready" {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		conn, err := grpc.NewClient("127.0.0.1:17233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		defer conn.Close()
+		for {
+			reply, err := health.NewHealthClient(conn).Check(ctx, &health.HealthCheckRequest{Service: "temporal.api.workflowservice.v1.WorkflowService"}, grpc.WaitForReady(true))
+			check(err)
+			if reply.Status == health.HealthCheckResponse_SERVING {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if os.Args[1] == "query" {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -421,17 +428,22 @@ func queryFrontend(ctx context.Context, client frontend.WorkflowServiceClient, l
 		cases["TemporalScheduledById = 'previous-schedule'"] = exists
 		cases["TemporalChangeVersion = 'handoff-2' AND TemporalScheduledById IS NULL"] = 1 - exists
 	}
-	for filter, count := range cases {
+	// Pace each public list/count pair within the shared namespace quota.
+    for filter, count := range cases {
+        if removal { time.Sleep(300*time.Millisecond) }
 		query := "ExecutionStatus = 'Running' AND " + filter
 		page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: query, PageSize: 10})
 		check(err)
 		if len(page.Executions) != count || len(page.NextPageToken) != 0 {
 			panic(fmt.Sprintf("%s %s expected %d got %v", language, query, count, page))
 		}
-        if removal {
-            total,err:=client.CountWorkflowExecutions(ctx,&frontend.CountWorkflowExecutionsRequest{Namespace:"local",Query:query});check(err)
-            if total.Count!=int64(count) || len(total.Groups)!=0 {panic(fmt.Sprintf("%s count %s: %v",language,query,total))}
-        }
+		if removal {
+			total, err := client.CountWorkflowExecutions(ctx, &frontend.CountWorkflowExecutionsRequest{Namespace: "local", Query: query})
+			check(err)
+			if total.Count != int64(count) || len(total.Groups) != 0 {
+				panic(fmt.Sprintf("%s count %s: %v", language, query, total))
+			}
+		}
 		if count == 1 {
 			row := page.Executions[0]
 			id := row.Execution.WorkflowId + "~" + row.Execution.RunId

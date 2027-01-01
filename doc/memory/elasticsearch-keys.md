@@ -252,3 +252,5 @@ A first workflow task sets TemporalScheduledById and the unrelated TemporalChang
 ### Full Rust Frontend removal queries
 
 The previous Rust gRPC handler injected a visibility manager. The normal Frontend builder called the generic factory, whose Elasticsearch branch returns Unimplemented. Wire the single configured endpoint into the existing workflow manager using the service namespace registry and search metadata. Keep SQL and other store paths unchanged. The runner starts the actual Rust server on a separate loopback port with the same database, index and `local` namespace as pinned Go. Wait for WorkflowService health and pair every removal list query with CountWorkflowExecutions.
+
+Run 53094874758 started the production Rust Frontend and observed both public membership addresses. Both services passed the populated list/count checks. The next Go query burst hit `ResourceExhausted` from the namespace quota. Pace the fixture at one list/count pair per 300 ms, retaining default rate limits.
