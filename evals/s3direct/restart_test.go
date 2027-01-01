@@ -151,6 +151,10 @@ func TestS3DirectRestart(t *testing.T) {
 	check(err)
 	environment = append(environment, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture")
 	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": first}
+	if failback {
+		// Both replication peers run Go until ownership returns to active.
+		impl["history"] = cluster.Go
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	streamEpoch := time.Now()
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: impl, Env: environment, LogDir: os.Getenv("RESULTS")})
@@ -277,6 +281,16 @@ func TestS3DirectRestart(t *testing.T) {
 	}
 	if failback {
 		move("127.0.0.1:7234", "active", 11, 6)
+		peerPID := servers.PIDs()["history"]
+		if first == cluster.Rust {
+			check(servers.StopService("history"))
+			impl["history"] = first
+			check(servers.StartService(ctx, "history"))
+			if servers.PIDs()["history"] == peerPID {
+				t.Fatal("replication peer was not replaced")
+			}
+		}
+		t.Logf("Go replication peers, active PID %d, first archival writer %s PID %d", peerPID, first, servers.PIDs()["history"])
 	}
 	sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
 CREATE TABLE gate (blocked boolean);
@@ -346,31 +360,74 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	case <-time.After(100 * time.Second):
 		t.Fatal("second object never committed")
 	}
+	firstPID := servers.PIDs()["history"]
 	check(servers.CrashService("history"))
 	if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
 		t.Fatal("lost execution, changed task or scheduled retention before publication")
 	}
-	mu.Lock()
-	boundary := strings.Join(trace, " ")
-	mu.Unlock()
+	prefix := fmt.Sprintf("archive/%s/history/%s/%s/", namespaceID, id, run)
+	snapshot := func(count int) ([][]byte, string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(objects) != count {
+			t.Fatalf("expected %d committed objects, got %d", count, len(objects))
+		}
+		parts := make([][]byte, count)
+		for i := range parts {
+			parts[i] = bytes.Clone(objects[fmt.Sprintf("%s%d/%d", prefix, version, i)])
+		}
+		return parts, strings.Join(trace, " ")
+	}
+	verify := func(parts [][]byte) []*historypb.History {
+		t.Helper()
+		var pages []*historypb.History
+		bounds := [...]int{0, 4, 6, 7}
+		for i, data := range parts {
+			blob := &archiverpb.HistoryBlob{}
+			check(codec.NewJSONPBEncoder().Decode(data, blob))
+			start, end := bounds[i], bounds[i+1]
+			want := &archiverpb.HistoryBlobHeader{
+				Namespace: ns, NamespaceId: namespaceID, WorkflowId: id, RunId: run,
+				FirstFailoverVersion: partVersions[i], LastFailoverVersion: partVersions[i],
+				FirstEventId: int64(start + 1), LastEventId: int64(end), EventCount: int64(end - start), IsLast: i == 2,
+			}
+			if !proto.Equal(blob.Header, want) {
+				t.Fatalf("part %d header %v, expected %v", i, blob.Header, want)
+			}
+			page := &historypb.History{}
+			for _, batch := range blob.Body {
+				page.Events = append(page.Events, batch.Events...)
+			}
+			if !proto.Equal(page, &historypb.History{Events: live.Events[start:end]}) {
+				t.Fatalf("part %d differs from live events %d through %d", i, start+1, end)
+			}
+			pages = append(pages, page)
+		}
+		return pages
+	}
+	committed, boundary := snapshot(2)
+	verify(committed)
 	if boundary != "HEAD0 PUT0 HEAD1 PUT1" {
 		t.Fatalf("unexpected crash boundary %s", boundary)
 	}
 	t.Logf("task %s survived %s crash with execution and no retention attempt", task, first)
 	impl["history"] = second
 	check(servers.StartService(ctx, "history"))
+	if servers.PIDs()["history"] == firstPID {
+		t.Fatal("archival writer was not replaced")
+	}
+	t.Logf("verified %s parts 0 and 1 before %s recovery PID %d", first, second, servers.PIDs()["history"])
 	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
 	if sql(pending) != task {
 		t.Fatal("execution or task lost before retention transaction could commit")
 	}
-	mu.Lock()
-	parts := make([][]byte, 3)
-	prefix := fmt.Sprintf("archive/%s/history/%s/%s/", namespaceID, id, run)
-	for i := range parts {
-		parts[i] = objects[fmt.Sprintf("%s%d/%d", prefix, version, i)]
+	parts, retry := snapshot(3)
+	for i, original := range committed {
+		if !bytes.Equal(original, parts[i]) {
+			t.Fatalf("recovery changed part %d", i)
+		}
 	}
-	retry := strings.Join(trace, " ")
-	mu.Unlock()
 	want := "HEAD0 HEAD1 HEAD2 PUT2"
 	if second == cluster.Rust {
 		want = "HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2"
@@ -378,30 +435,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if !strings.HasPrefix(retry, boundary+" "+want) {
 		t.Fatalf("unexpected direct retry %s", retry)
 	}
-	actual := &historypb.History{}
-	var pages []*historypb.History
-	for i, data := range parts {
-		blob := &archiverpb.HistoryBlob{}
-		check(codec.NewJSONPBEncoder().Decode(data, blob))
-		h := blob.GetHeader()
-		if h.GetFirstFailoverVersion() != partVersions[i] || h.GetLastFailoverVersion() != partVersions[i] {
-			t.Fatalf("wrong part %d failover versions %v", i, h)
-		}
-		if h.GetNamespaceId() != namespaceID || h.GetNamespace() != ns || h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
-			t.Fatalf("wrong part %d header %v", i, h)
-		}
-		start := len(actual.Events)
-		for _, batch := range blob.Body {
-			actual.Events = append(actual.Events, batch.Events...)
-		}
-		pages = append(pages, &historypb.History{Events: actual.Events[start:]})
-		if h.LastEventId != int64(len(actual.Events)) || h.EventCount != h.LastEventId-h.FirstEventId+1 {
-			t.Fatalf("wrong part %d extent %v", i, h)
-		}
-	}
-	if !proto.Equal(live, actual) {
-		t.Fatal("stored events differ from live history")
-	}
+	pages := verify(parts)
 	t.Logf("verified object close version %d and part versions %v before retention", version, partVersions)
 	sql("UPDATE gate SET blocked=false")
 	wait("live retention", func() bool {
