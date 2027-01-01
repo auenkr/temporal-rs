@@ -18,6 +18,8 @@ probe = os.environ['CLAIMS_PROBE']
 dual = os.getenv("RESTORE_ORDER")
 delayed = os.getenv('DELAY_SOURCE_EXIT') == 'true'
 flight = os.getenv('INFLIGHT') == 'true'
+lost = os.getenv('LOSE_REPLY') == 'true'
+assert not lost or flight
 assert not flight or delayed
 assert not delayed or dual
 if dual:
@@ -166,8 +168,9 @@ def cutover(current, epoch, root, launcher):
     if flight:
         assert source_state(pid, root, launcher, running=True) == birth
         (root / 'forward').touch(exist_ok=False)
-        wait(root / 'committed', launcher)
-        assert (root / 'committed').read_text() == key
+        effect = root / ('lost' if lost else 'committed')
+        wait(effect, launcher)
+        assert effect.read_text() == key
         assert source_state(pid, root, launcher, running=True) == birth
         print(f'{source["impl"]} PID={pid} History accepted {key} with both stores offline', flush=True)
     if dual == "journal-first":
@@ -195,10 +198,16 @@ def cutover(current, epoch, root, launcher):
             successor.expect('denied', 'acquire')
             assert journal.snapshot() == saved
             check_intent(source, key, False)
-            (root / 'reply').touch(exist_ok=False)
+            (root / ('retry-permit' if lost else 'reply')).touch(exist_ok=False)
             wait(root / 'pause.request', launcher)
             assert source_state(pid, root, launcher) == birth
             check_intent(source, key, True)
+            if lost:
+                assert not (root / 'reply').exists() and not (root / 'committed').exists()
+                retries = list(root.glob('retry-[0-9]*'))
+                assert all(path.read_text() == key for path in retries)
+                assert source['impl'] == 'rust' or retries
+                print(f"{source['impl']} epoch={epoch} discarded original success, exact retries={len(retries)}", flush=True)
             saved = journal.snapshot()
         for _ in range(2):
             assert source_state(pid, root, launcher) == birth
@@ -270,7 +279,7 @@ with tempfile.TemporaryDirectory() as tmp:
             dispatches = [(base / f'dispatch-{i}').read_text().split() for i in range(1, 12)]
             assert len({pair for pair, _ in dispatches}) == len({req for _, req in dispatches}) == 11
             assert not (base / 'unexpected-flight').exists()
-            print('11 unique dispatches and request IDs, no extra attempts')
+            print('11 unique targets and request IDs, no unadmitted work')
         current.expect('ok', 'release')
         current.join()
         assert sql('SELECT count(*),count(DISTINCT owner) FROM eval_releases') == '3|3'
