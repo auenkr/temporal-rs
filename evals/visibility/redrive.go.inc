@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/tasktoken"
 	health "google.golang.org/grpc/health/grpc_health_v1"
+ matching "go.temporal.io/server/api/matchingservice/v1"
 	"io"
 	"net/http"
 	"os"
@@ -64,7 +65,21 @@ func main() {
 		}
 		return
 	}
-	if os.Args[1] == "ready" {
+	if os.Args[1]=="matching" {
+        ctx,cancel:=context.WithTimeout(context.Background(),40*time.Second);defer cancel()
+        conn,err:=grpc.NewClient("127.0.0.1:7235",grpc.WithTransportCredentials(insecure.NewCredentials()));check(err);defer conn.Close()
+        for {
+            reply,err:=health.NewHealthClient(conn).Check(ctx,&health.HealthCheckRequest{Service:"temporal.api.workflowservice.v1.MatchingService"},grpc.WaitForReady(true));check(err)
+            if reply.Status==health.HealthCheckResponse_SERVING {break};time.Sleep(100*time.Millisecond)
+        }
+        _,err=matching.NewMatchingServiceClient(conn).AddWorkflowTask(ctx,&matching.AddWorkflowTaskRequest{
+            NamespaceId:"07f740a0-f6bb-4157-a30f-22063109b9e6",
+            Execution:&api.WorkflowExecution{WorkflowId:os.Args[2],RunId:os.Args[3]},
+            TaskQueue:&tq.TaskQueue{Name:"visibility-matching-probe",Kind:enum.TASK_QUEUE_KIND_NORMAL},ScheduledEventId:2,
+        });check(err)
+        return
+    }
+    if os.Args[1] == "ready" {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		conn, err := grpc.NewClient("127.0.0.1:17233", grpc.WithTransportCredentials(insecure.NewCredentials()))

@@ -144,14 +144,18 @@ curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.coun
   cd "$RUNNER_TEMP"
   umask 077
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=visibility-test-ca -keyout ca.key -out ca.pem
-  for name in trusted untrusted; do
+  for name in trusted untrusted wrongname client; do
     openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$name.key" -out "$name.csr"
     signer=(-CA ca.pem -CAkey ca.key -CAcreateserial)
     if [[ "$name" == untrusted ]]; then signer=(-signkey "$name.key"); fi
+    usage='subjectAltName=DNS:visibility.test\nextendedKeyUsage=serverAuth'
+    if [[ "$name" == wrongname ]]; then usage='subjectAltName=DNS:wrong.test\nextendedKeyUsage=serverAuth'; fi
+    if [[ "$name" == client ]]; then usage='extendedKeyUsage=clientAuth'; fi
     openssl x509 -req -in "$name.csr" "${signer[@]}" -days 1 -out "$name.pem" \
-      -extfile <(printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
+      -extfile <(printf '%b\n' "$usage")
   done
-  openssl verify -CAfile ca.pem -verify_ip 127.0.0.1 trusted.pem
+  openssl verify -CAfile ca.pem -verify_hostname visibility.test trusted.pem
+  openssl verify -CAfile ca.pem -purpose sslclient client.pem
 )
 python3 -u evals/visibility/single_history.py | tee results/single-history.log
 # A numeric subfield rejects the unmodified workflow ID wf but accepts 123.
