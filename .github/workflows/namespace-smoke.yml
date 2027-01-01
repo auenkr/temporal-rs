@@ -497,6 +497,8 @@ jobs:
           RAW_OUTAGE_PROGRESS: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-first-progress-') }}
           RAW_LOW_BACKLOG: ${{ contains(inputs.fixture, '-first-progress-b8-') }}
           RAW_MULTI_BLOCK: ${{ contains(inputs.fixture, '-first-progress-m3-') }}
+          RAW_BLOCK_COUNT: ${{ contains(inputs.fixture, '-progress-m3-n31') && '31' || contains(inputs.fixture, '-progress-m3-n32') && '32' || contains(inputs.fixture, '-progress-m3-n33') && '33' || contains(inputs.fixture, '-progress-m3-n64') && '64' || '' }}
+          RAW_LOW_WAVES: ${{ contains(inputs.fixture, '-progress-m3-n64wave') }}
           RAW_CROSS_SWAP: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-cross-') }}
           RAW_SENDER_FIRST: ${{ contains(inputs.fixture, '-source-both-sender-first-') }}
           RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}
@@ -807,7 +809,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ${{ contains(inputs.fixture, '-first-progress-m3-') && 'm3' || contains(inputs.fixture, '-first-progress-b8-') && 'b8' || contains(inputs.fixture, '-first-progress-') && 'progress' || 'namespace-frontend-logs' }}${{ inputs.fixture && format('-{0}', inputs.fixture) || '' }}${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}${{ matrix.promotion != 'default' && format('-{0}', matrix.promotion) || '' }}
+          name: ${{ contains(inputs.fixture, '-first-progress-m3-') && 'm3' || contains(inputs.fixture, '-first-progress-b8-') && 'b8' || contains(inputs.fixture, '-first-progress-') && 'progress' || 'namespace-frontend-logs' }}${{ inputs.fixture && format('-{0}', inputs.fixture) || '' }}${{ !contains(inputs.fixture, '-progress-m3-n') && matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}${{ matrix.promotion != 'default' && format('-{0}', matrix.promotion) || '' }}
           path: results/namespace-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.global_restore && inputs.frontend_bootstrap

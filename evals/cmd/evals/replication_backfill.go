@@ -67,7 +67,7 @@ type gapRelay struct {
 	middleOutage      atomic.Pointer[middleOutage]
 	middleRestored    atomic.Bool
 	probeOpen         [2]atomic.Bool
-	probeHits         [2]atomic.Int64
+	probeHits         [64]atomic.Int64
 	retryReplay       atomic.Pointer[retryReplay]
 	replaced          atomic.Bool
 	updateQueue       *updateQueueProbe
@@ -237,9 +237,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if r.reverseReport != nil && os.Getenv("RAW_MULTI_BLOCK") == "true" {
 			id := req.GetExecution().GetWorkflowId()
-			for gate, prefix := range []string{"outage-progress-0-", "outage-progress-14-"} {
-				if strings.HasPrefix(id, prefix) && !r.probeOpen[gate].Load() {
-					hits := r.probeHits[gate].Add(1)
+			if suffix, found := strings.CutPrefix(id, "outage-progress-"); found {
+				index, _, _ := strings.Cut(suffix, "-")
+				i, err := strconv.Atoi(index)
+				if err != nil || i < 0 {
+					return status.Error(codes.InvalidArgument, "invalid outage index")
+				}
+				if gate := lowProbeGate(i); gate >= 0 && i < len(r.probeHits) && !r.probeOpen[gate].Load() {
+					hits := r.probeHits[i].Add(1)
 					r.reverseReport(rawReport{Kind: "probe-unavailable", Run: req.Execution.RunId, ID: hits})
 					return status.Error(codes.Unavailable, "independent LOW source unavailable")
 				}
@@ -251,6 +256,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-time.After(125 * time.Millisecond):
+					if lowBlockCount() == 64 {
+						r.reverseReport(rawReport{Kind: "probe-delay-end", Run: req.Execution.RunId, ID: time.Now().UnixMilli()})
+					}
 				}
 			}
 		}

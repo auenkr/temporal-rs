@@ -269,12 +269,18 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 			}
 			switch event.Kind {
 			case "reverse-open":
+				if lowBlockCount() == 64 && event.Shard == 1 {
+					fmt.Printf("LOW profile open stream=%d ms=%d\n", event.Stream, time.Now().UnixMilli())
+				}
 				if event.Stream > latest[event.Shard] {
 					latest[event.Shard] = event.Stream
 					lane.ack.Store(0)
 					lane.live.Store(&reverseStream{id: event.Stream})
 				}
 			case "reverse-close":
+				if lowBlockCount() == 64 && event.Shard == 1 {
+					fmt.Printf("LOW profile close stream=%d ms=%d\n", event.Stream, time.Now().UnixMilli())
+				}
 				if event.Stream == latest[event.Shard] {
 					lane.live.Store(nil)
 					lane.ack.Store(0)
@@ -310,7 +316,12 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
+			case "probe-delay-end":
+				fmt.Printf("LOW profile delay-end run=%s ms=%d\n", event.Run, event.ID)
 			case "probe-low":
+				if lowBlockCount() == 64 {
+					fmt.Printf("LOW profile frame run=%s ms=%d\n", event.Run, time.Now().UnixMilli())
+				}
 				if prior, loaded := r.probeIDs.LoadOrStore(event.Run, &event); loaded && prior.(*rawReport).ID != event.ID {
 					p.unsafe.Store(true)
 				}
