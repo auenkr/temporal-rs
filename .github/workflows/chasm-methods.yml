@@ -62,7 +62,7 @@ jobs:
           sed -i '/selected := scenarios.All/a\ if os.Getenv("EVALS_SCENARIO")=="chasm_methods" {selected=[]scenarios.Scenario{scenarios.CHASMMethods(impl["history"])}}' evals/cmd/evals/main.go
           grep -F 'scenarios.CHASMMethods' evals/cmd/evals/main.go
           go -C evals build -o ../bin/evals ./cmd/evals
-      - name: Build pinned Go and default Rust
+      - name: Build pinned Go and isolate the automatic start sender
         run: |
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -95,6 +95,11 @@ jobs:
           python3 core-parity/check_tracked.py ../results || failed=1
           python3 core-parity/check_interval.py ../results || failed=1
           exit "$failed"
+      - name: Compile the unmodified default History implementation
+        working-directory: rust
+        run: |
+          git restore --source=HEAD -- crates/temporal-history/src/engine/scheduler.rs
+          cargo build --locked -p temporal-server
       - name: Check standalone retry timers
         working-directory: rust
         run: "cargo test --locked -p temporal-history --lib standalone_retry::"

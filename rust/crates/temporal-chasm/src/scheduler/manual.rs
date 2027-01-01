@@ -105,7 +105,12 @@ pub(super) fn select(
     root: Handle<Scheduler>,
     inv: Handle<invoker::Invoker>,
 ) -> Result<(), ServiceError> {
-    let paused=ctx.data(root)?.schedule.as_ref().and_then(|s|s.state.as_ref()).is_some_and(|v|v.paused);
+    let paused = ctx
+        .data(root)?
+        .schedule
+        .as_ref()
+        .and_then(|s| s.state.as_ref())
+        .is_some_and(|v| v.paused);
     let starts = &mut ctx.data_mut(inv)?.buffered_starts;
     let mut busy = starts
         .iter()
@@ -119,7 +124,9 @@ pub(super) fn select(
         if !busy {
             // Go selects the candidate before checking the pause flag.
             busy = true;
-            if !b.manual && paused {return false}
+            if !b.manual && paused {
+                return false;
+            }
             b.attempt = 1;
         } else if b.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32
             || (!deferred && b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)

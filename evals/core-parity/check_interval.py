@@ -54,7 +54,7 @@ for first in ("go", "rust"):
     for line in trace:
         if not line.startswith("INTERVAL_RPC "):
             continue
-        match = re.fullmatch(r"INTERVAL_RPC sender=(\d+) receiver=(\d+) target=(\S+) run=(\S+) changed=InvalidArgument replay=same", line)
+        match = re.fullmatch(r"INTERVAL_RPC sender=(\d+) receiver=(\d+) target=(\S+) run=(\S+) changed=InvalidArgument future=InvalidArgument replay=same", line)
         assert match, line
         sender, receiver, target, rid = match.groups()
         assert int(sender) > 0 and sender != receiver
