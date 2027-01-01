@@ -546,6 +546,7 @@ impl WorkflowApi {
         let conflict = request.workflow_id_conflict_policy;
         let reuse = request.workflow_id_reuse_policy;
         let run_key = |run_id: &str| WorkflowKey::new(&input.namespace_id, &workflow_id, run_id);
+        let permit = self.scheduler_registration(&input).await?;
         let pointer = self
             .cache
             .acquire(run_key(""), workflow_archetype_id(), Priority::High)
@@ -627,7 +628,6 @@ impl WorkflowApi {
         let run_id = Uuid::new_v4().to_string();
         let mut previous = None;
         let mut initial_branch = None;
-        let permit = super::scheduler::claim(&input);
         let mut response = loop {
             let mut state = if let Some(id) = &permit {
                 super::scheduler::REGISTRATION.sync_scope(id.clone(), || {

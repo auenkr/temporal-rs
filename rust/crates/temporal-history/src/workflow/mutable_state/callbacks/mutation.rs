@@ -322,7 +322,8 @@ impl MutableState {
                     .request_ids
                     .get(&state.request_id)
                     .is_some_and(|r| r.event_type == EventType::WorkflowExecutionStarted as i32)
-                    && temporal_chasm::scheduler::manual_request_id(&state.request_id);
+                    && (temporal_chasm::scheduler::manual_request_id(&state.request_id)
+                        || state.request_id.strip_prefix("sched-auto-").is_some_and(|v|uuid::Uuid::parse_str(v).is_ok()));
                 if !started && !attached && !enabled && inherited.is_none() {
                     return Err(unsupported());
                 }

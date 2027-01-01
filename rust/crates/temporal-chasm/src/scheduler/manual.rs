@@ -112,7 +112,7 @@ pub(super) fn select(
     let mut deferred = false;
     let mut skipped = 0;
     starts.retain_mut(|b| {
-        if !b.manual || !tracked(b.overlap_policy) || b.attempt > 0 || b.completed.is_some() {
+        if !tracked(b.overlap_policy) || b.attempt > 0 || b.completed.is_some() {
             return true;
         }
         if !busy {

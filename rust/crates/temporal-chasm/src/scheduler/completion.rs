@@ -87,7 +87,6 @@ pub fn handle_completion(
         return Err(ServiceError::failed_precondition("start not dispatched"));
     }
     let serial = !closed
-        && start.manual
         && manual::tracked(start.overlap_policy)
         && active::pending(&ctx.as_context(), root).is_ok();
     let workflow_id = start.workflow_id.clone();
@@ -133,7 +132,7 @@ pub fn handle_completion(
         .state
         .as_mut()
         .ok_or_else(|| ServiceError::internal("missing schedule state"))?;
-    if !state.paused && !manual_success {
+    if !state.paused && !manual_success && !serial {
         if !tracked
             || !matches!(status, Status::Failed | Status::TimedOut)
             || !schedule

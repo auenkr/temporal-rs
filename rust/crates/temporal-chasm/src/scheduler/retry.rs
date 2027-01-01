@@ -51,7 +51,7 @@ impl Attempt {
     }
 }
 
-pub(super) fn eligible(i: &InvokerState, b: &BufferedStart) -> bool {
+pub fn eligible(i: &InvokerState, b: &BufferedStart) -> bool {
     b.attempt > 0
         && b.run_id.is_empty()
         && from_proto_timestamp(b.backoff_time.as_ref())

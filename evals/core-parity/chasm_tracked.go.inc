@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+ "strings"
+ "google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/google/uuid"
 	cmd "go.temporal.io/api/command/v1"
@@ -54,7 +56,10 @@ func (p *methodProbe) trackedCase(original string) crossCase {
 func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours int) crossCase {
 	id, ns := uuid.NewString(), p.env.Namespace
 	base := time.Now().UTC().Truncate(time.Hour).Add(-time.Duration(hours+48) * time.Hour)
-	at := func(n int) time.Time { return base.Add(time.Duration(n) * time.Hour) }
+	automatic:=hours==0
+    step:=time.Hour
+    if automatic {step=5*time.Second;hours=3}
+    at := func(n int) time.Time { return base.Add(time.Duration(n) * step) }
 	wid := func(n int) string { return id + "-target-" + at(n).Format(time.RFC3339) }
 	patch := &s.PatchScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.PatchScheduleRequest{Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(), Patch: &schedule.SchedulePatch{Pause: "tracked", BackfillRequest: []*schedule.BackfillRequest{{StartTime: timestamppb.New(base), EndTime: timestamppb.New(at(hours - 1)), OverlapPolicy: policy}}}}}
 	targets := map[string]string{}
@@ -63,14 +68,33 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 	done := 0
 	return func(ctx context.Context, phase string) error {
 		c := s.NewSchedulerServiceClient(p.conn)
-		if phase == "seed" {
-			sch := probeSchedule(id)
+		if phase=="arm" || phase=="seed" && !automatic {
+            sch:=probeSchedule(id)
+            if automatic{
+                sch.Policies.OverlapPolicy=policy
+                sch.Spec.Interval[0].Interval=durationpb.New(step)
+                patch.FrontendRequest.Patch.BackfillRequest=nil
+            }
 			sch.Action.GetStartWorkflow().TaskQueue.Name = id
 			if _, err := c.CreateSchedule(ctx, &s.CreateScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.CreateScheduleRequest{Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(), Schedule: sch}}); err != nil {
 				return err
 			}
-		}
-		if _, err := c.PatchSchedule(ctx, patch); err != nil {
+            if automatic{
+                _,root,err:=schedulerRoot(ctx,p.ns,id,true)
+                if err!=nil||root.GetInfo().GetCreateTime()==nil{return fmt.Errorf("automatic creation %v %v",root,err)}
+                base=root.Info.CreateTime.AsTime().UTC().Truncate(step).Add(step)
+                return nil
+            }
+        }
+        if automatic && phase=="seed"{
+            if err:=eventually(ctx,20*time.Second,func()error{
+                _,root,err:=schedulerRoot(ctx,p.ns,id,true)
+                _,inv,_,readErr:=schedulerCallbackRows(ctx,p.ns,id)
+                if err!=nil||readErr!=nil||root.GetInfo().GetActionCount()!=1||root.GetInfo().GetOverlapSkipped()!=int64(3-total)||len(inv.GetBufferedStarts())!=total{return fmt.Errorf("automatic ticks %v %v %v %v",root,inv,err,readErr)}
+                return nil
+            });err!=nil{return err}
+        }
+        if _, err := c.PatchSchedule(ctx, patch); err != nil {
 			return err
 		}
 		expected := hours
@@ -94,7 +118,7 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 				var previous time.Time
 				for i, b := range inv.BufferedStarts {
 					j := (i + done) % total
-					if b.WorkflowId != wid(j) || b.RequestId == "" || requests[b.WorkflowId] != "" && requests[b.WorkflowId] != b.RequestId || b.OverlapPolicy != policy || !b.Manual {
+					if b.WorkflowId != wid(j) || b.RequestId == "" || requests[b.WorkflowId] != "" && requests[b.WorkflowId] != b.RequestId || b.OverlapPolicy != policy || b.Manual==automatic || automatic && !strings.HasPrefix(b.RequestId,"sched-auto-") {
 						return fmt.Errorf("FIFO %v", inv)
 					}
 					if j < count {
@@ -200,7 +224,9 @@ func (p *methodProbe) trackedPolicy(policy e.ScheduleOverlapPolicy, total, hours
 				return fmt.Errorf("duplicate mutated scheduler %v %v", after, err)
 			}
 		}
-		fmt.Printf("TRACKED %s %s hours=%d retained=%d done=%d run=%s targets=%v\n", p.owner, phase, hours, total, done, run, targets)
+		label:="TRACKED"
+        if automatic{label="INTERVAL"}
+        fmt.Printf("%s %s %s hours=%d retained=%d done=%d run=%s targets=%v\n", label,p.owner, phase, hours, total, done, run, targets)
 		return nil
 	}
 }
