@@ -1076,9 +1076,9 @@ func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServic
 // marker independently establishes contention in the History process.
 type poolSends struct{ sent chan<- string }
 
-func (poolSends) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+func (poolSends) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
 func (poolSends) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
-func (poolSends) HandleConn(context.Context, stats.ConnStats) {}
+func (poolSends) HandleConn(context.Context, stats.ConnStats)                       {}
 func (s poolSends) HandleRPC(_ context.Context, event stats.RPCStats) {
 	if out, ok := event.(*stats.OutPayload); ok {
 		if req, ok := out.Payload.(*wf.StartWorkflowExecutionRequest); ok {
