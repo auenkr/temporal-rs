@@ -1240,10 +1240,14 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					if err := replacePromotedHistory(ctx, active, "go", "rust", "bootstrap-receiver"); err != nil {
 						return err
 					}
-					if err := replacePromotedHistory(ctx, standby, "rust", "go", "bootstrap-sender"); err != nil {
-						return err
+					since := time.Time{}
+					if os.Getenv("RAW_BOOTSTRAP_RUST_PAIR") != "true" {
+						if err := replacePromotedHistory(ctx, standby, "rust", "go", "bootstrap-sender"); err != nil {
+							return err
+						}
+						since = time.Now()
 					}
-					if err := waitForReplicationAcks(ctx, active.name, time.Now(), time.Time{}); err != nil {
+					if err := waitForReplicationAcks(ctx, active.name, since, time.Time{}); err != nil {
 						return err
 					}
 				}
@@ -1284,7 +1288,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
 							Namespace: name, Execution: snapshotRun, TargetClusters: []string{active.name},
 						})
-						if err != nil || generated.GetHistoryLength() != int64(len(closed.Events)) {
+						length := len(closed.Events)
+						if bootstrap != nil {
+							length = len(bootstrap.want.Events)
+						}
+						if err != nil || generated.GetHistoryLength() != int64(length) {
 							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
 						}
 					}

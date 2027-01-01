@@ -1744,8 +1744,10 @@ impl WorkflowApi {
             && !linked
             && !child
             && !successor
-            && status == WorkflowExecutionStatus::Terminated
-            && last.event_id == 3
+            && matches!(
+                (status, last.event_id),
+                (WorkflowExecutionStatus::Terminated, 3) | (WorkflowExecutionStatus::Completed, 5)
+            )
             && namespace.active_cluster_name() == services.clusters.current_cluster_name()
             && namespace.immediately_follows_version(last.version);
         if !namespace.is_global()

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
@@ -29,6 +30,17 @@ func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name
 	if err != nil {
 		return nil, err
 	}
+	if os.Getenv("RAW_COMPLETED") == "true" {
+		run, want, err := closedSnapshotRoot(ctx, source, name, desc.NamespaceInfo.Id, 1, false, false, nil)
+		if err != nil {
+			return nil, err
+		}
+		e := want.Events
+		if e[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 || e[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
+			return nil, fmt.Errorf("invalid completion task links")
+		}
+		return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver}, nil
+	}
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "gap-bootstrap-")
 	start, err := source.workflow.StartWorkflowExecution(ctx, req)
@@ -53,7 +65,7 @@ func (b *rawBootstrap) rows(ctx context.Context) (string, error) {
 	return (&workerCluster{restoreCluster: b.receiver}).sql(ctx, fmt.Sprintf(`SELECT
  (SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex')),
  (SELECT count(*) FROM current_executions WHERE run_id=decode('%[1]x','hex')),
- (SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex') AND shard_id=1 AND next_event_id=4)`, id[:]))
+ (SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex') AND shard_id=1 AND next_event_id=%[2]d)`, id[:], len(b.want.Events)+1))
 }
 
 func (b *rawBootstrap) absent(ctx context.Context) error {
@@ -77,14 +89,52 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 	if captured == nil || proto.Unmarshal(*captured, request) != nil || request.NamespaceId != b.ns || request.GetWorkflowState().GetExecutionState().GetRunId() != b.run.RunId {
 		return fmt.Errorf("missing captured LOW bootstrap snapshot")
 	}
+	last := b.want.Events[len(b.want.Events)-1]
+	wantStatus := api.WORKFLOW_EXECUTION_STATUS_TERMINATED
+	if last.GetWorkflowExecutionCompletedEventAttributes() != nil {
+		wantStatus = api.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	}
+	var newer *common.WorkflowExecution
+	var newerHistory *events.History
 	for replay := 0; replay <= 2; replay++ {
+		if replay == 2 && wantStatus == api.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+			req := smokeStartRequest(b.name)
+			req.WorkflowId = b.run.WorkflowId
+			req.WorkflowIdReusePolicy = api.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+			started, err := b.receiver.workflow.StartWorkflowExecution(ctx, req)
+			if err != nil || started.GetRunId() == b.run.RunId {
+				return fmt.Errorf("start newer bootstrap owner: %v", err)
+			}
+			newer = &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+			newerHistory, err = fullLocalHistory(ctx, b.receiver.workflow, b.name, newer)
+			if err != nil || len(newerHistory.GetEvents()) != 2 {
+				return fmt.Errorf("newer bootstrap history: %v", err)
+			}
+		}
 		if replay > 0 {
+			before, err := b.storage(ctx)
+			if err != nil || before == "" {
+				return fmt.Errorf("bootstrap storage before replay: %v", err)
+			}
 			if _, err := client.ReplicateWorkflowState(ctx, request); err != nil {
 				return fmt.Errorf("duplicate LOW snapshot %d: %w", replay, err)
 			}
+			after, err := b.storage(ctx)
+			if err != nil || before != after {
+				return fmt.Errorf("duplicate %d rewrote bootstrap rows: %q -> %q: %v", replay, before, after, err)
+			}
+		}
+		expected := "1|1|1"
+		if newer != nil {
+			expected = "1|0|1"
+			current, err := fullLocalHistory(ctx, b.receiver.workflow, b.name, &common.WorkflowExecution{WorkflowId: newer.WorkflowId})
+			if err != nil || !proto.Equal(current, newerHistory) {
+				return fmt.Errorf("duplicate replaced newer current %s: %v", newer.RunId, err)
+			}
+			fmt.Printf("bootstrap preserved newer owner=%s unchanged storage\n", newer.RunId)
 		}
 		rows, err := b.rows(ctx)
-		if err != nil || rows != "1|1|1" {
+		if err != nil || rows != expected {
 			return fmt.Errorf("bootstrap receiver rows %q: %v", rows, err)
 		}
 		got, err := fullLocalHistory(ctx, b.receiver.workflow, b.name, b.run)
@@ -93,10 +143,18 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 		}
 		state, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: b.ns, Execution: b.run})
 		branches := state.GetVersionHistories().GetHistories()
-		if err != nil || !proto.Equal(state.GetExecution(), b.run) || state.NextEventId != 4 || state.WorkflowState != enums.WORKFLOW_EXECUTION_STATE_COMPLETED || state.WorkflowStatus != api.WORKFLOW_EXECUTION_STATUS_TERMINATED || len(branches) != 1 || len(branches[0].Items) != 1 || branches[0].Items[0].EventId != 3 || branches[0].Items[0].Version != b.want.Events[2].Version {
+		if err != nil || !proto.Equal(state.GetExecution(), b.run) || state.NextEventId != last.EventId+1 || state.WorkflowState != enums.WORKFLOW_EXECUTION_STATE_COMPLETED || state.WorkflowStatus != wantStatus || len(branches) != 1 || len(branches[0].Items) != 1 || branches[0].Items[0].EventId != last.EventId || branches[0].Items[0].Version != last.Version {
 			return fmt.Errorf("bootstrap mutable state mismatch after %d duplicates: %v %v", replay, state, err)
 		}
-		fmt.Printf("bootstrap exact run=%s rows=%s events=3 next=4 terminated=true duplicates=%d\n", b.run.RunId, rows, replay)
+		fmt.Printf("bootstrap exact run=%s rows=%s events=%d next=%d status=%s duplicates=%d\n", b.run.RunId, rows, last.EventId, state.NextEventId, wantStatus, replay)
 	}
 	return nil
+}
+
+func (b *rawBootstrap) storage(ctx context.Context) (string, error) {
+	id := uuid.MustParse(b.run.RunId)
+	return (&workerCluster{restoreCluster: b.receiver}).sql(ctx, fmt.Sprintf(`SELECT 'execution', xmin, ctid FROM executions WHERE workflow_id='%[1]s'
+UNION ALL SELECT 'owner', xmin, ctid FROM current_executions WHERE workflow_id='%[1]s'
+UNION ALL SELECT 'tree', xmin, ctid FROM history_tree WHERE tree_id=decode('%[2]x','hex')
+UNION ALL SELECT 'node', xmin, ctid FROM history_node WHERE tree_id=decode('%[2]x','hex') ORDER BY 1,3`, b.run.WorkflowId, id[:]))
 }
