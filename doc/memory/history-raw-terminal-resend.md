@@ -317,3 +317,37 @@ valid but behind reader. Advancing both lagging positions by one restores
 readiness. Empty, truncated, nil-entry and extra-scope controls also fail
 closed. This does not establish live priority skew or tiered unequal-shard
 coverage. No shared polling implementation or production service changed.
+
+## Live priority lag on unequal tiered readers
+
+[Focused run 53058843533](https://github.com/auenkr/temporal-rs/actions/runs/53058843533)
+at `271733f53` passed all four jobs with pinned Go and sequential mixed
+owners. Enable `tiered_readiness` and select `unequal_readiness` as `2to4`
+or `4to2` in History early terminal resend. Equal counts retain the prior
+whole-stream hold.
+
+The isolated reverse relay buffers the high-priority termination on 1→1
+and any following high frames in order. It forwards unmodified low frames
+until their exclusive watermark passes the target, then waits for release.
+A low frame already delivered before the termination can also cover it.
+The receiver generates its own acknowledgements. The observer requires
+high ≤ target < low both on the current stream and in the SQL checkpoint,
+with overall equal to the minimum. Each other mapped pair must independently
+cover its own task. Sharing a source (1→3) or destination (3→1) cannot
+compensate for the held reader.
+
+Observed live high and low positions agreed on wire and disk. Readiness was
+false in every held sample. The last column gives the overall position after
+release and again with a fresh relay over the original targets.
+
+| Reverse counts | Owners | Target | Held high | Advanced low | Recovered |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2→4 | Go | 3145815 | 3145728 | 3145816 | 3145824 |
+| 2→4 | Mixed | 3145814 | 3145809 | 3145815 | 3145834 |
+| 4→2 | Go | 3145816 | 3145811 | 3145817 | 3145817 |
+| 4→2 | Mixed | 3145814 | 3145809 | 3145815 | 3145816 |
+
+All four jobs rejected the stopped relay's covering acknowledgement before
+reconnect. The live split proves high-priority lag while low progresses.
+Low-only lag and malformed scope layouts remain synthetic controls on
+cloned observations. No acknowledgements or persisted values were forged.
