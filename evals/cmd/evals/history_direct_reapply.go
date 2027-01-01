@@ -325,7 +325,7 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 		}
 		if os.Getenv("REAPPLY_NEXUS_POLICY") == "true" {
-			if err := nexusPolicy(ctx, active, db, name, ns, workers[1]); err != nil {
+			if err := nexusPolicy(ctx, active, db, name, ns, workers[1], execution); err != nil {
 				return err
 			}
 		}

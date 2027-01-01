@@ -247,7 +247,9 @@ pub(super) async fn dispatch(
         }),
         ..Default::default()
     });
-    if target.id() != source.id() {
+    // Go's workflow client always uses Frontend DispatchByEndpoint, including
+    // when an endpoint is retargeted back to the workflow's own namespace.
+    if workflow || target.id() != source.id() {
         // Direct Matching dispatch has no caller credentials. Fail closed on the
         // same endpoint authorization decision as the Frontend HTTP route.
         let call = CallTarget {

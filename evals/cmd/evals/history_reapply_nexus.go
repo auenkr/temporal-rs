@@ -61,7 +61,7 @@ func missingNexusEndpoint(ctx context.Context, client wf.WorkflowServiceClient, 
 	return nil
 }
 
-func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster, name, sourceID, worker string) error {
+func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster, name, sourceID, worker string, existing *common.WorkflowExecution) error {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return err
@@ -116,12 +116,24 @@ func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster,
 			if err != nil {
 				return err
 			}
+			read := admin
 			if owner == "restore" {
-				return active.ready(ctx)
+				read = ctx
+			}
+			if err := awaitRestore(read, "policy History ready "+owner, func(call context.Context) error {
+				_, err := fullLocalHistory(call, active.workflow, name, existing)
+				return err
+			}); err != nil {
+				return err
+			}
+			if owner == "restore" {
+				return nil
 			}
 		}
-		if err := nexusDelivery(admin, active, db, name, sourceID, worker, "deny-"+owner, false, true); err != nil {
-			return fmt.Errorf("policy %s: %w", owner, err)
+		for _, ns := range []string{worker, name} {
+			if err := nexusDelivery(admin, active, db, name, sourceID, ns, "deny-"+owner, false, true); err != nil {
+				return fmt.Errorf("policy %s: %w", owner, err)
+			}
 		}
 	}
 	return nil
@@ -154,7 +166,9 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return err
 	}
 	versionID := created.Endpoint.Version
+	var retired []*wf.PollNexusTaskQueueRequest
 	retarget := func(ns string) error {
+		retired = append(retired, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
 		next := smokeStartRequest(ns)
 		resp, err := operator.NewOperatorServiceClient(active.conn).UpdateNexusEndpoint(ctx, &operator.UpdateNexusEndpointRequest{
 			Id: created.Endpoint.Id, Version: versionID,
@@ -266,14 +280,14 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
 	}
 	retry := func(job *wf.PollNexusTaskQueueResponse) error {
-		previous := workerName
+		previous, identity := workerName, worker.Identity
 		if move {
 			if err := retarget(name); err != nil {
 				return err
 			}
 		}
 		_, err := client.RespondNexusTaskFailed(ctx, &wf.RespondNexusTaskFailedRequest{
-			Namespace: previous, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Namespace: previous, Identity: identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
 		})
 		return err
@@ -439,6 +453,16 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return fmt.Errorf("duplicate changed history: %v", err)
 	}
 	if move {
+		for _, queue := range append(retired, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity}) {
+			call, stop := context.WithTimeout(ctx, 20*time.Second)
+			window := time.AfterFunc(time.Second, stop)
+			wrong, err := client.PollNexusTaskQueue(call, queue)
+			early := window.Stop()
+			stop()
+			if early || ctx.Err() != nil || (err != nil && status.Code(err) != codes.Canceled) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
+				return fmt.Errorf("extra task on %v: %v %v", queue, wrong, err)
+			}
+		}
 		fmt.Printf("Nexus retarget verified target=%s version=%d\n", target, versionID)
 	}
 	fmt.Printf("Nexus delivery verified target=%s buffered=%t events=%d\n", target, buffered, len(final.Events))

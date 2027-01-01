@@ -266,6 +266,10 @@ jobs:
               test "$(grep -c '^Nexus namespace isolation verified ' "$RESULTS/reapply.trace")" = 6
             fi
             for target in GO_SERVER RUST_SERVER; do
+              if [[ "$REAPPLY_NEXUS_POLICY" == true ]]; then
+                test "$(grep -c "^Nexus denial verified deny-$target " "$RESULTS/reapply.trace")" = 2
+                grep -F "Nexus retarget verified target=$target " "$RESULTS/reapply.trace"
+              fi
               grep -Fx "Nexus delivery verified target=$target buffered=false events=13" "$RESULTS/reapply.trace"
               grep -Fx "Nexus delivery verified target=$target buffered=true events=12" "$RESULTS/reapply.trace"
               grep -Fx "Nexus synchronous success owner=$target" "$RESULTS/reapply.trace"
@@ -432,4 +436,5 @@ jobs:
             results/child-gate/*
             results/child-net/*
             results/namespace-logs/active-reset-sdk-GO_SERVER.log
+            results/namespace-logs/active-policy-RUST_SERVER.log
           retention-days: 7
