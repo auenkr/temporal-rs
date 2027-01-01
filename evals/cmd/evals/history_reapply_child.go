@@ -150,10 +150,14 @@ func checkChildContinuation(ctx context.Context, client wf.WorkflowServiceClient
 		return err
 	}
 	history, err := fullLocalHistory(ctx, client, name, &common.WorkflowExecution{WorkflowId: source.WorkflowId})
-	if err != nil || len(history.GetEvents()) != 2 {
+	if err != nil || len(history.GetEvents()) == 0 || len(history.Events) > 2 {
 		return fmt.Errorf("successor history %v: %v", history, err)
 	}
 	first := history.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	if (len(history.Events) == 1 && first.GetFirstWorkflowTaskBackoff().AsDuration() <= 0) ||
+		(len(history.Events) == 2 && history.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil) {
+		return fmt.Errorf("unexpected successor scheduling: %v", history)
+	}
 	var override *workflow.VersioningOverride
 	var version *deployment.WorkerDeploymentVersion
 	if member {
