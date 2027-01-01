@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [conflict, durable, recovery, lost, update, open, boundaries]
+        options: [concurrent, conflict, durable, recovery, lost, update, open, boundaries]
         default: open
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      SEED_SCOPE: ${{ inputs.scope || 'conflict' }}
+      SEED_SCOPE: ${{ inputs.scope || 'concurrent' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -94,9 +94,10 @@ jobs:
           modes=("$SEED_SCOPE")
           if [[ "$SEED_SCOPE" == boundaries ]]; then modes=(pre post); fi
           if [[ "$SEED_SCOPE" == conflict ]]; then modes=(same mixed); fi
+          if [[ "$SEED_SCOPE" == concurrent ]]; then modes=(stalesame freshsame stale fresh); fi
           cases=$((4 * ${#modes[@]}))
           destination=5432
-          if [[ "$SEED_SCOPE" == recovery || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict ]]; then
+          if [[ "$SEED_SCOPE" == recovery || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent ]]; then
             destination=55432
             SEED_PG_ID=$(docker run -d --label "evals=seed-recovery-$GITHUB_RUN_ID" -p 127.0.0.1:55432:5432 -e POSTGRES_USER=temporal -e POSTGRES_PASSWORD=temporal postgres:17.5)
             export SEED_PG_ID
@@ -121,17 +122,25 @@ jobs:
             test "$(find "$RESULTS" -name '*.ready' | wc -l)" = "$((3 * cases))"
             test "$(grep -c 'redelivered durable ack=5' "$RESULTS/live.log")" = "$cases"
             test "$(grep -c 'final durable ack=10' "$RESULTS/live.log")" = "$cases"
-            if [[ "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict ]]; then
+            if [[ "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent ]]; then
               test "$(grep -c 'PostgreSQL restarted system=' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'D version=3 payload unchanged before redelivery' "$RESULTS/live.log")" = "$cases"
             fi
             if [[ "$SEED_SCOPE" == conflict ]]; then
               test "$(grep -c 'newer durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'newer D sql=4 cache=4 clock=110/1/2 assignment=seed-newer' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == concurrent ]]; then
+              test "$(grep -c 'overlap durable ack=5' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'firstcommit durable ack=5' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'first committed clock=103 second input clock=110' "$RESULTS/live.log")" = "$((cases/2))"
+              test "$(grep -c 'first committed clock=110 second input clock=103' "$RESULTS/live.log")" = "$((cases/2))"
+            fi
+            if [[ "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent ]]; then
               test "$(grep -c 'final Matching restart D sql=5 cache=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'migration-seed-d sql=5 cache=5 clock=110/1/2' "$RESULTS/trace")" = "$cases"
             fi
-            if [[ "$SEED_SCOPE" == lost || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict ]]; then
+            if [[ "$SEED_SCOPE" == lost || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent ]]; then
               test "$(grep -c 'committed durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'status=committed D version=3 COMMIT reply withheld' "$RESULTS/live.log")" = "$cases"
             fi
