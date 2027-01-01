@@ -157,8 +157,10 @@ def merge_env(db, phase):
         env['BEFORE_DELETE'] = '1'
     if db.startswith('partial_active_delete_lost_'):
         env['LOSE_ADD'] = '1'
-    if db.startswith('partial_active_delete_lost_close_'):
-        env['CLOSE_INDEX'] = 'temporal_visibility_v1_eval_' + db
+    if db.startswith('partial_active_delete_lost_live_'):
+        env['LIVE_UPSERT'] = '1'
+    if db.startswith(('partial_active_delete_lost_close_', 'partial_active_delete_lost_live_')):
+        env['UPDATE_INDEX'] = 'temporal_visibility_v1_eval_' + db
     return env
 
 
@@ -238,6 +240,8 @@ def run(language, index, phase, expected, handoff=None):
             expected_items = [(order[int(phase == 'remaining')], 201, None)]
             if db.startswith('partial_active_delete_lost_') and phase == 'remaining':
                 expected_items.append((order[0], 200, None))
+                if db.startswith('partial_active_delete_lost_live_'):
+                    expected_items.append((order[0], 200, None))
             assert sorted(fixture_items()) == sorted(expected_items), fixture_items()
         return phase, pending, dlq
     if phase.endswith('settled'):
@@ -325,19 +329,25 @@ def audit_inserts(db, repaired, prior):
         expected = [str(prior[doc])] if doc in prior else []
         if doc in repaired:
             expected.append(str(repaired[doc]['_version']))
-        if doc in prior and db.startswith('partial_active_delete_lost_close_'):
+        live = db.startswith('partial_active_delete_lost_live_')
+        if doc in prior and (live or db.startswith('partial_active_delete_lost_close_')):
             blobs = sql(db, f"""SELECT encode(data,'hex') FROM visibility_audit
                 WHERE position(convert_to('{run_id}', 'UTF8') IN data)>0 ORDER BY task_id""").splitlines()
             types = [int(subprocess.check_output([tmp / 'visibility-redrive', 'task-type', blob])) for blob in blobs]
-            assert types == [19, 21, 19], types  # start, close, replayed start
-            assert rows[:2] == expected and int(rows[2]) > int(rows[1]), rows
-            print(db, 'start, termination, replay task IDs', rows, 'preserved ES version', expected[-1])
+            if live:
+                assert types == [19, 20, 19], types
+                upsert = json.loads((results / f'{db}.upsert.json').read_text())
+                assert rows == [expected[0], str(upsert['_version']), expected[1]], rows
+            else:
+                assert types == [19, 21, 19], types
+                assert rows[:2] == expected and int(rows[2]) > int(rows[1]), rows
+            print(db, 'task types', types, 'IDs', rows, 'final ES version', expected[-1])
         else:
             assert rows == expected, (doc, rows, expected)
     print(db, 'committed repairs', {doc: hit['_version'] for doc, hit in repaired.items()})
 
 
-def partial_merge(first, second, active=False, before_delete=False, lose_add=False, close=False):
+def partial_merge(first, second, active=False, before_delete=False, lose_add=False, close=False, live=False):
     prefix = 'partial_active' if active else 'partial'
     if before_delete:
         assert active
@@ -348,6 +358,9 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     if close:
         assert lose_add
         prefix += '_close'
+    if live:
+        assert lose_add and not close
+        prefix += '_live'
     db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('partial_seed', db)
@@ -394,6 +407,15 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
                     assert source['HistoryLength'] > 0 and source['ExecutionDuration'] >= 0
                 else:
                     assert updated['_source']['ExecutionStatus'] == original['_source']['ExecutionStatus']
+                if live:
+                    upsert = json.loads((results / f'{db}.upsert.json').read_text())
+                    assert original['_version'] < upsert['_version'] < updated['_version']
+                    assert upsert['_source']['VisibilityTaskKey'] == f"1~{upsert['_version']}"
+                    assert 'TemporalChangeVersion' not in original['_source']
+                    for snapshot in (upsert, updated):
+                        assert snapshot['_source']['ExecutionStatus'] == 'Running'
+                        assert snapshot['_source']['TemporalChangeVersion'] == ['handoff-2', 'routing-7']
+                    subprocess.run([tmp / 'visibility-redrive', 'query', index, replay], check=True)
                 for key in ('WorkflowId', 'RunId', 'NamespaceId'):
                     assert updated['_source'][key] == original['_source'][key]
                 prior[replay] = original['_version']
@@ -406,6 +428,8 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
                 assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
         # Keep bootstrap members reachable through the final ownership check.
         trace.append(run(first, index, 'settled', (0, 0), db))
+        if live:
+            subprocess.run([tmp / 'visibility-redrive', 'query', index, order[0]], check=True)
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()
@@ -469,5 +493,10 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
             assert partial_merge(first, second, **close_case) == baseline
         print('Termination before lost AddTasks retry parity', baseline)
+        live_case = dict(active=True, before_delete=True, lose_add=True, live=True)
+        baseline = partial_merge('go', 'go', **live_case)
+        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+            assert partial_merge(first, second, **live_case) == baseline
+        print('Live upsert before lost AddTasks retry parity', baseline)
     finally:
         recorder.shutdown()
