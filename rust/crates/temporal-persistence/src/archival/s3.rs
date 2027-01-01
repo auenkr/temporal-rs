@@ -4,6 +4,7 @@ use aws_sdk_s3::{
     Client, Config,
     config::{Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig},
 };
+use aws_smithy_types::retry::RetrySpec;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -173,7 +174,11 @@ impl<'a> Bucket<'a> {
             } else {
                 // Pinned Go numbers the first retry from one. Match its full-jitter
                 // windows (0–2s, 0–4s) for History probes without changing other calls.
-                let retry = RetryConfig::standard().with_initial_backoff(Duration::from_secs(2));
+                // Smithy 2.1 takes non-throttling delays from the merged spec,
+                // independently of RetryConfig's throttling backoff.
+                let retry = RetryConfig::standard().with_retry_spec(
+                    RetrySpec::v2_1().with_non_throttling_initial_backoff(Duration::from_secs(2)),
+                );
                 let head = self
                     .client
                     .head_object()

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "rustls"] }
+aws-smithy-types = "1.10.1"
 url = "2"
 percent-encoding = "2"
 gcp_auth = "0.12"
