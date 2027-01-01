@@ -91,7 +91,7 @@ pub(in crate::engine) async fn reconcile(
     let running = record.state.execution_state.status() == Status::Running;
     // Retry successors have request IDs of their own. Only the first run of
     // the chain can carry the scheduler's request.
-    let first = record.state.execution_info.first_execution_run_id;
+    let first = record.state.execution_info.first_execution_run_id.clone();
     if first.is_empty() {
         return Err(unmatched());
     }
