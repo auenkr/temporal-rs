@@ -115,13 +115,15 @@ impl WorkflowHandler {
     ) -> Result<DescribeTaskQueueResponse, Status> {
         let namespace_id = self.namespace_id(&request.namespace).await?;
         let max_length = self.limits.max_id_length.get();
-        if request.api_mode() == DescribeTaskQueueMode::Unspecified {
+        // Prost getters map unknown wire values to zero. Only an explicit zero
+        // selects legacy partition validation or defaults the queue type.
+        if request.api_mode == DescribeTaskQueueMode::Unspecified as i32 {
             tqid::normalize_and_validate_partition(request.task_queue.as_mut(), "", max_length)?;
         } else {
             tqid::normalize_and_validate(request.task_queue.as_mut(), "", max_length)?;
         }
-        let enhanced = request.api_mode() == DescribeTaskQueueMode::Enhanced;
-        if enhanced || request.task_queue_type() == TaskQueueType::Unspecified {
+        let enhanced = request.api_mode == DescribeTaskQueueMode::Enhanced as i32;
+        if enhanced || request.task_queue_type == TaskQueueType::Unspecified as i32 {
             request.set_task_queue_type(TaskQueueType::Workflow);
         }
         if request.task_queue_types.is_empty() {
