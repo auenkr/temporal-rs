@@ -95,6 +95,16 @@ pub(super) fn validate(
         if binding.waits.is_some() {
             classic.activities.insert("WaitReplication");
             sharded.activities.insert("ShardedWaitReplication");
+            classic.activities.insert("WaitHandover");
+            sharded.activities.insert("ShardedWaitHandover");
+        }
+        if binding.catchup.is_some() {
+            classic.activities.insert("WaitCatchup");
+            sharded.activities.insert("ShardedWaitCatchup");
+        }
+        if binding.state.is_some() {
+            classic.activities.insert("UpdateNamespaceState");
+            sharded.activities.insert("ShardedUpdateNamespaceState");
         }
         if binding.seed.is_some() {
             sharded.activities.insert(super::migration::SEED);

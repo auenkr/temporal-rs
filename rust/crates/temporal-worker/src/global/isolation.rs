@@ -490,6 +490,14 @@ pub(super) fn wait_queues(
     name: &str,
     history: Arc<dyn HistoryService>,
 ) -> Vec<(&'static str, Registry)> {
+    wait_queues_for(name, history, "remote")
+}
+
+pub(super) fn wait_queues_for(
+    name: &str,
+    history: Arc<dyn HistoryService>,
+    remote: &str,
+) -> Vec<(&'static str, Registry)> {
     let reads = || {
         isolated(name)
             .with_migration_counts(Arc::new(Offline))
@@ -515,9 +523,32 @@ pub(super) fn wait_queues(
             .with_migration_waits(name, "", history.clone())
             .is_err()
     );
-    let global = scoped()
-        .with_migration_waits(name, "remote", history.clone())
+    let reader = || migration::Catchup {
+        frontend: Arc::new(Offline),
+        history: history.clone(),
+    };
+    let waits = || {
+        scoped()
+            .with_migration_waits(name, remote, history.clone())
+            .unwrap()
+    };
+    assert!(
+        scoped()
+            .with_migration_catchup("reference", reader())
+            .is_err()
+    );
+    assert!(waits().with_migration_catchup(remote, reader()).is_err());
+    assert!(waits().with_migration_catchup("", reader()).is_err());
+    let global = waits()
+        .with_migration_catchup("reference", reader())
         .unwrap();
+    assert!(
+        waits()
+            .with_migration_catchup("reference", reader())
+            .unwrap()
+            .with_migration_catchup("another", reader())
+            .is_err()
+    );
     let queues = global.queues(false);
     queue_registration::validate(&queues, global.migration.as_ref(), false).unwrap();
     assert!(

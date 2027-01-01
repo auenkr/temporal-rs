@@ -325,7 +325,28 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	}
 	if mode == "wait-progress" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "wait_progress" {
 		// The wait driver owns Worker startup and must reap it before replacement.
-		peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "wait-peers", "matching", "history")
+		services := []string{"matching", "history"}
+		placement := os.Getenv("EVALS_WAIT_RUST_HISTORY")
+		if c.name == placement || (placement == "both" && (c.name == "active" || c.name == "standby")) {
+			binary := os.Getenv("RUST_SERVER")
+			if os.Getenv("EVALS_WAIT_MARKERS") == "1" {
+				binary = os.Getenv("RUST_MARKER_HISTORY")
+				if binary == "" || binary == os.Getenv("RUST_SERVER") {
+					return fmt.Errorf("marker comparison requires a separate pinned History executable")
+				}
+			}
+			peer, err := c.launch(ctx, binary, "wait-rust-history", "history")
+			if err != nil {
+				return err
+			}
+			c.peers = append(c.peers, peer)
+			services = []string{"matching"}
+			if _, err := verifyBinary(peer.Process.Pid, binary); err != nil {
+				return err
+			}
+			fmt.Printf("Rust History cluster=%s pid=%d binary=%s\n", c.name, peer.Process.Pid, binary)
+		}
+		peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "wait-peers", services...)
 		if err == nil {
 			c.peers = append(c.peers, peer)
 		}
