@@ -119,6 +119,8 @@ change is justified by the incomplete comparison.
   refills that sorted ahead of older tasks with lower IDs. All four root
   transitions also restored three persisted fairness counters and matched
   Go pass allocation for existing keys and a fresh equal-weight control.
+  At 101 keys the default map retained the promoted key and 99 tied keys.
+  All 420 workflows completed once across the four root transitions.
   Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate

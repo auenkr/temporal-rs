@@ -527,3 +527,46 @@ restarted roots reported zero backlog and drained readers. No Rust divergence
 was confirmed. One trial per transition does not establish a latency rate.
 Counter eviction above the default 100-key map limit, abrupt loss, and other
 storage engines remain outside this PostgreSQL comparison.
+
+### Default fairness counter eviction, January 1, 2027
+
+[Focused run 53073409071](https://github.com/auenkr/temporal-rs/actions/runs/53073409071)
+passed at `5d551735d20ca0fa98bde1ba54ba61df5c5aeaa3` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_counter_eviction`
+for one private PostgreSQL trial per root transition. This uses the default
+100-key map limit, checkpoint and cleanup cadence and five-second poll limit.
+
+Wait for 100 distinct weight-one tasks at pass 1000 in `tasks_v2`. After
+68 seconds submit a weight-0.5 key at pass 2000. Go `counter/map.go` admits
+the higher count by evicting a minimum. `counter/hybrid.go` then seeds a
+count-min sketch from that heap. Require exactly 100 unique counters in
+`task_queues_v2` after graceful stop and the identical set after rejoin,
+with the promoted entry and 99 valid tied entries. Select the missing key
+from each actual snapshot. All four trials omitted `tie-000` and used
+`tie-001` as the retained control. The identity of the minimum is unconstrained.
+
+After 20 receipts, serialize four refill writes with SQL barriers. Every
+pairing produced these passes in allocation order.
+
+| Key | Persisted pass | New pass |
+| --- | ---: | ---: |
+| Retained tied key | 1000 | 2000 |
+| Promoted key | 2000 | 4000 |
+| Evicted tied key | absent | 1000 |
+| Fresh key | absent | 1000 |
+
+The first three passes are exact. The third write causes overflow again.
+The fresh probe can encounter sketch collisions. Pinned Go `counter/cmsketch.go`
+takes the minimum over active rows. The only possible cell values immediately
+after seeding are 0, 1000, 2000 or 4000, so the probe accepts only those
+values plus the 1000 stride. No collision inflation occurred in this run.
+
+Go → Go, Go → Rust, Rust → Go and Rust → Rust each verified 105 matching
+receipts and histories with one schedule, start, task completion and workflow
+completion. Only Go → Go required four empty first-poll retries. The first
+range deletion left 80 original rows and all four refill rows. No pending
+row disappeared. Both stores emptied and each fresh root reported zero
+backlog and drained readers. The final fair checkpoint stayed at (4000, 100002)
+for Go → Go and (4000, 200002) elsewhere across the second restart. No Rust
+divergence was confirmed. Larger sketch growth, reseeding, sustained collision
+behavior and abrupt loss were outside this one-overflow comparison.
