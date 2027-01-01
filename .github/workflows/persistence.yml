@@ -164,13 +164,12 @@ jobs:
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
-      EVALS_RESET_CONFIG_SWAP: "true"
-      EVALS_RESET_INDEX_DELAY: "true"
+      EVALS_DESCRIBE_QUEUE: "true"
       DYNAMIC_CONFIG: config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2935a28a8e310eef4c54e62a4cfff985d6bb5476
+          ref: 0cffef67fdeb88994fe99bb698402bb7f54cb20b
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -191,8 +190,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_late,workflow_reset_withhold,workflow_reset_withhold_test,workflow_reset_attribute,workflow_reset_index}.go internal/cluster/frontend_pair.go
-          go test ./cmd/evals -run "^(TestResetExport|TestResetGuardSurface)$" -count=1 -v
+          test -z "$(gofmt -l cmd/evals/{workflow_signal_mixed,workflow_describe_queue}.go)"
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -203,13 +201,21 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: |
+          file=crates/temporal-frontend/src/workflow_handler/task_queues.rs
+          rustfmt --edition 2024 --check "$file" "${file%/*}/tests/task_queues.rs"
+          cp "$file" "$RUNNER_TEMP/fixed.rs"
+          sed -i 's/request.api_mode == DescribeTaskQueueMode::Unspecified as i32/request.api_mode() == DescribeTaskQueueMode::Unspecified/;s/request.api_mode == DescribeTaskQueueMode::Enhanced as i32/request.api_mode() == DescribeTaskQueueMode::Enhanced/;s/request.task_queue_type == TaskQueueType::Unspecified as i32/request.task_queue_type() == TaskQueueType::Unspecified/' "$file"
+          if cargo test --locked -p temporal-frontend --lib describe_preserves_unknown_wire_values > "$RUNNER_TEMP/control" 2>&1; then exit 1; fi
+          tail -30 "$RUNNER_TEMP/control"
+          grep 'describe_preserves_unknown_wire_values .* FAILED' "$RUNNER_TEMP/control"
+          cp "$RUNNER_TEMP/fixed.rs" "$file"
+          cargo test --locked -p temporal-frontend --lib workflow_handler::tests::task_queues
           cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          test "$(grep -c "^Reset index .*delayed=true runs=4 matches=1 evidence=observed-only replay=false$" "$RUNNER_TEMP/business-ids.log")" = 2
-          test "$(grep -c "^Reset index .*delayed=false runs=5 matches=2 evidence=ambiguous replay=false$" "$RUNNER_TEMP/business-ids.log")" = 2
+          test "$(grep -c "^Describe queue " "$RUNNER_TEMP/business-ids.log")" = 8
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
