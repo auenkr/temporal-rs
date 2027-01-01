@@ -1,5 +1,7 @@
 name: Planned Matching deployment transition
 on:
+  push:
+    branches: [t3/appointy-paired-cleanup]
   workflow_dispatch:
     inputs:
       scope:
@@ -11,7 +13,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 48
     services:
       postgres:
         image: postgres:17.5
@@ -64,119 +66,7 @@ jobs:
       - name: Verify pinned and new workflow delivery across graceful swaps
         working-directory: evals
         run: |
-          root="$RESULTS"
-          cases=(go rust)
-          if [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
-            cases=(rust_go rust_rust go_go go_rust)
-          fi
-          if [[ "$TRANSITION_SCOPE" == heartbeat-history-combined ]]; then
-            cases+=(control)
-          fi
-          for arm in "${cases[@]}"; do
-            export PLANNED_CONTROL=false
-            export PLANNED_HISTORY="${arm%%_*}" GLOBAL_KIND="${arm##*_}" RESULTS="$root/$arm"
-            if [[ "$arm" == control ]]; then
-              export PLANNED_CONTROL=true PLANNED_HISTORY=go GLOBAL_KIND=go
-            fi
-            export DBNAME="temporal_planned_$arm" VISIBILITY_DBNAME="temporal_visibility_planned_$arm"
-            mkdir "$RESULTS"
-            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == heartbeat-history-combined ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 8
-              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 6
-              test "$(grep -c 'worker=private-green calls=2 prior=HEARTBEAT restored=chunk-17 drained=1' "$RESULTS/trace")" = 2
-              test "$(grep -c 'restored live checkpoint=' "$RESULTS/live.log")" = 4
-              for service in history matching; do
-                for step in 0 1; do
-                  test "$(grep -c "step=$step service=$service " "$RESULTS/live.log")" = 1
-                done
-                if [[ "$arm" == control ]]; then
-                  test "$(grep -c "service=$service from=go to=go " "$RESULTS/live.log")" = 2
-                else
-                  test "$(grep -c "service=$service from=go to=rust " "$RESULTS/live.log")" = 1
-                  test "$(grep -c "service=$service from=rust to=go " "$RESULTS/live.log")" = 1
-                fi
-              done
-            elif [[ "$TRANSITION_SCOPE" == heartbeat-history* || "$TRANSITION_SCOPE" == heartbeat || "$TRANSITION_SCOPE" == start-to-close ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 6
-              test "$(grep -c 'blue completed during attempt one' "$RESULTS/live.log")" = 2
-              if [[ "$TRANSITION_SCOPE" == heartbeat-history-swap ]]; then
-                test "$(grep -c "fixed matching=$GLOBAL_KIND pid=" "$RESULTS/live.log")" = 4
-                test "$(grep -c 'clean History exit impl=' "$RESULTS/live.log")" = 2
-                test "$(grep -c 'restored live checkpoint=' "$RESULTS/live.log")" = 2
-                for impl in go rust; do
-                  test "$(grep -c "history takeover impl=$impl pid=" "$RESULTS/live.log")" = 1
-                done
-              elif [[ "$TRANSITION_SCOPE" == heartbeat-history ]]; then
-                test "$(grep -c "verified history=$PLANNED_HISTORY pid=" "$RESULTS/live.log")" = 4
-              fi
-              if [[ "$TRANSITION_SCOPE" == heartbeat-history* || "$TRANSITION_SCOPE" == heartbeat ]]; then
-                test "$(grep -c 'green retry restored run=' "$RESULTS/live.log")" = 2
-                test "$(grep -c 'worker=private-green calls=2 prior=HEARTBEAT restored=chunk-17 drained=1' "$RESULTS/trace")" = 2
-              else
-                test "$(grep -c 'worker=private-green calls=2 prior=START_TO_CLOSE drained=1' "$RESULTS/trace")" = 2
-              fi
-              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
-            elif [[ "$TRANSITION_SCOPE" == queued-expiry || "$TRANSITION_SCOPE" == queued-start-timeout ]]; then
-              if [[ "$TRANSITION_SCOPE" == queued-start-timeout ]]; then
-                test "$(grep -Fc 'events=[scheduled schedule-to-start] retry=TIMEOUT' "$RESULTS/trace")" = 2
-              fi
-              test "$(wc -l < "$RESULTS/trace")" = 10
-              test "$(grep -c 'queued=2 unchangedAfterSwap=2 drained=2' "$RESULTS/trace")" = 2
-              test "$(grep -c 'retry=TIMEOUT cause=PlannedGreenFailure' "$RESULTS/trace")" = 2
-              test "$(grep -c 'expiredCalls=1 control=private-green calls=2' "$RESULTS/trace")" = 2
-              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
-            elif [[ "$TRANSITION_SCOPE" == cancel-retry || "$TRANSITION_SCOPE" == queued-cancel ]]; then
-              if [[ "$TRANSITION_SCOPE" == queued-cancel ]]; then
-                test "$(wc -l < "$RESULTS/trace")" = 10
-                test "$(grep -c 'queued=2 unchangedAfterSwap=2 drained=2' "$RESULTS/trace")" = 2
-              else
-                test "$(wc -l < "$RESULTS/trace")" = 8
-              fi
-              test "$(grep -c 'blue completed with green offline' "$RESULTS/live.log")" = 4
-              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
-              test "$(grep -c 'canceledCalls=1 control=private-green calls=2' "$RESULTS/trace")" = 2
-            elif [[ "$TRANSITION_SCOPE" == retry ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 6
-              test "$(grep -c 'blue completed with green offline' "$RESULTS/live.log")" = 4
-              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
-              test "$(grep -c 'worker=private-green calls=2 failure=PlannedGreenFailure' "$RESULTS/trace")" = 2
-            elif [[ "$TRANSITION_SCOPE" == outage ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 10
-              test "$(grep -c 'blue completed while green workflow and activity pending' "$RESULTS/live.log")" = 6
-              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 6
-              test "$(grep -c 'worker=private-green calls=1' "$RESULTS/trace")" = 4
-            elif [[ "$TRANSITION_SCOPE" == rollback ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 118
-              test "$(grep -c 'activity run=' "$RESULTS/live.log")" = 118
-              test "$(grep -c 'stage=0 ramp=75.0 pinned=false .*worker=private-green' "$RESULTS/trace")" = 12
-              for stage in {1..6}; do
-                test "$(grep -c "stage=$stage ramp=0.0 pinned=false .*worker=private-blue" "$RESULTS/trace")" = 16
-                test "$(grep -c "stage=$stage ramp=0.0 pinned=true .*worker=private-green" "$RESULTS/trace")" = 1
-              done
-            elif [[ "$TRANSITION_SCOPE" == ramp ]]; then
-              test "$(wc -l < "$RESULTS/trace")" = 70
-              for build in blue green; do
-                test "$(grep -c "pinned=true .*worker=private-$build" "$RESULTS/trace")" = 3
-              done
-              test "$(grep -c 'ramp=37.5 pinned=false .*worker=private-green' "$RESULTS/trace")" = 18
-              test "$(grep -c 'ramp=75.0 pinned=false .*worker=private-green' "$RESULTS/trace")" = 12
-            else
-              test "$(wc -l < "$RESULTS/trace")" = 3
-            fi
-          done
-          if [[ "$TRANSITION_SCOPE" == heartbeat-history-combined ]]; then
-            for arm in go_go go_rust rust_go rust_rust; do
-              diff -u "$root/control/trace" "$root/$arm/trace"
-            done
-          elif [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
-            for arm in go_rust rust_go rust_rust; do
-              diff -u "$root/go_go/trace" "$root/$arm/trace"
-            done
-          else
-            diff -u "$root/go/trace" "$root/rust/trace"
-          fi
+          bash scripts/planned-paired-cleanup.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+ "encoding/hex"
 	"os"
 	"strings"
 	"sync"
@@ -17,7 +18,9 @@ import (
 	common "go.temporal.io/api/common/v1"
 	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
-	ws "go.temporal.io/api/workflowservice/v1"
+	queuepb "go.temporal.io/api/taskqueue/v1"
+ internalpb "go.temporal.io/server/api/taskqueue/v1"
+ ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -38,7 +41,9 @@ func TestPlannedTransition(t *testing.T) {
 	require.Contains(t, []string{"go", "rust"}, kind)
 	combined := os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-combined"
 	probeRetry := combined && os.Getenv("PLANNED_UNDRAINED") == "true"
-	controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
+	cleanup := combined && os.Getenv("PLANNED_PAIRED_CLEANUP")=="true"
+ require.False(t, cleanup && probeRetry)
+ controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
 	swapHistory := combined || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
 	historyMatrix := swapHistory || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history"
 	historyKind, dbSuffix := "go", kind
@@ -49,7 +54,7 @@ func TestPlannedTransition(t *testing.T) {
 		if controlArm {
 			require.Equal(t, "go_go", dbSuffix)
 			dbSuffix = "control"
-			if probeRetry && os.Getenv("PLANNED_REPEAT") == "true" {
+			if (probeRetry || cleanup) && os.Getenv("PLANNED_REPEAT") == "true" {
 				dbSuffix = "control_repeat"
 			}
 		}
@@ -57,7 +62,7 @@ func TestPlannedTransition(t *testing.T) {
 	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + dbSuffix, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + dbSuffix} {
 		require.Equal(t, want, os.Getenv(k))
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	limit:=6*time.Minute;if cleanup {limit=8*time.Minute};ctx, cancel := context.WithTimeout(t.Context(),limit)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
 	heartbeat := historyMatrix || os.Getenv("TRANSITION_SCOPE") == "heartbeat"
@@ -148,7 +153,8 @@ func TestPlannedTransition(t *testing.T) {
 	retry := pickup || paired || os.Getenv("TRANSITION_SCOPE") == "retry"
 	const delay = 35 * time.Second
 	const backoffBeat = 8 * time.Second
-	const backoffDelay = 142 * time.Second
+	backoffDelay := 142 * time.Second
+ if cleanup {backoffDelay=110*time.Second}
 	inBackoff := func(id string) bool { return combined && strings.HasPrefix(id, "backoff-") }
 	const cause = "PlannedGreenFailure"
 	outage := retry || os.Getenv("TRANSITION_SCOPE") == "outage"
@@ -171,13 +177,14 @@ func TestPlannedTransition(t *testing.T) {
 				info := activity.GetInfo(ctx)
 				id := info.WorkflowExecution.RunID
 				calls[id]++
-				if probeRetry && build == "green" {
+				if (probeRetry || cleanup) && build == "green" {
 					t.Logf("SDK run=%s attempt=%d started=%d entered=%d", id, info.Attempt, info.StartedTime.UnixNano(), time.Now().UnixNano())
 				}
 				if retry {
 					observed[id] = append(observed[id], fmt.Sprintf("%s/%d", identity, info.Attempt))
 				}
 				mu.Unlock()
+ if cleanup && strings.HasPrefix(info.WorkflowExecution.ID,"sweep-"){return identity,nil}
 				if heartbeat && build == "green" {
 					if info.Attempt == 1 {
 						activity.RecordHeartbeat(ctx, checkpoint(id))
@@ -327,7 +334,7 @@ func TestPlannedTransition(t *testing.T) {
 		require.NoError(t, e)
 		require.Empty(t, h.NextPageToken)
 		want := 1
-		if retry && build == "green" {
+		if retry && build == "green" && !(cleanup && strings.HasPrefix(run.GetID(),"sweep-")) {
 			want = 2
 		}
 		var scheduleID, startID int64
@@ -507,10 +514,11 @@ func TestPlannedTransition(t *testing.T) {
 				require.NoError(t, err)
 				defer db.Close(ctx)
 			}
-			var held, controls, delayed [2]client.WorkflowRun
+			var held, controls, delayed,sweeps [2]client.WorkflowRun
 			expected := map[string][]string{}
 			for i := range held {
-				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("retry-%d", i), 0, 75))
+ if cleanup { sweeps[i]=start("ExistingPinned",selectID(fmt.Sprintf("sweep-%d",i),0,75));check(sweeps[i],"green",enums.VERSIONING_BEHAVIOR_PINNED,enums.WORKFLOW_EXECUTION_STATUS_RUNNING);expected[sweeps[i].GetRunID()]=[]string{"private-green/1"} }
+ held[i] = start("ExistingPinned", selectID(fmt.Sprintf("retry-%d", i), 0, 75))
 				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 				expected[held[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
 				if combined {
@@ -784,10 +792,11 @@ func TestPlannedTransition(t *testing.T) {
 				require.Eventually(t, func() bool { return pending(true) }, retryWait, 100*time.Millisecond, "scheduled retry")
 				stopGreen()
 				recoveredEarly := companionStarted()
-				if probeRetry {
-					deadlines[run.GetRunID()] = due
+				if probeRetry || cleanup {
+ deadlines[companion.GetRunID()]=retryDue
+ deadlines[run.GetRunID()] = due
 					durableBackoff(ctx, t, db, desc.NamespaceInfo.Id, run, due, lastBeat, checkpoint(run.GetRunID()))
-					require.True(t, due.Before(retryDue))
+					if !cleanup {require.True(t, due.Before(retryDue))}
 					if recoveredEarly {
 						finish(companion, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
 					}
@@ -818,7 +827,8 @@ func TestPlannedTransition(t *testing.T) {
 					}
 					require.Eventually(t, func() bool { return pending(false) }, delay+5*time.Second, 250*time.Millisecond)
 					until := time.Now().Add(20 * time.Second)
-					for len(rows()) != 1 {
+					wantRows:=1;if cleanup {wantRows=2;until=retryDue.Add(30*time.Second);if due.After(retryDue){until=due.Add(30*time.Second)}}
+ for len(rows()) != wantRows {
 						require.True(t, time.Now().Before(until), "retry row missing")
 						time.Sleep(250 * time.Millisecond)
 					}
@@ -834,12 +844,26 @@ func TestPlannedTransition(t *testing.T) {
 					require.Contains(t, rows(), run.GetRunID())
 					if combined && !recoveredEarly {
 						require.Equal(t, 1, attempts(companion))
-						verifyBackoff()
+ if !cleanup {verifyBackoff()} else {require.False(t,time.Now().Before(retryDue))}
 					}
-					greenWorker = launch("green", false)
-					actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
-					if combined && !recoveredEarly {
-						// Let the first ack drain before the second delivery. A second ack
+					var pairedQueue *cleanupQueue
+ if cleanup {pairedQueue=observePair(ctx,t,db,matching,desc.NamespaceInfo.Id,q,rows());pairedQueue.backlog(2);t.Logf("release phase=%d matching=%s at=%d",phase,matchingKind,time.Now().UnixNano())}
+ greenWorker = launch("green", false)
+ actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					if cleanup {
+ finish(companion,"green",enums.VERSIONING_BEHAVIOR_PINNED,2)
+ delivered:=time.Now();pairedQueue.sample("completed");pairedQueue.backlog(0)
+ pairedQueue.wait(false)
+ pairedQueue.sample("acked");time.Sleep(time.Until(delivered.Add(30*time.Second)))
+ require.True(t,pairedQueue.sample("idle30"));pairedQueue.backlog(0)
+ old:=matchingPID;require.NoError(t,c.StopService("matching"));_,statErr:=os.Stat(fmt.Sprintf("/proc/%d",old));require.True(t,os.IsNotExist(statErr));require.True(t,pairedQueue.sample("stopped"))
+ require.NoError(t,c.StartMatchingReplacement(ctx,matchingKind,old));matchingPID=c.PIDs()["matching"];verifyHistory();verifyRoute(target,0);pairedQueue.backlog(0)
+ require.Never(t,func()bool{return attempts(run)!=2||attempts(companion)!=2},5*time.Second,100*time.Millisecond);require.True(t,pairedQueue.sample("restarted"))
+ // A further persisted activity advances the same queue's deletion boundary.
+ stopGreen();greenWorker=launch("green",true);sweep:=sweeps[phase];require.NoError(t,cli.SignalWorkflow(ctx,sweep.GetID(),sweep.GetRunID(),"release",true));pairedQueue.backlog(1);pairedQueue.capture(sweep.GetRunID());stopGreen();greenWorker=launch("green",false);finish(sweep,"green",enums.VERSIONING_BEHAVIOR_PINNED,2);pairedQueue.backlog(0)
+ pairedQueue.wait(true);pairedQueue.sample("advanced")
+ } else if combined && !recoveredEarly {
+ // Let the first ack drain before the second delivery. A second ack
 						// inside the cleanup interval need not start a new range deletion.
 						stopGreen()
 						verifyBackoff()
@@ -1106,7 +1130,7 @@ func TestPlannedTransition(t *testing.T) {
 			verifyHistory()
 			mu.Lock()
 			defer mu.Unlock()
-			if combined {
+			if cleanup {require.Len(t,expected,12)} else if combined {
 				require.Len(t, expected, 10)
 			} else if paired {
 				require.Len(t, expected, 8)
@@ -1348,3 +1372,43 @@ func durableBackoff(ctx context.Context, t *testing.T, db *pgx.Conn, ns string, 
 	require.True(t, time.Now().Before(due))
 	return schedule
 }
+
+// Observe one physical activity queue, keeping the durable cursor distinct from row deletion.
+type cleanupQueue struct {
+ ctx context.Context
+ t *testing.T
+ db *pgx.Conn
+ matching m.MatchingServiceClient
+ ns,name,store string
+ key []byte
+ highPass,highID int64
+ remaining int
+}
+func observePair(ctx context.Context,t *testing.T,db *pgx.Conn,matching m.MatchingServiceClient,ns,name string,pair map[string]string)*cleanupQueue{
+ require.Len(t,pair,2);c:=&cleanupQueue{ctx:ctx,t:t,db:db,matching:matching,ns:ns,name:name}
+ for run,row:=range pair {parts:=strings.Split(row,"/");require.Len(t,parts,4);key,e:=hex.DecodeString(parts[1]);require.NoError(t,e);if c.key==nil {c.store,c.key=parts[0],key};require.Equal(t,c.key,key);require.Equal(t,c.store,parts[0]);c.capture(run)}
+ c.sample("queued");return c
+}
+func(c *cleanupQueue)capture(run string){
+ var raw []byte
+ table:="tasks";if c.store=="fair" {table="tasks_v2"}
+ require.NoError(c.t,c.db.QueryRow(c.ctx,`SELECT data FROM `+table+` WHERE task_queue_id=$1 AND position(convert_to($2::text,'UTF8') IN data)>0`,c.key,run).Scan(&raw))
+ var task persistence.AllocatedTaskInfo;require.NoError(c.t,proto.Unmarshal(raw,&task));require.Equal(c.t,run,task.GetData().GetRunId());require.Equal(c.t,c.ns,task.GetData().GetNamespaceId());pass,id:=task.GetTaskPass(),task.GetTaskId();if c.store!="fair"{pass=0};if pass>c.highPass || pass==c.highPass && id>c.highID {c.highPass,c.highID=pass,id};c.t.Logf("queued run=%s store=%s pass=%d id=%d created=%d key=%x",run,c.store,pass,id,task.GetData().GetCreateTime().AsTime().UnixNano(),c.key)
+}
+func(c *cleanupQueue)backlog(want int64){
+ const version="planned-fleet:green"
+ var count int64
+ require.Eventually(c.t,func()bool{
+ resp,e:=c.matching.DescribeTaskQueuePartition(c.ctx,&m.DescribeTaskQueuePartitionRequest{NamespaceId:c.ns,ReportStats:true,TaskQueuePartition:&internalpb.TaskQueuePartition{TaskQueue:c.name,TaskQueueType:enums.TASK_QUEUE_TYPE_ACTIVITY,PartitionId:&internalpb.TaskQueuePartition_NormalPartitionId{}},Versions:&queuepb.TaskQueueVersionSelection{BuildIds:[]string{version}}});if e!=nil{return false};stats:=resp.GetVersionsInfoInternal()[version].GetPhysicalTaskQueueInfo().GetTaskQueueStats();if stats==nil{return false};count=stats.GetApproximateBacklogCount();return count==want
+ },15*time.Second,250*time.Millisecond,"green backlog want %d",want);c.t.Logf("green live backlog=%d at=%d",count,time.Now().UnixNano())
+}
+func(c *cleanupQueue)sample(stage string)bool{
+ meta,tasks:="task_queues","tasks";if c.store=="fair"{meta,tasks="task_queues_v2","tasks_v2"}
+ var raw []byte;var ids []int64;var lease int64
+ require.NoError(c.t,c.db.QueryRow(c.ctx,`SELECT range_id,data,ARRAY(SELECT task_id FROM `+tasks+` WHERE task_queue_id=$1 ORDER BY task_id) FROM `+meta+` WHERE task_queue_id=$1`,c.key).Scan(&lease,&raw,&ids));c.remaining=len(ids)
+ var info persistence.TaskQueueInfo;require.NoError(c.t,proto.Unmarshal(raw,&info));require.Equal(c.t,c.ns,info.GetNamespaceId());require.Equal(c.t,enums.TASK_QUEUE_TYPE_ACTIVITY,info.GetTaskType());pass,id:=int64(0),info.GetAckLevel();if c.store=="fair"{require.NotEmpty(c.t,info.Subqueues);level:=info.Subqueues[0].GetFairAckLevel();pass,id=level.GetTaskPass(),level.GetTaskId()}
+ empty:=info.GetApproximateBacklogCount()==0;for _,sub:=range info.Subqueues{empty=empty&&sub.GetApproximateBacklogCount()==0}
+ if stage!=""{c.t.Logf("cleanup stage=%s at=%d lease=%d high=%d/%d ack=%d/%d backlog=%d rows=%v",stage,time.Now().UnixNano(),lease,c.highPass,c.highID,pass,id,info.GetApproximateBacklogCount(),ids)}
+ return empty && (pass>c.highPass || pass==c.highPass && id>=c.highID)
+}
+func(c *cleanupQueue)wait(clear bool){until:=time.Now().Add(30*time.Second);for !c.sample("")||clear&&c.remaining!=0{if time.Now().After(until){c.sample("timeout");c.t.Fatalf("durable ACK or cleanup did not converge clear=%t",clear)};time.Sleep(250*time.Millisecond)}}
