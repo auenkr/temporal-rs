@@ -13,6 +13,7 @@ import (
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
+	history "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -131,6 +132,8 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster, name, ns string, run *common.WorkflowExecution, req *wf.StartWorkflowExecutionRequest, respond func(...*command.Command) error, payload func(byte) *common.Payloads) (*rawBootstrap, error) {
 	ids := []string{"first", "second"}
 	buffered := os.Getenv("RAW_ACTIVITY_BUFFERED") == "true"
+	mixed := os.Getenv("RAW_ACTIVITY_MIXED") == "true"
+	var signals []*history.WorkflowExecutionSignaledEventAttributes
 	var held *wf.PollWorkflowTaskQueueResponse
 	var err error
 	interleaved := os.Getenv("RAW_ACTIVITY_INTERLEAVED") == "true"
@@ -166,6 +169,18 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 		tokens[task.ActivityId] = task.TaskToken
 	}
 	for i := len(ids) - 1; i >= 0; i-- {
+		if mixed && held != nil {
+			s := &wf.SignalWorkflowExecutionRequest{
+				Namespace: name, WorkflowExecution: run, SignalName: "before-" + ids[i],
+				RequestId: uuid.NewString(), Identity: req.Identity, Input: payload(byte(8 + i)),
+			}
+			if _, err := client.SignalWorkflowExecution(ctx, s); err != nil {
+				return nil, fmt.Errorf("buffer signal %s: %w", s.SignalName, err)
+			}
+			signals = append(signals, &history.WorkflowExecutionSignaledEventAttributes{
+				SignalName: s.SignalName, RequestId: s.RequestId, Identity: s.Identity, Input: s.Input,
+			})
+		}
 		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
 			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: results[i],
 		}); err != nil {
@@ -213,11 +228,18 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			return nil, err
 		}
 		events, err := bufferedBatches(rows)
-		if err != nil || len(events) != 4 {
+		if err != nil || len(events) != 4+len(signals) {
 			return nil, fmt.Errorf("buffered activity events=%d: %v", len(events), err)
 		}
 		for j, i := range []int{1, 0} {
-			start, done := events[2*j], events[2*j+1]
+			offset := 2 * j
+			if mixed {
+				if len(signals) != 2 || events[3*j].EventId >= 0 || !proto.Equal(events[3*j].GetWorkflowExecutionSignaledEventAttributes(), signals[j]) {
+					return nil, fmt.Errorf("wrong persisted signal %d", j)
+				}
+				offset = 3*j + 1
+			}
+			start, done := events[offset], events[offset+1]
 			a := done.GetActivityTaskCompletedEventAttributes()
 			schedule := schedules[ids[i]]
 			if schedule == 0 || start.EventId >= 0 || done.EventId >= 0 || start.GetActivityTaskStartedEventAttributes().GetScheduledEventId() != schedule || a.GetScheduledEventId() != schedule || !proto.Equal(a.GetResult(), results[i]) {
@@ -301,6 +323,22 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	last := want.Events[len(want.Events)-1].GetWorkflowExecutionCompletedEventAttributes()
 	if len(completed) != len(ids) || (interleaved && intermediate == 0) || last.GetWorkflowTaskCompletedEventId() != task || !proto.Equal(last.GetResult(), output) {
 		return nil, fmt.Errorf("incomplete parallel workflow")
+	}
+	if mixed {
+		// The flush retains the order of signals and starts, then emits results.
+		if len(signals) != 2 || intermediate <= 0 || intermediate+6 >= int64(len(want.Events)) {
+			return nil, fmt.Errorf("missing mixed flush at %d", intermediate)
+		}
+		flush := want.Events[intermediate:]
+		for j, signal := range signals {
+			if !proto.Equal(flush[2*j].GetWorkflowExecutionSignaledEventAttributes(), signal) || flush[2*j+1].EventId != starts[scheduled[1-j]] || flush[4+j].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != scheduled[1-j] {
+				return nil, fmt.Errorf("mixed flush mismatch at signal %d", j)
+			}
+		}
+		if flush[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+			return nil, fmt.Errorf("missing task after mixed flush")
+		}
+		fmt.Printf("bootstrap mixed signals=%d flush=signal,start,signal,start,result,result,task\n", len(signals))
 	}
 	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v intermediate=%d workflowTask=%d/%d/%d\n", scheduled, starts, completed, intermediate, pending, started, task)
 	return &rawBootstrap{name, ns, run, want, receiver}, nil

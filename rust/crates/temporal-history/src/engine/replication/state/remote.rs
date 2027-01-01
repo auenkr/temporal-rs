@@ -226,16 +226,23 @@ impl RootBatch {
                 WorkflowTaskScheduledEventAttributes::of(next)?;
                 // The history builder moves completions behind starts on flush.
                 // Match by schedule and assigned start ID, independent of order.
-                if events.is_empty() || events.len() % 2 != 0 {
-                    return Err(invalid());
-                }
-                let (starts, results) = events.split_at(events.len() / 2);
+                let split = events.iter().position(|event| {
+                    event.event_type() == EventType::ActivityTaskCompleted
+                }).ok_or_else(invalid)?;
+                let (inputs, results) = events.split_at(split);
                 let mut picked = std::collections::BTreeMap::new();
-                for start in starts {
+                for start in inputs {
+                    if start.event_type() == EventType::WorkflowExecutionSignaled {
+                        Self::task_input(start, WorkflowExecutionStatus::Completed)?;
+                        continue;
+                    }
                     let id = ActivityTaskStartedEventAttributes::of(start)?.scheduled_event_id;
                     if !outstanding.contains(&id) || picked.insert(id, start).is_some() {
                         return Err(invalid());
                     }
+                }
+                if picked.len() != results.len() {
+                    return Err(invalid());
                 }
                 for result in results {
                     let id = ActivityTaskCompletedEventAttributes::of(result)?.scheduled_event_id;
@@ -1889,7 +1896,7 @@ impl WorkflowApi {
             && !info.has_retry_policy
             && info.attempt == 1
             && !info.cancel_requested
-            && info.signal_count == 0
+            && info.signal_count >= 0
             && info.user_timer_count == 0
             && info.child_execution_count == 0
             && outgoing.is_none();
@@ -2432,6 +2439,7 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        let signaled = signaled || (completed_activities && info.signal_count > 0);
         let mut signal_ids = std::collections::HashSet::new();
         let mut external_ids = std::collections::HashSet::new();
         let mut signal_count = 0;
