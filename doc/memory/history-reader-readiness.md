@@ -1000,3 +1000,36 @@ zero shard update intervals and ordinary initial ACK readiness; they lack
 the pre-ACK seed and missing-reader fence. Stock Go failures above remain
 reproducible separately. SQL fault injection and restoration are disposable
 eval operations only, not runtime repair or production activation.
+
+## Required readers for unequal shard counts
+
+`TEMPORAL_HISTORY_REQUIRED_READER` also accepts `new:1:all:4` on a two-shard
+Rust sender or `new:1:all:2` on a four-shard sender (remote cluster ID 1).
+Use `existing` instead of `new` on replacement. Only these two unequal
+layouts are accepted in `all` mode. The original numeric single-shard form
+and unset behavior are unchanged. Tiered streams remain unsupported here.
+
+History uses `map_shard` to seed each source shard's full reader set in
+its creation record. Acquisition validates every mapped cursor on that
+shard before engine startup. Stream open checks the configured target count,
+mapping, ownership and all durable sibling cursors against their own live
+positions. Trimming preserves the set; cleanup cannot pass its slowest
+durable reader. This is per-source-shard admission, not a cluster-wide lock.
+
+[53061386460](https://github.com/auenkr/temporal-rs/actions/runs/53061386460)
+at `6f2200a22` passed both `probe=rollback`, `cancellation_stream=mapped`
+jobs, Rust sender → pinned Go receiver after promotion, Rust Matching stable.
+All four streams withheld their first ACK before killing and reaping History.
+Each persisted cursor was 1, with exact reader counts:
+
+* 2→4: 1→{1,3}, 2→{2,4}. Removing 1→3 blocked acquisition and warm
+  reconnect for 1→1 even though its own reader remained present.
+* 4→2: {1,3}→1, {2,4}→2. Removing 1→1 blocked its source independently
+  of the other source serving target 1.
+
+Both immediate worker acknowledgments produced task 3145735. With the
+checkpoint missing, passive history stayed at 10 without delivery or ACK
+past the task. After exact CAS restoration, both reached 13 events and
+ACK 3145736, one delivery on 1→1 and no sibling history. The final check
+waited for durable progression after a further reconnect. Only 1→1 carried
+workflow history; the other mappings were checked for seeds and isolation.
