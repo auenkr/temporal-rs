@@ -32,14 +32,23 @@ d187cb434b9c8e2bff37b1e547580fce099c88a9: see "Statement reuse" and "Starting se
 | [53189273633](https://github.com/auenkr/temporal-rs/actions/runs/53189273633), [53189277045](https://github.com/auenkr/temporal-rs/actions/runs/53189277045), [53189280082](https://github.com/auenkr/temporal-rs/actions/runs/53189280082), [53189270434](https://github.com/auenkr/temporal-rs/actions/runs/53189270434) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight, and metadata only |
 | [53189286748](https://github.com/auenkr/temporal-rs/actions/runs/53189286748), [53189283271](https://github.com/auenkr/temporal-rs/actions/runs/53189283271) | Matching stores and cluster, transport deadlines |
 
+Runs with combined processes and History's client retries, all on
+9f254507598d5af999e864e84f42172578a71e3c: see "Several services in a process" and "History's clients".
+
+| Run | What |
+| --- | --- |
+| [53197177823](https://github.com/auenkr/temporal-rs/actions/runs/53197177823) | `cassandra-combined.yml`: format, clippy and tests of client, History and server; 5 exchanges, 4 joins |
+| [53197177754](https://github.com/auenkr/temporal-rs/actions/runs/53197177754), [53197177827](https://github.com/auenkr/temporal-rs/actions/runs/53197177827), [53197177809](https://github.com/auenkr/temporal-rs/actions/runs/53197177809) | `cassandra-startup.yml`, `cassandra-restart.yml`, `cassandra-prepared.yml` |
+| [53197219072](https://github.com/auenkr/temporal-rs/actions/runs/53197219072), [53197231208](https://github.com/auenkr/temporal-rs/actions/runs/53197231208), [53197242127](https://github.com/auenkr/temporal-rs/actions/runs/53197242127) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight |
+
 ## What starts
 
 `reject_unverified` in `rust/crates/temporal-server/src/startup/persistence.rs`
 decides, before any connection is made.
 
-| Setting | History, Frontend | Matching |
+| Setting | With History or Frontend | Matching alone |
 | --- | --- | --- |
-| Services in the process | exactly one | exactly one |
+| Services in the process | History; Frontend; History and Matching; all three | Matching |
 | Visibility | postgres12, postgres12_pgx | not restricted here |
 | Secondary visibility | refused | not restricted here |
 | `enableGlobalNamespace` | refused | not restricted here |
@@ -51,7 +60,7 @@ decides, before any connection is made.
 | TLS without host verification, named address translator | refused | refused |
 
 The guard's message starts with `not verified in the Rust server: Cassandra
-with`. A combined process is refused even if it includes Matching. Worker is
+with`. Frontend with only one of History and Matching is refused. Worker is
 refused earlier, as `not implemented in the Rust server: worker`; internal
 frontend is refused by the guard. Run these services with Go.
 
@@ -153,10 +162,63 @@ where Go's waits for the new host. `Shared::history` and
 `startupPollWaits` in `cassandra_startup_test.go` polls while no Matching runs,
 through both Frontends. Startup and readiness checks did not change.
 
-Still raw in Rust, retrying in Go: History's queries to the normal task queue
-(Rust shares one client with sticky queries, which Go sends raw) and the
-History tasks in `background.rs` that Go gives `resource.MatchingClient`.
-Frontend repeats the query, and the queues repeat their tasks.
+## History's clients
+
+Go gives History both kinds of clients, and Rust now uses the same ones:
+
+| Client | Used for |
+| --- | --- |
+| raw | workflow and activity tasks of the transfer queue, its calls to other Histories, activity retries of the timer queue, sticky queries, heartbeats of workflow tasks |
+| retrying | queries to the normal queue, tasks of updates and multi-operations, reset and options checks, eager dispatch grants, outbound queue, standalone activities, limiters, schedules |
+
+- Policies are Go's: two attempts, after 50 ms (History), 1 s (Matching) and
+  200 ms (Frontend), and only after errors that `is_client_transient` accepts.
+- Queries, updates and multi-operations pass on the time that their caller has
+  left. If the wait would pass it, the error of the first attempt returns at once.
+- DeadlineExceeded is not repeated, because the outcome is unknown. Grants never
+  are, and take at most 1 s.
+- A repeated workflow task can reach Matching twice. `repeatedTasks` adds one
+  three times to each implementation: one starts, the history has one start.
+- Unit test: `repeats_within_the_time_of_the_caller` in `temporal-client`. No
+  live test loses a reply between History and Matching.
+
+## Several services in a process
+
+`cassandra_combined_test.go`, one Cassandra node, PostgreSQL visibility. Ready
+means that a workflow started and completed through Frontend. Health and
+startup checks did not change.
+
+`TestCassandraCombined` replaces all servers twice while the workflows of
+`startupScenario` are open, then repeats it with Go alone. Event types of every
+run must be equal. Time until a workflow completed:
+
+| First | Second | First, each start | Second |
+| --- | --- | --- | --- |
+| Rust, three in one | the same | 1.3, 1.1 s | 1.2 s |
+| Rust, three in one | Go, three in one | 1.2, 1.1 s | 1.1 s |
+| Go, three in one | Rust, three in one | 1.2, 1.1 s | 1.1 s |
+| Rust, three in one | Go, one each | 1.2, 1.1 s | 3.1 s |
+| Rust History and Matching, Go Frontend | Go History and Matching, Rust Frontend | 2.2, 2.1 s | 2.1 s |
+
+Go alone took 1.1 to 2.0 s.
+
+`TestCassandraCombinedJoins` replaces one process while the others stay, after
+fresh heartbeats of those. Each service of the new process found them:
+
+| Old | New | History and Matching join Frontend | Frontend (old version) joins them | All three join Go's Worker |
+| --- | --- | --- | --- | --- |
+| Go | Go | 2.1 s | 2.1 s | 2.1 s |
+| Go | Rust | 7.3 s | 2.1 s | 2.1 s |
+| Rust | Go | 2.1 s | 2.1 s | 2.1 s |
+| Rust | Rust | 2.1 s | 2.1 s | 2.1 s |
+
+The 7.3 s is one sample with a surviving Go Frontend, which was seen to take 6
+to 10 s before, with Go as replacement too. At the end Go's Worker deletes a
+namespace with its system workflow, on Go and on Rust.
+
+Until 9f2545075 `startupScenario` read the last run of the parent twice, so
+earlier runs did not compare its first run. The SDK's `GetRunID` changes after
+`Get`.
 
 ## Statement reuse
 
@@ -208,5 +270,8 @@ runner; p50 / p95 / p99 in ms. "Before" is 6ecdf529b. "2ms" adds 1 ms each way.
   that up until the response timeout. Later uses do not depend on it. Not tested.
 - Rolling upgrades of Cassandra. The changed ID is simulated by the proxy.
 - Restarts that replace Frontend or Matching, or several servers, before fresh heartbeats.
+- Combined processes on a three-node ring, after an outage, or killed instead of stopped.
+- Two hosts with the same role at once, so no shard moves between live servers.
 - Elasticsearch, MySQL and SQLite visibility, dual visibility, global namespaces
-  and replication, other consistency levels, Worker, combined roles.
+  and replication, other consistency levels, Worker in Rust, internal
+  frontend, Frontend in a process with only one of the other two.
