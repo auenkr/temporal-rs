@@ -278,3 +278,35 @@ version 11. PUT attempts were exactly 0, 1, 2. The combined failback case
 took 31.44 seconds. This tests Go replication and ownership moves before
 Rust takes over archival. It does not test Rust as a replication peer during
 the moves or Rust-first publication of the mixed-version history.
+
+## Rust-first publication after real failback
+
+[Run 53063951168](https://github.com/auenkr/temporal-rs/actions/runs/53063951168)
+passed all ten cases at e3243f7f5. The two new cases use separate disposable
+active and standby database pairs. Both History replication peers run Go
+through the version 1 to 2 to 11 ownership changes. The active Go History
+process stops after failback and before termination. Rust then closes the
+run at version 11, creates the archival task and uploads parts 0 and 1.
+No object is seeded. The fake commits PUT 1 and withholds the response.
+
+| Active Go peer PID | Rust publisher PID | Recovery process | First retry | Case time |
+| ---: | ---: | --- | --- | ---: |
+| 16911 | 17239 | Go 17340 | HEAD0 HEAD1 HEAD2 PUT2 | 37.43 s |
+| 17731 | 18065 | Rust 18166 | HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2 | 36.46 s |
+
+While the publisher was dead, each case checked both full protobuf headers
+and events 1–4 at version 1 and 5–6 at version 2. The same SQL task and
+execution survived with no retention attempt. Recovery left both original
+objects byte-identical. The test verified part 2 with terminal event 7 at
+version 11 and all three headers before releasing the retention transaction.
+Only PUTs 0, 1, 2 occurred. After deletion both Frontends returned the exact
+4, 2, 1 pages and resumed both cursor boundaries in both directions with
+close version 11. No Rust service change was needed. This covers Rust as
+the closer and first archive writer, not as the peer during ownership moves.
+
+Run 53062721025 reached six events but failed the version gate in the last
+case before Rust started. DescribeNamespace alone can precede local History
+ownership convergence. Disable cross-cluster forwarding on fixture writes.
+After each ownership move, signal a nonexistent run on the same workflow
+shard and require NamespaceNotActive on the old owner and NotFound on the
+new one before continuing. Check the replicated version as well as event ID.
