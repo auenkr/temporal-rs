@@ -31,6 +31,7 @@ type sdkLoss struct {
 	mu         sync.Mutex
 	sides      []int
 	id, run    string
+	createID   string
 	err        error
 }
 
@@ -67,6 +68,12 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 		req, reply = &wf.SignalWithStartWorkflowExecutionRequest{}, &wf.SignalWithStartWorkflowExecutionResponse{}
 	case sdkSignalPath:
 		req, reply = &wf.SignalWorkflowExecutionRequest{}, &wf.SignalWorkflowExecutionResponse{}
+	case sdkUpdatePath:
+		req, reply = &wf.UpdateWorkflowExecutionRequest{}, &wf.UpdateWorkflowExecutionResponse{}
+	case sdkMultiPath:
+		req, reply = &wf.ExecuteMultiOperationRequest{}, &wf.ExecuteMultiOperationResponse{}
+	case sdkPollPath:
+		req, reply = &wf.PollWorkflowExecutionUpdateRequest{}, &wf.PollWorkflowExecutionUpdateResponse{}
 	}
 	data, err := io.ReadAll(r.Body)
 	if err == nil {
@@ -77,7 +84,24 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 		http.Error(w, "invalid fixture request", 400)
 		return
 	}
-	id := req.(interface{ GetRequestId() string }).GetRequestId()
+	var id string
+	switch v := req.(type) {
+	case *wf.UpdateWorkflowExecutionRequest:
+		id = v.GetRequest().GetMeta().GetUpdateId()
+	case *wf.ExecuteMultiOperationRequest:
+		if len(v.Operations) == 2 {
+			id = v.Operations[1].GetUpdateWorkflow().GetRequest().GetMeta().GetUpdateId()
+			key := v.Operations[0].GetStartWorkflow().GetRequestId()
+			if key == "" || len(f.sides) > 0 && f.createID != key {
+				f.err = fmt.Errorf("multi-operation start ID changed %q -> %q", f.createID, key)
+			}
+			f.createID = key
+		}
+	case *wf.PollWorkflowExecutionUpdateRequest:
+		id = v.GetUpdateRef().GetUpdateId()
+	default:
+		id = req.(interface{ GetRequestId() string }).GetRequestId()
+	}
 	if id == "" || len(f.sides) > 0 && id != f.id {
 		f.err = fmt.Errorf("request ID changed %q -> %q", f.id, id)
 	}
@@ -100,9 +124,24 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 		return
 	}
 	run := ""
-	if s, ok := reply.(*wf.SignalWorkflowExecutionResponse); ok {
+	switch s := reply.(type) {
+	case *wf.SignalWorkflowExecutionResponse:
 		run = s.GetLink().GetWorkflowEvent().GetRunId()
-	} else {
+	case *wf.UpdateWorkflowExecutionResponse:
+		run = f.acceptedRun(s)
+	case *wf.ExecuteMultiOperationResponse:
+		if len(s.Responses) == 2 {
+			run = f.acceptedRun(s.Responses[1].GetUpdateWorkflow())
+			if s.Responses[0].GetStartWorkflow().GetRunId() != run {
+				f.err = fmt.Errorf("inconsistent start/update run")
+			}
+		}
+	case *wf.PollWorkflowExecutionUpdateResponse:
+		run = s.GetUpdateRef().GetWorkflowExecution().GetRunId()
+		if s.GetUpdateRef().GetUpdateId() != id || s.GetOutcome().GetSuccess() == nil {
+			f.err = fmt.Errorf("missing completed update %v", s)
+		}
+	default:
 		run = reply.(interface{ GetRunId() string }).GetRunId()
 	}
 	if run == "" || f.run != "" && f.run != run {
@@ -110,9 +149,17 @@ func (f *sdkLoss) forward(w http.ResponseWriter, r *http.Request, side int, prox
 	}
 	f.run = run
 	w.Header().Set("Content-Type", "application/grpc")
-	if f.mode == "partial" {
+	if f.mode == "partial" || f.mode == "trailers" {
 		if encoding != "" {
 			w.Header().Set("Grpc-Encoding", encoding)
+		}
+		if f.mode == "trailers" {
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write(frame); err != nil {
+				f.err = err
+			}
+			w.(http.Flusher).Flush()
+			return
 		}
 		// Deliver the complete frame header but only part of its protobuf,
 		// then reset this HTTP/2 stream without sending final gRPC status.
