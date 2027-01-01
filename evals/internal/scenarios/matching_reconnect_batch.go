@@ -35,6 +35,7 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 	b := &reconnectBatch{reconnectProbe: p}
 	if os.Getenv("MATCHING_FAIR_CLEANUP") == "true" {
 		b.fair = &fairCleanup{keys: make(map[string]string), levels: make(map[string]cleanupLevel)}
+		b.fair.weighted = os.Getenv("MATCHING_WEIGHTED_CLEANUP") == "true"
 	}
 	if err := b.appendRuns(ctx, batchTasks); err != nil {
 		return nil, err
