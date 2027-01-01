@@ -298,9 +298,34 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreCluster, held bool, blocked int64) error {
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	if held {
-		for _, probe := range r.probes {
+		for i, probe := range r.probes {
+			if os.Getenv("RAW_LOW_WAVES") == "true" && i > 64 && (i-64)%6 == 0 {
+				select {
+				case <-local.Done():
+					return local.Err()
+				case <-time.After(4 * time.Second):
+				}
+				samples, _, err := r.sampleAll(local, source, false)
+				if err != nil {
+					return err
+				}
+				visible := 0
+				for _, previous := range r.probes[64:i] {
+					got, err := fullLocalHistory(local, previous.receiver.workflow, previous.name, &commonpb.WorkflowExecution{WorkflowId: previous.run.WorkflowId})
+					if err == nil && proto.Equal(got, previous.want) {
+						visible++
+					}
+				}
+				fmt.Printf("LOW wave sent=%d visible=%d wire=%d durable=%d ceiling=%d\n", i-64, visible, r.maxLow.Load(), samples[0].low, blocked)
+				if r.maxLow.Load() > blocked || samples[0].low > blocked || samples[0].low <= 0 || r.recovered.Load() != nil || (i == 82 && visible < 6) {
+					return fmt.Errorf("unsafe or stalled LOW wave")
+				}
+			}
 			if err := probe.absent(local); err != nil {
 				return err
+			}
+			if lowBlockCount() == 64 && i >= 64 {
+				fmt.Printf("LOW profile generate index=%d run=%s ms=%d\n", i, probe.run.RunId, time.Now().UnixMilli())
 			}
 			generated, err := adminservice.NewAdminServiceClient(source.conn).GenerateLastHistoryReplicationTasks(local, &adminservice.GenerateLastHistoryReplicationTasksRequest{
 				Namespace: probe.name, Execution: probe.run, TargetClusters: []string{probe.receiver.name},
@@ -430,7 +455,7 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 				return err
 			}
 			low := r.maxLow.Load()
-			fmt.Printf("LOW stagger stage=%d elapsedMs=%d stageMs=%d visible=%d/%d seen=%d maxHits=%d blocked=%d wireMax=%d durableLOW=%d last=%d other=%d\n", stage, time.Since(started).Milliseconds(), time.Since(stageStart).Milliseconds(), visible, expected, seen, maxHits, blocked, low, samples[0].low, last, samples[1].persisted)
+			fmt.Printf("LOW stagger stage=%d elapsedMs=%d stageMs=%d visible=%d/%d seen=%d maxHits=%d blocked=%d wireMax=%d durableLOW=%d last=%d other=%d ms=%d\n", stage, time.Since(started).Milliseconds(), time.Since(stageStart).Milliseconds(), visible, expected, seen, maxHits, blocked, low, samples[0].low, last, samples[1].persisted, time.Now().UnixMilli())
 			if rows != "0|0" || low > blocked || samples[0].low > blocked || samples[0].low <= 0 || maxHits > 100 {
 				source.terminal.unsafe.Store(true)
 			}

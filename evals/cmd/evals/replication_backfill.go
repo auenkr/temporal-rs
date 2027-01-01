@@ -256,6 +256,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-time.After(125 * time.Millisecond):
+					if lowBlockCount() == 64 {
+						r.reverseReport(rawReport{Kind: "probe-delay-end", Run: req.Execution.RunId, ID: time.Now().UnixMilli()})
+					}
 				}
 			}
 		}

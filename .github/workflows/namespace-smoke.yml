@@ -498,6 +498,7 @@ jobs:
           RAW_LOW_BACKLOG: ${{ contains(inputs.fixture, '-first-progress-b8-') }}
           RAW_MULTI_BLOCK: ${{ contains(inputs.fixture, '-first-progress-m3-') }}
           RAW_BLOCK_COUNT: ${{ contains(inputs.fixture, '-progress-m3-n31') && '31' || contains(inputs.fixture, '-progress-m3-n32') && '32' || contains(inputs.fixture, '-progress-m3-n33') && '33' || contains(inputs.fixture, '-progress-m3-n64') && '64' || '' }}
+          RAW_LOW_WAVES: ${{ contains(inputs.fixture, '-progress-m3-n64wave') }}
           RAW_CROSS_SWAP: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-cross-') }}
           RAW_SENDER_FIRST: ${{ contains(inputs.fixture, '-source-both-sender-first-') }}
           RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}
