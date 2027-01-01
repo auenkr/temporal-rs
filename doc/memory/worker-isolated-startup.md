@@ -49,3 +49,42 @@ verification. Both workflows returned to manual dispatch afterward.
   controls each. SQL verified eleven canceled and three completed per job.
   See [recovery assumptions](worker-dual-handoff.md). The standard binary
   does not provide the feature-only journal or private supervisor.
+
+## Explicit multi-namespace startup
+
+Pinned Go registers a namespace callback and a membership listener for its
+per-namespace manager. Its normal Worker role has no equivalent requirement
+to enumerate every namespace before startup. In the standard Rust binary,
+set exactly one of the original singular selector or
+`TEMPORAL_WORKER_BATCH_NAMESPACES`. The latter takes comma-separated
+canonical `evals-<uuid>` names. The entire list fails on duplicates, empty
+entries, whitespace, wildcards, system names or a conflicting singular
+selector. The feature build rejects the new list. Loopback and override
+checks continue to apply.
+
+One manager watches the registry, so selected namespaces may be created
+after the process starts. It shares the start budget and host admin quota
+across names. Registrations and sticky caches are separate. Changing the
+list requires a graceful stop, confirmed exit and a new launch. Removing a
+name from scope leaves the namespace and its pending jobs intact.
+
+[Focused Actions 53150264396](https://github.com/auenkr/temporal-rs/actions/runs/53150264396)
+on `9ffcc7c9250b8b58b83757928402d5dd828e29d5` passed 22 Rust tests,
+feature compilation, formatting and both existing 15-target checkpoint
+swaps. Reproduce with the manual batch swap workflow and
+`standard_worker=true`. The temporary branch trigger was removed.
+
+* Rust PID 29336 served A and B as each was registered. After its graceful
+  exit Rust PID 29479 served B and newly registered C. A's queued job had
+  zero workflow and activity starts while B and C both completed.
+* After confirmed exit, Go PID 29516 completed the queued job and another
+  in B. Rust PID 29576 then served A and C. All four stops returned success
+  and the source PID was gone before the next launch. Other service PIDs
+  remained stable.
+* Eight exact target histories each contained one expected signal. Each
+  batch had one activity start and only the expected owner's task identities,
+  including jobs reusing IDs across namespaces.
+
+This covers restart-based selection and registry additions in an isolated
+cluster. Live selector reload, namespace deletion, concurrent ownership,
+automatic takeover and unrestricted system polling remain outside scope.

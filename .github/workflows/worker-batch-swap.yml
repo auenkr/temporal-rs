@@ -1,8 +1,11 @@
 name: Live System Worker batch checkpoint takeover
 on:
-  push:
-    branches: [wip/jan01-multi-d866441ce]
-    paths: [.github/workflows/worker-batch-swap.yml]
+  workflow_dispatch:
+    inputs:
+      standard_worker:
+        description: Exercise the isolated Worker without the worker-batch feature
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -24,7 +27,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      STANDARD_WORKER_TEST: "1"
+      STANDARD_WORKER_TEST: ${{ inputs.standard_worker && '1' || '0' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: "5432"
       SQL_USER: temporal
@@ -91,8 +94,7 @@ jobs:
           BATCH_FIRST_WRITER: "1"
         run: |
           set -euo pipefail
-          gofmt -d worker/testdata/worker_cli_test.go worker/testdata/batch_gate.go | tee "$RUNNER_TEMP/format.patch"
-          test ! -s "$RUNNER_TEMP/format.patch"
+          test -z "$(gofmt -l worker/testdata/worker_cli_test.go worker/testdata/batch_gate.go)"
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$PWD/cmd/evals/worker_schedule_test.go" "$PWD/worker/testdata/worker_schedule_test.go" \
@@ -104,7 +106,9 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 12m -run '^(TestBatchWorkerSwap|TestIsolatedWorkerScopes)$' ./cmd/evals | tee "$RUNNER_TEMP/swap.log"
-          grep -F "isolated scopes targets=8 duplicate=0 skipped=0 drains=4" "$RUNNER_TEMP/swap.log"
+          if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
+            grep -F "isolated scopes targets=8 duplicate=0 skipped=0 drains=4" "$RUNNER_TEMP/swap.log"
+          fi
           for pair in go-to-rust rust-to-go; do
             grep -F -- "--- PASS: TestBatchWorkerSwap/$pair (" "$RUNNER_TEMP/swap.log"
             grep -F "batch swap ${pair/-to-/->} token=matched attempt=2 pages=8 targets=15 duplicate=0 skipped=0" "$RUNNER_TEMP/swap.log"
