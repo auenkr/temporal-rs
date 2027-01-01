@@ -160,8 +160,10 @@ pub(super) async fn receipt(
                         || start.retry_policy != policy
                         || start.continued_failure != failure
                 }
-                None => start.initiator() == ContinueAsNewInitiator::Retry
-                    || (!previous.is_empty() && start.attempt != 1),
+                None => {
+                    start.initiator() == ContinueAsNewInitiator::Retry
+                        || (!previous.is_empty() && start.attempt != 1)
+                }
             }
         {
             return Err(Error::invalid_argument("inconsistent scheduler run link"));
@@ -195,9 +197,10 @@ pub(super) async fn receipt(
                 retry = Some(retry_link(link.failure.clone().ok_or_else(invalid)?)?);
                 Some(&link.new_execution_run_id)
             }
-            (Status::TimedOut, Some(Attributes::WorkflowExecutionTimedOutEventAttributes(link)))
-                if link.retry_state() == RetryState::InProgress =>
-            {
+            (
+                Status::TimedOut,
+                Some(Attributes::WorkflowExecutionTimedOutEventAttributes(link)),
+            ) if link.retry_state() == RetryState::InProgress => {
                 retry = Some(retry_link(temporal_common::failure::timeout(
                     "workflow timeout",
                     TimeoutType::StartToClose,

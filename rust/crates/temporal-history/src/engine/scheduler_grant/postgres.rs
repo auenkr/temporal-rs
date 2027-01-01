@@ -172,7 +172,9 @@ pub(super) async fn publish(
     let mut tx = db.begin().await.map_err(unavailable)?;
     let run = key.run_id.as_str();
     if !lock_source(&mut tx, key, shard, range, version, run).await? {
-        return Err(Error::unavailable("scheduler source changed before publication"));
+        return Err(Error::unavailable(
+            "scheduler source changed before publication",
+        ));
     }
     if committed_fixture() {
         let other = uuid::Uuid::new_v4().to_string();
@@ -326,12 +328,7 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
     advance_locked(&mut db, grant, from, to).await
 }
 
-async fn advance_locked(
-    db: &mut PgConnection,
-    grant: &Grant,
-    from: &str,
-    to: &str,
-) -> Result<()> {
+async fn advance_locked(db: &mut PgConnection, grant: &Grant, from: &str, to: &str) -> Result<()> {
     let (stored, bytes, phase) = snapshot(db).await?;
     if &stored != grant || phase != from {
         return Err(Error::invalid_argument("inactive scheduler claim"));

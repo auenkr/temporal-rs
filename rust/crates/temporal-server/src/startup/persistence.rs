@@ -75,11 +75,15 @@ pub(super) async fn verify_versions(
                 && settings.keyspace == "global_active"
                 && config.num_history_shards == 4
                 && config.secondary_visibility_store.is_empty()
-                && config.visibility_store_config().sql.as_ref().is_some_and(|sql| {
-                    sql.plugin_name == "postgres12"
-                        && sql.database_name == "visibility_active"
-                        && sql.connect_addr == "127.0.0.1:5432"
-                });
+                && config
+                    .visibility_store_config()
+                    .sql
+                    .as_ref()
+                    .is_some_and(|sql| {
+                        sql.plugin_name == "postgres12"
+                            && sql.database_name == "visibility_active"
+                            && sql.connect_addr == "127.0.0.1:5432"
+                    });
             if names != [ServiceName::Matching] && !certification {
                 return Err("Cassandra is supported only in a Matching-only process".into());
             }

@@ -737,7 +737,14 @@ impl WorkflowApi {
                             ),
                         ] {
                             if self
-                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c, source_range)
+                                .issue_scheduler_grant(
+                                    key,
+                                    bound.clone(),
+                                    snapshot,
+                                    transfer,
+                                    c,
+                                    source_range,
+                                )
                                 .await
                                 .is_ok()
                             {
@@ -750,8 +757,15 @@ impl WorkflowApi {
                             task.task_id
                         );
                     }
-                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c, source_range)
-                        .await?;
+                    self.issue_scheduler_grant(
+                        key,
+                        bound.clone(),
+                        version,
+                        task.task_id,
+                        c,
+                        source_range,
+                    )
+                    .await?;
                     let mut altered = bound.clone();
                     altered.input = None;
                     match frontend

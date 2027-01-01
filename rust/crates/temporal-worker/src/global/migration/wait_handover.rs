@@ -143,10 +143,10 @@ impl Activities for Wait {
         if self.1.is_some() && ctx.cancel.is_cancelled() {
             return Err(Error::canceled(None));
         }
-        if result.is_ok() {
-            if let Some(scope) = &self.2 {
-                scope.check(&ctx.info.namespace, &params.namespace).await?;
-            }
+        if result.is_ok()
+            && let Some(scope) = &self.2
+        {
+            scope.check(&ctx.info.namespace, &params.namespace).await?;
         }
         result
     }

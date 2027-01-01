@@ -35,7 +35,7 @@ pub(super) fn enqueue(
         &id,
         BackfillerState {
             backfill_id: id.clone(),
-            request: Some(Request::BackfillRequest(range.clone())),
+            request: Some(Request::BackfillRequest(*range)),
             task_stamp: 1,
             ..Default::default()
         },
