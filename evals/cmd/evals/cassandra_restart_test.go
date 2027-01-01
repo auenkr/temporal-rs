@@ -121,6 +121,9 @@ func (r *cassandraRestart) serves(since time.Time, limit time.Duration) (after t
 			r.finish(id)
 			return after, last
 		}
+		if last == nil || last.Error() != err.Error() {
+			r.t.Logf("after %v: %v", time.Since(since), err)
+		}
 		last = err
 		if time.Since(since) > limit {
 			return 0, last
@@ -280,25 +283,33 @@ func TestCassandraRestart(t *testing.T) {
 		t.Log(hosts)
 		// How long an operator has to wait for the heartbeats.
 		heard := map[int]time.Duration{}
-		require.NoError(t, awaitRestore(ctx, "survivors heard of", func(context.Context) error {
-			now, err := r.heartbeats(gocql.LocalQuorum)
-			if err != nil {
-				return err
-			}
-			for _, port := range []int{frontendMember, matchingMember} {
-				if heard[port] == 0 && now[port].After(before[port]) {
-					heard[port] = now[port].Sub(quorum)
+		allHeard := make(chan error, 1)
+		go func() {
+			allHeard <- awaitRestore(ctx, "survivors heard of", func(context.Context) error {
+				now, err := r.heartbeats(gocql.LocalQuorum)
+				if err != nil {
+					return err
 				}
-			}
-			if len(heard) < 2 {
-				return fmt.Errorf("heard of %v", heard)
-			}
-			return nil
-		}))
-		t.Logf("cycle %d: first heartbeats after the quorum: Frontend %v, Matching %v", cycle, heard[frontendMember], heard[matchingMember])
-		require.NoError(t, <-restored)
+				for _, port := range []int{frontendMember, matchingMember} {
+					if heard[port] == 0 && now[port].After(before[port]) {
+						heard[port] = now[port].Sub(quorum)
+					}
+				}
+				if len(heard) < 2 {
+					return fmt.Errorf("heard of %v", heard)
+				}
+				return nil
+			})
+		}()
+		settled := func() {
+			t.Helper()
+			require.NoError(t, <-allHeard)
+			require.NoError(t, <-restored)
+			t.Logf("cycle %d: first heartbeats after the quorum: Frontend %v, Matching %v", cycle, heard[frontendMember], heard[matchingMember])
+		}
 		if joined(hosts) {
 			after, last := r.serves(quorum, 2*time.Minute)
+			settled()
 			require.NotZero(t, after, last)
 			t.Logf("cycle %d: joined at once", cycle)
 			continue
@@ -308,6 +319,7 @@ func TestCassandraRestart(t *testing.T) {
 			limit = 2 * time.Minute
 		}
 		after, last := r.serves(quorum, limit)
+		settled()
 		t.Logf("cycle %d: served after %v; last error: %v", cycle, after, last)
 		status, err := r.health.Check(ctx, &health.HealthCheckRequest{Service: "temporal.api.workflowservice.v1.HistoryService"})
 		t.Logf("health of the replacement: %v %v", status.GetStatus(), err)
