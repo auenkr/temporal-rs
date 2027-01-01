@@ -430,3 +430,48 @@ forced, unlinked three-event terminated root with no current owner. Normal
 membership, branch, source and history validation and passive BrandNew
 creation still apply. Older epochs, conflicting current owners and other
 close shapes are outside this delayed bootstrap proof.
+
+## Delayed completed root and reuse of its workflow ID
+
+[Focused run 53065424703](https://github.com/auenkr/temporal-rs/actions/runs/53065424703)
+at `0e2f1a105` passed all eight cases. In History early terminal resend select
+`low-bootstrap-completed-2to4` for Go → Go and Rust → Go,
+`low-bootstrap-rust-completed-2to4` for Go → Rust or
+`low-bootstrap-rust-pair-completed-2to4` for Rust → Rust. Substitute `4to2`
+for contraction. Directions refer to History at reverse delivery. The pair
+keeps the Rust sender when replacing the Go receiver after promotion.
+
+The worker polls a real workflow task and completes it with the run ID as
+binary/plain result data. The five events include schedule, start, task
+completion and workflow completion with links to events 2, 3 and 4.
+[First attempt 53064512544](https://github.com/auenkr/temporal-rs/actions/runs/53064512544)
+used the termination fixture's two-task assertion. Workflow task start
+adds a third HIGH task. Require all three ordered IDs before LOW and remove
+only those payloads. The live HIGH marker still replicates on the same pair.
+The absent receiver stays unready until the forced LOW snapshot is released
+and all four mapped readers cover their targets with fresh streams.
+
+| Mapping | Sender → receiver | LOW target | Durable minimum | Reconnected |
+| --- | --- | ---: | ---: | ---: |
+| 2→4 | Go → Go | 3145832 | 3145849 | 3145849 |
+| 2→4 | Rust → Go | 3145800 | 3145817 | 3145817 |
+| 2→4 | Go → Rust | 4194330 | 4194347 | 4194347 |
+| 2→4 | Rust → Rust | 3145816 | 3145817 | 3145833 |
+| 4→2 | Go → Go | 3145766 | 3145775 | 3145789 |
+| 4→2 | Rust → Go | 3145786 | 3145795 | 3145795 |
+| 4→2 | Go → Rust | 4194330 | 4194339 | 4194339 |
+| 4→2 | Rust → Rust | 3145803 | 3145812 | 3145812 |
+
+Compare full protobuf history including result metadata and bytes, terminal
+state and status, run ID, next event 6 and the event 5 version tip. Replay
+the captured state directly while the restored run is current, then start
+a newer run with the same workflow ID and replay again. PostgreSQL xmin and
+ctid for both executions, current pointer and restored history tree/nodes
+must remain unchanged across each replay. The newer two-event history must
+remain current and the old result must still be readable by run ID.
+
+Only the delayed close shape changed in Rust. A completed five-event root
+uses the existing task-history validation and the same forced delivery,
+previous owner, namespace membership, no-current-owner and passive creation
+guards as the terminated root. Longer histories and linked runs remain
+outside this exception. No shared reader checkpoint code changed.
