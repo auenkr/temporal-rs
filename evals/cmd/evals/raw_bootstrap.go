@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
@@ -96,6 +97,9 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 	wantActivities := int64(1)
 	if os.Getenv("RAW_ACTIVITY_PARALLEL") == "true" {
 		wantActivities = 2
+		if os.Getenv("RAW_ACTIVITY_INTERLEAVED") == "true" {
+			wantActivities = 3
+		}
 	}
 	if os.Getenv("RAW_ACTIVITY_ROOT") == "true" && (request.WorkflowState.GetExecutionInfo().GetActivityCount() != wantActivities || len(request.WorkflowState.ActivityInfos) != 0) {
 		return fmt.Errorf("snapshot has inconsistent completed activity state")
@@ -157,6 +161,24 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 		}
 		if err != nil || !proto.Equal(got, b.want) {
 			return fmt.Errorf("bootstrap history mismatch after %d duplicates: %v", replay, err)
+		}
+		if os.Getenv("RAW_ACTIVITY_MIXED") == "true" {
+			resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: b.ns, Execution: b.run})
+			stored := resp.GetDatabaseMutableState()
+			var ids []string
+			for _, event := range b.want.Events {
+				if signal := event.GetWorkflowExecutionSignaledEventAttributes(); signal != nil {
+					ids = append(ids, signal.RequestId)
+				}
+			}
+			slices.Sort(ids)
+			sourceIDs := slices.Clone(request.WorkflowState.SignalRequestedIds)
+			storedIDs := slices.Clone(stored.GetSignalRequestedIds())
+			slices.Sort(sourceIDs)
+			slices.Sort(storedIDs)
+			if err != nil || len(ids) != 2 || request.WorkflowState.GetExecutionInfo().GetSignalCount() != 2 || stored.GetExecutionInfo().GetSignalCount() != 2 || !slices.Equal(ids, sourceIDs) || !slices.Equal(ids, storedIDs) || len(stored.GetBufferedEvents()) != 0 || len(stored.GetActivityInfos()) != 0 || stored.GetExecutionInfo().GetWorkflowTaskScheduledEventId() != 0 {
+				return fmt.Errorf("mixed state after %d duplicates signals=%d ids=%v source=%v expected=%v: %v", replay, stored.GetExecutionInfo().GetSignalCount(), storedIDs, sourceIDs, ids, err)
+			}
 		}
 		state, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: b.ns, Execution: b.run})
 		branches := state.GetVersionHistories().GetHistories()

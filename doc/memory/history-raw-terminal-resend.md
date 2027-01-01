@@ -582,3 +582,139 @@ two distinct schedules with first-attempt starts persisted alongside results
 before the next workflow task starts. Larger groups, retries within the pair
 and other interleavings remain unverified. Ownership and linkage gates are
 unchanged.
+
+## Parallel results separated by a workflow task
+
+[Focused run 53071408164](https://github.com/auenkr/temporal-rs/actions/runs/53071408164)
+passed all eight isolated cases at `498a72f4c` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-{2to4,4to2}`.
+The first run stopped at fixture formatting. The runner now prints the Go
+formatting diff for both bootstrap files before enforcing the existing check.
+
+All three activities were picked up before returning any result. Schedule 7
+started at 8 and completed at 9. A command-free workflow task completed at
+12. DescribeWorkflowExecution then reported exactly `first` and `second`
+started on attempt one. Schedule 6 started at 13 and completed at 14,
+scheduling workflow task 15. Schedule 5 started at 16 and completed at 17.
+Task 15 started at 18 and completed at 19. Event 20 closed the run.
+
+Track outstanding schedule IDs independently of the pending workflow task.
+Remove each schedule once and retain the task ID until it starts. A task
+that finishes without commands while activities remain clears the pending
+task so the next result schedules another. Reject duplicate activity names,
+unmatched results, inconsistent task links and outstanding work at close.
+The validator accepts variable group sizes for these batch shapes. The new
+matrix exercises three first-attempt activities with starts persisted beside
+results. Buffered results during a running task and parallel retries remain
+outside this evidence. Ownership and replication linkage checks are unchanged.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145836 / 3145867 | 3145862 / 3145885 |
+| Rust → Go | 3145865 / 3145892 | 3145832 / 3145851 |
+| Go → Rust | 4194380 / 4194411 | 4194379 / 4194392 |
+| Rust → Rust | 3145886 / 3145903 | 3145837 / 3145846 |
+
+Every receiver matched the exact history including distinct binary results,
+returned Completed with next ID 21 and had zero pending activity rows. Both
+duplicate deliveries left stored rows unchanged, including after workflow ID
+reuse by a newer run. Every reconnect reached readiness.
+
+## Delayed bootstrap after buffering two activity results
+
+[Focused Actions run 53072444344](https://github.com/auenkr/temporal-rs/actions/runs/53072444344)
+passed all eight isolated cases at `53e0fd837` against Go `6f1263af4`.
+Use `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-{2to4,4to2}`.
+
+Schedule 7 completed first. The worker held the workflow task started at 11
+while completing schedules 6 and 5. Describe reported two started activities
+before those completions and zero pending afterward. Visible history still
+ended at 11. Decoding PostgreSQL buffered_events showed two start/result
+pairs with negative IDs, the expected schedule links and distinct binary
+results. Completing the held task cleared the buffer.
+
+The flush put both starts before both completions. Task completion 12 was
+followed by starts 13 and 14 for schedules 6 and 5, then results 15 and 16.
+Match results by schedule and assigned start ID across the entire flush.
+The next workflow task was 17/18/19 and workflow completion was 20. The
+Rust validator consumes each outstanding schedule once and checks the
+workflow task links. Ownership and root restrictions are unchanged.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145814 / 3145845 | 3145814 / 3145837 |
+| Rust → Go | 3145830 / 3145857 | 3145849 / 3145858 |
+| Go → Rust | 4194377 / 4194394 | 4194379 / 4194392 |
+| Rust → Rust | 3145834 / 3145851 | 3145833 / 3145842 |
+
+All receivers matched the exact history and binary results, reported next ID
+21 and Completed, and had zero pending activity rows. Two duplicate snapshots
+preserved row versions and the newer current run after ID reuse. All regained
+readiness after reconnect. This covers first-attempt successes flushed by a
+command-free task. Mixed buffered event types and retries remain unverified.
+
+## Mixed buffered signals and activity results
+
+[Focused Actions run 53073598308](https://github.com/auenkr/temporal-rs/actions/runs/53073598308)
+passed all eight isolated cases at `6e32c6c11` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-mixed-{2to4,4to2}`.
+
+While the workflow task started at 11 ran, the worker sent a distinct client
+signal before each of the two remaining completions. PostgreSQL held six
+negative-ID events in two signal/start/result groups. Visible history ended
+at 11 and no activities remained pending. Task completion 12 cleared the
+buffer. Both implementations preserved the relative order of the signals
+and starts at 13–16, then emitted results 17 and 18 for schedules 6 and 5
+with start IDs 14 and 16. The final task was 19/20/21 and close was 22.
+
+Split the flush at the first completion. Validate each signal using the
+existing origin checks and pair each result with a unique start by schedule
+ID. Require the signal count and request IDs to match history and restore
+the deduplication set on the receiver. Ownership and linkage checks remain
+in force. The eval covers client signals and first-attempt successes, leaving
+external workflow signals and retries in a mixed buffer unverified.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145864 / 3145885 | 3145892 / 3145915 |
+| Rust → Go | 3145833 / 3145850 | 3145854 / 3145873 |
+| Go → Rust | 4194382 / 4194409 | 4194381 / 4194394 |
+| Rust → Rust | 3145853 / 3145880 | 3145818 / 3145827 |
+
+All receivers returned exact binary payloads and history, Completed and next
+ID 23. Database mutable state retained both signal IDs with no buffered events,
+pending activities or scheduled workflow task through both duplicate deliveries.
+Stored rows and the newer current run survived replay. Reconnect readiness
+passed in every case.
+
+## Retried activity in a mixed signal buffer
+
+[Focused Actions run 53075383396](https://github.com/auenkr/temporal-rs/actions/runs/53075383396)
+passed all eight isolated cases at `420031816` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-mixed-retry-{2to4,4to2}`.
+
+With task 11 held and the first signal buffered, the worker failed schedule
+6 on attempt one. `mixed-retry-worker` polled the same activity, execution
+and input with a new token on attempt two. The persisted start and flushed
+event 14 both carried the exact `TransientMixed` application failure,
+including source, run-specific message and binary details. No terminal
+activity failure was emitted. Keep each outstanding schedule's retry policy
+until its result arrives. Check the attempt limit and non-retryable error
+types against that schedule even when several other events intervene.
+
+All senders persisted six events and reported zero pending activities before
+flush. Signals 13 and 15 alternated with starts 14 and 16. Results 17 and 18
+linked to schedules 6 and 5 respectively, followed by task 19 and close 22.
+Both signal request IDs, exact payloads and all 22 events survived bootstrap
+and two duplicate deliveries. Receivers reported Completed, next ID 23 and
+no pending work. Replay preserved the newer current run and row versions.
+All reconnects reached readiness. Ownership and linkage guards are unchanged.
+This case covers a single retryable application failure. Timeout retries and
+attempts beyond two remain outside the validated path.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145893 / 3145910 | 3145847 / 3145870 |
+| Rust → Go | 3145843 / 3145870 | 3145824 / 3145833 |
+| Go → Rust | 4194387 / 4194414 | 4194387 / 4194400 |
+| Rust → Rust | 3145845 / 3145862 | 3145840 / 3145859 |
