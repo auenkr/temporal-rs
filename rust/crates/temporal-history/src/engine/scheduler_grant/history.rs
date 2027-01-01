@@ -48,22 +48,29 @@ pub(in crate::engine) async fn adopt(
     }
     let histories = info.version_histories.as_ref().ok_or_else(invalid)?;
     let branch = version_history::current(histories)?;
-    if histories.histories.len() != 1 || version_history::last_item(branch)?.event_id != state.next_event_id - 1 {
+    if histories.histories.len() != 1
+        || version_history::last_item(branch)?.event_id != state.next_event_id - 1
+    {
         return Err(invalid());
     }
-    let page = manager.read_history_branch(&ReadHistoryBranchRequest {
-        shard_id: lookup.shard_id,
-        branch_token: branch.branch_token.to_vec(),
-        min_event_id: 1,
-        max_event_id: 2,
-        page_size: 1,
-        next_page_token: Vec::new(),
-    }).await?;
+    let page = manager
+        .read_history_branch(&ReadHistoryBranchRequest {
+            shard_id: lookup.shard_id,
+            branch_token: branch.branch_token.to_vec(),
+            min_event_id: 1,
+            max_event_id: 2,
+            page_size: 1,
+            next_page_token: Vec::new(),
+        })
+        .await?;
     let event = page.history_events.first().ok_or_else(invalid)?;
-    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = event.attributes.as_ref() else {
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
+        event.attributes.as_ref()
+    else {
         return Err(invalid());
     };
-    if page.size > 8 * 1024 * 1024 || event.event_id != 1
+    if page.size > 8 * 1024 * 1024
+        || event.event_id != 1
         || event.version != version_history::event_version(branch, 1)?
         || start.original_execution_run_id != lookup.run_id
         || start.first_execution_run_id != lookup.run_id
@@ -79,11 +86,17 @@ pub(in crate::engine) async fn adopt(
     let [callback] = start.completion_callbacks.as_slice() else {
         return Err(invalid());
     };
-    let Some(temporal_proto::temporal::api::common::v1::callback::Variant::Nexus(nexus)) = &callback.variant else {
+    let Some(temporal_proto::temporal::api::common::v1::callback::Variant::Nexus(nexus)) =
+        &callback.variant
+    else {
         return Err(invalid());
     };
-    let token = nexus.header.get("temporal-callback-token").ok_or_else(invalid)?;
-    let (raw, action) = temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
+    let token = nexus
+        .header
+        .get("temporal-callback-token")
+        .ok_or_else(invalid)?;
+    let (raw, action) =
+        temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
     let mut root = ComponentRef::deserialize(&raw)?;
     if action != request.request_id
         || *callback != temporal_chasm::nexus::generate_callback(root.serialize(), &action, true)
@@ -95,7 +108,9 @@ pub(in crate::engine) async fn adopt(
     if request.completion_callbacks.as_slice() != [canonical] {
         return Err(invalid());
     }
-    request.completion_callbacks.clone_from(&start.completion_callbacks);
+    request
+        .completion_callbacks
+        .clone_from(&start.completion_callbacks);
     Ok(lookup.run_id)
 }
 
@@ -293,8 +308,10 @@ pub(super) async fn receipt(
                         || start.retry_policy != policy
                         || start.continued_failure != failure
                 }
-                None => start.initiator() == ContinueAsNewInitiator::Retry
-                    || (!previous.is_empty() && start.attempt != 1),
+                None => {
+                    start.initiator() == ContinueAsNewInitiator::Retry
+                        || (!previous.is_empty() && start.attempt != 1)
+                }
             }
         {
             return Err(Error::invalid_argument("inconsistent scheduler run link"));
@@ -328,9 +345,10 @@ pub(super) async fn receipt(
                 retry = Some(retry_link(link.failure.clone().ok_or_else(invalid)?)?);
                 Some(&link.new_execution_run_id)
             }
-            (Status::TimedOut, Some(Attributes::WorkflowExecutionTimedOutEventAttributes(link)))
-                if link.retry_state() == RetryState::InProgress =>
-            {
+            (
+                Status::TimedOut,
+                Some(Attributes::WorkflowExecutionTimedOutEventAttributes(link)),
+            ) if link.retry_state() == RetryState::InProgress => {
                 retry = Some(retry_link(temporal_common::failure::timeout(
                     "workflow timeout",
                     TimeoutType::StartToClose,

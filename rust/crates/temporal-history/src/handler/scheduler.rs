@@ -242,7 +242,8 @@ impl SchedulerService for HistoryHandler {
         if crate::engine::scheduler_grant::owner::is_lookup(&request) {
             use crate::engine::scheduler_grant::owner;
             let lookup = owner::authenticate(&request).await?;
-            let shard = self.controller
+            let shard = self
+                .controller
                 .shard_of_workflow(&lookup.key.namespace_id, &lookup.key.workflow_id)
                 .map_err(|e| self.status(e))?;
             return owner::attest(shard.as_ref(), lookup).await;
