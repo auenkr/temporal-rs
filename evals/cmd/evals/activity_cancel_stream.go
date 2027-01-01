@@ -102,6 +102,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		}); err != nil {
 			return err
 		}
+		if unackedHigh() {
+			t.bootstrap.pauseSibling.Store(false)
+		}
 	} else if t.mode != "ready" {
 		close(t.release)
 	}

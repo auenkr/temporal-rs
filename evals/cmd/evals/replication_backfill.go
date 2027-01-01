@@ -366,6 +366,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					<-ctx.Done()
 					return
 				}
+				if sibling && firstShard && trace.bootstrap.pauseSibling.Load() {
+					continue
+				}
 				if holdHigh && trace.low.holdHighAck(state) {
 					continue
 				}
