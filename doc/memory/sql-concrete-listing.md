@@ -794,3 +794,43 @@ relocked all fixture rows with FOR UPDATE NOWAIT. The fixture table was
 then dropped. Single observations include synchronization overhead and do
 not test deadlock victim selection or engine lock timeout policies. These
 runs exposed no Rust discrepancy. Production settings remain unchanged.
+
+## Native lock timeouts before the client deadline
+
+From `f85e65c8c`, the focused Persistence runs at `0ff510016` passed on
+[MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53093854319)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53094660979).
+Use `migration_mysql_native_lock_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_native_lock_pool_starts_live_loss_heartbeat_inflight`.
+Each runs pinned Go `6f1263af4e13f70502187053004d4680d582e043` History and
+then Rust History with the same Go companions. The inherited phase names
+resume, expire and cancel are three repetitions here. All use a six-second
+RPC budget with client retries disabled.
+
+The build overlay injects one blocked fixture UPDATE after opening each
+new-branch transaction. The controller witnessed each wait in the engine.
+MySQL sessions started at the global default, used a one-second InnoDB
+lock wait and restored DEFAULT on that connection before rollback.
+PostgreSQL used SET LOCAL lock_timeout of 750 ms. The drivers reported
+1205 and 55P03 respectively on all attempts. The hook explicitly rolled
+back before disarming the fault and returning the driver error. An
+independent NOWAIT read locked a sentinel written earlier in that same
+transaction and found zero touches while the original blocker remained.
+This checks full rollback even when MySQL only undoes the failed statement.
+It exercises the synthetic hook's rollback and the real error conversion
+and retry path. It does not prove every production statement rolls back.
+
+Go convertSQLError maps these non-context errors to Unavailable. Rust
+Db::convert produces Other and convert_sql_error maps it to Unavailable.
+The migration-frontend-probe artifact's sql-history-trace.log had 18 calls
+per database, one successful initial History invocation per request and two
+later stable-ID replays each. Recovery thus happened inside the initial
+History invocation. No retry escaped to the client. MySQL client times were
+1055–1057 ms for Go and 1068–1070 ms for Rust. PostgreSQL times were
+801–807 ms and 810–812 ms respectively. These are observations only.
+
+All twelve starts retained one run per workflow, matching histories and
+next_event_id 4 after termination. Each audit independently reacquired the
+blocked rows with NOWAIT at zero touches and held all four pool slots with
+default timeout settings. Heartbeat recovery and fresh workflows passed
+for both implementations on both engines. No production change indicated.
