@@ -507,6 +507,7 @@ jobs:
           RAW_LOW_DEADLINE: ${{ contains(inputs.fixture, '-n64wavedl') }}
           RAW_TERMINAL_SHAPES: ${{ contains(inputs.fixture, '-n64wavedlshape') }}
           RAW_CANCEL_WORK: ${{ contains(inputs.fixture, '-n64wavedlshapework') }}
+          RAW_CANCEL_PARALLEL: ${{ contains(inputs.fixture, '-n64wavedlshapeworkp') }}
           RAW_CROSS_SWAP: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-cross-') }}
           RAW_SENDER_FIRST: ${{ contains(inputs.fixture, '-source-both-sender-first-') }}
           RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}

@@ -11,15 +11,17 @@ import (
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
+	taskqueue "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	enums "go.temporal.io/server/api/enums/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	server "go.temporal.io/server/common"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, pending bool) (*history.History, error) {
+func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, kind string) (*history.History, error) {
 	client := source.workflow
 	task := func(force bool, commands ...*command.Command) error {
 		poll, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: req.TaskQueue})
@@ -51,21 +53,58 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 	if err := task(false, timer("fire", time.Second)); err != nil {
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
-	if err := task(false, activity("complete")); err != nil {
+	ids := []string{"complete"}
+	if kind == "parallel" || kind == "inflight" {
+		ids = append(ids, "second")
+	}
+	if kind == "inflight" {
+		ids = append(ids, "running", "queued")
+	}
+	var schedules []*command.Command
+	for _, id := range ids {
+		cmd := activity(id)
+		queue := proto.Clone(req.TaskQueue).(*taskqueue.TaskQueue)
+		queue.Name += "-" + id
+		cmd.GetScheduleActivityTaskCommandAttributes().TaskQueue = queue
+		schedules = append(schedules, cmd)
+	}
+	if kind == "inflight" {
+		schedules = append(schedules, timer("earlier", time.Minute))
+	}
+	if err := task(false, schedules...); err != nil {
 		return nil, fmt.Errorf("schedule activity: %w", err)
 	}
-	poll, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: req.TaskQueue})
-	if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.GetActivityId() != "complete" {
-		return nil, fmt.Errorf("cancel activity poll: %v", err)
+	tokens := make(map[string][]byte)
+	for i, id := range ids {
+		if id == "queued" {
+			continue
+		}
+		queue := schedules[i].GetScheduleActivityTaskCommandAttributes().TaskQueue
+		poll, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: queue})
+		if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.GetActivityId() != id || poll.Attempt != 1 {
+			return nil, fmt.Errorf("cancel activity poll %s: %v", id, err)
+		}
+		tokens[id] = poll.TaskToken
+		if id == "running" {
+			if _, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
+				Namespace: req.Namespace, Identity: req.Identity, TaskToken: poll.TaskToken, Details: activityBeat(run, 1),
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: req.Namespace, Identity: req.Identity, TaskToken: poll.TaskToken}); err != nil {
-		return nil, err
+	for _, id := range []string{"second", "complete"} {
+		if token := tokens[id]; token != nil {
+			if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: req.Namespace, Identity: req.Identity, TaskToken: token}); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if _, err := client.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{Namespace: req.Namespace, WorkflowExecution: run, Identity: req.Identity, RequestId: run.RunId}); err != nil {
 		return nil, err
 	}
 	var commands []*command.Command
-	if pending {
+	if kind == "pending" {
 		commands = append(commands, timer("pending", time.Minute), activity("pending"))
 	}
 	commands = append(commands, &command.Command{CommandType: api.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION, Attributes: &command.Command_CancelWorkflowExecutionCommandAttributes{
@@ -91,22 +130,30 @@ CREATE TRIGGER observe_cancel_timer AFTER INSERT ON timer_tasks FOR EACH ROW EXE
 	return err
 }
 
-func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe *rawBootstrap, want *pb.WorkflowMutableState, pending bool) error {
+func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe *rawBootstrap, want *pb.WorkflowMutableState, kind string) error {
 	resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: probe.ns, Execution: probe.run})
 	got := resp.GetDatabaseMutableState()
 	info := got.GetExecutionInfo()
-	n := 0
-	if pending {
-		n = 1
+	n, timers, completed := 0, 0, 1
+	switch kind {
+	case "pending":
+		n, timers = 1, 1
+	case "parallel":
+		completed = 2
+	case "inflight":
+		n, timers, completed = 2, 1, 2
+		if err := checkEarlierWork(probe, want); err != nil {
+			return err
+		}
 	}
 	work := func(s *pb.WorkflowMutableState) *pb.WorkflowMutableState {
 		return &pb.WorkflowMutableState{ActivityInfos: s.GetActivityInfos(), TimerInfos: s.GetTimerInfos()}
 	}
 	if err != nil || got.GetExecutionState().GetStatus() != api.WORKFLOW_EXECUTION_STATUS_CANCELED ||
 		got.GetExecutionState().GetRunId() != probe.run.RunId || !info.GetCancelRequested() || info.GetWorkflowTaskScheduledEventId() != 0 ||
-		info.GetActivityCount() != int64(n+1) || info.GetUserTimerCount() != int64(n+1) || got.GetNextEventId() != int64(len(probe.want.Events)+1) ||
-		len(got.GetBufferedEvents()) != 0 || len(got.GetActivityInfos()) != n || len(got.GetTimerInfos()) != n || !proto.Equal(work(got), work(want)) {
-		return fmt.Errorf("cancel work mismatch pending=%t activities=%d timers=%d requested=%t next=%d got=%v want=%v: %v", pending, info.GetActivityCount(), info.GetUserTimerCount(), info.GetCancelRequested(), got.GetNextEventId(), work(got), work(want), err)
+		info.GetActivityCount() != int64(n+completed) || info.GetUserTimerCount() != int64(timers+1) || got.GetNextEventId() != int64(len(probe.want.Events)+1) ||
+		len(got.GetBufferedEvents()) != 0 || len(got.GetActivityInfos()) != n || len(got.GetTimerInfos()) != timers || !proto.Equal(work(got), work(want)) {
+		return fmt.Errorf("cancel work mismatch kind=%s activities=%d timers=%d requested=%t next=%d got=%v want=%v: %v", kind, info.GetActivityCount(), info.GetUserTimerCount(), info.GetCancelRequested(), got.GetNextEventId(), work(got), work(want), err)
 	}
 	rows, err := (&workerCluster{restoreCluster: probe.receiver}).sql(ctx, "SELECT kind,encode(data,'hex') FROM cancel_work")
 	if err != nil {
@@ -131,5 +178,45 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 		}
 	}
 	fmt.Printf("cancel work rows=%d exact=true no activity or user timer dispatch\n", n)
+	return nil
+}
+
+// A retry-enabled activity can be running without a persisted start event.
+// Require the heartbeat and transient start in the captured state instead.
+func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState) error {
+	scheduled := make(map[int64]string)
+	started := make(map[int64]int64)
+	var results []string
+	var running, queued, timer bool
+	for _, e := range probe.want.Events {
+		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
+			scheduled[e.EventId] = a.ActivityId
+			row := state.ActivityInfos[e.EventId]
+			if row != nil && (row.ScheduledEventId != e.EventId || row.ScheduledEventBatchId != a.WorkflowTaskCompletedEventId || row.ActivityId != a.ActivityId || row.Attempt != 1) {
+				return fmt.Errorf("activity schedule mismatch %s", a.ActivityId)
+			}
+			switch a.ActivityId {
+			case "running":
+				running = row.GetStartedEventId() == server.TransientEventID && row.StartedTime != nil && row.LastHeartbeatUpdateTime != nil && proto.Equal(row.LastHeartbeatDetails, activityBeat(probe.run, 1))
+			case "queued":
+				queued = row != nil && row.StartedEventId == 0 && row.StartedTime == nil && row.LastHeartbeatDetails == nil
+			}
+		}
+		if a := e.GetTimerStartedEventAttributes(); a != nil && a.TimerId == "earlier" {
+			timer = state.TimerInfos[a.TimerId].GetStartedEventId() == e.EventId
+		}
+		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+			started[e.EventId] = a.ScheduledEventId
+		}
+		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
+			if started[a.StartedEventId] != a.ScheduledEventId || state.ActivityInfos[a.ScheduledEventId] != nil {
+				return fmt.Errorf("activity completion link mismatch %d", e.EventId)
+			}
+			results = append(results, scheduled[a.ScheduledEventId])
+		}
+	}
+	if !running || !queued || !timer || strings.Join(results, ",") != "second,complete" {
+		return fmt.Errorf("missing earlier work running=%t queued=%t timer=%t results=%v", running, queued, timer, results)
+	}
 	return nil
 }
