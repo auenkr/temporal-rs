@@ -1,11 +1,12 @@
 """Changes under running History owners: writing modes during held bulk writes, search attribute
 registrations, internal errors with a DLQ, workflow tasks through the public Frontend, closed and
-deleted workflows, and lost connections. Also the
-concurrent first start of two services, without History.
+deleted workflows, lost connections, refused bulks, the limits of undelivered writes, and writes that
+outlive a deletion. Also the concurrent first start of two services, without History.
 
 Every case runs for pinned Go alone, both mixed orders and Rust alone. One owner follows the other on
 the same rows, and the traces must be equal."""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import http.server
 import json
 import os
@@ -564,6 +565,290 @@ def connections_case(first, second):
     return trace
 
 
+def tombstone_case(first, second):
+    """A bulk worker keeps a write while another one deletes its workflow, which the store forgets."""
+    db = f'tombstone_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    settings.write({'worker.ESProcessorNumOfWorkers': 3, 'worker.ESProcessorBulkActions': 1})
+    trace = []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def gone(doc):
+        return documents(indexes, doc) == [None, None]
+
+    for n, language in enumerate((first, second)):
+        def note(*line):
+            print(db, language, *line, flush=True)
+            trace.append((n, *line))
+
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            def closed(role):
+                doc = helper('start', role, 'started', 1)
+                until(lambda: equal(indexes, doc) and settled())
+                helper('finish', doc)
+                until(lambda: equal(indexes, doc) and settled()
+                      and values(indexes, doc, 'ExecutionStatus') == ['Terminated'] * 2)
+                return doc
+
+            def retain(doc):
+                """One worker keeps a repeated close record. Its task ends in another mode."""
+                kept = []
+
+                def match(actions):
+                    found = [target['version'] for operation, target in actions
+                             if operation == 'index' and target['_id'] == doc]
+                    kept.extend(found[:not kept])
+                    return bool(found) and kept[0] in found
+                lost = Cut(status=503, match=match)
+                route['holds'] = {SECONDARY: lost}
+                helper('refresh', doc)
+                until(lambda: lost.count)
+                settings.change({MODE: 'off'})
+                until(settled, 200)
+                settings.change({MODE: 'dual'})
+                assert documents(indexes, doc)[1]['_version'] < kept[0]
+                return lost, kept[0]
+
+            def delete(doc, lost):
+                """False if the worker with the kept write took the deletion as well."""
+                seen = lost.count
+                until(lambda: lost.count > seen)
+                helper('delete', doc)
+                until(lambda: gone(doc) and settled(), 150)
+                return not any(operation == 'delete' for actions, _ in lost.bulks for operation, _ in actions)
+
+            def outlived(role, wait):
+                """The kept write arrives `wait` seconds after the deletion. Returns the document ID."""
+                for attempt in range(4):
+                    doc = closed(f'{role}-{n}-{attempt}')
+                    lost, version = retain(doc)
+                    apart = delete(doc, lost)
+                    print(db, language, role, 'attempt', attempt, 'deletion by another worker', apart, flush=True)
+                    if apart:
+                        time.sleep(wait)
+                        assert gone(doc) and not lost.passed.is_set()
+                    lost.restored.set()
+                    until(lost.passed.is_set, 60)
+                    time.sleep(3)
+                    if apart:
+                        return doc, version
+                    assert gone(doc), documents(indexes, doc)
+                raise AssertionError('the deletion always joined the kept write')
+
+            if n:
+                # The other owner ended with the kept write.
+                lost.restored.set()
+                route['holds'] = {}
+                settings.change({MODE: 'dual'})
+                helper('delete', handed)
+                until(lambda: gone(handed) and settled())
+            else:
+                doc, _ = outlived('fresh', 0)
+                assert gone(doc), documents(indexes, doc)
+                note('within a minute, the deletion still wins')
+            doc, version = outlived('expired', 75)
+            primary, secondary = documents(indexes, doc)
+            assert primary is None and secondary and secondary['_version'] == version, (primary, secondary, version)
+            note('after a minute, the kept write recreates the record', secondary['_source']['ExecutionStatus'])
+            settings.change({READ: True})
+            es(f'/{indexes[1]}/_refresh', port=19202)
+            role = doc.split('~')[0].rsplit('-', 1)[0]
+            note('read from the secondary', helper('listed', doc.split('~')[0]).replace(doc.split('~')[0], role))
+            settings.change({READ: False})
+            note(helper('refreshed', doc).replace(doc.split('~')[0], role))
+            note(helper('purge', doc).replace(doc.split('~')[0], role))
+            until(lambda: gone(doc))
+            if n:
+                assert gone(handed), documents(indexes, handed)
+                note('a replaced owner does not bring a record back')
+                es(f'/{indexes[1]}/_settings', {'index': {'gc_deletes': '10m'}}, port=19202)
+                doc, _ = outlived('protected', 75)
+                assert gone(doc), documents(indexes, doc)
+                note('with a longer index.gc_deletes, the deletion wins')
+            else:
+                handed = closed('handed')
+                lost, _ = retain(handed)
+        route['holds'] = {} if n else {SECONDARY: lost}
+    return trace
+
+
+def refused_case(status, first, second):
+    """The secondary answers bulks with 400, if one document is in them, or 413, if they have several actions."""
+    db = f'refused_{status}_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    settings.write({'worker.ESProcessorNumOfWorkers': 1, 'worker.ESProcessorBulkActions': 50,
+                    'worker.ESProcessorFlushInterval': '3s'})
+    trace, docs = [], []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def converged(some):
+        return all(equal(indexes, doc) for doc in some)
+
+    def refused(actions):
+        if status == 413:
+            return len(actions) > 1
+        return any(target['_id'] == docs[0] for _, target in actions)
+
+    def write():
+        """Update all workflows at once, until one refused bulk has several of them."""
+        lost = Cut(status=status, match=refused)
+        route['holds'] = {SECONDARY: lost}
+        for _ in range(6):
+            write.count += 1
+            value = f'value-{write.count}'
+            with ThreadPoolExecutor(len(docs)) as pool:
+                list(pool.map(lambda doc: helper('route', doc, value, write.count), docs))
+            until(lambda: all(found[0] == value for found in (values(indexes, doc) for doc in docs)), 60)
+            time.sleep(4)
+            if any(len({target['_id'] for _, target in actions}) > 1 for actions, _ in lost.bulks):
+                return lost
+        raise AssertionError('no refused bulk has several documents')
+    write.count = 1
+
+    def observe(language):
+        """What the store takes while it goes on refusing."""
+        old = [documents(indexes, doc)[1] for doc in docs]
+        start = time.monotonic()
+        if language == 'go':
+            time.sleep(45)
+            assert [documents(indexes, doc)[1] for doc in docs] == old and state(db)[1], state(db)
+            print(db, language, 'valid neighbors blocked', flush=True)
+        else:
+            until(lambda: converged(docs[1:] if status == 400 else docs), 90)
+            print(db, language, 'valid neighbors delivered', f'{time.monotonic() - start:.0f} s', flush=True)
+            if status == 400:
+                assert not equal(indexes, docs[0]) and state(db)[1], state(db)
+
+    for n, language in enumerate((first, second)):
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            if not n:
+                for role in ('bad', 'valid-1', 'valid-2', 'valid-3'):
+                    docs.append(helper('start', role, 'started', 1))
+                until(lambda: converged(docs) and settled())
+                lost = write()
+                observe(language)
+                settings.change({MODE: 'off'})
+                until(settled, 200)
+                assert not lost.restored.is_set()
+                lost.restored.set()
+                if language == 'go':
+                    until(lambda: converged(docs))
+                time.sleep(8)
+                print(db, language, 'equal without a refresh', [equal(indexes, doc) for doc in docs], flush=True)
+                assert converged(docs[1:] if status == 400 else docs)
+                settings.change({MODE: 'dual'})
+                helper('refresh', *docs)
+                until(lambda: converged(docs) and settled())
+                trace.append((n, 'all documents converge'))
+                lost = write()
+            else:
+                observe(language) if state(db)[1] and language == 'rust' else time.sleep(20)
+                lost.restored.set()
+                until(lambda: converged(docs) and settled(), 200)
+                trace.append((n, 'all documents converge after a restart'))
+    route['holds'] = {}
+    return trace
+
+
+def limits_case(kind, first, second):
+    """Fill the only bulk worker of the secondary while that store answers 503, then replace its owner."""
+    db = f'limit_{kind}_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    actions, size = (1000, 1 << 24) if kind == 'count' else (5000, 20000)
+    settings.write({'worker.ESProcessorNumOfWorkers': 1, 'worker.ESProcessorBulkActions': actions,
+                    'worker.ESProcessorBulkSize': size, 'worker.ESProcessorFlushInterval': '30s',
+                    'worker.ESProcessorAckTimeout': '60s', 'history.visibilityProcessorSchedulerWorkerCount': 2000})
+    trace = []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def copies():
+        found = []
+        for i, index in enumerate(indexes):
+            es(f'/{index}/_refresh', port=19200 + 2*i)
+            hits = es(f'/{index}/_search?size=9000&version=true&q=WorkflowId:{kind}*', port=19200 + 2*i)['hits']['hits']
+            found.append({hit['_id']: (hit['_version'], hit['_source']) for hit in hits})
+        return found
+
+    def matching():
+        primary, secondary = copies()
+        return primary == secondary
+
+    def full(lost):
+        return [(len(items), length) for items, length in lost.bulks if len(items) >= actions or length >= size]
+
+    def fill(prefix, language):
+        """More writes than the limit. Returns how many were started."""
+        lost = Cut(status=503)
+        route['holds'] = {SECONDARY: lost}
+        total = 0
+        start = time.monotonic()
+        while not full(lost):
+            assert time.monotonic() - start < 240, lost.bulks[-1:]
+            step = 5 if kind == 'bytes' else 1000 - total
+            if step:
+                helper('burst', prefix, total, total + step, timeout=200)
+                total += step
+            time.sleep(1)
+        helper('burst', prefix, total, total + 6)
+        total += 6
+        seen = len(full(lost))
+        if language == 'go':
+            until(lambda: full(lost)[-1][0] > full(lost)[0][0], 200)
+        else:
+            until(lambda: len(full(lost)) > seen + 12, 200)
+            assert len(set(full(lost))) == 1, full(lost)
+            count, length = full(lost)[0]
+            assert count == 1000 if kind == 'count' else size <= length < size + 2000, (count, length)
+        print(db, language, prefix, 'started', total, 'bulks', sorted(set(full(lost))), flush=True)
+        return lost, total
+
+    for n, language in enumerate((first, second)):
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            if not n:
+                until(settled, 150)
+                lost, total = fill(f'{kind}-first', language)
+                assert state(db)[1]
+                settings.change({MODE: 'off'})
+                start = time.monotonic()
+                until(settled, 400)
+                print(db, language, 'tasks end in off after', f'{time.monotonic() - start:.0f} s', flush=True)
+                trace.append((n, 'dual to off, the tasks end during the outage'))
+                assert not lost.restored.is_set()
+                kept = {target['_id'] for _, target in lost.bulks[-1][0]}
+                lost.restored.set()
+                until(lambda: kept <= set(copies()[1]))
+                primary, secondary = copies()
+                missing = sorted(set(primary) - set(secondary))
+                print(db, language, 'kept', len(kept), 'missing in the secondary', len(missing), flush=True)
+                assert len(primary) == total and (language == 'go' or missing), (len(primary), total)
+                settings.change({MODE: 'dual'})
+                if missing:
+                    helper('refresh', *missing)
+                until(lambda: settled() and matching(), 150)
+                trace.append((n, 'kept writes and a refresh fill the secondary'))
+                lost, more = fill(f'{kind}-second', language)
+                total += more
+            else:
+                seen = lost.count
+                until(lambda: lost.count > seen)
+                lost.restored.set()
+                until(settled, 300)
+                primary, secondary = copies()
+                assert len(primary) == total and primary == secondary, (len(primary), len(secondary), total)
+                trace.append((n, 'the next owner delivers every pending write'))
+        if not n:
+            assert state(db)[1]
+            settings.write({'worker.ESProcessorFlushInterval': '250ms'})
+    route['holds'] = {}
+    return trace
+
+
 @contextmanager
 def metadata_locked(db):
     """Servers can read the metadata table, but wait before they write it. Yields the release."""
@@ -661,6 +946,11 @@ def main():
         'bootstrap': [(bootstrap_case, pair) for pair in PAIRS],
         'closed': [(closed_case, pair) for pair in PAIRS],
         'connections': [(connections_case, pair) for pair in PAIRS],
+        'tombstone': [(tombstone_case, pair) for pair in PAIRS],
+        'refused-400': [(refused_case, (400, *pair)) for pair in PAIRS],
+        'refused-413': [(refused_case, (413, *pair)) for pair in PAIRS],
+        'count': [(limits_case, ('count', *pair)) for pair in PAIRS],
+        'bytes': [(limits_case, ('bytes', *pair)) for pair in PAIRS],
         'public': [(public_case, (edge, *pair)) for pair in PAIRS for edge in ('go', 'rust')],
     }[sys.argv[1]]
     answers, broken = {}, []

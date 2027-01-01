@@ -159,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [inflight, registration, public, bootstrap, closed, connections]
+        group: [inflight, registration, public, bootstrap, closed, connections, tombstone, refused-400, refused-413, count, bytes]
     name: transitions (${{ matrix.group }})
     services:
       postgres:

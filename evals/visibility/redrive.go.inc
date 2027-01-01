@@ -75,6 +75,9 @@ func main() {
 	case "start":
 		startWorkflow(os.Args[2], os.Args[3], os.Args[4])
 		return
+	case "burst":
+		startMany(os.Args[2], os.Args[3], os.Args[4])
+		return
 	case "finish", "delete", "purge", "refreshed":
 		changeWorkflow(os.Args[1], os.Args[2])
 		return
@@ -1007,6 +1010,47 @@ func startWorkflow(id, value, count string) {
 	}
 	check(err)
 	fmt.Println(id + "~" + reply.RunId)
+}
+
+// Start the workflows prefix-from to prefix-(to-1).
+func startMany(prefix, from, to string) {
+	first, err := strconv.Atoi(from)
+	check(err)
+	last, err := strconv.Atoi(to)
+	check(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	numbers, failures := make(chan int), make(chan error, 32)
+	for range cap(failures) {
+		go func() {
+			var failure error
+			for n := range numbers {
+				id := fmt.Sprintf("%s-%d", prefix, n)
+				for failure == nil {
+					_, err := client.StartWorkflowExecution(ctx, &frontend.StartWorkflowExecutionRequest{
+						Namespace: "local", WorkflowId: id, WorkflowType: &api.WorkflowType{Name: "visibility-eval"},
+						TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
+						Identity:  "visibility-eval", RequestId: "visibility-start-" + id,
+					})
+					if code := status.Code(err); code != codes.Unavailable && code != codes.ResourceExhausted {
+						failure = err
+						break
+					}
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+			failures <- failure
+		}()
+	}
+	for n := first; n < last; n++ {
+		numbers <- n
+	}
+	close(numbers)
+	for range cap(failures) {
+		check(<-failures)
+	}
 }
 
 // Terminate or delete one workflow through the public API, delete it with all its records through the
