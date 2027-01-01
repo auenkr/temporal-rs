@@ -35,69 +35,11 @@ func replaceDuringDrain(ctx context.Context, ns string, first, peer wf.WorkflowS
 		return err
 	}
 	defer ac.Close()
-	mc, err := grpc.NewClient("passthrough:///127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
-	if err != nil {
+	g := new(drainGroup)
+	if err := g.prepare(ctx, ns, first, peer, count, 4*time.Minute); err != nil {
 		return err
 	}
-	defer mc.Close()
-	desc, err := first.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
-	if err != nil {
-		return err
-	}
-	key := uuid.NewString()
-	q := &tq.TaskQueue{Name: "drain-" + key, Kind: enums.TASK_QUEUE_KIND_NORMAL}
-	sticky := &tq.TaskQueue{Name: key, NormalName: q.Name, Kind: enums.TASK_QUEUE_KIND_STICKY}
-	opts := &session.WorkerSessionOptions{Admission: &session.WorkerSessionOptions_MultiSession{MultiSession: &session.MultiSessionOptions{}}}
-	poll := &wf.PollWorkflowTaskQueueRequest{Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q, SessionOptions: opts}
-	runs := map[string]*common.WorkflowExecution{}
-	for range count {
-		req := smokeStartRequest(ns)
-		req.TaskQueue = q
-		req.WorkflowExecutionTimeout = durationpb.New(4 * time.Minute)
-		start, err := first.StartWorkflowExecution(ctx, req)
-		if err != nil {
-			return err
-		}
-		ex := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
-		r, err := peer.PollWorkflowTaskQueue(ctx, poll)
-		if err != nil || !proto.Equal(r.GetWorkflowExecution(), ex) {
-			return fmt.Errorf("initial poll %v: %v", r.GetWorkflowExecution(), err)
-		}
-		if _, err := first.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-			Namespace: ns, TaskToken: r.TaskToken, Identity: key,
-			StickyAttributes: &tq.StickyExecutionAttributes{WorkerTaskQueue: sticky, ScheduleToStartTimeout: durationpb.New(time.Second)},
-		}); err != nil {
-			return err
-		}
-		runs[start.RunId] = ex
-	}
-	call, stop := context.WithTimeout(ctx, 3*time.Second)
-	poll.TaskQueue = sticky
-	r, err := peer.PollWorkflowTaskQueue(call, poll)
-	stop()
-	if len(r.GetTaskToken()) > 0 || err != nil && status.Code(err) != codes.DeadlineExceeded {
-		return fmt.Errorf("sticky registration: %v", err)
-	}
-	for _, ex := range runs {
-		if _, err := first.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, RequestId: uuid.NewString(), SignalName: "drain"}); err != nil {
-			return err
-		}
-	}
-	partition := &matching.DescribeTaskQueuePartitionRequest{
-		NamespaceId: desc.GetNamespaceInfo().GetId(), OnlyIfLoaded: true, ReportStats: true,
-		TaskQueuePartition: &serverqueue.TaskQueuePartition{TaskQueue: q.Name, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW, PartitionId: &serverqueue.TaskQueuePartition_StickyName{StickyName: key}},
-		Versions:           &tq.TaskQueueVersionSelection{Unversioned: true},
-	}
-	if err := awaitRestoreFor(ctx, 20*time.Second, "Active drain backlog ready", func(call context.Context) error {
-		view, err := matching.NewMatchingServiceClient(mc).DescribeTaskQueuePartition(call, partition)
-		n := view.GetVersionsInfoInternal()[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount()
-		if err != nil || n != count {
-			return fmt.Errorf("sticky backlog=%d: %v", n, err)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
+	key, runs, req := g.key, g.runs, g.req
 	bound := func(call context.Context) (int, error) {
 		n := 0
 		for _, ex := range runs {
@@ -114,10 +56,6 @@ func replaceDuringDrain(ctx context.Context, ns string, first, peer wf.WorkflowS
 			}
 		}
 		return n, nil
-	}
-	req := &wf.ShutdownWorkerRequest{
-		Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q.Name, StickyTaskQueue: key,
-		WorkerHeartbeat: &workerpb.WorkerHeartbeat{WorkerInstanceKey: key, TaskQueue: q.Name, Status: enums.WORKER_STATUS_SHUTDOWN, SessionOptions: opts},
 	}
 	if err := shutdownOK(ctx, first, req); err != nil {
 		return err
@@ -170,6 +108,90 @@ func replaceDuringDrain(ctx context.Context, ns string, first, peer wf.WorkflowS
 	}); err != nil {
 		return err
 	}
+	return g.finish(ctx, ns, first, peer)
+}
+
+type drainGroup struct {
+	key  string
+	q    *tq.TaskQueue
+	runs map[string]*common.WorkflowExecution
+	req  *wf.ShutdownWorkerRequest
+}
+
+func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.WorkflowServiceClient, count int, lifetime time.Duration) error {
+	mc, err := grpc.NewClient("passthrough:///127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer mc.Close()
+	desc, err := first.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+	if err != nil {
+		return err
+	}
+	key := uuid.NewString()
+	q := &tq.TaskQueue{Name: "drain-" + key, Kind: enums.TASK_QUEUE_KIND_NORMAL}
+	sticky := &tq.TaskQueue{Name: key, NormalName: q.Name, Kind: enums.TASK_QUEUE_KIND_STICKY}
+	opts := &session.WorkerSessionOptions{Admission: &session.WorkerSessionOptions_MultiSession{MultiSession: &session.MultiSessionOptions{}}}
+	poll := &wf.PollWorkflowTaskQueueRequest{Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q, SessionOptions: opts}
+	runs := map[string]*common.WorkflowExecution{}
+	for range count {
+		req := smokeStartRequest(ns)
+		req.TaskQueue = q
+		req.WorkflowExecutionTimeout = durationpb.New(lifetime)
+		start, err := first.StartWorkflowExecution(ctx, req)
+		if err != nil {
+			return err
+		}
+		ex := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		r, err := peer.PollWorkflowTaskQueue(ctx, poll)
+		if err != nil || !proto.Equal(r.GetWorkflowExecution(), ex) {
+			return fmt.Errorf("initial poll %v: %v", r.GetWorkflowExecution(), err)
+		}
+		if _, err := first.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: ns, TaskToken: r.TaskToken, Identity: key,
+			StickyAttributes: &tq.StickyExecutionAttributes{WorkerTaskQueue: sticky, ScheduleToStartTimeout: durationpb.New(time.Second)},
+		}); err != nil {
+			return err
+		}
+		runs[start.RunId] = ex
+	}
+	call, stop := context.WithTimeout(ctx, 3*time.Second)
+	poll.TaskQueue = sticky
+	r, err := peer.PollWorkflowTaskQueue(call, poll)
+	stop()
+	if len(r.GetTaskToken()) > 0 || err != nil && status.Code(err) != codes.DeadlineExceeded {
+		return fmt.Errorf("sticky registration: %v", err)
+	}
+	for _, ex := range runs {
+		if _, err := first.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, RequestId: uuid.NewString(), SignalName: "drain"}); err != nil {
+			return err
+		}
+	}
+	partition := &matching.DescribeTaskQueuePartitionRequest{
+		NamespaceId: desc.GetNamespaceInfo().GetId(), OnlyIfLoaded: true, ReportStats: true,
+		TaskQueuePartition: &serverqueue.TaskQueuePartition{TaskQueue: q.Name, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW, PartitionId: &serverqueue.TaskQueuePartition_StickyName{StickyName: key}},
+		Versions:           &tq.TaskQueueVersionSelection{Unversioned: true},
+	}
+	if err := awaitRestoreFor(ctx, 20*time.Second, "Active drain backlog ready", func(call context.Context) error {
+		view, err := matching.NewMatchingServiceClient(mc).DescribeTaskQueuePartition(call, partition)
+		n := view.GetVersionsInfoInternal()[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount()
+		if err != nil || n != count {
+			return fmt.Errorf("sticky backlog=%d: %v", n, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	g.key, g.q, g.runs = key, q, runs
+	g.req = &wf.ShutdownWorkerRequest{
+		Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q.Name, StickyTaskQueue: key,
+		WorkerHeartbeat: &workerpb.WorkerHeartbeat{WorkerInstanceKey: key, TaskQueue: q.Name, Status: enums.WORKER_STATUS_SHUTDOWN, SessionOptions: opts},
+	}
+	return nil
+}
+
+func (g *drainGroup) finish(ctx context.Context, ns string, first, peer wf.WorkflowServiceClient) error {
+	key, q, runs, count := g.key, g.q, g.runs, len(g.runs)
 	finish := &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}
 	for range count {
 		call, stop := context.WithTimeout(ctx, 15*time.Second)

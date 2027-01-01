@@ -84,6 +84,9 @@ func sessionLossWorker(args []string) error {
 }
 
 func sessionLossPair(ctx context.Context, ns, addr, target string, first, peer wf.WorkflowServiceClient, restart, swap func() error) error {
+	if os.Getenv("EVALS_DRAIN_DEADLINES") == "true" {
+		return drainDeadlines(ctx, ns, first, peer, restart, swap)
+	}
 	for _, stall := range []bool{false, true} {
 		if err := lossCase(ctx, ns, addr, target, first, peer, stall); err != nil {
 			return fmt.Errorf("session loss stall=%t: %w", stall, err)
