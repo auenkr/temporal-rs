@@ -1,4 +1,5 @@
 """Compare isolated History owners using the same pending rows and one ES store each."""
+from contextlib import contextmanager, nullcontext
 import gzip
 import http.client
 import http.server
@@ -98,7 +99,7 @@ def state(db):
     return int(owner), int(pending), depth
 
 
-def go_owner(db, index, phase, log, previous, expected):
+def go_config(db, index, phase):
     dynamic = tmp / 'single-dynamic.yaml'
     settings = {'history.shardFirstUpdateInterval': '0s', 'history.shardUpdateMinInterval': '0s',
                 'history.visibilityProcessorUpdateAckInterval': '100ms',
@@ -115,27 +116,16 @@ def go_owner(db, index, phase, log, previous, expected):
                 .replace('127.0.0.1:9200', '127.0.0.1:19201').replace('"v7"', '"v8"')
                 .replace('temporal_visibility_v1_dev', index))
     config.write_text(template + f'\ndynamicConfigClient:\n  filepath: "{dynamic}"\n  pollInterval: "10s"\n')
+    return config
+
+
+@contextmanager
+def services(config, log, *names):
+    args = [arg for name in names for arg in ('--service', name)]
     proc = subprocess.Popen([tmp / 'visibility-go-server', '--config-file', config, '--allow-no-auth',
-                             'start', '--service', 'history'], stdout=log, stderr=subprocess.STDOUT)
+                             'start', *args], stdout=log, stderr=subprocess.STDOUT)
     try:
-        redriven = False
-        deadline = time.monotonic() + 75
-        while time.monotonic() < deadline:
-            assert proc.poll() is None, f'Go History exited, see {log.name}'
-            owner, pending, dlq = state(db)
-            if phase == 'redrive' and owner > previous and not redriven:
-                assert (pending, dlq) == (0, 1) and not items
-                subprocess.run([tmp / 'visibility-redrive', bad_version, bad.split('~')[1]],
-                               stdout=log, stderr=subprocess.STDOUT, check=True, timeout=25)
-                redriven = True
-                continue
-            if owner > previous and (pending, dlq) == expected and (phase != 'reject' or len(items) >= 3):
-                # Allow further queue scans, including after a settled restart.
-                time.sleep(1.5)
-                break
-            time.sleep(.25)
-        else:
-            raise AssertionError((phase, state(db), items, log.name))
+        yield proc
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -146,6 +136,37 @@ def go_owner(db, index, phase, log, previous, expected):
                 proc.wait()
                 raise
     assert proc.returncode == 0, (proc.returncode, log.name)
+
+
+def go_owner(db, index, phase, log, previous, expected):
+    config = go_config(db, index, phase)
+    admin = phase == 'redrive' and db.startswith('admin_')
+    names = ['history', 'matching', 'frontend', 'worker'] if admin else ['history']
+    with services(config, log, *names) as proc:
+        redriven = False
+        deadline = time.monotonic() + 125
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, f'Go History exited, see {log.name}'
+            owner, pending, dlq = state(db)
+            if phase == 'redrive' and owner > previous and not redriven:
+                assert dlq == 1 and not (fixture_items() if admin else items)
+                assert admin or pending == 0
+                subprocess.run([tmp / 'visibility-redrive', bad_version, bad.split('~')[1]],
+                               stdout=log, stderr=subprocess.STDOUT, check=True, timeout=100,
+                               env=dict(os.environ, ADMIN_MERGE='1' if admin else '0'))
+                redriven = True
+                continue
+            if owner > previous and (pending, dlq) == expected and (phase != 'reject' or len(items) >= 3):
+                # Allow further queue scans, including after a settled restart.
+                time.sleep(1.5)
+                break
+            time.sleep(.25)
+        else:
+            raise AssertionError((phase, state(db), items, log.name))
+
+
+def fixture_items():
+    return [item for item in items if item[0] in (good, bad)]
 
 
 def run(language, index, phase, expected, handoff=None):
@@ -167,11 +188,18 @@ def run(language, index, phase, expected, handoff=None):
             if phase.startswith('dlq'):
                 env['MAPPING_DLQ'] = '1'
             test = 'settled' if phase.endswith('settled') else 'recover'
-            subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
+            companion = nullcontext()
+            if phase == 'redrive' and db.startswith('admin_'):
+                env['ADMIN_MERGE'] = '1'
+                companion = services(go_config(db, index, phase), log, 'matching', 'frontend', 'worker')
+            with companion:
+                subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
                             'elasticsearch_service::' + test, '--', '--exact', '--nocapture'],
-                           cwd='rust', env=env, stdout=log, stderr=subprocess.STDOUT, timeout=100, check=True)
+                           cwd='rust', env=env, stdout=log, stderr=subprocess.STDOUT, timeout=175, check=True)
     owner, pending, dlq = state(db)
     print(label, phase, before, owner, pending, dlq, items)
+    if db.startswith('admin_') and phase in ('redrive', 'settled'):
+        items[:] = fixture_items()
     assert owner > before and (pending, dlq) == expected
     if phase.endswith('settled'):
         assert not items
@@ -211,10 +239,10 @@ def compare(language):
     return trace
 
 
-def replace_owner(first, second):
+def replace_owner(first, second, prefix='handoff'):
     # One clone before the first owner. No restore, membership reset, or database
     # edits between processes. run() waits for a successful exit on every path.
-    db = f'handoff_{first}_{second}'
+    db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('history_eval', db)
     sql(db, 'TRUNCATE cluster_membership')
@@ -248,5 +276,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         rust_go = replace_owner('rust', 'go')
         assert go_rust == rust_go
         print('Bidirectional History handoff parity', go_rust)
+        baseline = replace_owner('go', 'go', 'admin')
+        for first, second in [('go', 'rust'), ('rust', 'go')]:
+            assert replace_owner(first, second, 'admin') == baseline
+        print('AdminService merge handoff parity', baseline)
     finally:
         recorder.shutdown()
