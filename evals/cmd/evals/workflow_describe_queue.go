@@ -25,6 +25,16 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 	}
 	defer conn.Close()
 	rustAPI := wf.NewWorkflowServiceClient(conn)
+	if os.Getenv("EVALS_GAP_RESTART") == "true" {
+		owner := cluster.Go
+		for _, next := range []string{cluster.Go, cluster.Rust, cluster.Rust, cluster.Go} {
+			if err := gapRestart(ctx, c, ns, owner, next, goAPI, rustAPI); err != nil {
+				return fmt.Errorf("gap %s to %s: %w", owner, next, err)
+			}
+			owner = next
+		}
+		return nil
+	}
 	if os.Getenv("EVALS_MID_DRAIN") == "true" {
 		owner := cluster.Go
 		for _, replacements := range [][]string{

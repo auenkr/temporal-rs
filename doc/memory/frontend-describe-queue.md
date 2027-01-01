@@ -199,3 +199,132 @@ With Rust History and Go → Go, hints 9/5 for 12 pending became 9/2 for 11
 after another delivery. Both sides retained 9/2 across replacement. The
 other 23 swaps occurred with 12 pending. The test does not guarantee exact
 approximate counts at every paused position or under crash recovery.
+
+## Fixed partial backlog without another delivery
+
+[Ordinary routing run 53074091801](https://github.com/auenkr/temporal-rs/actions/runs/53074091801)
+used candidate `0131814af` and driver `46dbbb862` on
+`wip/jan01-check-fixed-drain`. Enable EVALS_FIXED_DRAIN and
+EVALS_MULTIPART_QUEUE inside the mixed description fixture. The two isolated
+History jobs each ran Go Matching then Rust Matching on separate private
+queues. Before polling a batch, read the PostgreSQL tasks table and decode
+AllocatedTaskInfo in task ID order for scheduled events 2, 5 or 8. Require
+one row per expected workflow/run and actual work on both partitions.
+The snapshot survives later garbage collection. Subtract observed deliveries
+by workflow and run to obtain the pending count per partition. Independently
+count from the earliest pending ID to the end of each partition, including
+later delivered tasks. This predicts the backlog under contiguous FIFO ack.
+
+At 18, 12 and 6 pending, stop polling and completing tasks. Sample both
+Frontends once per second for 12 seconds with a 20-second RPC budget.
+Require three consecutive agreeing samples at the end, including poller
+identities. Each of the 36 holds matched actual pending work at the end.
+Across 468 paired samples, the first simultaneous exact legacy and enhanced
+aggregate readings occurred at 1.017–5.059 seconds with Go Matching and
+1.032–5.096 seconds with Rust Matching. This is sampled timing under the
+five-second cache TTL. The retained task order showed no gap at these cuts.
+
+[Controlled routing run 53075918486](https://github.com/auenkr/temporal-rs/actions/runs/53075918486)
+used `b4cf2367d`, driver `170c66d2d`, Go History and EVALS_CHILD_FIRST.
+Only the runner's Go client load balancer directed its first read per
+held-child queue name and type to partition 1. Subsequent reads used normal
+routing. Neither Matching implementation was modified. Hold after one
+public delivery in each batch, with 23 runs still pending. Both Frontends
+reported these root/child hints and both aggregate modes agreed with the sum.
+
+| Matching | Batch | Pending | Observed after 12 s | Aggregate |
+| --- | --- | --- | --- | --- |
+| Go | Initial workflow | 8/15 | 8/16 | 24 |
+| Go | Activity | 5/18 | 5/18 | 23 |
+| Go | Final workflow | 11/12 | 11/13 | 24 |
+| Rust | Initial workflow | 14/9 | 14/10 | 24 |
+| Rust | Activity | 12/11 | 12/12 | 24 |
+| Rust | Final workflow | 12/11 | 12/11 | 23 |
+
+All four overestimates matched the stored FIFO suffix exactly. Each included
+one delivered child task behind an earlier pending task. This agrees with
+Go priTaskReader.ackTaskLocked and Rust FifoReader::ack_in_memory. Waiting
+through two cache lifetimes alone did not correct those hints. The routing
+hook does not force delivery order. The test reports which order occurred.
+This explains a mechanism consistent with the earlier observations without
+proving their precise cause. Across both runs all 432 task deliveries and
+144 final histories passed the original exact checks. No runtime change was
+indicated. These measurements cover private PostgreSQL FIFO queues and a
+bounded pause, without a restart during the hold or a claim of permanent lag.
+
+## Controlled FIFO gap across graceful replacement
+
+[Run 53078568853](https://github.com/auenkr/temporal-rs/actions/runs/53078568853)
+passed `189dd4859` with driver `f53a408e7` on `wip/jan01-check-gap-restart`.
+Use EVALS_GAP_RESTART in the mixed description fixture with the two-partition
+config. The runner-only Go client overlay limits routing changes to fresh
+`gap-restart-` queues. Go History writes both workflows to child 1. Go
+Frontend polls the child once, then the root. Both Frontends read counts
+and histories. Neither Matching service has instrumentation. Each process
+exits before its replacement starts.
+
+The two stored task IDs were 1 and 2 with distinct runs. Require task 2
+first, leaving task 1 pending, and keep the original token through takeover.
+Go → Go, Go → Rust, Rust → Rust and Rust → Go all produced the following
+PostgreSQL snapshots. Queue and subqueue zero ack levels matched throughout.
+
+| Stage | Lease | Durable ack | Stored count | Task rows | Both Frontends, legacy and enhanced |
+| --- | --- | --- | --- | --- | --- |
+| After task 2, before stop | 1 | 0 | 0 | 2 | 2 |
+| After replacement loads child | 2 | 0 | 2 | 2 | 2 |
+| Immediately after task 1 | 2 | 0 | 2 | 2 | Unsampled |
+| After duplicate probe and public drain | 2 | 0 | 2 | 0 | 0 |
+| Receiver stopped, before reacquisition | 2 | 100000 | 0 | 0 | Offline |
+
+Root/child hints were 0/2 before and after replacement and 0/0 after drain.
+Only the child poller appeared before shutdown. The replacement initially
+had none and the final view showed only the root poller. An eight-second
+root poll while both tokens were live returned no duplicate. Both workflows
+completed using the original tokens through opposite Frontends. All eight
+runs had first-attempt deliveries and matching five-event histories through
+both listeners with exactly one task start, task completion and workflow close.
+
+[Run 53077492749](https://github.com/auenkr/temporal-rs/actions/runs/53077492749)
+ended at public drain. The follow-up added an explicit stopped-process read
+because deletion and public convergence can precede the durable metadata
+flush. Require the flushed watermark to cover both IDs and both stored
+counts to be zero. The exact range boundary and GC timing are observations.
+This exercise covers controlled workflow routing, Go History and graceful
+sequential owners, without crash recovery or an unbounded duplicate watch.
+
+## Fresh work after the gap receiver flushes
+
+[Focused run 53079754635](https://github.com/auenkr/temporal-rs/actions/runs/53079754635)
+passed `72bc8e46e` with driver `1c1304b86` on `wip/jan01-check-gap-fresh`.
+Use EVALS_GAP_RESTART as above. The Actions-only overlay now also directs
+Rust History writes on private `gap-restart-` queues to child 1. Separate
+Go and Rust History jobs each ran Go → Go → Go, Go → Rust → Go,
+Rust → Rust → Rust and Rust → Go → Rust. Every handoff followed a clean
+exit. The returning owner is a new process using the original implementation.
+
+All eight cases delivered ID 2 before ID 1 and kept the original token valid.
+After closing both workflows the receiver stopped and flushed lease 2. Read
+the metadata before restarting. Reopen the same queue, check both Frontends,
+probe for stale work, then submit a third distinct workflow to the same child.
+The probe uses a 17-second deadline to allow the reader to age past the
+ordinary deletion interval. The fresh task must be the only stored row,
+match its run and scheduled event 2, and exceed the persisted watermark.
+
+| Stage | Lease | Child ack | Stored count | Rows | Public backlog |
+| --- | --- | --- | --- | --- | --- |
+| First flush | 2 | 100000 | 0 | 0 | Offline |
+| Reopened | 3 | 100000 | 0 | 0 | 0 |
+| Fresh ID 200001 | 3 | 100000 | 0 | 1 | 1 |
+| Fresh drain | 3 | Unsampled | Unsampled | Unsampled | 0 |
+| Final flush | 3 | 200001 | 0 | 0 | Offline |
+
+Both listeners agreed on partition hints and legacy and enhanced aggregates.
+The persisted count lagged the fresh insertion on both implementations.
+Check the final ack covers the fresh ID and both metadata counts and row
+count are zero. Literal ID values are observations with the default range
+size. All 24 workflows returned attempt one with started event 3 and equal
+five-event histories through both Frontends. Recheck the original histories
+after completing the fresh work. No stale token or execution appeared in
+the bounded probes, including the eight-second poll after fresh completion.
+This covers controlled routing and graceful replacement only. No runtime
+or default configuration change was indicated.
