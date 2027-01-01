@@ -1260,3 +1260,23 @@ LOW History never repeated. Only within-lane order is asserted. All 13 events
 and the passive callback tree including local request ID and zero attempts
 were unchanged, and aggregate ACK and durable minimum reached 5242880.
 These are new task IDs for equal state, not a newer callback transition.
+
+## Partial LOW ACK between fresh History and SyncHSM
+
+Focused Actions `53086778662` (`68007bcc3`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-partial`) passed all six pinned Go→Go→Go,
+Go→Rust→Go and Rust→Go→Rust cases on 2→4 and 4→2. Fresh LOW History
+4194304 and SyncHSM 4194305 were separate frames. The relay waited for
+Go's actual LOW ACK 4194305 before sending SyncHSM, without splitting a
+frame or inventing a task boundary. This cumulative ACK covers the older
+SyncHSM as well. It then held the next LOW ACK (4194306) at the previously
+observed position and timestamp while forwarding HIGH independently.
+
+Durable overall/high/low moved from `[3145737,4194304,3145737]` to
+`[4194305,4194306,4194305]` and survived graceful shutdown. Only fresh
+SyncHSM replayed on return, once, with identical attributes. Fresh History
+had one delivery total. All 13 passive events and the callback tree including
+local request ID and zero attempts stayed unchanged. Aggregate ACK and
+durable minimum converged to 5242880 after reconnect. This establishes
+separate ACK granularity under paced delivery, not a guarantee that unpaced
+traffic produces one ACK per task. No runtime changes were required.
