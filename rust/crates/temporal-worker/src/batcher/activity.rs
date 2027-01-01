@@ -1,5 +1,8 @@
 //! The activity of a batch (`BatchActivityWithProtobuf`).
 
+#[cfg(feature = "batch-journal")]
+mod recovery;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -53,6 +56,8 @@ struct Task {
 
 /// Which executions a batch works on.
 struct Selection {
+    #[cfg(feature = "batch-journal")]
+    journal: Option<recovery::Journal>,
     kind: Kind,
     /// Empty for a batch in all namespaces.
     namespace: String,
@@ -220,6 +225,8 @@ impl Batcher {
             (None, None) => Default::default(),
         };
         let selection = Selection {
+            #[cfg(feature = "batch-journal")]
+            journal: recovery::Journal::configured(context, &input)?,
             kind: Kind::of(input.request.as_ref()),
             all_namespaces: admin.is_some_and(|admin| admin.all_namespaces),
             namespace,
@@ -266,6 +273,14 @@ impl Batcher {
         token: Bytes,
     ) -> Result<Page, Error> {
         let query = selection.query.clone();
+        #[cfg(feature = "batch-journal")]
+        if let Some(journal) = &selection.journal
+            && let Some(page) = journal.lookup(context, &query, number, &token).await?
+        {
+            return Ok(page);
+        }
+        #[cfg(feature = "batch-journal")]
+        let cursor = token.clone();
         let list = async {
             if selection.all_namespaces {
                 return self.list_everywhere(query, token).await;
@@ -282,6 +297,12 @@ impl Batcher {
             let message = format!("failed to fetch next page: {text}");
             Error::application(message, "wrapError", false).with_cause(cause)
         })?;
+        #[cfg(feature = "batch-journal")]
+        if let Some(journal) = &selection.journal {
+            journal
+                .save(&selection.query, number, cursor, &targets, &next_token)
+                .await?;
+        }
         Ok(Page::new(number, targets, next_token))
     }
 
@@ -307,6 +328,8 @@ impl Batcher {
         let (results, mut finished) = mpsc::channel(concurrency);
         let mut heartbeat = heartbeat(&input);
         let processor = Arc::new(Processor {
+            #[cfg(feature = "batch-journal")]
+            journal: selection.journal.clone(),
             batcher: self.clone(),
             limiter: self.limiter(&input, &selection.namespace),
             namespace: selection.namespace.clone(),
@@ -397,6 +420,8 @@ fn heartbeat(input: &BatchOperationInput) -> tokio::time::Interval {
 }
 
 struct Processor {
+    #[cfg(feature = "batch-journal")]
+    journal: Option<recovery::Journal>,
     batcher: Arc<Batcher>,
     input: BatchOperationInput,
     namespace: String,
@@ -454,9 +479,17 @@ impl Processor {
             slot.map_err(|error| ServiceError::unknown(error.to_string()))?;
             self.call(target, deadline).await
         };
+        #[cfg(feature = "batch-journal")]
+        let untracked = self.journal.is_none();
+        #[cfg(not(feature = "batch-journal"))]
+        let untracked = true;
         match timeout_at(deadline, call).await {
             // It is closed or deleted.
-            Ok(Err(failed)) if matches!(failed.error.kind(), ErrorKind::NotFound(_)) => Ok(()),
+            Ok(Err(failed))
+                if untracked && matches!(failed.error.kind(), ErrorKind::NotFound(_)) =>
+            {
+                Ok(())
+            }
             Ok(result) => result,
             Err(_) => Err(ServiceError::deadline_exceeded("context deadline exceeded").into()),
         }
@@ -478,6 +511,10 @@ impl Processor {
                     batch,
                     deadline,
                 };
+                #[cfg(feature = "batch-journal")]
+                if let Some(journal) = &self.journal {
+                    return journal.apply(batcher, &caller, target).await;
+                }
                 caller.apply(target).await
             }
             (_, None) => Err(ServiceError::unknown("unknown batch type").into()),

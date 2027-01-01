@@ -1,0 +1,374 @@
+name: Focused journal integration
+on:
+  push:
+    branches: [wip/jan01-worker-compat-8be8b927b]
+    paths: [.github/workflows/worker-journal-candidate.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [disabled, clean, race, missing, offline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      RUNTIME_JOURNAL: 'true'
+      JOURNAL_CASE: ${{ matrix.scenario }}
+      CANARY_BATCH_MEMBERSHIP: 'true'
+      CANARY_BATCH_ALIGNED: 'true'
+      CANARY_BATCH_RESTART: 'true'
+      CANARY_BATCH_SWAP: 'true'
+      CANARY_BATCH_CANCEL: 'true'
+      CANARY_BATCH_QUERY: 'true'
+      CANARY_BATCH_CHAIN: 'true'
+      CANARY_BATCH_CAP: 'true'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Load the pinned membership producer in the disposable checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7ec1c1064260a16b06fd24b270baa607c7ca771c
+          path: producer
+          sparse-checkout: evals
+          persist-credentials: false
+      - name: Configure the launcher and public SDK assertions
+        run: |
+          python3 evals/worker/testdata/runtime_journal.py
+          mv evals "$RUNNER_TEMP/current-evals"
+          mv producer/evals evals
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -w evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          gofmt -d evals/cmd/check-canary-sql/*.go >> results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          git -C go diff --exit-code
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          git diff --exit-code -- .
+          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
+          cargo build --locked -p temporal-server --features worker-batch,temporal-worker/batch-journal,temporal-worker/ecs-loopback-eval
+          if [[ "$JOURNAL_CASE" == clean ]]; then
+            cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib batcher::
+          fi
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Exercise the runtime Worker against stock Go peers
+        shell: bash
+        run: |
+          hostname > "$RESULTS/hostname.txt"
+          failed=0
+          for arm in gggr; do
+            echo "::group::batch $arm"
+            sha256sum -c results/binaries.sha256
+            bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
+            export PGPASSWORD=temporal
+            journal="$RUNNER_TEMP/current-evals/worker/testdata"
+            if [[ "$JOURNAL_CASE" == offline ]]; then
+              psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d temporal -c 'CREATE DATABASE journal_offline ALLOW_CONNECTIONS false'
+              (cd evals && ../bin/canary-cluster "$arm")
+              continue
+            fi
+            if [[ "$JOURNAL_CASE" != disabled ]]; then
+              psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d canary_gggr \
+                -f rust/crates/temporal-worker/src/batcher/activity/recovery.sql -f "$journal/runtime_gate.sql"
+            fi
+            (cd evals && ../bin/canary-cluster "$arm") || failed=1
+            if [[ "$JOURNAL_CASE" != disabled ]]; then
+              psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d canary_gggr -f "$journal/journal_export.sql" > results/journal.txt
+              cat results/journal.txt
+            fi
+            DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
+              bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Compare batch ownership and target outcomes
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          failed=0
+          if [[ "$JOURNAL_CASE" == offline ]]; then
+            python3 "$RUNNER_TEMP/current-evals/worker/testdata/runtime_offline.py" "$RESULTS"
+            exit 0
+          fi
+          python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt" || failed=1
+          counts='executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3'
+          for arm in gggr; do
+            grep -Fx "$arm SQL verified $counts" "$RESULTS/sql-$arm.txt" || failed=1
+          done
+          test ! -s "$RESULTS/format.patch"
+          exit "$failed"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: runtime-journal-${{ matrix.scenario }}
+          path: results
+          if-no-files-found: error
+          retention-days: 7
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-worker --check
+          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features batch-journal -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features batch-journal,ecs-loopback-eval -- -D warnings
+  lag:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [go-source, rust-source]
+        change: [lag-stable, lag-new, lag-replace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      RUNTIME_JOURNAL: 'true'
+      JOURNAL_CASE: clean
+      MEMBERSHIP_CHANGE: ${{ matrix.change }}
+      ARM: ${{ matrix.scenario == 'go-source' && 'gggg' || 'gggr' }}
+      CANARY_BATCH_MEMBERSHIP: 'true'
+      CANARY_BATCH_ALIGNED: 'true'
+      CANARY_BATCH_RESTART: 'false'
+      CANARY_BATCH_SWAP: 'true'
+      CANARY_BATCH_CANCEL: 'true'
+      CANARY_BATCH_QUERY: 'true'
+      CANARY_BATCH_CHAIN: 'true'
+      CANARY_BATCH_CAP: 'true'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Load the pinned membership producer in the disposable checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7ec1c1064260a16b06fd24b270baa607c7ca771c
+          path: producer
+          sparse-checkout: evals
+          persist-credentials: false
+      - name: Configure the launcher and public SDK assertions
+        run: |
+          python3 evals/worker/testdata/membership_change.py
+          mv evals "$RUNNER_TEMP/current-evals"
+          mv producer/evals evals
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -w evals/cmd/sdk-canary/main.go evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          gofmt -d evals/cmd/check-canary-sql/*.go >> results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          git -C go diff --exit-code
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          git diff --exit-code -- .
+          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
+          rustfmt --check --edition 2024 crates/temporal-worker/examples/planned_handoff.rs
+          cargo build --locked -p temporal-worker --example planned_handoff --features batch-journal,ecs-loopback-eval
+          cargo build --locked -p temporal-server --features worker-batch,temporal-worker/batch-journal,temporal-worker/ecs-loopback-eval
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Exercise the runtime Worker against stock Go peers
+        shell: bash
+        run: |
+          hostname > "$RESULTS/hostname.txt"
+          arm="$ARM"
+          sha256sum -c results/binaries.sha256
+          bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
+          export PGPASSWORD=temporal
+          journal="$RUNNER_TEMP/current-evals/worker/testdata"
+          export GUARD="$journal/planned_guard.py" HANDOFF="$GITHUB_WORKSPACE/rust/target/debug/examples/planned_handoff"
+          export HISTORY_ADDRESS=http://127.0.0.1:7234 TEMPORAL_WORKER_BATCH_JOURNAL_URL="postgres://temporal:temporal@127.0.0.1:5432/canary_$arm"
+          sed -n '/^CREATE VIEW selection/,$p' "$journal/runtime_gate.sql" | sed 's/AND (SELECT last_value FROM public.dispatch_gate)=4/AND false/' > "$RUNNER_TEMP/views.sql"
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d "canary_$arm" \
+            -f rust/crates/temporal-worker/src/batcher/activity/recovery.sql -f "$RUNNER_TEMP/views.sql"
+          failed=0
+          (cd evals && ../bin/canary-cluster "$arm") || failed=1
+          psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d "canary_$arm" -f "$journal/journal_export.sql" > results/journal.txt
+          if [[ "$failed" == 0 && ( "$MEMBERSHIP_CHANGE" == stable || "$MEMBERSHIP_CHANGE" == lag-stable ) ]]; then
+            psql "$TEMPORAL_WORKER_BATCH_JOURNAL_URL" -X -v ON_ERROR_STOP=1 -c 'BEGIN; LOCK TABLE batch_journal.intent IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(7); ROLLBACK' &
+            locker=$!
+            sleep 1
+            if timeout 6 "$HANDOFF" < results/later-plan.json 2> results/timeout.txt; then exit 1; fi
+            grep -F 'handoff timeout' results/timeout.txt
+            wait "$locker"
+            DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
+              bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt"
+            grep -Fx "$arm SQL verified executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3" "$RESULTS/sql-$arm.txt"
+          fi
+          exit "$failed"
+      - name: Verify ownership, missing evidence and strict terminal counts
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          test ! -s "$RESULTS/format.patch"
+          python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planned-handoff-${{ matrix.scenario }}-${{ matrix.change }}
+          path: results
+          if-no-files-found: error
+          retention-days: 7
+  ecs-loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+      - working-directory: go
+        run: |
+          set -euo pipefail
+          mkdir ../contract ecsprobe
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go list -m go.temporal.io/sdk go.temporal.io/auto-scaled-workers github.com/aws/aws-sdk-go-v2{,/config,/service/ecs} | tee ../contract/modules.txt
+          grep -F 782664acf475 ../contract/modules.txt
+          gofmt -w ../evals/worker/testdata/controller_ecs_*_test.go
+          (cd .. && git diff -- evals/worker/testdata/controller_ecs_*_test.go > contract/format.patch)
+          cp ../evals/worker/testdata/controller_ecs_*_test.go ecsprobe/
+          go test -c -o "$RUNNER_TEMP/ecsprobe" ./ecsprobe
+          cd ../rust
+          rustup toolchain install --no-self-update
+          test "$(git hash-object evals/ecs_supervisor_878bd5ea9.rs)" = f012225dee083125eb1830865607465ab01501e1
+          cargo fmt -p temporal-worker
+          rustfmt --edition 2024 evals/ecs_private.rs evals/ecs_supervisor.rs crates/temporal-worker/src/deployment/ecs_loopback.rs
+          git diff -- crates/temporal-worker evals/ecs_private.rs evals/ecs_supervisor.rs >> ../contract/format.patch
+          test ! -s ../contract/format.patch
+          cargo fmt -p temporal-worker --check
+          rustfmt --check --edition 2024 evals/ecs_private.rs evals/ecs_supervisor.rs
+          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features ecs-loopback-eval -- -D warnings
+          cargo test --locked -p temporal-worker --features ecs-loopback-eval,batch-journal --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/rust-test-path"
+          cp "$(cat "$RUNNER_TEMP/rust-test-path")" "$RUNNER_TEMP/ecs-rust"
+          cd ../go
+          # Set up only loopback. Drop privileges before running the test binary.
+          cp ../evals/worker/testdata/resize_failover.sh "$RUNNER_TEMP/claim-promotion.sh"
+          pg_bin=$(find /usr/lib/postgresql -name pg_ctl -type f | sort -V | tail -1 | xargs dirname)
+          sudo unshare --net -- bash -ec 'ip link set lo up; ip -brief link; exec runuser -u "$1" -- env -i PATH="$3:/usr/bin:/bin" HOME="$2" GITHUB_ACTIONS=true CLAIM_SCRIPT="$2/claim-promotion.sh" RUST_PROBE="$2/ecs-rust" "$2/ecsprobe" -test.v -test.timeout=420s' _ "$(id -un)" "$RUNNER_TEMP" "$pg_bin" | tee ../contract/ecs.log
+          for state in active released ambiguous journal; do
+            grep -F -- "--- PASS: TestPlannedCutover/upgrade-$state (" ../contract/ecs.log
+          done
+          grep -F -- '--- PASS: TestPlannedCutover/shutdown ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/startup ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/children ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/ambiguous-child ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/supervisors ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/clean ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPlannedCutover/unresolved ' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPrivateECS' ../contract/ecs.log
+          for handoff in wrapped-go-rust rust-wrapped-go wrapped-go-wrapped-go; do
+            grep -F -- "--- PASS: TestPrivateECS/$handoff (" ../contract/ecs.log
+          done
+          grep -F -- '--- PASS: TestECSClaimPromotion' ../contract/ecs.log
+          grep -F -- '--- PASS: TestPostgresECSClaims' ../contract/ecs.log
+          grep -F -- '--- PASS: TestRustECSLoopback' ../contract/ecs.log
+          grep -F -- '--- PASS: TestECSLoopback' ../contract/ecs.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ecs-loopback
+          path: contract

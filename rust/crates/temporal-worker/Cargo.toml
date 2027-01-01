@@ -60,6 +60,7 @@ workspace = true
 
 [features]
 ecs-loopback-eval = ["dep:reqwest", "dep:sqlx"]
+batch-journal = ["dep:sqlx", "sqlx/tls-rustls-ring-native-roots"]
 delete-namespace-eval = []
 sdk = ["dep:anyhow", "dep:temporalio-sdk", "dep:temporalio-workflow", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
@@ -94,3 +95,7 @@ required-features = ["sdk"]
 [[example]]
 name = "application_worker"
 required-features = ["sdk"]
+
+[[example]]
+name = "planned_handoff"
+required-features = ["batch-journal"]
