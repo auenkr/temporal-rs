@@ -239,8 +239,10 @@ func (g *runningGroup) refuse(ctx context.Context, p handoffProbe, ns string, sa
 	return nil
 }
 
-// Take one activity without choosing it. An empty poll is allowed until the
-// deadline, since a retry only becomes available when its backoff ends.
+// Take one activity without choosing it. A session activity must come from the
+// sticky queue, but Matching also lets a sticky poll take an ordinary activity
+// from the normal queue. Callers decide which ones they expect. An empty poll is allowed until
+// the deadline, since a retry only becomes available when its backoff ends.
 func (g *runningGroup) take(ctx context.Context, ns string, api wf.WorkflowServiceClient, queue *tq.TaskQueue, key, identity string, limit time.Duration) (*wf.PollActivityTaskQueueResponse, error) {
 	req := &wf.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: identity, WorkerInstanceKey: key, DeploymentOptions: g.worker}
 	if queue.Kind == enums.TASK_QUEUE_KIND_STICKY {
@@ -253,7 +255,7 @@ func (g *runningGroup) take(ctx context.Context, ns string, api wf.WorkflowServi
 		stop()
 		if len(task.GetTaskToken()) > 0 {
 			ex := task.GetWorkflowExecution()
-			if known := g.runs[ex.GetRunId()]; known == nil || !proto.Equal(known, ex) || runIsSession(task.ActivityId) != (queue.Kind == enums.TASK_QUEUE_KIND_STICKY) {
+			if known := g.runs[ex.GetRunId()]; known == nil || !proto.Equal(known, ex) || runIsSession(task.ActivityId) && queue.Kind != enums.TASK_QUEUE_KIND_STICKY {
 				return nil, fmt.Errorf("unexpected activity %s queue=%s execution=%v", task.ActivityId, queue.Name, ex)
 			}
 			return task, nil
@@ -510,6 +512,11 @@ func (g *runningGroup) settle(ctx context.Context, ns, id string, apis []wf.Work
 func (g *runningGroup) finish(ctx context.Context, ns string, first, peer wf.WorkflowServiceClient) error {
 	key, count := uuid.NewString(), len(g.runs)
 	identity, sticky := "fresh-"+g.key, handoffSticky(key, g.q)
+	// Empty the normal activity queue first, so that no sticky poll takes from it.
+	plain, err := g.takeAll(ctx, ns, peer, g.q, key, identity, 20*time.Second, runQueuedPlain)
+	if err != nil {
+		return err
+	}
 	if err := g.register(ctx, ns, peer, sticky, key, enums.TASK_QUEUE_TYPE_ACTIVITY); err != nil {
 		return err
 	}
@@ -532,10 +539,6 @@ func (g *runningGroup) finish(ctx context.Context, ns string, first, peer wf.Wor
 	if err != nil {
 		return err
 	}
-	plain, err := g.takeAll(ctx, ns, peer, g.q, key, identity, 20*time.Second, runQueuedPlain)
-	if err != nil {
-		return err
-	}
 	// Rebinding must not move a retry. Compare it again before it falls due.
 	for run, ex := range g.runs {
 		views, err := g.observe(ctx, ns, peer, ex)
@@ -549,17 +552,33 @@ func (g *runningGroup) finish(ctx context.Context, ns string, first, peer wf.Wor
 		}
 	}
 	// This poll also keeps the worker live on its sticky queue until the timers fire.
-	retries, err := g.takeAll(ctx, ns, peer, sticky, key, identity, runBackoff+30*time.Second, runRetrySession)
-	if err != nil {
+	// Both kinds of retry fall due together, so it may receive either one.
+	retries, forwarded := map[string]map[string]*wf.PollActivityTaskQueueResponse{runRetrySession: {}, runRetryPlain: {}}, 0
+	collect := func(queue *tq.TaskQueue, limit time.Duration, until string) error {
+		for len(retries[until]) < count {
+			task, err := g.take(ctx, ns, peer, queue, key, identity, limit)
+			if err != nil {
+				return err
+			}
+			run := task.WorkflowExecution.RunId
+			if retries[task.ActivityId] == nil || retries[task.ActivityId][run] != nil {
+				return fmt.Errorf("unexpected or duplicate retry %s run=%s", task.ActivityId, run)
+			}
+			if queue == sticky && task.ActivityId == runRetryPlain {
+				forwarded++
+			}
+			retries[task.ActivityId][run] = task
+		}
+		return nil
+	}
+	if err := collect(sticky, runBackoff+30*time.Second, runRetrySession); err != nil {
 		return err
 	}
-	plainRetries, err := g.takeAll(ctx, ns, peer, g.q, key, identity, 30*time.Second, runRetryPlain)
-	if err != nil {
+	if err := collect(g.q, 30*time.Second, runRetryPlain); err != nil {
 		return err
 	}
-	for _, more := range []map[string]map[string]*wf.PollActivityTaskQueueResponse{plain, retries, plainRetries} {
-		maps.Copy(held, more)
-	}
+	maps.Copy(held, plain)
+	maps.Copy(held, retries)
 	var latest time.Duration
 	for id, byRun := range held {
 		for run, task := range byRun {
@@ -611,7 +630,7 @@ func (g *runningGroup) finish(ctx context.Context, ns string, first, peer wf.Wor
 	}); err != nil {
 		return err
 	}
-	fmt.Printf("Handoff running verified versioned=%t runs=%d retries=%d latest_retry_start=%s\n", g.worker != nil, len(finished), 2*len(finished), latest)
+	fmt.Printf("Handoff running verified versioned=%t runs=%d retries=%d latest_retry_start=%s ordinary_from_sticky_poll=%d\n", g.worker != nil, len(finished), 2*len(finished), latest, forwarded)
 	return nil
 }
 
