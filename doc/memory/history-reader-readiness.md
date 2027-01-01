@@ -1093,3 +1093,30 @@ reached Go. A further reconnect showed aggregate ACK 4194304, one delivery,
 13 exact events and no sibling History deliveries. Final success required
 the durable minimum beyond the task, not just high-lane progress. Payload
 traffic was on 1→1; the other mappings checked initialization and isolation.
+
+## Natural migration priority replaces the LOW task rewrite
+
+[53065009136](https://github.com/auenkr/temporal-rs/actions/runs/53065009136)
+at `88d9feb45` passed all four `probe=rollback`, `cancellation_stream=tiered-mapped`
+jobs: pinned Go and Rust senders, each 2→4 and 4→2, pinned Go receiver,
+stable Rust Matching. The current scenario no longer updates replication
+task rows. The Rust-only checkpoint loss probes still fault shard metadata.
+
+All four sources stored ordinary cancellation History 3145735 with priority
+Unspecified, sent as HIGH. After Go applied the 13 events, the eval invoked
+`GenerateLastHistoryReplicationTasks` on the still-running workflow targeting
+`active`. Both sources generated LOW History 3145736 for [11,14) and LOW
+SyncHSM 3145737. This matches Go `workflow/task_generator.go` and Rust
+`engine/reset/repair.rs`. The gap was in Rust stream conversion, not priority
+assignment: the companion HSM task previously fell through to unsupported
+non-HistoryV2. The tiered LOW arm now checks target clusters and uses the
+existing SyncHSM converter (including buffered-event guard) and raw task info.
+
+With migration payloads withheld, each sender persisted overall/high/low
+`[3145736,3145738,3145736]`. After sequential restart (range 3→4), the
+relay saw each real LOW payload once on the resumed path and no duplicate
+ordinary HIGH delivery. A further reconnect reached aggregate ACK 4194304;
+final success required the durable minimum beyond SyncHSM and the same 13
+passive events. Go controls used zero shard update intervals; Rust retained
+normal timing. The LOW History intentionally repeats the latest batch, not
+a second cancellation. This tests source migration, not receiver bootstrap.
