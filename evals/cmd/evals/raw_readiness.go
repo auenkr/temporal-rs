@@ -153,6 +153,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 			return err
 		}
 	}
+	if r.bootstrap != nil {
+		if err := r.bootstrap.verify(ctx, r.captured.Load()); err != nil {
+			return err
+		}
+	}
 	if err := r.stop(); err != nil {
 		return err
 	}

@@ -124,14 +124,16 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 // before the replacement has rediscovered the blocked task.
 type rawProcess struct {
 	reverseLane
-	other   [3]reverseLane
-	targets [4]int64
-	prior   *reverseStream
-	reverse bool
-	cmd     *exec.Cmd
-	input   io.WriteCloser
-	drained chan struct{}
-	address string
+	bootstrap *rawBootstrap
+	captured  atomic.Pointer[[]byte]
+	other     [3]reverseLane
+	targets   [4]int64
+	prior     *reverseStream
+	reverse   bool
+	cmd       *exec.Cmd
+	input     io.WriteCloser
+	drained   chan struct{}
+	address   string
 }
 
 func (p *rawTerminal) startRelay(ctx context.Context) error {
@@ -222,6 +224,8 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
+			case "snapshot":
+				r.captured.CompareAndSwap(nil, &event.Page)
 			case "reverse-task":
 				lane.run.CompareAndSwap(nil, &event.Run)
 				lane.task.CompareAndSwap(0, event.ID)

@@ -1119,6 +1119,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 		return fmt.Errorf("promote: %w", err)
 	}
 	var takeover *commonpb.WorkflowExecution
+	var bootstrap *rawBootstrap
 	var fork *forkProbe
 	if os.Getenv("HISTORY_FORK") == "true" {
 		fork = &forkProbe{}
@@ -1178,8 +1179,17 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				fmt.Println("reverse release after retry failback v11")
 				if standby.terminal != nil && standby.terminal.reverse != nil {
 					if os.Getenv("RAW_READINESS") == "true" {
-						if err := standby.terminal.reverse.heldTarget(ctx, standby, takeover.RunId); err != nil {
+						runID := takeover.RunId
+						if bootstrap != nil {
+							runID = bootstrap.run.RunId
+						}
+						if err := standby.terminal.reverse.heldTarget(ctx, standby, runID); err != nil {
 							return err
+						}
+						if bootstrap != nil {
+							if err := bootstrap.absent(ctx); err != nil {
+								return err
+							}
 						}
 					}
 					if _, err := standby.terminal.reverse.input.Write([]byte{1}); err != nil {
@@ -1241,6 +1251,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					return err
 				}
 				if os.Getenv("RAW_MULTI_READY") == "true" && successor == "retry" {
+					snapshotRun := takeover
 					if os.Getenv("RAW_HOLD_LOW") == "true" {
 						if err := awaitRestore(local, "HIGH termination before LOW snapshot", func(call context.Context) error {
 							got, err := fullLocalHistory(call, active.workflow, name, takeover)
@@ -1251,14 +1262,22 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						}); err != nil {
 							return err
 						}
+						if os.Getenv("RAW_BOOTSTRAP") == "true" {
+							bootstrap, err = newRawBootstrap(local, standby, active, name)
+							if err != nil {
+								return err
+							}
+							standby.terminal.reverse.bootstrap = bootstrap
+							snapshotRun = bootstrap.run
+						}
 						generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
-							Namespace: name, Execution: takeover, TargetClusters: []string{active.name},
+							Namespace: name, Execution: snapshotRun, TargetClusters: []string{active.name},
 						})
 						if err != nil || generated.GetHistoryLength() != int64(len(closed.Events)) {
 							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
 						}
 					}
-					if err := standby.terminal.reverse.seedHealthy(ctx, standby, active, name, takeover.RunId); err != nil {
+					if err := standby.terminal.reverse.seedHealthy(ctx, standby, active, name, snapshotRun.RunId); err != nil {
 						return err
 					}
 				}
