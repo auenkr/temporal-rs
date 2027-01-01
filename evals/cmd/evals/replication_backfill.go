@@ -36,6 +36,11 @@ type middleOutage struct {
 	interrupted chan struct{}
 }
 
+type retryReplay struct {
+	root, middle string
+	tasks        map[string]int64
+}
+
 // The forward relay drops nodes. The optional reverse relay gates delivery
 // until failback and traces acknowledgements without inventing watermarks.
 // Hide the workflow-task-started node, without changing reader watermarks.
@@ -60,6 +65,8 @@ type gapRelay struct {
 	dlqReads          atomic.Int32
 	stateReads        atomic.Int32
 	middleOutage      atomic.Pointer[middleOutage]
+	middleRestored    atomic.Bool
+	retryReplay       atomic.Pointer[retryReplay]
 	updateQueue       *updateQueueProbe
 	alterStart        atomic.Pointer[snapshotStartOverride]
 	snapshotBarrier   atomic.Pointer[snapshotBarrier]
@@ -70,6 +77,8 @@ type gapRelay struct {
 	early             atomic.Pointer[replicationspb.ReplicationTask]
 	replayed          atomic.Bool
 	release           chan struct{}
+	rootRelease       chan struct{}
+	midRelease        chan struct{}
 	committed         chan struct{}
 	disconnect        chan struct{}
 	heldAck           atomic.Int64
@@ -223,6 +232,32 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if r.rejectSnapshot.Swap(false) {
 			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
 		}
+		// A replacement stream may coalesce LOW tasks. Keep their actual
+		// imports ordered without modifying frames or gating ancestry reads.
+		if replay := r.retryReplay.Load(); replay != nil && req.EndEventId > 0 {
+			var gate chan struct{}
+			switch req.GetExecution().GetRunId() {
+			case replay.root:
+				gate = r.rootRelease
+			case replay.middle:
+				gate = r.midRelease
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		outage := r.middleOutage.Load()
+		middle := r.reverseReport != nil && outage != nil && req.GetExecution().GetRunId() == outage.runID
+		if middle && !r.middleRestored.Load() {
+			if outage.hits.Add(1) == 1 {
+				r.reverseReport(rawReport{Kind: "middle-unavailable", Run: outage.runID, ID: req.EndEventId})
+			}
+			return status.Error(codes.Unavailable, "synthetic middle history outage")
+		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			req.MaximumPageSize = 1
 			if outage := r.middleOutage.Load(); outage != nil && req.Execution.RunId == outage.runID && req.EndEventId == 0 {
@@ -241,6 +276,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if middle && err == nil && len(page.GetHistoryBatches()) > 0 && r.middleOutage.CompareAndSwap(outage, nil) {
+			r.reverseReport(rawReport{Kind: "middle-restored", Run: outage.runID, ID: int64(outage.hits.Load())})
+		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			if gate := r.snapshotBarrier.Load(); gate != nil && req.Execution.RunId == gate.runID && len(req.NextPageToken) == 0 && err == nil && r.snapshotBarrier.CompareAndSwap(gate, nil) {
 				close(gate.ready)
@@ -565,6 +603,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var earlier *replicationspb.ReplicationTask
 	split := reverseShard == 1 && rawSplitPriority()
 	holdLow := split && os.Getenv("RAW_HOLD_LOW") == "true"
+	replay := r.retryReplay.Load()
+	if replay != nil {
+		split = false
+	}
 	bootstrapPrefix := "gap-bootstrap-"
 	if os.Getenv("RAW_COMPLETED") == "true" {
 		bootstrapPrefix = "closed-snapshot-"
@@ -577,6 +619,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var suppressed []int64
 	var suppressedTip, snapshotTip int64
 	chain := os.Getenv("RAW_WORKFLOW_RETRY") == "true"
+	tailFirst := chain && os.Getenv("RAW_TAIL_FIRST") == "true"
+	three := tailFirst && os.Getenv("RAW_THREE_RUNS") == "true"
+	var rootFrame, midFrame *adminservice.StreamWorkflowReplicationMessagesResponse
+	var middleRun string
+	var rootID, middleTip int64
 	tips := map[string]int64{}
 	var rootRun, nextRun string
 	var tailTip int64
@@ -859,6 +906,54 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if snapshot != nil && (strings.HasPrefix(raw.GetWorkflowId(), "gap-") || strings.HasPrefix(raw.GetWorkflowId(), bootstrapPrefix)) {
 						if batch.Priority != heldPriority || task.Priority != heldPriority || raw.Priority != heldPriority || !snapshot.GetIsForceReplication() || !raw.IsForceReplication || raw.TaskId != task.SourceTaskId || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId || len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != "active" {
 							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
+						}
+						if tailFirst {
+							if replay != nil {
+								if replay.tasks[raw.RunId] != task.SourceTaskId {
+									return fmt.Errorf("unexpected LOW redelivery %s %d", raw.RunId, task.SourceTaskId)
+								}
+								fmt.Printf("bootstrap LOW redelivery stream=%d id=%d run=%s\n", stream, task.SourceTaskId, raw.RunId)
+								continue
+							}
+							data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
+								NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
+								IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
+							})
+							if err != nil {
+								return err
+							}
+							if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
+								rootRun, nextRun = snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId, raw.RunId
+								tailTip = snapshot.WorkflowState.NextEventId - 1
+								r.reverseReport(rawReport{Kind: "tail-state", Page: data, ID: task.SourceTaskId})
+							} else if three && rootFrame != nil {
+								if midFrame != nil || resp == rootFrame || task.SourceTaskId <= rootID || raw.RunId != middleRun || snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId != rootRun || snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId != nextRun {
+									return fmt.Errorf("unexpected middle LOW %s", raw.RunId)
+								}
+								midFrame, middleTip = resp, snapshot.WorkflowState.NextEventId-1
+								if os.Getenv("RAW_MIDDLE_OUTAGE") == "true" {
+									if os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true" {
+										r.retryReplay.Store(&retryReplay{rootRun, middleRun, map[string]int64{nextRun: r.firstID.Load(), rootRun: rootID, middleRun: task.SourceTaskId}})
+									}
+									r.middleOutage.Store(&middleOutage{runID: middleRun})
+								}
+								r.reverseReport(rawReport{Kind: "middle-state", Page: data})
+								r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
+							} else {
+								middleRun = snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId
+								if raw.RunId != rootRun || (!three && middleRun != nextRun) || task.SourceTaskId <= r.firstID.Load() || len(heldFrames) == 0 {
+									return fmt.Errorf("unexpected delayed predecessor LOW %s", raw.RunId)
+								}
+								rootFrame = resp
+								snapshotTip = snapshot.WorkflowState.NextEventId - 1
+								r.reverseReport(rawReport{Kind: "snapshot", Page: data})
+								if three {
+									rootID = task.SourceTaskId
+									continue
+								}
+								r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
+							}
+							continue
 						}
 						if chain && r.firstID.Load() != 0 {
 							if raw.RunId != nextRun || task.SourceTaskId <= r.firstID.Load() {
@@ -1218,7 +1313,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
 					if chain {
 						suppressedTip = tips[rootRun]
-						if len(tips) != 2 || tailTip != tips[nextRun] || tailTip == 0 {
+						if (three && (len(tips) != 3 || middleTip == 0 || middleTip != tips[middleRun])) || (!three && len(tips) != 2) || tailTip != tips[nextRun] || tailTip == 0 {
 							return fmt.Errorf("wrong retry HIGH tips %v tail=%d", tips, tailTip)
 						}
 					}
@@ -1245,6 +1340,20 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				return ctx.Err()
 			}
 			for _, frame := range heldFrames {
+				if frame == midFrame {
+					select {
+					case <-r.midRelease:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				if frame == rootFrame {
+					select {
+					case <-r.rootRelease:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
 				if err := down.SendMsg(frame); err != nil {
 					return err
 				}

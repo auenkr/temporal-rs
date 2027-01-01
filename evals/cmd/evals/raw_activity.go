@@ -29,6 +29,9 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	workflowRetry := os.Getenv("RAW_WORKFLOW_RETRY") == "true"
 	if workflowRetry {
 		req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1}
+		if os.Getenv("RAW_THREE_RUNS") == "true" {
+			req.RetryPolicy.MaximumAttempts = 3
+		}
 	}
 	started, err := client.StartWorkflowExecution(ctx, req)
 	if err != nil {
@@ -201,31 +204,58 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 			if end.GetWorkflowTaskCompletedEventId() != taskDone || end.GetRetryState() != api.RETRY_STATE_IN_PROGRESS || next.RunId == "" || next.RunId == run.RunId || !proto.Equal(end.GetFailure(), propagated) {
 				return nil, fmt.Errorf("invalid retry predecessor %v", end)
 			}
-			task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
-			if err != nil || !proto.Equal(task.GetWorkflowExecution(), next) || len(task.GetTaskToken()) == 0 {
-				return nil, fmt.Errorf("workflow retry pickup: %v", err)
-			}
-			recovery := payload(12)
-			finish := &command.CompleteWorkflowExecutionCommandAttributes{Result: recovery}
-			_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-				Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity,
-				Commands: []*command.Command{{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: finish}}},
-			})
-			if err != nil {
-				return nil, err
-			}
-			tail, err := fullLocalHistory(ctx, client, name, next)
-			if err != nil || len(tail.GetEvents()) != 5 {
-				return nil, fmt.Errorf("retry successor history: %v", err)
-			}
-			e := tail.Events
-			s := e[0].GetWorkflowExecutionStartedEventAttributes()
+			chain := &rawBootstrap{name, ns, run, want, receiver, nil, nil}
+			previous, continued := run, propagated
 			root := want.Events[0].GetWorkflowExecutionStartedEventAttributes()
-			if s.GetAttempt() != 2 || s.Initiator != api.CONTINUE_AS_NEW_INITIATOR_RETRY || s.FirstExecutionRunId != run.RunId || s.ContinuedExecutionRunId != run.RunId || s.OriginalExecutionRunId != next.RunId || !proto.Equal(s.ContinuedFailure, propagated) || !proto.Equal(s.RetryPolicy, root.RetryPolicy) || s.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second || e[1].GetWorkflowTaskScheduledEventAttributes() == nil || e[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 || e[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(e[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), recovery) {
-				return nil, fmt.Errorf("invalid retry successor links %v", s)
+			for attempt := int32(2); attempt <= req.RetryPolicy.MaximumAttempts; attempt++ {
+				task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+				if err != nil || !proto.Equal(task.GetWorkflowExecution(), next) || len(task.GetTaskToken()) == 0 {
+					return nil, fmt.Errorf("workflow retry pickup: %v", err)
+				}
+				recovery := payload(12)
+				finish := &command.CompleteWorkflowExecutionCommandAttributes{Result: recovery}
+				cmd := &command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: finish}}
+				var retry *failure.Failure
+				if attempt < req.RetryPolicy.MaximumAttempts {
+					retry = &failure.Failure{Message: "retry middle", Cause: continued, FailureInfo: &failure.Failure_ApplicationFailureInfo{
+						ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TransientMiddle", Details: payload(13)},
+					}}
+					cmd = &command.Command{CommandType: api.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
+						FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: retry},
+					}}
+				}
+				_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+					Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{cmd},
+				})
+				if err != nil {
+					return nil, err
+				}
+				history, err := fullLocalHistory(ctx, client, name, next)
+				if err != nil || len(history.GetEvents()) != 5 {
+					return nil, fmt.Errorf("retry history: %v", err)
+				}
+				e := history.Events
+				s := e[0].GetWorkflowExecutionStartedEventAttributes()
+				if s.GetAttempt() != attempt || s.Initiator != api.CONTINUE_AS_NEW_INITIATOR_RETRY || s.FirstExecutionRunId != run.RunId || s.ContinuedExecutionRunId != previous.RunId || s.OriginalExecutionRunId != next.RunId || !proto.Equal(s.ContinuedFailure, continued) || !proto.Equal(s.RetryPolicy, root.RetryPolicy) || s.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second || e[1].GetWorkflowTaskScheduledEventAttributes() == nil || e[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 {
+					return nil, fmt.Errorf("invalid retry links %v", s)
+				}
+				fmt.Printf("bootstrap workflow retry predecessor=%s successor=%s attempt=%d continuedFailure=exact\n", previous.RunId, next.RunId, attempt)
+				if retry == nil {
+					close := e[4].GetWorkflowExecutionCompletedEventAttributes()
+					if close.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(close.GetResult(), recovery) {
+						return nil, fmt.Errorf("invalid retry recovery %v", close)
+					}
+					chain.next = &rawBootstrap{name, ns, next, history, receiver, nil, nil}
+					return chain, nil
+				}
+				close := e[4].GetWorkflowExecutionFailedEventAttributes()
+				if close.GetWorkflowTaskCompletedEventId() != 4 || close.GetRetryState() != api.RETRY_STATE_IN_PROGRESS || !proto.Equal(close.GetFailure(), retry) || close.NewExecutionRunId == "" || close.NewExecutionRunId == run.RunId || close.NewExecutionRunId == next.RunId {
+					return nil, fmt.Errorf("invalid retry middle %v", close)
+				}
+				chain.middle = &rawBootstrap{name, ns, next, history, receiver, nil, nil}
+				previous, continued = next, retry
+				next = &common.WorkflowExecution{WorkflowId: run.WorkflowId, RunId: close.NewExecutionRunId}
 			}
-			fmt.Printf("bootstrap workflow retry predecessor=%s successor=%s attempt=2 continuedFailure=exact\n", run.RunId, next.RunId)
-			return &rawBootstrap{name, ns, run, want, receiver, &rawBootstrap{name, ns, next, tail, receiver, nil}}, nil
 		}
 		if end.GetWorkflowTaskCompletedEventId() != taskDone || end.GetRetryState() != api.RETRY_STATE_RETRY_POLICY_NOT_SET || end.GetNewExecutionRunId() != "" || !proto.Equal(end.GetFailure(), propagated) {
 			return nil, fmt.Errorf("wrong propagated failure %v", end)
@@ -235,7 +265,7 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		return nil, fmt.Errorf("missing binary activity or workflow result")
 	}
 	fmt.Printf("bootstrap binary activity schedule=%d start=%d result=%d workflow=%d\n", scheduled, picked, completed, last.EventId)
-	return &rawBootstrap{name, ns, run, want, receiver, nil}, nil
+	return &rawBootstrap{name, ns, run, want, receiver, nil, nil}, nil
 }
 
 func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster, name, ns string, run *common.WorkflowExecution, req *wf.StartWorkflowExecutionRequest, respond func(...*command.Command) error, payload func(byte) *common.Payloads) (*rawBootstrap, error) {
@@ -521,7 +551,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 		fmt.Printf("bootstrap mixed signals=%d flush=signal,start,signal,start,result,result,task\n", len(signals))
 	}
 	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v intermediate=%d workflowTask=%d/%d/%d\n", scheduled, starts, completed, intermediate, pending, started, task)
-	return &rawBootstrap{name, ns, run, want, receiver, nil}, nil
+	return &rawBootstrap{name, ns, run, want, receiver, nil, nil}, nil
 }
 
 func checkMixedAttempt(ctx context.Context, source *restoreCluster, run *common.WorkflowExecution, activity string, attempt int32, prior *failure.Failure, beat *common.Payloads) error {

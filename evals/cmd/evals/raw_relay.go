@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The only input after bind is one release byte. Reports go out on fd 3,
+// Inputs after bind are release bytes only. Reports go out on fd 3,
 // separate from ordinary logs. Neither a task nor a cursor crosses back in.
 type rawReport struct {
 	High    int64
@@ -67,8 +67,10 @@ func runRawRelay(args []string) error {
 	p := &rawTerminal{pending: make(chan rawRetry), report: report}
 	relay := &gapRelay{source: conn, terminal: p}
 	releaseEvent := make(chan struct{})
+	rootRelease := make(chan struct{})
+	midRelease := make(chan struct{})
 	if args[1] == "reverse" {
-		relay = &gapRelay{source: conn, release: releaseEvent, reverseReport: report}
+		relay = &gapRelay{source: conn, release: releaseEvent, rootRelease: rootRelease, midRelease: midRelease, reverseReport: report}
 	}
 	server := grpc.NewServer(grpc.UnknownServiceHandler(relay.forward))
 	go func() {
@@ -77,6 +79,31 @@ func runRawRelay(args []string) error {
 			return
 		}
 		close(releaseEvent)
+		if os.Getenv("RAW_TAIL_FIRST") == "true" && args[1] == "reverse" {
+			restore := func() bool {
+				if _, err := io.ReadFull(os.Stdin, release[:]); err != nil || release[0] != 4 {
+					return false
+				}
+				relay.middleRestored.Store(true)
+				return true
+			}
+			outage := os.Getenv("RAW_MIDDLE_OUTAGE") == "true"
+			early := os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true"
+			if outage && early && !restore() {
+				return
+			}
+			if _, err := io.ReadFull(os.Stdin, release[:]); err == nil && release[0] == 2 {
+				close(rootRelease)
+				if os.Getenv("RAW_THREE_RUNS") == "true" {
+					if _, err := io.ReadFull(os.Stdin, release[:]); err == nil && release[0] == 3 {
+						close(midRelease)
+						if outage && !early {
+							restore()
+						}
+					}
+				}
+			}
+		}
 	}()
 	if args[1] == "reverse" {
 		report(rawReport{Kind: "ready", Address: listener.Addr().String()})
@@ -127,6 +154,11 @@ type rawProcess struct {
 	bootstrap *rawBootstrap
 	captured  atomic.Pointer[[]byte]
 	tailState atomic.Pointer[[]byte]
+	midState  atomic.Pointer[[]byte]
+	failed    atomic.Pointer[rawReport]
+	recovered atomic.Pointer[rawReport]
+	tailID    atomic.Int64
+	maxLow    atomic.Int64
 	other     [3]reverseLane
 	targets   [4]int64
 	prior     *reverseStream
@@ -220,12 +252,22 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					lane.ack.Store(0)
 				}
 			case "reverse-ack":
+				if event.Shard == 1 && event.Low > r.maxLow.Load() {
+					r.maxLow.Store(event.Low)
+				}
 				if current := lane.live.Load(); current != nil && current.id == event.Stream {
 					current.positions.Store(&[2]int64{event.High, event.Low})
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
+			case "middle-unavailable":
+				r.failed.Store(&event)
+			case "middle-restored":
+				r.recovered.Store(&event)
+			case "middle-state":
+				r.midState.CompareAndSwap(nil, &event.Page)
 			case "tail-state":
+				r.tailID.Store(event.ID)
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
