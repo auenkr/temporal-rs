@@ -135,14 +135,26 @@ func compareInventory(client *http.Client, endpoint, scope, namespace string, hi
 		seen[token] = true
 		query.Set("continuation-token", token)
 	}
+	// Establish run coverage before reading any bodies. A valid terminal
+	// LIST page alone cannot prove that every pending run was present.
 	counts := map[string]int{}
+	for _, key := range keys {
+		prefix := key[:strings.LastIndex(key, "/")+1]
+		if histories[prefix] == nil || key != prefix+strconv.Itoa(counts[prefix]) {
+			return fmt.Errorf("unexpected generation or part %q", key)
+		}
+		counts[prefix]++
+	}
+	if len(counts) != len(histories) {
+		return fmt.Errorf("missing entire pending run")
+	}
 	consumed := map[string]int{}
 	for _, key := range keys {
 		prefix := key[:strings.LastIndex(key, "/")+1]
 		h := histories[prefix]
-		i := counts[prefix]
-		if h == nil || key != prefix+strconv.Itoa(i) {
-			return fmt.Errorf("unexpected generation or part %q", key)
+		i, err := strconv.Atoi(strings.TrimPrefix(key, prefix))
+		if err != nil {
+			return err
 		}
 		if partial && i == 2 {
 			return fmt.Errorf("incomplete comparison")
@@ -186,12 +198,8 @@ func compareInventory(client *http.Client, endpoint, scope, namespace string, hi
 			return fmt.Errorf("part %d invalid header", i)
 		}
 		consumed[prefix] = end
-		counts[prefix]++
 	}
 	for prefix, h := range histories {
-		if counts[prefix] == 0 {
-			return fmt.Errorf("missing entire pending run")
-		}
 		if consumed[prefix] != len(h.Events) {
 			return fmt.Errorf("incomplete inventory after %d keys", len(keys))
 		}

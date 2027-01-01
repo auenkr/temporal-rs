@@ -263,7 +263,7 @@ func TestS3DirectRestart(t *testing.T) {
 			trace = append(trace, r.Method+index)
 		}
 		body, exists := objects[key]
-		if r.Method == "GET" && index == "1" && readFault != "" {
+		if r.Method == "GET" && index == "1" && (readFault == "missing" || readFault == "unavailable" || readFault == "malformed") {
 			fault := readFault
 			mu.Unlock()
 			switch fault {
