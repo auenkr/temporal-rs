@@ -310,3 +310,26 @@ ownership convergence. Disable cross-cluster forwarding on fixture writes.
 After each ownership move, signal a nonexistent run on the same workflow
 shard and require NamespaceNotActive on the old owner and NotFound on the
 new one before continuing. Check the replicated version as well as event ID.
+
+## Lost acknowledgement for the final history object
+
+[Focused Actions run 53065212455](https://github.com/auenkr/temporal-rs/actions/runs/53065212455)
+passed all 13 sequential cases at `619fd0793592499865f3711923046519f2040c94`.
+The three `final` cases used pinned Go → Go as the control for Go → Rust
+and Rust → Go. Go peers handled replication and ownership moves through
+versions 1 → 2 → 11. Rust entered as the first writer or recovery process
+only after failback. Each case used disposable databases and fake S3.
+
+The fake stored part 2 and withheld its HTTP response until the writer was
+killed. The original task and live execution survived with no retention
+attempt. All three objects matched the live history before restart. With
+retention timer creation blocked, the fixture checked unchanged bytes,
+part versions [1, 2, 11] and close version 11 before allowing cleanup.
+Go repeated HEAD for each part. Rust paired each HEAD with GET. Each case
+recorded exactly PUTs [0, 1, 2] and zero recovery PUTs, including retries.
+
+After SQL deletion and a SkipArchival miss, both Frontends returned all
+seven archived events in pages of 4, 2 and 1. Each resumed the other's
+version 11 cursors at both boundaries, for 12 transfers across the three
+cases. No service fix or default change was needed. This exercises a fully
+stored final object with a lost response, not a truncated object.
