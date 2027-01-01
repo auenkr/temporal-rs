@@ -144,6 +144,18 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 				pids["frontend"] = c.PIDs()["frontend"]
 				return verify()
 			}
+			if os.Getenv("EVALS_SHUTDOWN_SESSION") == "true" {
+				if err := shutdownSessionPair(ctx, ns, api, c, restart); err != nil {
+					return err
+				}
+				return verify()
+			}
+			if os.Getenv("EVALS_SHUTDOWN_WORKER") == "true" {
+				if err := shutdownWorkerPair(ctx, ns, api, restart); err != nil {
+					return err
+				}
+				return verify()
+			}
 			if os.Getenv("EVALS_SDK_UPDATES") == "true" {
 				if err := sdkUpdateHandoff(ctx, ns, api, restart); err != nil {
 					return err
