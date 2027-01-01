@@ -175,7 +175,7 @@ func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.Work
 	if err := awaitRestoreFor(ctx, 20*time.Second, "Active drain backlog ready", func(call context.Context) error {
 		view, err := matching.NewMatchingServiceClient(mc).DescribeTaskQueuePartition(call, partition)
 		n := view.GetVersionsInfoInternal()[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount()
-		if err != nil || n != count {
+		if err != nil || n != int64(count) {
 			return fmt.Errorf("sticky backlog=%d: %v", n, err)
 		}
 		return nil
