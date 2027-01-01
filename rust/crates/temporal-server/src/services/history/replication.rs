@@ -283,24 +283,26 @@ impl Receiver {
                 Some(message)
             } else if ended {
                 break;
-            } else { tokio::select! {
-                _ = tokio::time::sleep_until(deadline), if blocked.is_some() => {
-                    return Err(blocked.unwrap().1);
-                }
-                message = call.responses.next() => message,
-                _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
-                    if !shard.is_valid() {
-                        return Err(Error::unavailable("replication shard closed"));
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline), if blocked.is_some() => {
+                        return Err(blocked.unwrap().1);
                     }
-                    if let Some(request) = &committed {
-                        call.requests
-                            .send(request.clone())
-                            .await
-                            .map_err(|_| Error::unavailable("replication stream closed"))?;
+                    message = call.responses.next() => message,
+                    _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
+                        if !shard.is_valid() {
+                            return Err(Error::unavailable("replication shard closed"));
+                        }
+                        if let Some(request) = &committed {
+                            call.requests
+                                .send(request.clone())
+                                .await
+                                .map_err(|_| Error::unavailable("replication stream closed"))?;
+                        }
+                        continue;
                     }
-                    continue;
                 }
-            }};
+            };
             let Some(message) = message else { break };
             let message = message.map_err(|e| Error::unavailable(e.to_string()))?;
             let Some(Messages(mut batch)) = message.attributes else {
@@ -314,21 +316,35 @@ impl Receiver {
             // the last after every included write has succeeded.
             if batch.priority == TaskPriority::Low as i32
                 && batch.replication_tasks.len() == 1
-                && matches!(&batch.replication_tasks[0].attributes, Some(SyncWorkflowStateTaskAttributes(_)))
+                && matches!(
+                    &batch.replication_tasks[0].attributes,
+                    Some(SyncWorkflowStateTaskAttributes(_))
+                )
             {
                 while batch.replication_tasks.len() < 8 {
-                    let Some((_, Ok(next))) = pending.front() else { break };
-                    let Some(Messages(more)) = &next.attributes else { break };
+                    let Some((_, Ok(next))) = pending.front() else {
+                        break;
+                    };
+                    let Some(Messages(more)) = &next.attributes else {
+                        break;
+                    };
                     if more.priority != batch.priority
                         || more.replication_tasks.len() != 1
-                        || !matches!(&more.replication_tasks[0].attributes, Some(SyncWorkflowStateTaskAttributes(_)))
+                        || !matches!(
+                            &more.replication_tasks[0].attributes,
+                            Some(SyncWorkflowStateTaskAttributes(_))
+                        )
                     {
                         break;
                     }
                     ack = progress.advance(more)?;
-                    let Some((size, Ok(next))) = pending.pop_front() else { unreachable!() };
+                    let Some((size, Ok(next))) = pending.pop_front() else {
+                        unreachable!()
+                    };
                     buffered -= size;
-                    let Some(Messages(more)) = next.attributes else { unreachable!() };
+                    let Some(Messages(more)) = next.attributes else {
+                        unreachable!()
+                    };
                     batch.replication_tasks.extend(more.replication_tasks);
                 }
             }
