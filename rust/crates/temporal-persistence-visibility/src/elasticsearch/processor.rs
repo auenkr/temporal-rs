@@ -29,6 +29,11 @@ pub enum BulkFailure {
     Refused,
 }
 
+/// A worker with this many undelivered writes, or a full bulk if that is more, takes no others until
+/// the store answers. Their tasks wait, as they do in Go while it has no connection.
+const MAX_KEPT: usize = 1000;
+const FULL_RETRY: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy)]
 pub struct ProcessorConfig {
     pub workers: NonZeroUsize,
@@ -195,8 +200,15 @@ async fn worker(
     });
     let mut batch = Vec::new();
     let mut bytes = 0;
+    // The first writes of the batch, which were not delivered.
+    let mut kept = 0;
+    let max_kept = config.actions.map_or(0, NonZeroUsize::get).max(MAX_KEPT);
     loop {
-        let command = if let Some(timer) = &mut ticks {
+        let full = kept >= max_kept || (kept > 0 && config.bytes.is_some_and(|n| bytes >= n.get()));
+        let command = if full && !rx.is_closed() {
+            time::sleep(FULL_RETRY).await;
+            None
+        } else if let Some(timer) = &mut ticks {
             tokio::select! {
                 value = rx.recv() => Some(value),
                 _ = timer.tick() => None,
@@ -208,10 +220,17 @@ async fn worker(
         let mut closing = false;
         match command {
             Some(Some(Command::Add(request))) => {
-                if config.bytes.is_some() {
-                    bytes += request.ndjson().len();
+                // The retry of a task whose write is still here.
+                let is_kept = batch[..kept].iter().any(|old: &BulkRequest| {
+                    old.acknowledgement_key == request.acknowledgement_key
+                        && old.version == request.version
+                });
+                if !is_kept {
+                    if config.bytes.is_some() {
+                        bytes += request.ndjson().len();
+                    }
+                    batch.push(request);
                 }
-                batch.push(request);
                 if !config.actions.is_some_and(|n| batch.len() >= n.get())
                     && !config.bytes.is_some_and(|n| bytes >= n.get())
                 {
@@ -234,6 +253,7 @@ async fn worker(
                 batch.clear();
                 bytes = 0;
             }
+            kept = batch.len();
         }
         if let Some(tx) = barrier {
             let _ = tx.send(());
@@ -251,6 +271,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    const IDS: [&str; 3] = ["first", "second", "third"];
 
     /// Fails the first calls and records the documents of each.
     struct Outage {
@@ -274,7 +296,11 @@ mod tests {
         }
     }
 
-    async fn calls_after(failures: &[BulkFailure]) -> Vec<String> {
+    async fn calls_after(
+        failures: &[BulkFailure],
+        ids: [&str; 3],
+        bytes: Option<NonZeroUsize>,
+    ) -> Vec<String> {
         let outage = Arc::new(Outage {
             failures: Mutex::new(failures.iter().copied().collect()),
             calls: Mutex::default(),
@@ -283,13 +309,13 @@ mod tests {
             ProcessorConfig {
                 workers: NonZeroUsize::MIN,
                 actions: None,
-                bytes: None,
+                bytes,
                 interval: Duration::ZERO,
             },
             outage.clone(),
         );
         processor.start().await;
-        for (i, id) in ["first", "second", "third"].into_iter().enumerate() {
+        for (i, id) in ids.into_iter().enumerate() {
             let request = BulkRequest {
                 index: "index".into(),
                 id: id.into(),
@@ -310,15 +336,28 @@ mod tests {
 
     #[tokio::test]
     async fn undelivered_writes_go_out_with_the_next_bulk() {
-        let calls = calls_after(&[BulkFailure::Undelivered; 2]).await;
+        let calls = calls_after(&[BulkFailure::Undelivered; 2], IDS, None).await;
         assert_eq!(calls, ["first", "first,second", "first,second,third"]);
-        let calls = calls_after(&[BulkFailure::Undelivered]).await;
+        let calls = calls_after(&[BulkFailure::Undelivered], IDS, None).await;
         assert_eq!(calls, ["first", "first,second", "third"]);
     }
 
     #[tokio::test]
     async fn refused_writes_do_not_block_the_worker() {
-        let calls = calls_after(&[BulkFailure::Refused]).await;
-        assert_eq!(calls, ["first", "second", "third"]);
+        let calls = calls_after(&[BulkFailure::Refused], IDS, None).await;
+        assert_eq!(calls, IDS);
+    }
+
+    #[tokio::test]
+    async fn a_retried_task_is_not_kept_twice() {
+        let ids = ["first", "first", "second"];
+        let calls = calls_after(&[BulkFailure::Undelivered], ids, None).await;
+        assert_eq!(calls, ids);
+    }
+
+    #[tokio::test]
+    async fn a_full_worker_takes_no_more_writes() {
+        let calls = calls_after(&[BulkFailure::Undelivered], IDS, NonZeroUsize::new(1)).await;
+        assert_eq!(calls, ["first", "first", "second", "third"]);
     }
 }
