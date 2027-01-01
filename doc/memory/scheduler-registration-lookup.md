@@ -244,6 +244,39 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Timeout retry receipts and original grant binding
+
+[Focused timeout traversal](https://github.com/auenkr/temporal-rs/actions/runs/53153348373)
+passed at `0faf0d0ac56618b119690647a06fed3750f91274`.
+[Grant binding and restart probes](https://github.com/auenkr/temporal-rs/actions/runs/53158393696)
+passed at `4509bfb29b07243ebdf2b55fa512fefc2abb4877`. Both used
+`scheduler_claim_timeout_retry`, four isolated comparisons with pinned Go.
+
+* Read **all** events: the close-only API can rewrite a retrying timeout
+  into a continuation. The first run naturally timed out after three minutes
+  with 62 signals, a scheduled task and no worker. The timeout carried an
+  in-progress retry link. Its successor had the exact server-generated
+  start-to-close failure, not the scheduler's terminal timeout payload.
+* Go/Rust/Go and Rust/Go/Rust sequentially authored the timeout retry,
+  Continue-As-New and application retry. Attempts were 1 → 2 → 1 → 2;
+  both retry tasks honored the one-second backoff. All three intermediate
+  callbacks stayed dormant. Across 65 + 5 + 5 + 5 events, the original
+  scheduler action received one success or one exact exhausted application
+  failure after lease transfer. This is not terminal timeout exhaustion.
+* The receiver and sender now compare the first persisted start with the
+  grant's workflow type, queue, input, retry policy, run timeout and callback.
+  Do not compare successors to the first input: a continuation may change it.
+  Separate restarts rejected a missing forward link, stale predecessor,
+  changed decision input, changed decision retry policy and a one-page
+  lookup. Probes change only in-memory observations. Normal replay retained
+  the receipt. Limits remain 16 runs, 1,024 events, 65 pages and 8 MiB total.
+
+This checks a committed registration, not authority to issue one. The isolated
+single-slot SQL decision is not a shared Go/Rust owner protocol. Production
+still needs authenticated owner routing, atomic fencing of source generation
+and publication, target reconciliation, retention across ID reuse, and shared
+normalization beyond the tested start fields. Registration remains disabled.
+
 ## Rust-authored Continue-As-New and renewed retry budgets
 
 Batch 11 base `52050a59d6000f02494306739e541dd0c78eb695`. The opt-in grant
