@@ -684,3 +684,38 @@ among 161 total. All 1,288 real workflows passed exact receipt and history
 checks. Both SQL task tables emptied, the final acknowledgement survived
 restart and all eight restart polls were empty with zero backlog. No Rust
 fix was indicated. Each insertion order was tested once per pairing.
+
+## Bounded overload with weighted probes, 2027-01-01
+
+`matching_cold_overload` reuses the dedicated fair queue and graceful
+replacement controls from `matching_cold_stream`. It submits five real
+hot workflows after each four successful receipts for 24 waves. Every
+pending workflow must have a distinct matching SQL row before the next
+wave. Completed rows awaiting deletion are excluded. The outstanding
+count must grow by one per wave. The check sorts each new group by SQL
+task ID because History may dispatch in a different order from submission.
+It requires a 2000 pass increment per hot write across and within waves.
+The drain crosses the initial refill count a second time, so the initial
+pass replay also checks the total submitted count to identify that phase.
+
+Trial one uses weight 2 for returning `tie-000` and 4 for `fresh`. Trial
+two uses weight 4 for returning `tie-036` and 2 for `fresh`. The fresh key
+can encounter a seeded counter. Its pass check uses the actual stride
+and the completed floor of 1000. Both probes must arrive during load
+by receipt 116, no more than two waves behind the same-trial Go control.
+The producer is paced by completed waves and stops at a fixed cap. This
+measures overload by arrivals per receipt, not requests per second or
+behavior under unbounded load.
+
+[Actions 53088782011](https://github.com/auenkr/temporal-rs/actions/runs/53088782011)
+passed on `7873a5192` against pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
+Both weight orders passed for Go → Go, Go → Rust, Rust → Go and Rust → Rust.
+Each queue grew from 117 to 141 outstanding workflows over 120 additions
+and 96 receipts. The returning and fresh probes arrived at positions 101
+and 102 respectively at pass 1000 in every trial. Both arrived after 100
+additions with 134 hot tasks outstanding, before the last 20 additions.
+All 960 additions across the eight queues passed their SQL checks. Each
+queue reached hot pass 308000 and drained all 257 workflows. All 2,056
+receipts and histories passed exact checks. Both task tables emptied,
+final acknowledgements survived restart and all eight restart polls were
+empty with zero backlog. No production change was indicated.
