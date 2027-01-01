@@ -1,24 +1,25 @@
 //! Cassandra cluster discovery and metadata, matching the Go partition-zero tables.
-use super::{driver_error, unavailable};
+use super::{Prepared, driver_error, unavailable};
 use async_trait::async_trait;
 use scylla::{
-    client::session::Session,
     response::{PagingState, PagingStateResponse, query_result::QueryResult},
     statement::unprepared::Statement,
     value::{CqlTimestamp, CqlValue, Row},
 };
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{net::IpAddr, time::Duration};
 use temporal_persistence::{
     DataBlob, PersistenceError, Result, store::ClusterMetadataStore, time, types::*,
 };
 use uuid::Uuid;
 
 pub struct CassandraCluster {
-    session: Arc<Session>,
+    session: Prepared,
 }
 impl CassandraCluster {
-    pub fn new(session: Arc<Session>) -> Self {
-        Self { session }
+    pub fn new(session: impl Into<Prepared>) -> Self {
+        Self {
+            session: session.into(),
+        }
     }
     async fn page(
         &self,

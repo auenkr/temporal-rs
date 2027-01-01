@@ -14,7 +14,7 @@ mod history;
 mod mutable;
 mod tasks;
 
-pub(super) struct Executions(pub(super) Arc<Session>);
+pub(super) struct Executions(pub(super) Prepared);
 
 const DLQ: &str = "shard_id=? AND type=5 AND namespace_id=10000000-6000-f000-f000-000000000000 AND workflow_id=? AND run_id=30000000-6000-f000-f000-000000000000 AND visibility_ts=946684800000";
 const CURRENT: Uuid = Uuid::from_u128(0x30000000_0000_f000_f000_000000000001);

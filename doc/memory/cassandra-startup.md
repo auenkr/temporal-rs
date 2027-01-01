@@ -21,6 +21,17 @@ evals changed between them.
 | [53176739174](https://github.com/auenkr/temporal-rs/actions/runs/53176739174) | 1e2f4f6466e650975a272461b31d30dd86fdd52f | Matching stores and Matching cluster |
 | [53176742276](https://github.com/auenkr/temporal-rs/actions/runs/53176742276) | 1e2f4f6466e650975a272461b31d30dd86fdd52f | transport deadlines |
 
+Runs after statement reuse and client retries, all on
+d187cb434b9c8e2bff37b1e547580fce099c88a9: see "Statement reuse" and "Starting servers right after an outage".
+
+| Run | What |
+| --- | --- |
+| [53189271264](https://github.com/auenkr/temporal-rs/actions/runs/53189271264) | `cassandra-startup.yml` |
+| [53189271249](https://github.com/auenkr/temporal-rs/actions/runs/53189271249) | `cassandra-restart.yml`, 8 combinations |
+| [53189271213](https://github.com/auenkr/temporal-rs/actions/runs/53189271213) | `cassandra-prepared.yml`, statements and latency |
+| [53189273633](https://github.com/auenkr/temporal-rs/actions/runs/53189273633), [53189277045](https://github.com/auenkr/temporal-rs/actions/runs/53189277045), [53189280082](https://github.com/auenkr/temporal-rs/actions/runs/53189280082), [53189270434](https://github.com/auenkr/temporal-rs/actions/runs/53189270434) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight, and metadata only |
+| [53189286748](https://github.com/auenkr/temporal-rs/actions/runs/53189286748), [53189283271](https://github.com/auenkr/temporal-rs/actions/runs/53189283271) | Matching stores and cluster, transport deadlines |
+
 ## What starts
 
 `reject_unverified` in `rust/crates/temporal-server/src/startup/persistence.rs`
@@ -104,13 +115,81 @@ is an UPDATE of `range_id` as well, in both implementations.
 
 Go and Rust find the cluster through `cluster_membership` rows with a heartbeat
 in the last 20 s. Heartbeats are 10 to 15 s apart and fail without a quorum.
-A server started soon after quorum returns can miss the survivors and answer
-`Not enough hosts to serve the request`. [Run 53176748617](https://github.com/auenkr/temporal-rs/actions/runs/53176748617) and
-[run 53176751642](https://github.com/auenkr/temporal-rs/actions/runs/53176751642) failed like that. Later runs logged survivors whose
-last heartbeat was 25 s and 41 s old at that point. Wait for fresh heartbeats, as
-`cassandraHeartbeats` in `cassandra_live_test.go` does. The cutoff and the
-cadence are the same in Go's `common/membership/ringpop/monitor.go`. The
-failure with only Go processes was not reproduced.
+A server started as soon as the quorum is back can find only itself. It then
+starts a ring of its own, and Frontend answers
+`Not enough hosts to serve the request`.
+
+`TestCassandraRestart` replaces History on a three-node ring that lost two
+nodes, with Go and Rust as survivors and as replacement. All combinations behave
+like Go alone:
+
+| Replacement started | Result |
+| --- | --- |
+| after fresh heartbeats of the survivors | joins; serves after 1 to 10 s |
+| before, and a survivor found the old History when it started | rings merge by themselves, seen 2 to 31 s after the quorum |
+| before, and no survivor had found it | still apart after 80 s; served 1 s after it was started again |
+
+Ringpop heals only through the hosts that a server found when it started, every
+30 s. So it depends on the order in which servers once started whether a
+split ends. The split replacement reports SERVING on its health
+service all the time, in Go too. Do not use that as the sign that it joined.
+
+**Operators**: after an outage wait until every surviving server has a
+`last_heartbeat` newer than the return of the quorum (up to 14.5 s here), then start
+replacements. If a replacement started earlier and is not found, start it again.
+
+With a Go Frontend the first call can take 6 to 10 s even after fresh
+heartbeats, with Go as replacement too. It kept answering with an old
+`connection refused`, which fits gRPC's growing reconnect backoff. Rust Frontend took about 1 s.
+
+### The Rust-only part: no retries
+
+Go wraps the History and Matching clients of its services
+(`common/resource/fx.go`): two attempts, and polls for up to a minute. Rust
+Frontend and Worker used the clients without that, so a single poll failed
+where Go's waits for the new host. `Shared::history` and
+`Shared::matching` now retry with Go's policies. As in Go, `raw_matching` and
+`clients.history()` do not, for Matching itself and the transfer and timer queues.
+`startupPollWaits` in `cassandra_startup_test.go` polls while no Matching runs,
+through both Frontends. Startup and readiness checks did not change.
+
+Still raw in Rust, retrying in Go: History's queries to the normal task queue
+(Rust shares one client with sticky queries, which Go sends raw) and the
+History tasks in `background.rs` that Go gives `resource.MatchingClient`.
+Frontend repeats the query, and the queues repeat their tasks.
+
+## Statement reuse
+
+`Prepared` in `temporal-matching-cassandra/src/prepared.rs` wraps the driver's
+`CachingSession`. All stores of a factory share up to 1000 statements, gocql's
+default.
+
+- If a server forgot a statement, the driver prepares it on that connection and
+  sends the request again. This is safe for writes, because the server did not run it.
+  Nothing else is sent again. With the reply to the second request lost, an
+  update was sent twice, run once, and reported as `Timeout`.
+- The driver keeps the ID and types of a statement while it is cached. If they turn
+  out wrong (`RepreparedIdChanged`, serialization errors), the cache is emptied.
+  The failed call still returns its error; the next one works.
+- `TestCassandraPrepared` covers columns added and dropped, a table replaced with
+  other types and back, a changed ID, cut connections, a Cassandra restart, lost
+  replies to an update and a batch, and a cache of one statement.
+- Cassandra keeps prepared statements across a restart, so the restart caused no
+  UNPREPARED there. ALTER TABLE does.
+
+`TestCassandraLatency`, 1200 calls each, one at a time, one node on the same
+runner; p50 / p95 / p99 in ms. "Before" is 6ecdf529b. "2ms" adds 1 ms each way.
+
+| Network | Call | Rust before | Rust now | Go |
+| --- | --- | --- | --- | --- |
+| local | create | 1.40 / 2.94 / 4.18 | 0.76 / 1.37 / 2.09 | 1.81 / 2.15 / 2.34 |
+| local | read | 0.67 / 1.19 / 1.72 | 0.43 / 0.63 / 0.84 | 1.49 / 1.69 / 1.84 |
+| local | append | 0.57 / 1.03 / 1.66 | 0.35 / 0.55 / 0.65 | 1.40 / 1.54 / 1.64 |
+| local | assert | 0.90 / 2.02 / 2.99 | 0.69 / 1.15 / 1.72 | 1.75 / 2.01 / 2.16 |
+| 2ms | create | 10.02 / 10.28 / 10.41 | 2.90 / 3.03 / 3.11 | 3.96 / 4.09 / 4.24 |
+| 2ms | read | 4.96 / 5.12 / 5.24 | 2.56 / 2.66 / 2.70 | 3.62 / 3.73 / 3.81 |
+| 2ms | append | 4.85 / 4.97 / 5.03 | 2.48 / 2.56 / 2.61 | 3.54 / 3.62 / 3.69 |
+| 2ms | assert | 5.20 / 5.37 / 5.47 | 2.84 / 2.94 / 3.01 | 3.90 / 4.01 / 4.11 |
 
 ## Fixture notes
 
@@ -124,7 +203,10 @@ failure with only Go processes was not reproduced.
   during Paxos. The three-node runs use one runner.
 - Overlapping History owners. Every owner exits before the next one starts.
 - Cassandra's own TLS listener. The relay ends TLS.
-- Load. `query_unpaged` with values prepares its statement on each call, which
-  costs a round trip that Go's statement cache avoids.
+- Load. Latency was measured for single calls, not for throughput.
+- The first use of a statement prepares it on every node. A frozen node can hold
+  that up until the response timeout. Later uses do not depend on it. Not tested.
+- Rolling upgrades of Cassandra. The changed ID is simulated by the proxy.
+- Restarts that replace Frontend or Matching, or several servers, before fresh heartbeats.
 - Elasticsearch, MySQL and SQLite visibility, dual visibility, global namespaces
   and replication, other consistency levels, Worker, combined roles.

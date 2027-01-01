@@ -1,8 +1,5 @@
 //! Cassandra namespace rows and the notification version used by the registry.
-use std::sync::Arc;
-
 use async_trait::async_trait;
-use scylla::client::session::Session;
 use scylla::response::query_result::QueryResult;
 use scylla::response::{PagingState, PagingStateResponse};
 use scylla::statement::batch::Batch;
@@ -14,7 +11,7 @@ use temporal_persistence::types::*;
 use temporal_persistence::{DataBlob, PersistenceError, Result};
 use uuid::Uuid;
 
-use super::{driver_error, namespace, unavailable};
+use super::{Prepared, driver_error, namespace, unavailable};
 
 const META: &str = "temporal-namespace-metadata";
 const ADD: &str = "INSERT INTO namespaces (namespaces_partition,id,name,detail,detail_encoding,notification_version,is_global_namespace) VALUES (0,?,?,?,?,?,?) IF NOT EXISTS";
@@ -23,7 +20,7 @@ const ADVANCE: &str = "UPDATE namespaces SET notification_version=? WHERE namesp
 const SELECT: &str = "SELECT id,name,detail,detail_encoding,notification_version,is_global_namespace FROM namespaces WHERE namespaces_partition=0";
 
 pub struct CassandraMetadata {
-    session: Arc<Session>,
+    session: Prepared,
 }
 
 fn committed(result: QueryResult) -> Result<bool> {
@@ -65,8 +62,10 @@ fn decode(row: Record) -> Result<GetNamespaceResponse> {
 }
 
 impl CassandraMetadata {
-    pub fn new(session: Arc<Session>) -> Self {
-        Self { session }
+    pub fn new(session: impl Into<Prepared>) -> Self {
+        Self {
+            session: session.into(),
+        }
     }
 
     async fn by_id(&self, id: Uuid) -> Result<Option<String>> {

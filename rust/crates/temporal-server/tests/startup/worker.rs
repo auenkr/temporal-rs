@@ -57,8 +57,8 @@ struct Workers(Arc<Runtime>);
 #[async_trait]
 impl Services for Workers {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
-        let matching = shared.matching().map_err(|e| e.to_string())?;
-        assert!(Arc::ptr_eq(&matching, &shared.matching().unwrap()));
+        let matching = shared.raw_matching().map_err(|e| e.to_string())?;
+        assert!(Arc::ptr_eq(&matching, &shared.raw_matching().unwrap()));
         namespace_service(shared, "fixture".into(), self.0.clone()).await
     }
 }

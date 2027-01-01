@@ -6,10 +6,7 @@ mod heartbeat;
 mod preallocated_search_attributes;
 use std::sync::Arc;
 
-use temporal_client::Retryable;
-use temporal_common::backoff::policies;
 use temporal_common::clock::RealTimeSource;
-use temporal_common::error::ServiceError;
 use temporal_config::ARCHIVAL_ENABLED;
 use temporal_dynamicconfig::keys;
 use temporal_history::events::EventCache;
@@ -261,16 +258,10 @@ async fn assemble(
     )?;
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let heartbeat = heartbeat::notifier(matching.clone(), dynamic, shared.metrics.clone());
-    let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(dynamic);
-    let reactivation_client = Retryable::new(
-        shared.clients.history(),
-        policies::history_client(move || extended.get()),
-        ServiceError::is_client_transient,
-    );
     let reset_versions = Arc::new(
         temporal_history::engine::reset_versions::ResetVersions::new(
-            matching.clone(),
-            Arc::new(reactivation_client),
+            matching,
+            shared.history(),
             dynamic,
             &shared.metrics,
         ),
@@ -394,7 +385,7 @@ async fn assemble(
             .nexus_endpoint_manager()
             .map_err(|e| e.to_string())?,
         clients: shared.clients.clone(),
-        matching,
+        matching: shared.raw_matching().map_err(|e| e.to_string())?,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
         task_queues: shared

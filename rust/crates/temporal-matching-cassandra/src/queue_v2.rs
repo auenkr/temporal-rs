@@ -3,7 +3,7 @@
 use super::*;
 use temporal_persistence::{EncodingType, queue_v2_util as util, store::QueueV2, wire};
 
-pub(super) struct Queues(pub(super) Arc<Session>);
+pub(super) struct Queues(pub(super) Prepared);
 
 fn decode(data: Vec<u8>, encoding: &str) -> Result<wire::Queue> {
     if encoding != "Proto3" {

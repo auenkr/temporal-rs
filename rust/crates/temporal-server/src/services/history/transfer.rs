@@ -276,7 +276,7 @@ pub fn build(
     host: Host,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
 ) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
-    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let matching = shared.raw_matching().map_err(|e| e.to_string())?;
     let callbacks = Arc::new(super::callback::Delivery::new(shared)?);
     let endpoints = shared
         .persistence

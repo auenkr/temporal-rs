@@ -276,7 +276,7 @@ impl Writes {
         &mut self,
         id: i32,
         m: &WorkflowMutation,
-        session: &Session,
+        session: &Prepared,
     ) -> Result<()> {
         let st = state(&m.execution_state)?;
         validate::update_state_status(st.state, st.status)?;
@@ -361,7 +361,7 @@ impl Writes {
             // Cassandra rejects bind markers inside collection literals. Bind
             // the entire list of frozen serialized_event_batch values.
             let keyspace = session
-                .get_keyspace()
+                .keyspace()
                 .ok_or_else(|| unavailable("missing Cassandra keyspace"))?;
             let event = CqlValue::UserDefinedType {
                 keyspace: keyspace.to_string(),
@@ -461,7 +461,7 @@ impl Writes {
         &mut self,
         id: i32,
         s: &WorkflowSnapshot,
-        session: &Session,
+        session: &Prepared,
     ) -> Result<()> {
         let row = WorkflowMutation {
             namespace_id: s.namespace_id.clone(),
