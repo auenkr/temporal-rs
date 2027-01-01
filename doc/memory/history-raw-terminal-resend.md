@@ -652,3 +652,37 @@ All receivers matched the exact history and binary results, reported next ID
 preserved row versions and the newer current run after ID reuse. All regained
 readiness after reconnect. This covers first-attempt successes flushed by a
 command-free task. Mixed buffered event types and retries remain unverified.
+
+## Mixed buffered signals and activity results
+
+[Focused Actions run 53073598308](https://github.com/auenkr/temporal-rs/actions/runs/53073598308)
+passed all eight isolated cases at `6e32c6c11` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-mixed-{2to4,4to2}`.
+
+While the workflow task started at 11 ran, the worker sent a distinct client
+signal before each of the two remaining completions. PostgreSQL held six
+negative-ID events in two signal/start/result groups. Visible history ended
+at 11 and no activities remained pending. Task completion 12 cleared the
+buffer. Both implementations preserved the relative order of the signals
+and starts at 13–16, then emitted results 17 and 18 for schedules 6 and 5
+with start IDs 14 and 16. The final task was 19/20/21 and close was 22.
+
+Split the flush at the first completion. Validate each signal using the
+existing origin checks and pair each result with a unique start by schedule
+ID. Require the signal count and request IDs to match history and restore
+the deduplication set on the receiver. Ownership and linkage checks remain
+in force. The eval covers client signals and first-attempt successes, leaving
+external workflow signals and retries in a mixed buffer unverified.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145864 / 3145885 | 3145892 / 3145915 |
+| Rust → Go | 3145833 / 3145850 | 3145854 / 3145873 |
+| Go → Rust | 4194382 / 4194409 | 4194381 / 4194394 |
+| Rust → Rust | 3145853 / 3145880 | 3145818 / 3145827 |
+
+All receivers returned exact binary payloads and history, Completed and next
+ID 23. Database mutable state retained both signal IDs with no buffered events,
+pending activities or scheduled workflow task through both duplicate deliveries.
+Stored rows and the newer current run survived replay. Reconnect readiness
+passed in every case.
