@@ -455,3 +455,28 @@ the final history. The 11-event sequence, activity ID and four encoded
 payloads matched each backend's Go crash control. No Rust discrepancy
 surfaced. This tests isolated process loss on private queues with the SQL
 server running and no external activity side effects.
+
+## Controlled SQL restart between History owners
+
+At `62d4980a3`, dispatch `migration_mysql_restart_crash_loss_heartbeat_inflight`
+and `migration_postgres_restart_crash_loss_heartbeat_inflight` sequentially.
+After heartbeat confirmation, SDK worker loss and History reaping, the probe
+restarts the current job's SQL service by full container ID. It checks the
+image and published port, a changed start time and a successful membership
+read before launching replacement History. The database container and its
+storage are reused. Other migration selectors keep their original behavior.
+
+| Backend | Actions | History PIDs Go → Go → Rust → Go | Fixed Go Frontend / Matching / Worker |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53070851754](https://github.com/auenkr/temporal-rs/actions/runs/53070851754) | 6488 → 6918 → 7476 → 8020 | 6489 / 6477 / 6490 |
+| PostgreSQL 17.5 | [53071556979](https://github.com/auenkr/temporal-rs/actions/runs/53071556979) | 6768 → 7120 → 7710 → 8286 | 6769 / 6752 / 6770 |
+
+Each of six restarts preserved all three companion host IDs. Each role
+advanced its SQL cluster_membership heartbeat beyond the first post-restart
+read, confirming fresh writes from the surviving services. Attempt one had
+no completion. Attempt two received the original heartbeat progress after
+the heartbeat timeout and completed once. Each original five-event prefix
+survived unchanged. All final 11-event sequences and four binary payloads
+matched the backend's Go control. No Rust discrepancy surfaced. This covers
+controlled database restart with retained storage, excluding power loss,
+volume replacement and failover to another SQL host.
