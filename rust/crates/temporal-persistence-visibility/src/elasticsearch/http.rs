@@ -11,9 +11,14 @@ use std::{
 
 use async_trait::async_trait;
 use flate2::{Compression, write::GzEncoder};
-use reqwest::{Client, Url, header};
+use reqwest::{Client, Method, StatusCode, Url, header};
 use serde_json::json;
 use temporal_common::go;
+use temporal_persistence::{PersistenceError as E, Result};
+use temporal_proto::temporal::api::enums::v1::{
+    IndexedValueType, ResourceExhaustedCause, ResourceExhaustedScope,
+};
+use temporal_searchattribute::TypeMap;
 
 use super::{BulkRequest, BulkResponse, BulkTransport};
 
@@ -189,15 +194,20 @@ impl BulkTransport for HttpBulkTransport {
 }
 
 impl HttpBulkTransport {
-    pub(super) async fn read(
+    /// Sends to the endpoints in turn until one answers.
+    async fn send(
         &self,
-        index: &str,
+        method: Method,
         path: &[&str],
+        query: Option<&str>,
         body: Option<&serde_json::Value>,
-    ) -> temporal_persistence::Result<Vec<u8>> {
-        use temporal_persistence::PersistenceError as E;
-        use temporal_proto::temporal::api::enums::v1::{
-            ResourceExhaustedCause, ResourceExhaustedScope,
+        operation: &str,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let failed = |e: reqwest::Error| {
+            E::Unavailable(format!(
+                "Elasticsearch {operation} failed: {}",
+                e.without_url()
+            ))
         };
         let mut previous = None;
         let mut offset = 0;
@@ -209,19 +219,14 @@ impl HttpBulkTransport {
             url.path_segments_mut()
                 .map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
                 .pop()
-                .push(index)
                 .extend(path.iter().copied());
-            if path == ["_search"] {
-                url.set_query(Some("allow_partial_search_results=false"));
-            }
-            let mut request = if let Some(body) = body {
-                client
-                    .post(url)
+            url.set_query(query);
+            let mut request = client.request(method.clone(), url);
+            if let Some(body) = body {
+                request = request
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?)
-            } else {
-                client.get(url)
-            };
+                    .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?);
+            }
             if let Some((user, password)) = &self.auth {
                 request = request.basic_auth(user, Some(password));
             }
@@ -231,23 +236,33 @@ impl HttpBulkTransport {
                     if !e.is_builder() && !e.is_timeout() && offset + 1 < self.endpoints.len() =>
                 {
                     offset += 1;
-                    let delay = backoff(128, 513, offset as u32).ok_or_else(|| {
-                        E::Unavailable(format!("Elasticsearch search failed: {}", e.without_url()))
-                    })?;
+                    let Some(delay) = backoff(128, 513, offset as u32) else {
+                        return Err(failed(e));
+                    };
                     tokio::time::sleep(delay).await;
                 }
-                Err(e) => {
-                    return Err(E::Unavailable(format!(
-                        "Elasticsearch search failed: {}",
-                        e.without_url()
-                    )));
-                }
+                Err(e) => return Err(failed(e)),
             }
         };
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            E::Unavailable(format!("Elasticsearch search failed: {}", e.without_url()))
-        })?;
+        let bytes = response.bytes().await.map_err(failed)?;
+        Ok((status, bytes.to_vec()))
+    }
+
+    pub(super) async fn read(
+        &self,
+        index: &str,
+        path: &[&str],
+        body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>> {
+        let method = if body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let query = (path == ["_search"]).then_some("allow_partial_search_results=false");
+        let path = [&[index], path].concat();
+        let (status, bytes) = self.send(method, &path, query, body, "search").await?;
         if body.is_none()
             && status.as_u16() == 404
             && serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -258,18 +273,63 @@ impl HttpBulkTransport {
                 "GetWorkflowExecution failed: VisibilityStore: Error 404 (Not Found)".into(),
             ));
         }
-        if !status.is_success() {
-            let msg = format!("Elasticsearch search failed: {status}");
-            return Err(match status.as_u16() {
-                400 => E::InvalidArgument(msg),
-                429 => E::ResourceExhausted {
-                    cause: ResourceExhaustedCause::SystemOverloaded,
-                    scope: ResourceExhaustedScope::System,
-                    msg,
-                },
-                _ => E::Unavailable(msg),
-            });
-        }
-        Ok(bytes.to_vec())
+        check(status, "search")?;
+        Ok(bytes)
     }
+
+    /// Maps more fields of an index and waits until it is usable again. Fields that are already
+    /// mapped with the same type do not change.
+    pub(super) async fn put_mapping(&self, index: &str, fields: &TypeMap) -> Result<()> {
+        let body = mapping(fields);
+        let path = [index, "_mapping"];
+        let operation = "mapping update";
+        let sent = self.send(Method::PUT, &path, None, Some(&body), operation);
+        check(sent.await?.0, operation)?;
+
+        let path = ["_cluster", "health", index];
+        let operation = "health check";
+        let query = Some("wait_for_status=yellow");
+        let sent = self.send(Method::GET, &path, query, None, operation);
+        check(sent.await?.0, operation)
+    }
+}
+
+fn check(status: StatusCode, operation: &str) -> Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    let msg = format!("Elasticsearch {operation} failed: {status}");
+    Err(match status.as_u16() {
+        400 => E::InvalidArgument(msg),
+        429 => E::ResourceExhausted {
+            cause: ResourceExhaustedCause::SystemOverloaded,
+            scope: ResourceExhaustedScope::System,
+            msg,
+        },
+        _ => E::Unavailable(msg),
+    })
+}
+
+/// The field types of Go's `buildMappingBody`.
+fn mapping(fields: &TypeMap) -> serde_json::Value {
+    let properties: serde_json::Map<_, _> = fields
+        .iter()
+        .filter_map(|(name, value_type)| {
+            let field = match value_type {
+                IndexedValueType::Text => json!({"type": "text"}),
+                IndexedValueType::Keyword | IndexedValueType::KeywordList => {
+                    json!({"type": "keyword"})
+                }
+                IndexedValueType::Int => json!({"type": "long"}),
+                IndexedValueType::Double => {
+                    json!({"type": "scaled_float", "scaling_factor": 10000})
+                }
+                IndexedValueType::Bool => json!({"type": "boolean"}),
+                IndexedValueType::Datetime => json!({"type": "date_nanos"}),
+                IndexedValueType::Unspecified => return None,
+            };
+            Some((name.clone(), field))
+        })
+        .collect();
+    json!({"properties": properties})
 }

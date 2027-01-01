@@ -20,16 +20,17 @@
 //! `tokio::task::spawn_blocking` and threads do not have the headers either. Read what is needed
 //! before starting them.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use temporal_proto::temporal::api::common::v1::Principal;
-use tokio::task::JoinHandle;
+use tokio::{task::JoinHandle, time::Instant};
 use tonic::metadata::MetadataMap;
 
 use super::{CallerInfo, propagate, set_principal};
 
 tokio::task_local! {
     static CURRENT: Arc<MetadataMap>;
+    static DEADLINE: Option<Instant>;
 }
 
 /// The headers of the current request. Empty outside of any scope.
@@ -45,12 +46,51 @@ pub fn current_caller() -> CallerInfo {
         .unwrap_or_default()
 }
 
-/// Runs `future` for a request with these headers. They replace those of an outer scope.
+/// When the client of the current request stops waiting (`ctx.Deadline`).
+pub fn deadline() -> Option<Instant> {
+    DEADLINE.try_with(|deadline| *deadline).ok().flatten()
+}
+
+/// The time that the client gives a request, from the header `grpc-timeout`.
+fn grpc_timeout(headers: &MetadataMap) -> Option<Duration> {
+    let value = headers.get("grpc-timeout")?.to_str().ok()?;
+    let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count: u64 = digits.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(count * 3600),
+        "M" => Duration::from_secs(count * 60),
+        "S" => Duration::from_secs(count),
+        "m" => Duration::from_millis(count),
+        "u" => Duration::from_micros(count),
+        "n" => Duration::from_nanos(count),
+        _ => return None,
+    })
+}
+
+/// Runs the future that `start` returns with this deadline, or none, for what [`deadline`] returns.
+/// It does not stop the future.
+pub fn with_deadline<F: Future>(
+    deadline: Option<Instant>,
+    start: impl FnOnce() -> F,
+) -> impl Future<Output = F::Output> {
+    // `scope` looks for a deadline when it is called.
+    let future = DEADLINE.sync_scope(deadline, start);
+    DEADLINE.scope(deadline, future)
+}
+
+/// Runs `future` for a request with these headers. They replace those of an outer scope, which keeps
+/// its deadline. Without one, the deadline is that of the headers, counted from now.
 pub fn scope<F: Future>(
     headers: impl Into<Arc<MetadataMap>>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    CURRENT.scope(headers.into(), future)
+    let headers = headers.into();
+    let deadline =
+        deadline().or_else(|| Instant::now().checked_add(grpc_timeout(&headers)?));
+    DEADLINE.scope(deadline, CURRENT.scope(headers, future))
 }
 
 /// Like [`scope`], for code that does not wait.
@@ -73,11 +113,11 @@ pub async fn with_principal<F: Future>(principal: Option<Principal>, future: F) 
     scope(headers, future).await
 }
 
-/// Runs `future` as `caller` and without any other header of the current request.
+/// Runs `future` as `caller` and without any other header or the deadline of the current request.
 pub async fn background<F: Future>(caller: CallerInfo, future: F) -> F::Output {
     let mut headers = MetadataMap::new();
     caller.apply(&mut headers);
-    scope(headers, future).await
+    with_deadline(None, || scope(headers, future)).await
 }
 
 /// `tokio::spawn` for work that belongs to the current request.
@@ -85,7 +125,7 @@ pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future<Output: Send + 'static> + Send + 'static,
 {
-    tokio::spawn(CURRENT.scope(current(), future))
+    tokio::spawn(with_deadline(deadline(), || scope(current(), future)))
 }
 
 /// Copies the current headers to a request to another service. Existing headers stay.
@@ -173,6 +213,37 @@ mod tests {
                 assert_eq!(get_principal(&outgoing), Some(principal));
             }),
         )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_belongs_to_the_request() {
+        let request = |timeout: &str| {
+            let mut headers = MetadataMap::new();
+            set(&mut headers, "grpc-timeout", timeout);
+            headers
+        };
+        assert_eq!(deadline(), None);
+        scope(request("3S"), async {
+            let expected = Instant::now() + Duration::from_secs(3);
+            assert_eq!(deadline(), Some(expected));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Later scopes of the request do not start the time again.
+            with_caller(caller("ns"), async {
+                assert_eq!(deadline(), Some(expected));
+                assert_eq!(spawn(async { deadline() }).await.unwrap(), Some(expected));
+            })
+            .await;
+            let system = CallerInfo::system(caller_type::PREEMPTABLE);
+            background(system, async { assert_eq!(deadline(), None) }).await;
+        })
+        .await;
+        scope(request("3x"), async { assert_eq!(deadline(), None) }).await;
+        // What the server measured on receipt takes precedence.
+        let received = Some(Instant::now());
+        with_deadline(received, || {
+            scope(request("3S"), async { assert_eq!(deadline(), received) })
+        })
         .await;
     }
 }

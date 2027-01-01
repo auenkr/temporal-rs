@@ -559,15 +559,20 @@ impl Chain {
 
         let start = tokio::time::Instant::now();
         let scope = Arc::new(metadata.clone());
-        let result = headers::scope::scope(
-            scope,
-            backoff::retry(
-                policies::FRONTEND_HANDLER,
-                ServiceError::is_handler_retryable,
-                call.deadline,
-                || target.local(request, metadata.clone(), extensions.clone()),
-            ),
-        )
+        let deadline = call
+            .deadline
+            .map(|deadline| start + clock::sub(deadline, Utc::now()).to_std());
+        let result = headers::scope::with_deadline(deadline, || {
+            headers::scope::scope(
+                scope,
+                backoff::retry(
+                    policies::FRONTEND_HANDLER,
+                    ServiceError::is_handler_retryable,
+                    call.deadline,
+                    || target.local(request, metadata.clone(), extensions.clone()),
+                ),
+            )
+        })
         .await;
         let elapsed = Duration::from(start.elapsed());
         if api::metadata(method).polling == Polling::Never && elapsed > self.slow_request.get() {

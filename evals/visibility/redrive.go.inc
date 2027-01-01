@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,28 @@ func check(err error) {
 func main() {
 	if os.Getenv("GITHUB_ACTIONS") != "true" {
 		panic("runner only")
+	}
+	switch os.Args[1] {
+	case "attributes":
+		registerAttributes(os.Args[2], os.Args[3], os.Args[4])
+		return
+	case "route":
+		count := int64(0)
+		if len(os.Args) > 4 {
+			var err error
+			count, err = strconv.ParseInt(os.Args[4], 10, 64)
+			check(err)
+		}
+		route(os.Args[2], os.Args[3], count)
+		return
+	case "divergent":
+		divergent(os.Args[2])
+		return
+	case "shadow":
+		limit, err := strconv.Atoi(os.Args[2])
+		check(err)
+		shadow(time.Duration(limit) * time.Millisecond)
+		return
 	}
 	// Queue V2 retains the last physical row even when the logical queue is empty.
 	if os.Args[1] == "untrusted" {
@@ -129,6 +152,14 @@ func main() {
 				},
 			})
 			check(err)
+			_, err = h.RespondWorkflowTaskCompleted(ctx, &history.RespondWorkflowTaskCompletedRequest{
+				NamespaceId:     "07f740a0-f6bb-4157-a30f-22063109b9e6",
+				CompleteRequest: &frontend.RespondWorkflowTaskCompletedRequest{Namespace: "local", Identity: "visibility-eval", TaskToken: task.TaskToken},
+			})
+			fmt.Printf("repeated completion code=%s message=%q\n", status.Code(err), status.Convert(err).Message())
+			if status.Code(err) != codes.NotFound {
+				panic(err)
+			}
 			delete(expected, id)
 		}
 		return
@@ -588,5 +619,125 @@ func queryFrontend(ctx context.Context, client frontend.WorkflowServiceClient, l
 			}
 		}
 		fmt.Printf("query frontend=%s populated=%t %s hits=%d target=%s\n", language, populated, query, count, doc)
+	}
+}
+
+// Replace the custom search attributes of one index in a stored ClusterMetadata row.
+func registerAttributes(row, index, list string) {
+	raw, err := hex.DecodeString(row)
+	check(err)
+	var metadata persistence.ClusterMetadata
+	check(proto.Unmarshal(raw, &metadata))
+	custom := map[string]enum.IndexedValueType{}
+	for _, field := range strings.Split(list, ",") {
+		name, kind, _ := strings.Cut(field, "=")
+		custom[name], err = enum.IndexedValueTypeFromString(kind)
+		check(err)
+	}
+	if metadata.IndexSearchAttributes == nil {
+		metadata.IndexSearchAttributes = map[string]*persistence.IndexSearchAttributes{}
+	}
+	metadata.IndexSearchAttributes[index] = &persistence.IndexSearchAttributes{CustomSearchAttributes: custom}
+	raw, err = proto.Marshal(&metadata)
+	check(err)
+	fmt.Println(hex.EncodeToString(raw))
+}
+
+// Complete one workflow task that sets EvalRoute, and EvalCount unless it is zero.
+func route(doc, value string, count int64) {
+	const ns = "07f740a0-f6bb-4157-a30f-22063109b9e6"
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer conn.Close()
+	h := history.NewHistoryServiceClient(conn)
+	wid, run, ok := strings.Cut(doc, "~")
+	if !ok {
+		panic(doc)
+	}
+	execution := &api.WorkflowExecution{WorkflowId: wid, RunId: run}
+	var state *history.DescribeMutableStateResponse
+	for {
+		state, err = h.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: ns, Execution: execution, SkipForceReload: true}, grpc.WaitForReady(true))
+		if status.Code(err) != codes.Unavailable {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	check(err)
+	info := state.DatabaseMutableState.ExecutionInfo
+	task, err := h.RecordWorkflowTaskStarted(ctx, &history.RecordWorkflowTaskStartedRequest{NamespaceId: ns, WorkflowExecution: execution, ScheduledEventId: info.WorkflowTaskScheduledEventId, Stamp: info.WorkflowTaskStamp, RequestId: "visibility-route-" + value, PollRequest: &frontend.PollWorkflowTaskQueueRequest{Namespace: "local", Identity: "visibility-eval", TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL}}})
+	check(err)
+	token, err := tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns, wid, run, task.ScheduledEventId, task.StartedEventId, task.StartedTime, task.Attempt, task.Clock, task.Version))
+	check(err)
+	fields := map[string]*api.Payload{"EvalRoute": sadefs.MustEncodeValue(value, enum.INDEXED_VALUE_TYPE_KEYWORD)}
+	if count != 0 {
+		fields["EvalCount"] = sadefs.MustEncodeValue(count, enum.INDEXED_VALUE_TYPE_INT)
+	}
+	cmd := &command.Command{CommandType: enum.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, Attributes: &command.Command_UpsertWorkflowSearchAttributesCommandAttributes{UpsertWorkflowSearchAttributesCommandAttributes: &command.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes: &api.SearchAttributes{IndexedFields: fields}}}}
+	_, err = h.RespondWorkflowTaskCompleted(ctx, &history.RespondWorkflowTaskCompletedRequest{NamespaceId: ns, CompleteRequest: &frontend.RespondWorkflowTaskCompletedRequest{Namespace: "local", Identity: "visibility-eval", TaskToken: token, ForceCreateNewWorkflowTask: true, Commands: []*command.Command{cmd}}})
+	check(err)
+}
+
+// The Frontend on its default port, once it serves.
+func serving(ctx context.Context) (frontend.WorkflowServiceClient, func() error) {
+	conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	for {
+		reply, err := health.NewHealthClient(conn).Check(ctx, &health.HealthCheckRequest{Service: "temporal.api.workflowservice.v1.WorkflowService"}, grpc.WaitForReady(true))
+		check(err)
+		if reply.Status == health.HealthCheckResponse_SERVING {
+			return frontend.NewWorkflowServiceClient(conn), conn.Close
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Print what the current read store answers, including errors, for a comparison by the caller.
+func divergent(value string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	for _, query := range []string{"EvalRoute = '" + value + "'", "EvalCount = 8", "EvalCount = '8'", "EvalRoute IS NULL", ""} {
+		time.Sleep(300 * time.Millisecond)
+		page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: query, PageSize: 10})
+		fmt.Printf("list %q %d hit code=%s message=%q\n", query, len(page.GetExecutions()), status.Code(err), status.Convert(err).Message())
+		var rows []string
+		for _, row := range page.GetExecutions() {
+			line := "  " + row.Execution.WorkflowId + "~" + row.Execution.RunId
+			for _, name := range []string{"EvalCount", "EvalRoute"} {
+				if field, ok := row.GetSearchAttributes().GetIndexedFields()[name]; ok {
+					line += fmt.Sprintf(" %s=%s type=%s", name, field.Data, field.Metadata["type"])
+				}
+			}
+			rows = append(rows, line)
+		}
+		sort.Strings(rows)
+		fmt.Println(strings.Join(rows, "\n"))
+		time.Sleep(300 * time.Millisecond)
+		total, err := client.CountWorkflowExecutions(ctx, &frontend.CountWorkflowExecutionsRequest{Namespace: "local", Query: query})
+		fmt.Printf("count %q %d code=%s message=%q\n", query, total.GetCount(), status.Code(err), status.Convert(err).Message())
+	}
+}
+
+// One list whose shadow copy the fixture holds. The reply must not wait for it.
+func shadow(limit time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	call := context.Background()
+	if limit > 0 {
+		var stop context.CancelFunc
+		call, stop = context.WithTimeout(call, limit)
+		defer stop()
+	}
+	start := time.Now()
+	_, err := client.ListWorkflowExecutions(call, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: "ExecutionStatus = 'Running'", PageSize: 10})
+	check(err)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		panic(fmt.Sprintf("the main read waited %s", elapsed))
 	}
 }

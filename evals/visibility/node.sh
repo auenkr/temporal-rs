@@ -74,12 +74,19 @@ pg_history() {
 }
 cp evals/visibility/dual.go.inc go/common/persistence/visibility/dual_eval_test.go
 (cd go && go test -timeout 60s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
-  -run '^TestHistoryDual(Replay|Errors)$' ./common/persistence/visibility | tee ../results/dual-go.log)
+  -run '^TestHistoryDual(Replay|Errors|LiveMode|ShadowDeadlines)$' ./common/persistence/visibility | tee ../results/dual-go.log)
 grep -F 'PASS: TestHistoryDualReplay' results/dual-go.log
 grep '^dual-case ' results/dual-go.log >results/dual-go.txt
 grep '^dual-case ' results/dual-rust.log >results/dual-rust.txt
 test "$(wc -l <results/dual-go.txt)" -eq 8
 diff -u results/dual-go.txt results/dual-rust.txt
+for trace in mode:7 shadow:5; do
+  for language in go rust; do
+    grep "^${trace%:*}-case " results/dual-$language.log >results/${trace%:*}-$language.txt
+  done
+  test "$(wc -l <results/${trace%:*}-go.txt)" -eq "${trace#*:}"
+  diff -u results/${trace%:*}-{go,rust}.txt
+done
 pg_history -c 'CREATE DATABASE visibility_eval'
 pg_primary() {
   PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d visibility_eval "$@"
