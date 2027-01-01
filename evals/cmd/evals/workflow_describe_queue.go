@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -38,6 +39,11 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 		}
 		if err := compareQueueModes(ctx, ns, goAPI, rustAPI, owner, oracle); err != nil {
 			return err
+		}
+		if os.Getenv("EVALS_POPULATED_QUEUE") == "true" {
+			if err := populatedQueue(ctx, ns, owner, goAPI, rustAPI); err != nil {
+				return fmt.Errorf("%s Matching: %w", owner, err)
+			}
 		}
 	}
 	return nil
