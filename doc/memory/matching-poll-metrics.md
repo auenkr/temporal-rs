@@ -481,3 +481,49 @@ four empty initial polls and recovered on retry. No Rust divergence was
 confirmed. No persisted top-key counters were present at rejoin, so nonempty
 counter restoration remains unverified. This checks pass allocation and
 cleanup for three weights, not long-term throughput shares or abrupt loss.
+
+### Restoring persisted fairness counters, January 1, 2027
+
+[Focused run 53070218823](https://github.com/auenkr/temporal-rs/actions/runs/53070218823)
+passed at `e05d1caea9d11081f8f40c0f3eb0f1dd56ee04fe` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_counter_restore`.
+Only this mode uses Rust → Rust for the Rust/Rust pair, covering all four
+root transitions. A fresh private queue and database were used per pair.
+
+Pinned Go `fair_task_writer.go` and Rust `backlog/writer.rs` sample the
+counter after a write when the one-minute timer with 10% jitter has elapsed.
+Wait 68 seconds after submitting 23 workflows and submit the 24th to trigger
+sampling. Keep the normal checkpoint and deletion settings. Read PostgreSQL
+`task_queues_v2` subqueue-zero `TopKFairnessCounts` after graceful shutdown,
+before starting the next owner, and again after rejoin. Both snapshots in
+all four trials held exactly the three per-key maxima from `tasks_v2` with
+zero fair ack. No counters were injected. After 20 receipts the completed
+prefix reached (4000, 23). The five new rows matched the pinned Go pass rule.
+
+| Key | Weight | Stored counter | Refill passes |
+| --- | ---: | ---: | --- |
+| amber | 1 | 8000 | 9000 |
+| blue | 2 | 4000 | 4500 |
+| cyan | 4 | 2000 | 4000 |
+| delta | 1 | absent | 4000, 5000 |
+
+Amber and blue distinguish restoration from reset. Fresh delta starts at the
+completed prefix despite sharing amber's weight. Cyan's prior pass plus its
+stride falls below the prefix, so its refill alone cannot prove restoration.
+
+| Root transition | Surviving child | Empty first polls | Ack at stop and restart |
+| --- | --- | ---: | --- |
+| Go → Go | Go | 4 | (9000, 200001) |
+| Go → Rust | Rust | 4 | (9000, 100001) |
+| Rust → Go | Go | 4 | (9000, 100001) |
+| Rust → Rust | Rust | 0 | (9000, 200001) |
+
+All polls met the five-second deadline. Three handovers needed retries after
+empty successful replies, including one with a Rust child. All 116 workflows
+had exact receipts and one schedule, start, task completion and workflow
+completion. The first deletion left four original rows and four refill rows
+per trial. Every pending row survived. Both task tables emptied and all
+restarted roots reported zero backlog and drained readers. No Rust divergence
+was confirmed. One trial per transition does not establish a latency rate.
+Counter eviction above the default 100-key map limit, abrupt loss, and other
+storage engines remain outside this PostgreSQL comparison.
