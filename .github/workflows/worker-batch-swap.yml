@@ -1,11 +1,8 @@
 name: Live System Worker batch checkpoint takeover
 on:
-  workflow_dispatch:
-    inputs:
-      standard_worker:
-        description: Exercise the isolated Worker without the worker-batch feature
-        type: boolean
-        default: false
+  push:
+    branches: [wip/jan01-recreate-0bee82369]
+    paths: [.github/workflows/worker-batch-swap.yml]
 permissions:
   contents: read
 jobs:
@@ -27,7 +24,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      STANDARD_WORKER_TEST: ${{ inputs.standard_worker && '1' || '0' }}
+      STANDARD_WORKER_TEST: "1"
       SQL_HOST: 127.0.0.1
       SQL_PORT: "5432"
       SQL_USER: temporal
@@ -94,6 +91,9 @@ jobs:
           BATCH_FIRST_WRITER: "1"
         run: |
           set -euo pipefail
+          cp worker/testdata/recreate_test.go cmd/evals/recreate_test.go
+          gofmt -d cmd/evals/recreate_test.go | tee "$RUNNER_TEMP/recreate.patch"
+          test ! -s "$RUNNER_TEMP/recreate.patch"
           test -z "$(gofmt -l worker/testdata/worker_cli_test.go worker/testdata/batch_gate.go)"
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
@@ -105,8 +105,9 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
-          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 12m -run '^(TestBatchWorkerSwap|TestIsolatedWorkerScopes)$' ./cmd/evals | tee "$RUNNER_TEMP/swap.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 12m -run '^(TestWorkerNamespaceRecreation|TestBatchWorkerSwap|TestIsolatedWorkerScopes)$' ./cmd/evals | tee "$RUNNER_TEMP/swap.log"
           if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
+            grep -F "recreation identities=3 stale=denied fresh=rust,go duplicate=0 skipped=0" "$RUNNER_TEMP/swap.log"
             grep -F "disabled=1 resumed=1 outside=0" "$RUNNER_TEMP/swap.log"
             grep -F "isolated scopes targets=10 duplicate=0 skipped=0 drains=4" "$RUNNER_TEMP/swap.log"
           fi
