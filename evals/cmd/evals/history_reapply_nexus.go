@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
@@ -21,6 +28,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -53,12 +61,90 @@ func missingNexusEndpoint(ctx context.Context, client wf.WorkflowServiceClient, 
 	return nil
 }
 
+func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster, name, sourceID, worker string) error {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return err
+	}
+	public, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "fixture", Algorithm: "RS256", Use: "sig"}}})
+	if err != nil {
+		return err
+	}
+	keys := filepath.Join(os.Getenv("RESULTS"), "fixture-jwks.json")
+	if err := os.WriteFile(keys, public, 0600); err != nil {
+		return err
+	}
+	defer os.Remove(keys)
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"sub": "fixture", "permissions": []string{"temporal-system:admin"}, "exp": time.Now().Add(5 * time.Minute).Unix(),
+	})
+	token.Header["kid"] = "fixture"
+	signed, err := token.SignedString(key)
+	if err != nil {
+		return err
+	}
+	admin := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+signed)
+	original := active.env
+	active.env = append(active.env, "TEMPORAL_AUTH_AUTHORIZER=default", "TEMPORAL_AUTH_CLAIM_MAPPER=default", "TEMPORAL_JWT_KEY_SOURCE1=file://"+keys)
+	frontend := func(call context.Context, label string) error {
+		if err := stopRestoreServer(active.frontend); err != nil {
+			return err
+		}
+		active.frontend, err = active.launch(ctx, os.Getenv("GO_SERVER"), label, "frontend")
+		if err != nil {
+			return err
+		}
+		return active.ready(call)
+	}
+	if err := frontend(admin, "policy"); err != nil {
+		return err
+	}
+	for _, owner := range []string{"GO_SERVER", "RUST_SERVER", "restore"} {
+		if owner != "GO_SERVER" {
+			binary := os.Getenv(owner)
+			if owner == "restore" {
+				active.env = original
+				binary = os.Getenv("GO_SERVER")
+				if err := frontend(ctx, "restored"); err != nil {
+					return err
+				}
+			}
+			if err := stopRestoreServer(active.peers[0]); err != nil {
+				return err
+			}
+			active.peers[0], err = active.launch(ctx, binary, "policy-"+owner, "history")
+			if err != nil {
+				return err
+			}
+			if owner == "restore" {
+				return active.ready(ctx)
+			}
+		}
+		if err := nexusDelivery(admin, active, db, name, sourceID, worker, "deny-"+owner, false, true); err != nil {
+			return fmt.Errorf("policy %s: %w", owner, err)
+		}
+	}
+	return nil
+}
+
 func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, sourceID, workerName, target string, buffered, synchronous bool) error {
 	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
 	defer cancel()
 	client := active.workflow
 	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
 	endpoint := worker.TaskQueue.Name
+	cross := workerName
+	move := os.Getenv("REAPPLY_NEXUS_POLICY") == "true" && name != cross && !buffered && !synchronous
+	hold := filepath.Join(os.Getenv("RESULTS"), "lookup.hold")
+	seen := filepath.Join(os.Getenv("RESULTS"), "lookup.seen")
+	if move {
+		workerName = name
+		if err := os.WriteFile(hold, nil, 0600); err != nil {
+			return err
+		}
+		defer os.Remove(hold)
+		defer os.Remove(seen)
+	}
 	created, err := operator.NewOperatorServiceClient(active.conn).CreateNexusEndpoint(ctx, &operator.CreateNexusEndpointRequest{
 		Spec: &nexus.EndpointSpec{Name: endpoint, Target: &nexus.EndpointTarget{Variant: &nexus.EndpointTarget_Worker_{
 			Worker: &nexus.EndpointTarget_Worker{Namespace: workerName, TaskQueue: endpoint},
@@ -66,6 +152,22 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 	})
 	if err != nil {
 		return err
+	}
+	versionID := created.Endpoint.Version
+	retarget := func(ns string) error {
+		next := smokeStartRequest(ns)
+		resp, err := operator.NewOperatorServiceClient(active.conn).UpdateNexusEndpoint(ctx, &operator.UpdateNexusEndpointRequest{
+			Id: created.Endpoint.Id, Version: versionID,
+			Spec: &nexus.EndpointSpec{Name: endpoint, Target: &nexus.EndpointTarget{Variant: &nexus.EndpointTarget_Worker_{
+				Worker: &nexus.EndpointTarget_Worker{Namespace: ns, TaskQueue: next.TaskQueue.Name},
+			}}},
+		})
+		if err != nil || resp.GetEndpoint().GetId() != created.Endpoint.Id || resp.Endpoint.Version <= versionID {
+			return fmt.Errorf("retarget to %s: %v %v", ns, resp, err)
+		}
+		versionID, workerName, worker = resp.Endpoint.Version, ns, next
+		time.Sleep(500 * time.Millisecond)
+		return nil
 	}
 	started, err := client.StartWorkflowExecution(ctx, start)
 	if err != nil {
@@ -95,7 +197,8 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return fmt.Errorf("schedule: %w", err)
 	}
 	before, err := fullLocalHistory(ctx, client, name, run)
-	if err != nil || len(before.GetEvents()) != 5 {
+	deny := strings.HasPrefix(target, "deny-")
+	if err != nil || len(before.GetEvents()) < 5 || (!deny && len(before.Events) != 5) {
 		return fmt.Errorf("schedule history %v: %v", before, err)
 	}
 	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
@@ -103,6 +206,45 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return fmt.Errorf("schedule linkage %v", scheduled)
 	}
 	fmt.Printf("Nexus scheduled request=%s\n", scheduled.RequestId)
+	if deny {
+		call, stop := context.WithTimeout(ctx, 20*time.Second)
+		window := time.AfterFunc(3*time.Second, stop)
+		wrong, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		early := window.Stop()
+		stop()
+		if early || ctx.Err() != nil || (err != nil && status.Code(err) != codes.Canceled) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
+			return fmt.Errorf("denied worker poll %v: %v", wrong, err)
+		}
+		h, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || len(h.GetEvents()) != 7 {
+			return fmt.Errorf("denial history %v: %v", h, err)
+		}
+		failed := h.Events[5].GetNexusOperationFailedEventAttributes()
+		cause := failed.GetFailure().GetCause()
+		if failed.GetScheduledEventId() != 5 || failed.GetRequestId() != scheduled.RequestId || cause.GetNexusHandlerFailureInfo().GetType() != "UNAUTHORIZED" || cause.GetMessage() != "permission denied" || h.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+			return fmt.Errorf("unexpected denial %v", failed)
+		}
+		fmt.Printf("Nexus denial verified %s %v\n", target, cause)
+		return nil
+	}
+	if move {
+		until := time.Now().Add(4 * time.Second)
+		for {
+			if _, err := os.Stat(seen); err == nil {
+				break
+			}
+			if time.Now().After(until) {
+				return fmt.Errorf("lookup barrier missed")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := retarget(cross); err != nil {
+			return err
+		}
+		if err := os.Remove(hold); err != nil {
+			return err
+		}
+	}
 	if workerName != name {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		window := time.AfterFunc(2*time.Second, stop)
@@ -124,8 +266,14 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
 	}
 	retry := func(job *wf.PollNexusTaskQueueResponse) error {
+		previous := workerName
+		if move {
+			if err := retarget(name); err != nil {
+				return err
+			}
+		}
 		_, err := client.RespondNexusTaskFailed(ctx, &wf.RespondNexusTaskFailedRequest{
-			Namespace: workerName, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Namespace: previous, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
 		})
 		return err
@@ -223,6 +371,11 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 			return fmt.Errorf("buffer completion: %w", err)
 		}
 	}
+	if move {
+		if err := retarget(cross); err != nil {
+			return err
+		}
+	}
 	if err := complete(&command.Command{CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &command.Command_RequestCancelNexusOperationCommandAttributes{
 		RequestCancelNexusOperationCommandAttributes: &command.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: 5},
 	}}); err != nil {
@@ -284,6 +437,9 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 	after, err := fullLocalHistory(ctx, client, name, run)
 	if err != nil || !proto.Equal(final, after) {
 		return fmt.Errorf("duplicate changed history: %v", err)
+	}
+	if move {
+		fmt.Printf("Nexus retarget verified target=%s version=%d\n", target, versionID)
 	}
 	fmt.Printf("Nexus delivery verified target=%s buffered=%t events=%d\n", target, buffered, len(final.Events))
 	return nil

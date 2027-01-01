@@ -324,6 +324,11 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				}
 			}
 		}
+		if os.Getenv("REAPPLY_NEXUS_POLICY") == "true" {
+			if err := nexusPolicy(ctx, active, db, name, ns, workers[1]); err != nil {
+				return err
+			}
+		}
 	}
 	if os.Getenv("REAPPLY_EXTERNAL_RESET") == "true" {
 		if mode != "sender" || active.address != "127.0.0.1:7233" {

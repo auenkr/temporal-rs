@@ -40,7 +40,7 @@ on:
       nexus_rejections:
         type: choice
         description: Compare Nexus command failures, optionally with worker delivery
-        options: ['false', 'true', delivery, delivery-cross]
+        options: ['false', 'true', delivery, delivery-cross, delivery-policy]
         default: 'false'
       child_pre:
         type: boolean
@@ -149,7 +149,8 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_NEXUS_REJECTIONS: ${{ inputs.nexus_rejections == 'true' || startsWith(inputs.nexus_rejections, 'delivery') }}
       REAPPLY_NEXUS_DELIVERY: ${{ startsWith(inputs.nexus_rejections, 'delivery') }}
-      REAPPLY_NEXUS_CROSS: ${{ inputs.nexus_rejections == 'delivery-cross' }}
+      REAPPLY_NEXUS_CROSS: ${{ inputs.nexus_rejections == 'delivery-cross' || inputs.nexus_rejections == 'delivery-policy' }}
+      REAPPLY_NEXUS_POLICY: ${{ inputs.nexus_rejections == 'delivery-policy' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
       REAPPLY_EXTERNAL_RESET: ${{ inputs.external_reset && 'true' || 'false' }}
@@ -187,6 +188,10 @@ jobs:
             test -z "$(gofmt -d evals/cmd/evals/history_reapply_nexus.go | tee /dev/stderr)"
           fi
           flags=()
+          if [[ "$REAPPLY_NEXUS_POLICY" == true ]]; then
+            python3 evals/scripts/nexus-before-lookup.py go
+            flags+=("-overlay=$RESULTS/nexus-overlay.json")
+          fi
           if [[ "$REAPPLY_CHILD_PRE" == true ]]; then
             [[ "$REAPPLY_CHILD_NETWORK" == false && "$REAPPLY_CHILD_CRASH" == false && "$REAPPLY_CHILD_TARGETED" == false && "$REAPPLY_CHILD_AUTO" == false ]] || exit 1
             python3 evals/scripts/child-pre-transfer.py
@@ -215,7 +220,13 @@ jobs:
           if [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
             rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/engine/{commands,machines,workflow_task_completion}.rs crates/temporal-history/src/workflow/mutable_state/machines.rs crates/temporal-server/src/services/history/{background,nexus_cancel}.rs
           fi
+          if [[ "$REAPPLY_NEXUS_POLICY" == true ]]; then
+            python3 ../evals/scripts/nexus-before-lookup.py rust
+          fi
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$REAPPLY_NEXUS_POLICY" == true ]]; then
+            git restore crates/temporal-server/src/services/history/nexus_cancel.rs
+          fi
           if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
             rustfmt --edition 2024 --check crates/temporal-history/src/engine/commands.rs
           fi
