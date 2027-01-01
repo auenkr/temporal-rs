@@ -1,0 +1,60 @@
+"""Extend the isolated paged fixture with Go -> Rust -> Go handoffs."""
+from checkpoint_ambiguity import edit, launcher, main, os, Path
+
+assert os.environ['PAGED_HISTORY'] == 'true'
+edit(launcher, 'return check("reconciled")', '''if err:=check("reconciled");err!=nil{return err}
+        if err:=c.SwapQuotaFrontend(ctx,cluster.Go);err!=nil{return err}
+        impl["frontend"]=cluster.Go
+        if err:=check("returned");err!=nil{return err}
+        last:=exec.CommandContext(ctx,"../bin/sdk-canary",ns,dir)
+        last.Env=[]string{"GITHUB_ACTIONS=true","READ_TERMINAL=true","RESUME_RUST=true"}
+        last.Stdout,last.Stderr=os.Stdout,os.Stderr
+        if err:=last.Run();err!=nil{return err}
+        return check("finished")''')
+edit(main, '"sync/atomic"', '"sync/atomic"\n    "crypto/sha256"')
+edit(main, 'raw,err:=os.ReadFile(filepath.Join(dir,"runs.json"))', '''
+        if os.Getenv("RESUME_RUST")=="true" {
+            return resumeOriginal(ctx,c,ns,dir,fixture,"rust","go")
+        }
+        raw,err:=os.ReadFile(filepath.Join(dir,"runs.json"))''')
+# Reuse the same checked event loop for both stages. A producer must stop
+# at the first interrupted continuation, before the next RPC is forwarded.
+pages = Path(__file__).with_name('checkpoint_pages.go.inc').read_text()
+start = pages.index('req:=')
+loop = pages.index('for page:=')
+resume = pages.index('    resp,err:=')
+producer = pages[:resume].replace('        blocked.Store(false)', '''
+        blocked.Store(false)
+        source:="rust"
+        if os.Getenv("GO_READER")=="true" {source="go"}
+        if err:=os.WriteFile(filepath.Join(dir,"."+source+"-cursor"),req.NextPageToken,0600);err!=nil{return err}
+        if err:=write(out,"issued.json",fmt.Sprintf("%x",sha256.Sum256(req.NextPageToken)));err!=nil{return err}
+        break''')
+producer += pages[resume:pages.index('if len(req.NextPageToken)>0')]
+producer += '''if !hit.Load() || len(ends)!=1 || ends[0]==0{return fmt.Errorf("missing interrupted first page")}
+if os.Getenv("GO_READER")!="true" {
+    if err:=resumeOriginal(ctx,c,ns,dir,fixture,"go","rust");err!=nil{return err}
+}
+'''
+edit(main, pages, producer)
+helper = '''
+func resumeOriginal(ctx context.Context,c client.Client,ns,dir string,fixture map[string]string,source,destination string)error{
+    id,name:=fixture["original"],fixture["name"]
+    out:=filepath.Join(dir,source+"-status")
+''' + pages[start:loop] + '''
+    path:=filepath.Join(dir,"."+source+"-cursor")
+    token,err:=os.ReadFile(path);if err!=nil{return err}
+    if len(token)==0{return fmt.Errorf("empty imported continuation")}
+    if err:=os.Remove(path);err!=nil{return err}
+    prefix,err:=os.ReadFile(filepath.Join(out,"partial.json"));if err!=nil{return err}
+    if err:=protojson.Unmarshal(prefix,full);err!=nil{return err}
+    ends=append(ends,len(full.Events))
+    req.NextPageToken=token
+    if err:=write(out,"consumed.json",map[string]string{"frontend":destination,"digest":fmt.Sprintf("%x",sha256.Sum256(token))});err!=nil{return err}
+    for page:=2;page<=64;page++ {
+''' + pages[resume:].replace(' || !hit.Load()', '') + '''
+    return nil
+}
+'''
+with (Path('producer/evals') / main).open('a') as target:
+    target.write(helper)
