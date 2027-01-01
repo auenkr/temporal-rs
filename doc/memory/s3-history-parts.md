@@ -354,3 +354,43 @@ After deletion both Frontends returned pages of 4, 2 and 1 events and each
 resumed both version 11 cursors from the other reader. No service or default
 change was needed. The outage targets verification of an existing final
 object and does not cover a bucket-wide outage or an isolated GET failure.
+
+## Matched final HEAD retry pacing
+
+The earlier 10, 33 and 5 counts included variable RPC and SQL wait times.
+Start a 30-second monotonic outage at the first replacement HEAD2, sample
+SkipArchival halfway through, and check the task and retention sequence again
+at 29 seconds. Group HEAD2 requests by HEAD0 boundaries to separate SDK retries
+from queue resubmissions. Go checks HEAD0 HEAD1 HEAD2. Rust additionally
+GETs the existing parts after each successful HEAD for content validation.
+All injected 503s were HEAD2. Both queues use a 10-attempt direct resubmission
+threshold and normal backoff starting at 1s with coefficient 1.1 and cap 3m.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53068741576)
+at be1584267 showed both Rust replacements exhausting the first three probes
+in 55–72ms. Go took 1.616–4.200s. Both allowed three attempts per pass.
+Pinned Go 6f1263af4 (aws-sdk-go-v2 1.43.4) uses full jitter with windows of
+2s then 4s. Smithy 1.10.1 RetrySpec v2.1 uses a 50ms non-throttling base.
+[General initial_backoff alone](https://github.com/auenkr/temporal-rs/actions/runs/53070588506)
+left Rust at 54 failures each because the merged spec supplies that base.
+Override only the History HEAD non-throttling base to 2s. RetrySpec is an
+SDK-internal public type. Recheck its merge semantics on dependency upgrades.
+The eval requires at least six within-pass gaps and two over 250ms to catch
+sustained fast retries while allowing individual near-zero jitter draws.
+
+[Verified run](https://github.com/auenkr/temporal-rs/actions/runs/53072404713)
+at ea6b59c20 passed all 17 sequential cases. Counts vary with jitter.
+
+| First → replacement | Baseline 503s | Fixed 503s | First HEAD2 success after restoration |
+| --- | ---: | ---: | ---: |
+| Go → Go | 32 | 32 | 1.490s |
+| Go → Rust | 54 | 33 | 2.237s |
+| Rust → Go | 23 | 28 | 0.677s |
+| Rust → Rust | 54 | 31 | 1.116s |
+
+All four kept the same task and live events without a retention attempt,
+preserved all three objects with zero recovery PUTs, and returned seven
+archived events after deletion. Both Frontends resumed both version 11
+cursors in each case. This covers loopback fake S3 and graceful sequential
+History replacements after Go replication. It does not characterize other
+operations, throttling responses or live cloud behavior.
