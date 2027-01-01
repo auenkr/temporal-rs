@@ -65,25 +65,31 @@ func main() {
 		}
 		return
 	}
-	if os.Args[1]=="poll" {
-        ctx,cancel:=context.WithTimeout(context.Background(),45*time.Second);defer cancel()
-        conn,err:=grpc.NewClient("127.0.0.1:7235",grpc.WithTransportCredentials(insecure.NewCredentials()));check(err);defer conn.Close()
-        client:=matching.NewMatchingServiceClient(conn)
-        expected:=map[string]bool{os.Args[2]:true,os.Args[3]:true}
-        for len(expected)>0 {
-            task,err:=client.PollWorkflowTaskQueue(ctx,&matching.PollWorkflowTaskQueueRequest{
-                NamespaceId:"07f740a0-f6bb-4157-a30f-22063109b9e6",PollerId:"visibility-single-poller",
-                PollRequest:&frontend.PollWorkflowTaskQueueRequest{Namespace:"local",Identity:"visibility-eval",TaskQueue:&tq.TaskQueue{Name:"visibility-matching-probe",Kind:enum.TASK_QUEUE_KIND_NORMAL}},
-            });check(err)
-            execution:=task.GetWorkflowExecution()
-            id:=execution.GetWorkflowId()+"~"+execution.GetRunId()
-            if !expected[id] || len(task.TaskToken)==0 || task.StartedEventId<=2 {panic(fmt.Sprintf("unexpected poll %s event=%d",id,task.StartedEventId))}
-            fmt.Printf("Matching poll delivered %s started=%d\n",id,task.StartedEventId)
-            delete(expected,id)
-        }
-        return
-    }
-    if os.Args[1] == "matching" {
+	if os.Args[1] == "poll" {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		defer conn.Close()
+		client := matching.NewMatchingServiceClient(conn)
+		expected := map[string]bool{os.Args[2]: true, os.Args[3]: true}
+		for len(expected) > 0 {
+			task, err := client.PollWorkflowTaskQueue(ctx, &matching.PollWorkflowTaskQueueRequest{
+				NamespaceId: "07f740a0-f6bb-4157-a30f-22063109b9e6", PollerId: "visibility-single-poller",
+				PollRequest: &frontend.PollWorkflowTaskQueueRequest{Namespace: "local", Identity: "visibility-eval", TaskQueue: &tq.TaskQueue{Name: "visibility-matching-probe", Kind: enum.TASK_QUEUE_KIND_NORMAL}},
+			})
+			check(err)
+			execution := task.GetWorkflowExecution()
+			id := execution.GetWorkflowId() + "~" + execution.GetRunId()
+			if !expected[id] || len(task.TaskToken) == 0 || task.StartedEventId <= 2 {
+				panic(fmt.Sprintf("unexpected poll %s event=%d", id, task.StartedEventId))
+			}
+			fmt.Printf("Matching poll delivered %s started=%d\n", id, task.StartedEventId)
+			delete(expected, id)
+		}
+		return
+	}
+	if os.Args[1] == "matching" {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
 		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -472,13 +478,18 @@ func queryUpdate(ctx context.Context, client frontend.WorkflowServiceClient, ind
 	}
 	removal := strings.Contains(index, "_lost_live_remove_")
 	if removal {
-        refresh,err:=http.NewRequestWithContext(ctx,"POST","http://127.0.0.1:19202/"+index+"/_refresh",nil);check(err)
-        reply,err:=http.DefaultClient.Do(refresh);check(err);reply.Body.Close()
-        if reply.StatusCode!=200 {panic(reply.Status)}
-    }
-    queryFrontend(ctx,client,"go",doc,removal,populated)
-    if removal {
-        conn, err := grpc.NewClient("127.0.0.1:17233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		refresh, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:19202/"+index+"/_refresh", nil)
+		check(err)
+		reply, err := http.DefaultClient.Do(refresh)
+		check(err)
+		reply.Body.Close()
+		if reply.StatusCode != 200 {
+			panic(reply.Status)
+		}
+	}
+	queryFrontend(ctx, client, "go", doc, removal, populated)
+	if removal {
+		conn, err := grpc.NewClient("127.0.0.1:17233", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		check(err)
 		defer conn.Close()
 		queryFrontend(ctx, frontend.NewWorkflowServiceClient(conn), "rust", doc, true, populated)

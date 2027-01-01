@@ -68,18 +68,26 @@ impl HttpBulkTransport {
         others: impl IntoIterator<Item = Url>,
         gzip: bool,
     ) -> Self {
-        Self::with_clients((client.clone(),first),others.into_iter().map(|url|(client.clone(),url)),gzip)
+        Self::with_clients(
+            (client.clone(), first),
+            others.into_iter().map(|url| (client.clone(), url)),
+            gzip,
+        )
     }
 
-    pub(crate) fn with_clients(first:(Client,Url),others:impl IntoIterator<Item=(Client,Url)>,gzip:bool)->Self {
+    pub(crate) fn with_clients(
+        first: (Client, Url),
+        others: impl IntoIterator<Item = (Client, Url)>,
+        gzip: bool,
+    ) -> Self {
         let endpoints = std::iter::once(first)
             .chain(others)
-            .map(|(client,mut base)| {
+            .map(|(client, mut base)| {
                 let path = format!("{}/_bulk", base.path().trim_end_matches('/'));
                 base.set_path(&path);
                 base.set_query(None);
                 base.set_fragment(None);
-                (client,base)
+                (client, base)
             })
             .collect();
         Self {
@@ -112,8 +120,9 @@ impl HttpBulkTransport {
         loop {
             let endpoint = self.endpoint(previous);
             previous = Some(endpoint);
-            let (client,url)=&self.endpoints[endpoint];
-            let mut request = client.post(url.clone())
+            let (client, url) = &self.endpoints[endpoint];
+            let mut request = client
+                .post(url.clone())
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .body(body.to_vec());
             if let Some((user, password)) = &self.auth {
@@ -195,8 +204,8 @@ impl HttpBulkTransport {
         let response = loop {
             let endpoint = self.endpoint(previous);
             previous = Some(endpoint);
-            let (client,base)=&self.endpoints[endpoint];
-            let mut url=base.clone();
+            let (client, base) = &self.endpoints[endpoint];
+            let mut url = base.clone();
             url.path_segments_mut()
                 .map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
                 .pop()

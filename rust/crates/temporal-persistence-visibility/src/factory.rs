@@ -221,8 +221,11 @@ async fn elasticsearch_manager(
     let client = builder.build().map_err(|e| e.to_string())?;
     Ok((client,url))
     };
-    let endpoint=transport(first)?;
-    let others=rest.iter().map(transport).collect::<std::result::Result<Vec<_>,_>>()?;
+    let endpoint = transport(first)?;
+    let others = rest
+        .iter()
+        .map(transport)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let http = HttpBulkTransport::with_clients(endpoint, others, !es.disable_gzip)
         .basic_auth(es.username.clone(), es.password.clone());
     let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
