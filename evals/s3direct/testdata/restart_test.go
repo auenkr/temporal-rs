@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +40,9 @@ import (
 
 func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
-	final := os.Getenv("ARCHIVE_MODE") == "final" || outage
+	transient := os.Getenv("ARCHIVE_MODE") == "transient"
+	verification := os.Getenv("ARCHIVE_MODE") == "verify"
+	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
@@ -84,6 +87,16 @@ func TestS3DirectRestart(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	first, second := os.Getenv("FIRST"), os.Getenv("SECOND")
+	// Go trusts an existing key. Rust also checks the stored body against
+	// live history, so fail only that GET and let all of its HEADs succeed.
+	verifyMethod := "HEAD"
+	if second == cluster.Rust {
+		verifyMethod = "GET"
+	}
+	var verifying bool
+	var verifyTimes []time.Time
+	ready := make(chan struct{})
+	release := make(chan struct{})
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	var trace, puts []string
@@ -96,6 +109,9 @@ func TestS3DirectRestart(t *testing.T) {
 	var attemptsInGroup int
 	var lastHead time.Time
 	var retryGaps []time.Duration
+	var probeReads bool
+	probeTimes := map[string][]time.Time{}
+	payloads := map[string][]byte{}
 	started := make(chan time.Time, 1)
 	held := make(chan struct{})
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +134,56 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		index := filepath.Base(key)
 		mu.Lock()
+		if verifying && index == "2" && r.Method == verifyMethod {
+			verifyTimes = append(verifyTimes, time.Now())
+			// Exhaust the first pass. On the next pass fail twice, then
+			// hold the successful response until we inspect durable state.
+			if len(verifyTimes) <= 5 {
+				trace = append(trace, r.Method+index+"-503")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+				return
+			}
+			verifying = false
+			mu.Unlock()
+			close(ready)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				t.Error("verification canceled before release")
+				return
+			}
+			mu.Lock()
+		}
+		var upload []byte
+		if r.Method == "PUT" {
+			var err error
+			upload, err = io.ReadAll(r.Body)
+			if err != nil {
+				mu.Unlock()
+				w.WriteHeader(400)
+				return
+			}
+		}
+		if transient && (r.Method == "PUT" || (probeReads && r.Method == "GET")) {
+			op := r.Method + index
+			probeTimes[op] = append(probeTimes[op], time.Now())
+			if r.Method == "PUT" {
+				if previous, ok := payloads[key]; ok && !bytes.Equal(previous, upload) {
+					t.Errorf("%s changed payload on retry", op)
+				}
+				payloads[key] = upload
+			}
+			if len(probeTimes[op]) <= 2 {
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+				return
+			}
+		}
 		if measuring {
 			now := time.Now()
 			if outageStart.IsZero() && index == "2" && r.Method == "HEAD" {
@@ -160,13 +226,7 @@ func TestS3DirectRestart(t *testing.T) {
 				w.WriteHeader(409)
 				return
 			}
-			data, err := io.ReadAll(r.Body)
-			if err != nil {
-				mu.Unlock()
-				w.WriteHeader(400)
-				return
-			}
-			objects[key] = data
+			objects[key] = upload
 			mu.Unlock()
 			if index == fmt.Sprint(heldIndex) {
 				close(held)
@@ -185,6 +245,8 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 	}))
 	defer store.Close()
+	releaseVerification := sync.OnceFunc(func() { close(release) })
+	defer releaseVerification()
 	defer func() {
 		mu.Lock()
 		defer mu.Unlock()
@@ -497,6 +559,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	t.Logf("task %s survived %s shutdown with execution and no retention attempt", task, first)
 	mu.Lock()
 	measuring = outage
+	verifying = verification
 	mu.Unlock()
 	impl["history"] = second
 	check(servers.StartService(ctx, "history"))
@@ -504,6 +567,33 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatal("archival writer was not replaced")
 	}
 	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
+	if verification {
+		select {
+		case <-ready:
+		case <-time.After(100 * time.Second):
+			t.Fatal("did not retry verification after exhaustion")
+		}
+		if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
+			t.Fatal("task or live execution lost, or retention attempted before verification")
+		}
+		_, blocked := snapshot(3)
+		pass := "HEAD0 HEAD1 "
+		if second == cluster.Rust {
+			pass = "HEAD0 GET0 HEAD1 GET1 HEAD2 "
+		}
+		failure := verifyMethod + "2-503 "
+		want := boundary + " " + pass + strings.Repeat(failure, 3) + pass + strings.Repeat(failure, 2)
+		if blocked+" " != want {
+			t.Fatalf("unexpected verification attempts before release %s", blocked)
+		}
+		releaseVerification()
+		var gaps []time.Duration
+		for _, i := range []int{1, 2, 4, 5} {
+			gaps = append(gaps, verifyTimes[i].Sub(verifyTimes[i-1]).Round(time.Millisecond))
+		}
+		t.Logf("%s to %s %s2 exhausted 3, retried 2, task intact without retention, within-pass gaps %v", first, second, verifyMethod, gaps)
+		boundary = blocked
+	}
 	if outage {
 		var start time.Time
 		select {
@@ -541,6 +631,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	if !final {
 		want += " PUT2"
+	}
+	if verification {
+		want = verifyMethod + "2"
 	}
 	if outage {
 		mu.Lock()
@@ -661,10 +754,16 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	traverse := func(version int64) [][]byte {
 		t.Helper()
+		mu.Lock()
+		probeReads = transient && impl["frontend"] == first
+		mu.Unlock()
 		tokens := [][]byte{nil}
 		for i := range pages {
 			tokens = append(tokens, page(version, i, tokens[i]))
 		}
+		mu.Lock()
+		probeReads = false
+		mu.Unlock()
 		t.Logf("%s frontend PID %d page lengths %d %d %d cursors %q", impl["frontend"], servers.PIDs()["frontend"], len(pages[0].Events), len(pages[1].Events), len(pages[2].Events), tokens[1:3])
 		return tokens
 	}
@@ -711,6 +810,27 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	defer mu.Unlock()
 	if strings.Join(puts, " ") != "0 1 2" {
 		t.Fatalf("duplicate or missing PUTs %v", puts)
+	}
+	if transient {
+		for _, method := range []string{"PUT", "GET"} {
+			var gaps []time.Duration
+			for i := range parts {
+				op := method + fmt.Sprint(i)
+				times := probeTimes[op]
+				if len(times) != 3 {
+					t.Fatalf("%s expected two 503s then success, got %d attempts", op, len(times))
+				}
+				for j := 1; j < len(times); j++ {
+					gaps = append(gaps, times[j].Sub(times[j-1]).Round(time.Millisecond))
+				}
+			}
+			t.Logf("%s transient %s gaps %v", first, method, gaps)
+			// Individual retries can be immediate under full jitter. Flag a
+			// sustained return to the SDK's short windows across all parts.
+			if slices.Max(gaps) <= 250*time.Millisecond {
+				t.Errorf("%s transient %s retries all within 250ms", first, method)
+			}
+		}
 	}
 	t.Logf("read %d archived events after deletion, PUTs %v, recovery PUTs %d", len(live.Events), puts, len(puts)-len(committed))
 }

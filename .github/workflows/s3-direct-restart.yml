@@ -56,6 +56,8 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-persistence --lib archival::s3::history_retry_is_operation_scoped -- --exact | tee "$RUNNER_TEMP/retry-test.log"
+          grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/retry-test.log"
       - working-directory: evals
         shell: bash
         run: |
@@ -68,14 +70,18 @@ jobs:
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
           for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
                       go_rust_failback rust_go_failback rust_rust_failback go_go_final go_rust_final rust_go_final \
-                      go_go_outage go_rust_outage rust_go_outage rust_rust_outage; do
+                      go_go_outage go_rust_outage rust_go_outage rust_rust_outage \
+                      go_go_transient rust_rust_transient \
+                      go_go_verify go_rust_verify rust_go_verify rust_rust_verify; do
             cp archival/restart.yaml "$DYNAMIC_CONFIG"
             printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
             writers=${pair%_global}
             writers=${writers%_failback}
             writers=${writers%_final}
             writers=${writers%_outage}
-            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage ]]; then
+            writers=${writers%_transient}
+            writers=${writers%_verify}
+            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify ]]; then
               bash scripts/setup-postgres.sh global_standby visibility_standby > "$RUNNER_TEMP/standby-schema.log"
               printf '\nsystem.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.namespaceCacheRefreshInterval:\n  - value: 1s\nhistory.ReplicationStreamSendEmptyTaskDuration:\n  - value: 5s\n' >> "$DYNAMIC_CONFIG"
             fi
@@ -86,7 +92,7 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
             "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || failed=1
             grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || failed=1
-            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage ]]; then
+            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify ]]; then
               # The standby launcher expects fixed names. Preserve each stopped
               # cluster's databases and create a fresh pair for the next run.
               for db in global_standby visibility_standby; do
