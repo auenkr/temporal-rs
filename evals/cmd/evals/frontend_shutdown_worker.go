@@ -7,7 +7,10 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	sdk "go.temporal.io/api/sdk/v1"
+	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
 	queue "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -151,7 +154,7 @@ func sdkStopWorker(ctx context.Context, ns, name, addr string) (*wf.ShutdownWork
 func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceClient, session bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	key, name := uuid.NewString(), "shutdown-" + uuid.NewString()
+	key, name := uuid.NewString(), "shutdown-"+uuid.NewString()
 	q := &queue.TaskQueue{Name: name}
 	beat := &workerpb.WorkerHeartbeat{WorkerInstanceKey: key, WorkerIdentity: key, TaskQueue: name, Status: enums.WORKER_STATUS_RUNNING}
 	if session {
@@ -203,6 +206,32 @@ func shutdownPolls(ctx context.Context, ns string, api, peer wf.WorkflowServiceC
 	}
 	startPolls()
 	if err := awaitRestoreFor(ctx, 15*time.Second, "ShutdownWorker polls registered", func(call context.Context) error { return registered(call, true) }); err != nil {
+		return err
+	}
+	// Both commands are stubs in pinned Go. Exercise them on a registered
+	// instance while real polls are outstanding, before the shutdown call.
+	selector := &common.WorkerSelector{Selector: &common.WorkerSelector_WorkerInstanceKey{WorkerInstanceKey: key}}
+	for _, listener := range []wf.WorkflowServiceClient{api, peer} {
+		_, fetch := listener.FetchWorkerConfig(ctx, &wf.FetchWorkerConfigRequest{Namespace: ns, Identity: key, Selector: selector})
+		update := &wf.UpdateWorkerConfigRequest{Namespace: ns, Identity: key, Selector: selector}
+		_, missing := listener.UpdateWorkerConfig(ctx, update)
+		update.WorkerConfig = &sdk.WorkerConfig{WorkflowCacheSize: 37}
+		_, set := listener.UpdateWorkerConfig(ctx, update)
+		for _, check := range []struct{ got, want error }{
+			{fetch, serviceerror.NewUnimplemented("FetchWorkerConfig command is not enabled.")},
+			{missing, serviceerror.NewInvalidArgument("WorkerConfig is not set")},
+			{set, serviceerror.NewUnimplemented("UpdateWorkerConfig command is not enabled.")},
+		} {
+			if check.got == nil || !proto.Equal(status.Convert(check.got).Proto(), serviceerror.ToStatus(check.want).Proto()) {
+				return fmt.Errorf("worker config returned %v, expected %v", check.got, check.want)
+			}
+		}
+		after, err := listener.DescribeWorker(ctx, lookup)
+		if err != nil || !proto.Equal(info.GetWorkerInfo().GetWorkerHeartbeat(), after.GetWorkerInfo().GetWorkerHeartbeat()) {
+			return fmt.Errorf("worker changed after rejected commands: %v", err)
+		}
+	}
+	if err := registered(ctx, true); err != nil {
 		return err
 	}
 	select {
