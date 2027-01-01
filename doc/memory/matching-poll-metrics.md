@@ -356,3 +356,47 @@ reported zero backlog and drained readers, and every history contained one
 schedule, start, task completion and workflow completion. This verifies
 logical drain across restart. Physical deletion of acknowledged rows,
 abrupt loss and simultaneous owner changes were outside this check.
+
+### Physical PostgreSQL cleanup with refill, January 1, 2027
+
+[Focused run 53060602029](https://github.com/auenkr/temporal-rs/actions/runs/53060602029)
+passed at `88e23c76a469985451b2d1fcf45bfbefd6306878` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_eviction`,
+`matching_poll_metrics=true`, `iterations=1` and auto roles. Each of the
+four initial owner pairings ran once with fresh PostgreSQL storage. Only
+sequential graceful replacements were exercised.
+
+The [first control](https://github.com/auenkr/temporal-rs/actions/runs/53058569163)
+failed a probe assumption that refill must checkpoint an advancing ack.
+Pinned Go `common/persistence/sql/task_v1.go` CreateTasks inserts tasks and
+locks the lease but returns `UpdatedMetadata: false`. Even after the five
+second metadata append interval, a SQL append need not persist the in-memory
+ack. The corrected probe requires monotonic durable ack below pending IDs,
+checks the top-level and subqueue-zero copies agree, and requires ack through
+the last refill at graceful stop and again after restart.
+
+Go `service/matching/pri_task_reader.go` and Rust `backlog/fifo_reader.rs`
+consider deletion on acknowledgement. After 20 of 24 original receipts,
+wait 16 seconds across the default 15-second deletion interval, then append
+five workflows before polling the four remaining original tasks. All four
+pairings had 24 original rows plus five new rows at refill. The next snapshot
+had three original rows and all five new rows unchanged. After four more
+receipts no original rows remained. Wait another 16 seconds before the
+single final poll to trigger cleanup independently. These waits are outside
+RPCs. The five-second per-poll deadline and normal server cadence remain.
+
+| Child | Departing → replacement root | Ack at refill | Last task ID | Ack stopped and restarted |
+| --- | --- | ---: | ---: | ---: |
+| Go | Go → Go | 0 | 100005 | 100005 |
+| Rust | Go → Rust | 0 | 200005 | 200005 |
+| Go | Rust → Go | 0 | 200005 | 200005 |
+| Rust | Rust → Go | 0 | 100005 | 100005 |
+
+Compare each checkpoint to its own allocated IDs across lease gaps. The
+persisted estimate was 24 at refill despite nine pending tasks, then zero
+at stop and restart. Both `tasks` and `tasks_v2` had zero matching rows
+before shutdown, after shutdown and after restart. All 116 workflows passed
+exact receipt and single history event checks. Four initial polls returned
+empty together through the Go child replacing a Rust root and recovered on
+retry. No Rust runtime divergence was confirmed. All observed task rows used
+the default priority store. Fair-queue deletion remains untested here.

@@ -110,7 +110,9 @@ change is justified by the incomplete comparison.
   concurrent pollers per handover, all 192 workflows completed once and all
   eight restarted roots reported zero backlog. Three handovers through Go
   children needed first-wave retries, including both Go-only controls.
-  Abrupt process loss and
+  A separate PostgreSQL refill test verified all 116 receipts, preservation
+  of new tasks during range deletion, zero physical rows and durable final
+  acknowledgements after restart across all four pairings. Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
