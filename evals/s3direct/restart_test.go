@@ -25,6 +25,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	archiverpb "go.temporal.io/server/api/archiver/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/codec"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -195,10 +196,12 @@ func TestS3DirectRestart(t *testing.T) {
 		check(standby.waitState(ctx, ns, enumspb.NAMESPACE_STATE_REGISTERED, ""))
 	}
 	var version int64
+	var namespaceID string
 	if global {
 		desc, err := service.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
 		check(err)
 		version = desc.FailoverVersion
+		namespaceID = desc.GetNamespaceInfo().GetId()
 		if !desc.IsGlobalNamespace || version != 1 || desc.GetReplicationConfig().GetActiveClusterName() != "active" {
 			t.Fatalf("unexpected global namespace %v", desc)
 		}
@@ -221,15 +224,28 @@ func TestS3DirectRestart(t *testing.T) {
 		return true
 	})
 	run := uuid.MustParse(execution.RunId).String()
-	move := func(target wf.WorkflowServiceClient, owner string, next int64, count int) {
+	move := func(address, owner string, next, count int64) {
 		t.Helper()
+		peer, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		defer peer.Close()
+		client := hs.NewHistoryServiceClient(peer)
+		var last string
 		wait("replicated history on "+owner, func() bool {
-			resp, err := target.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
-				Namespace: ns, Execution: execution, SkipArchival: true, MaximumPageSize: 20,
-			})
-			return err == nil && len(resp.GetHistory().GetEvents()) == count && resp.History.Events[count-1].Version == version
+			s, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: namespaceID, Execution: execution})
+			msg := fmt.Sprintf("%s next=%d err=%v", owner, s.GetNextEventId(), err)
+			if msg != last {
+				t.Log(msg)
+				last = msg
+			}
+			if err != nil || s.NextEventId != count+1 {
+				return false
+			}
+			v := s.GetVersionHistories()
+			items := v.Histories[v.CurrentVersionHistoryIndex].Items
+			return len(items) > 0 && items[len(items)-1].EventId == count && items[len(items)-1].Version == version
 		})
-		_, err := service.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
+		_, err = service.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
 			Namespace: ns, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: owner},
 		})
 		check(err)
@@ -246,7 +262,7 @@ func TestS3DirectRestart(t *testing.T) {
 	for i := range 4 {
 		if failback && i == 2 {
 			writer = standby.workflow
-			move(writer, "standby", 2, 4)
+			move("127.0.0.1:8234", "standby", 2, 4)
 		}
 		signal := &wf.SignalWorkflowExecutionRequest{
 			Namespace: ns, WorkflowExecution: execution, SignalName: fmt.Sprint("part", i), RequestId: uuid.NewString(),
@@ -258,7 +274,7 @@ func TestS3DirectRestart(t *testing.T) {
 		})
 	}
 	if failback {
-		move(service, "active", 11, 6)
+		move("127.0.0.1:7234", "active", 11, 6)
 	}
 	sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
 CREATE TABLE gate (blocked boolean);
