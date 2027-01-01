@@ -790,6 +790,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_limit" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTransferLimit(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_closed_target" {
+		selected = []scenarios.Scenario{scenarios.SchedulerClosedTarget(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTransferRetry(impl["history"])}
 	}
@@ -1174,6 +1177,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 		if strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout_retry_timeout-") {
 			timeout = 7 * time.Minute
 		}
+	}
+	if scenario.Name == "scheduler_closed_target" {
+		timeout = 12 * time.Minute
 	}
 	if scenario.Name == "scheduler_transfer_limit" || scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" || scenario.Name == "scheduler_timer_allow_all" || scenario.Name == "scheduler_delivery_retry" || scenario.Name == "scheduler_delivery_lost_ack" || scenario.Name == "scheduler_delivery_terminal" || scenario.Name == "scheduler_delivery_repeated" {
 		timeout = 5 * time.Minute

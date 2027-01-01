@@ -1,6 +1,6 @@
 //! One irreversible dispatch decision per isolated History fixture.
 mod history;
-pub(super) use history::{adopt, reject_unmatched};
+pub(super) use history::{Proof, adopt, reconcile, reject_unmatched};
 pub(crate) mod owner;
 mod postgres;
 use super::*;
@@ -13,6 +13,9 @@ use temporal_proto::temporal::api::enums::v1::{TaskQueueKind, WorkflowIdConflict
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 
 pub(super) const PREFIX: &str = "chain-reverse-retry-grant-";
+/// Starts whose earlier owner may have created the target. They are resolved
+/// from history, without a grant and without another start call.
+pub(super) const RECONCILE_PREFIX: &str = "chain-reverse-retry-closed-";
 
 #[derive(Clone, PartialEq, Message)]
 struct Grant {

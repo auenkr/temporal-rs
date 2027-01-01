@@ -14,31 +14,140 @@ use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmNexusCompletion, chasm_nexus_completion::Outcome,
 };
+use temporal_proto::temporal::server::api::schedule::v1::CompletedResult;
+
+/// What history proves about a target that another owner created.
+pub(in crate::engine) struct Proof {
+    /// The run created by the scheduler's own request.
+    pub run_id: String,
+    /// The registration stored by that run, with its execution watermark.
+    pub reference: ComponentRef,
+    /// The single terminal outcome, or none while the run is open.
+    pub completion: Option<ChasmNexusCompletion>,
+}
+
+impl Proof {
+    /// A result recorded before the run ID was known has to be this one.
+    pub(in crate::engine) fn agrees(&self, recorded: Option<&CompletedResult>) -> bool {
+        let Some(recorded) = recorded else {
+            return true;
+        };
+        let Some(completion) = &self.completion else {
+            return false;
+        };
+        let status = match &completion.outcome {
+            Some(Outcome::Success(_)) => Status::Completed,
+            Some(Outcome::Failure(failure)) => match &failure.failure_info {
+                Some(FailureInfo::CanceledFailureInfo(_)) => Status::Canceled,
+                Some(FailureInfo::TimeoutFailureInfo(_)) => Status::TimedOut,
+                _ => Status::Failed,
+            },
+            None => return false,
+        };
+        recorded.status() == status
+            && recorded.close_time.is_some()
+            && recorded.close_time == completion.close_time
+    }
+}
+
+fn target_lookup(
+    shard: &dyn ShardContext,
+    namespace: &str,
+    request: &StartWorkflowExecutionRequest,
+) -> WorkflowKeyRequest {
+    WorkflowKeyRequest {
+        shard_id: workflow_shard(
+            namespace,
+            &request.workflow_id,
+            shard.services().config.shard_count,
+        ),
+        namespace_id: namespace.to_owned(),
+        workflow_id: request.workflow_id.clone(),
+        run_id: String::new(),
+        archetype_id: workflow_archetype_id(),
+    }
+}
+
+fn unmatched() -> Error {
+    Error::invalid_argument("unmatched scheduler target")
+}
+
+/// Resolves an ambiguous start from history alone. It never creates or changes
+/// a run. Any error leaves the start pending, as a missing target does not show
+/// whether the earlier call had created one.
+pub(in crate::engine) async fn reconcile(
+    shard: &dyn ShardContext,
+    namespace: &str,
+    request: &StartWorkflowExecutionRequest,
+) -> Result<Proof> {
+    let manager = &shard.services().execution_manager;
+    let mut lookup = target_lookup(shard, namespace, request);
+    let current = manager.get_current_execution(&lookup).await?.run_id;
+    if current.is_empty() {
+        return Err(unmatched());
+    }
+    lookup.run_id.clone_from(&current);
+    let record = manager.get_workflow_execution(&lookup).await?;
+    let running = record.state.execution_state.status() == Status::Running;
+    // Retry successors have request IDs of their own. Only the first run of
+    // the chain can carry the scheduler's request.
+    let first = record.state.execution_info.first_execution_run_id;
+    if first.is_empty() {
+        return Err(unmatched());
+    }
+    lookup.run_id.clone_from(&first);
+    let mut matched = request.clone();
+    let reference = registration(shard, &lookup, &mut matched, running && first == current).await?;
+    let completion = if first == current && running {
+        None
+    } else {
+        let target = WorkflowKey::new(namespace, &request.workflow_id, &first);
+        let (terminal, completion) = receipt(shard, &target, &reference, &matched).await?;
+        if terminal != current {
+            return Err(unmatched());
+        }
+        Some(completion)
+    };
+    Ok(Proof {
+        run_id: first,
+        reference,
+        completion,
+    })
+}
 
 pub(in crate::engine) async fn adopt(
     shard: &dyn ShardContext,
     namespace: &str,
     request: &mut StartWorkflowExecutionRequest,
 ) -> Result<String> {
-    let invalid = || Error::invalid_argument("unmatched scheduler target");
-    let services = shard.services();
-    let manager = &services.execution_manager;
-    let mut lookup = WorkflowKeyRequest {
-        shard_id: workflow_shard(namespace, &request.workflow_id, services.config.shard_count),
-        namespace_id: namespace.to_owned(),
-        workflow_id: request.workflow_id.clone(),
-        run_id: String::new(),
-        archetype_id: workflow_archetype_id(),
-    };
-    let current = manager.get_current_execution(&lookup).await?;
+    let mut lookup = target_lookup(shard, namespace, request);
+    let current = shard
+        .services()
+        .execution_manager
+        .get_current_execution(&lookup)
+        .await?;
     if current.start_request_id != request.request_id || current.run_id.is_empty() {
-        return Err(invalid());
+        return Err(unmatched());
     }
     lookup.run_id = current.run_id;
-    let record = manager.get_workflow_execution(&lookup).await?;
+    registration(shard, &lookup, request, true).await?;
+    Ok(lookup.run_id)
+}
+
+// Match the first run of a chain to the scheduler's request, and replace the
+// expected callback by the stored one.
+async fn registration(
+    shard: &dyn ShardContext,
+    lookup: &WorkflowKeyRequest,
+    request: &mut StartWorkflowExecutionRequest,
+    running: bool,
+) -> Result<ComponentRef> {
+    let invalid = unmatched;
+    let manager = &shard.services().execution_manager;
+    let record = manager.get_workflow_execution(lookup).await?;
     let state = &record.state;
     let info = &state.execution_info;
-    if state.execution_state.status() != Status::Running
+    if (state.execution_state.status() == Status::Running) != running
         || state.execution_state.run_id != lookup.run_id
         || state.execution_state.create_request_id != request.request_id
         || info.first_execution_run_id != lookup.run_id
@@ -103,6 +212,7 @@ pub(in crate::engine) async fn adopt(
     {
         return Err(invalid());
     }
+    let stored = root.clone();
     root.execution_last_update = None;
     let canonical = temporal_chasm::nexus::generate_callback(root.serialize(), &action, true);
     if request.completion_callbacks.as_slice() != [canonical] {
@@ -111,21 +221,35 @@ pub(in crate::engine) async fn adopt(
     request
         .completion_callbacks
         .clone_from(&start.completion_callbacks);
-    Ok(lookup.run_id)
+    Ok(stored)
 }
 
-// Run before every adoption. Each altered expectation must fail against the
+async fn probe(
+    shard: &dyn ShardContext,
+    namespace: &str,
+    mut altered: StartWorkflowExecutionRequest,
+    reconciling: bool,
+) -> Result<()> {
+    if reconciling {
+        reconcile(shard, namespace, &altered).await.map(drop)
+    } else {
+        adopt(shard, namespace, &mut altered).await.map(drop)
+    }
+}
+
+// Run with every adoption. Each altered expectation must fail against the
 // persisted Go target, and none may create or select another run.
 pub(in crate::engine) async fn reject_unmatched(
     shard: &dyn ShardContext,
     namespace: &str,
     request: &StartWorkflowExecutionRequest,
+    reconciling: bool,
 ) -> Result<usize> {
     let failed = |name: &str| Error::internal(format!("scheduler adoption accepted {name}"));
     let mut missing = request.clone();
     missing.workflow_id.push_str("-missing");
     if !matches!(
-        adopt(shard, namespace, &mut missing).await,
+        probe(shard, namespace, missing, reconciling).await,
         Err(Error::Persistence(
             temporal_persistence::PersistenceError::NotFound(_)
         ))
@@ -155,7 +279,7 @@ pub(in crate::engine) async fn reject_unmatched(
     for (name, edit) in edits {
         let mut altered = request.clone();
         edit(&mut altered);
-        if !matches!(adopt(shard, namespace, &mut altered).await,
+        if !matches!(probe(shard, namespace, altered, reconciling).await,
             Err(Error::Service(err)) if err.to_string().contains("unmatched scheduler target"))
         {
             return Err(failed(name));
@@ -429,5 +553,59 @@ pub(super) async fn receipt(
                 ..Default::default()
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_early_result_has_to_match_the_proven_one() {
+        let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 7 });
+        let proof = |outcome| Proof {
+            run_id: "run".into(),
+            reference: ComponentRef::default(),
+            completion: Some(ChasmNexusCompletion {
+                close_time: at(1),
+                outcome: Some(outcome),
+                ..Default::default()
+            }),
+        };
+        let recorded = |status: Status, close_time| CompletedResult {
+            status: status as i32,
+            close_time,
+        };
+        let failure = |failure_info| {
+            Outcome::Failure(Failure {
+                failure_info,
+                ..Default::default()
+            })
+        };
+        for (outcome, status) in [
+            (Outcome::Success(Default::default()), Status::Completed),
+            (failure(None), Status::Failed),
+            (
+                failure(Some(FailureInfo::TimeoutFailureInfo(Default::default()))),
+                Status::TimedOut,
+            ),
+            (
+                failure(Some(FailureInfo::CanceledFailureInfo(Default::default()))),
+                Status::Canceled,
+            ),
+        ] {
+            let proof = proof(outcome);
+            assert!(proof.agrees(None));
+            assert!(proof.agrees(Some(&recorded(status, at(1)))));
+            assert!(!proof.agrees(Some(&recorded(status, at(2)))));
+            assert!(!proof.agrees(Some(&recorded(status, None))));
+            assert!(!proof.agrees(Some(&recorded(Status::Terminated, at(1)))));
+        }
+        let open = Proof {
+            completion: None,
+            ..proof(failure(None))
+        };
+        assert!(open.agrees(None));
+        assert!(!open.agrees(Some(&recorded(Status::Completed, at(1)))));
     }
 }

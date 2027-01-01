@@ -37,11 +37,15 @@ func SchedulerTransferRetry(original string) Scenario {
 // Allow for History startup before the first automatic tick. Verify actual
 // placement from the persisted rows once the target exists.
 func crossShardRetryID(ns string, interval time.Duration) string {
-	first := time.Now().UTC().Truncate(interval)
 	prefix := "chain-reverse-retry-replay-"
 	if os.Getenv("SCHEDULER_FIRST_GRANT") == "1" {
 		prefix = "chain-reverse-retry-grant-"
 	}
+	return crossShardScheduleID(ns, prefix, interval)
+}
+
+func crossShardScheduleID(ns, prefix string, interval time.Duration) string {
+	first := time.Now().UTC().Truncate(interval)
 	for {
 		id := prefix + uuid.NewString()
 		source := common.WorkflowIDToHistoryShard(ns, id, 4)
