@@ -16,11 +16,13 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -634,6 +636,7 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 		stages[0] = []string{"pause-control", "finish-control", "fresh-go", "pause-rust", "finish-rust", "fresh-rust"}
 	}
 	var historyStart string
+	var starts []sqlStartObservation
 	for _, stage := range stages[phase] {
 		if live && strings.HasPrefix(stage, "pause-") {
 			if stage == "pause-rust" {
@@ -658,7 +661,12 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 				return fmt.Errorf("expected worker loss at %s: %v", stage, err)
 			}
 			fmt.Printf("Migration worker lost stage=%s pid=%d\n", stage, cmd.Process.Pid)
-			if live {
+			if os.Getenv("MIGRATION_SQL_STARTS") == "true" {
+				starts, err = measureSQLStarts(ctx, ns, impl)
+				if err != nil {
+					return err
+				}
+			} else if live {
 				if err := migrationSQLStep(ctx, "restart"); err != nil {
 					return err
 				}
@@ -682,6 +690,11 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 			start, err := historyProcessStart(pids["history"])
 			if err != nil || start != historyStart || !maps.Equal(pids, c.PIDs()) {
 				return fmt.Errorf("service continuity failed: %v -> %v, History start %s -> %s: %v", pids, c.PIDs(), historyStart, start, err)
+			}
+			if strings.HasPrefix(stage, "finish-") && starts != nil {
+				if err := verifySQLStarts(ctx, ns, impl, starts); err != nil {
+					return err
+				}
 			}
 			if !strings.HasPrefix(stage, "fresh-") {
 				continue
@@ -809,4 +822,139 @@ func historyProcessStart(pid int) (string, error) {
 		return "", fmt.Errorf("invalid live History process %d", pid)
 	}
 	return fields[19], nil
+}
+
+type sqlStartObservation struct {
+	request *wf.StartWorkflowExecutionRequest
+	runs    []string
+}
+
+func (o *sqlStartObservation) attempt(ctx context.Context, client wf.WorkflowServiceClient, impl, phase string, budget time.Duration) error {
+	call, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	start := time.Now()
+	resp, err := client.StartWorkflowExecution(call, o.request)
+	fmt.Printf("SQL start RPC impl=%s phase=%s workflow=%s request=%s code=%s ms=%d run=%s\n", impl, phase, o.request.WorkflowId, o.request.RequestId, status.Code(err), time.Since(start).Milliseconds(), resp.GetRunId())
+	if err == nil {
+		o.runs = append(o.runs, resp.GetRunId())
+	}
+	return err
+}
+
+func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservation, error) {
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	observations := make([]sqlStartObservation, 3)
+	for i := range observations {
+		id := uuid.NewString()
+		observations[i].request = &wf.StartWorkflowExecutionRequest{
+			Namespace: ns, WorkflowId: "sql-start-" + uuid.NewString(), RequestId: id, Identity: "sql-outage-probe",
+			WorkflowType: &commonpb.WorkflowType{Name: "OutageSeed"}, TaskQueue: &taskqueuepb.TaskQueue{Name: ns + "-sql-start-" + impl},
+			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("\x00" + id)}}}, WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
+		}
+	}
+	if err := migrationSQLStep(ctx, "stop"); err != nil {
+		return nil, err
+	}
+	// Every outage result, including a deadline, must be reconciled after recovery.
+	for i := range observations[:2] {
+		observations[i].attempt(ctx, wf.NewWorkflowServiceClient(conn), impl, "down", 800*time.Millisecond)
+	}
+	restarted := make(chan error, 1)
+	go func() { restarted <- migrationSQLStep(ctx, "start") }()
+	observations[2].attempt(ctx, wf.NewWorkflowServiceClient(conn), impl, "restart-window", 800*time.Millisecond)
+	if err := <-restarted; err != nil {
+		return nil, err
+	}
+	for i := range observations {
+		observations[i].attempt(ctx, wf.NewWorkflowServiceClient(conn), impl, "readable", 800*time.Millisecond)
+	}
+	return observations, nil
+}
+
+func verifySQLStarts(ctx context.Context, ns, impl string, observations []sqlStartObservation) error {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := wf.NewWorkflowServiceClient(conn)
+	expected := map[string]string{}
+	for _, o := range observations {
+		r := o.request
+		for tries := 1; ; tries++ {
+			err := o.attempt(ctx, client, impl, "recover", 3*time.Second)
+			if err == nil {
+				break
+			}
+			if tries == 4 || ctx.Err() != nil {
+				return err
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if err := o.attempt(ctx, client, impl, "replay", 3*time.Second); err != nil {
+			return err
+		}
+		run := o.runs[0]
+		for _, got := range o.runs {
+			if got != run || run == "" {
+				return fmt.Errorf("inconsistent runs for %s: %v", r.RequestId, o.runs)
+			}
+		}
+		execution := &commonpb.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: run}
+		read := func(n int) (*historypb.History, error) {
+			res, err := client.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution})
+			if err != nil {
+				return nil, err
+			}
+			if len(res.GetNextPageToken()) != 0 || len(res.GetHistory().GetEvents()) != n {
+				return nil, fmt.Errorf("expected %d events for %s: %v", n, run, res)
+			}
+			for i, event := range res.History.Events {
+				if event.EventId != int64(i+1) {
+					return nil, fmt.Errorf("unexpected event ID for %s: %v", run, event)
+				}
+			}
+			return res.History, nil
+		}
+		open, err := read(2)
+		if err != nil {
+			return err
+		}
+		a := open.Events[0].GetWorkflowExecutionStartedEventAttributes()
+		b := open.Events[1].GetWorkflowTaskScheduledEventAttributes()
+		if a.GetOriginalExecutionRunId() != run || a.GetIdentity() != r.Identity || !proto.Equal(a.GetInput(), r.Input) || !proto.Equal(a.GetWorkflowType(), r.WorkflowType) || a.GetTaskQueue().GetName() != r.TaskQueue.Name || b.GetTaskQueue().GetName() != r.TaskQueue.Name {
+			return fmt.Errorf("unexpected start history for %s: %v", run, open)
+		}
+		const reason = "SQL recovery verified"
+		if _, err := client.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: reason, Identity: r.Identity}); err != nil {
+			return err
+		}
+		closed, err := read(3)
+		if err != nil {
+			return err
+		}
+		end := closed.Events[2].GetWorkflowExecutionTerminatedEventAttributes()
+		if !proto.Equal(open.Events[0], closed.Events[0]) || !proto.Equal(open.Events[1], closed.Events[1]) || end.GetReason() != reason || end.GetIdentity() != r.Identity {
+			return fmt.Errorf("unexpected closed history for %s: %v", run, closed)
+		}
+		again, err := read(3)
+		if err != nil || !proto.Equal(closed, again) {
+			return fmt.Errorf("history reread failed for %s: %v", run, err)
+		}
+		expected[r.WorkflowId] = run
+		fmt.Printf("SQL start durable impl=%s request=%s run=%s events=3\n", impl, r.RequestId, run)
+	}
+	data, err := json.Marshal(expected)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "python3", "scripts/migration-sql-restart.py", "starts")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), os.Stdout, os.Stderr
+	return cmd.Run()
 }

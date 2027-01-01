@@ -36,29 +36,48 @@ def inspect_service():
     return info["State"]["StartedAt"]
 
 
-def members():
-    # Pinned persistence.ServiceType values for Frontend, Matching and Worker.
+def query_rows(query):
     if mysql:
         cmd = ["mysql", "--no-defaults", "-N", "-B", "-u", "root"]
-        secret, key = "MYSQL_PWD", "HEX(host_id)"
+        secret = "MYSQL_PWD"
     else:
         cmd = ["psql", "-XAt", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-U", "temporal"]
-        secret, key = "PGPASSWORD", "encode(host_id,'hex')"
+        secret = "PGPASSWORD"
     cmd += ["-h", "127.0.0.1", "-P" if mysql else "-p", port, env["DBNAME"]]
-    query = f"SELECT role, {key}, last_heartbeat FROM cluster_membership WHERE role IN (1,3,4);\n"
     out = subprocess.check_output(cmd, text=True, input=query, timeout=4,
                                   env={**env, secret: env["SQL_PASSWORD"]}, stderr=subprocess.PIPE)
-    rows = [line.split("\t") for line in out.splitlines()]
+    return [line.split("\t") for line in out.splitlines()]
+
+
+def members():
+    # Pinned persistence.ServiceType values for Frontend, Matching and Worker.
+    key = "HEX(host_id)" if mysql else "encode(host_id,'hex')"
+    rows = query_rows(f"SELECT role, {key}, last_heartbeat FROM cluster_membership WHERE role IN (1,3,4);\n")
     if len(rows) != 3 or {row[0] for row in rows} != {"1", "3", "4"}:
         raise RuntimeError(f"unexpected companion membership: {rows}")
     return {role: [host, stamp] for role, host, stamp in rows}
 
 
-if sys.argv[1] == "restart":
-    old = inspect_service()
-    before = members()
-    subprocess.run(["docker", "container", "restart", "--time", "12", container],
+action = sys.argv[1]
+if action in ("stop", "start", "starts") and env.get("MIGRATION_SQL_STARTS") != "true":
+    raise RuntimeError("expected the bounded workflow start fixture")
+if action == "stop":
+    state_file.write_text(json.dumps([inspect_service(), members()]))
+    subprocess.run(["docker", "container", "stop", "--time", "12", container],
                    check=True, timeout=20, stdout=subprocess.DEVNULL)
+    status = subprocess.check_output(["docker", "inspect", "--format", "{{.State.Status}}", container], text=True)
+    if status.strip() != "exited":
+        raise RuntimeError("SQL downtime was not confirmed")
+    print(f"SQL service stopped {image}")
+elif action in ("restart", "start"):
+    if action == "start":
+        old, before = json.loads(state_file.read_text())
+        subprocess.run(["docker", "container", "start", container], check=True, timeout=15, stdout=subprocess.DEVNULL)
+    else:
+        old = inspect_service()
+        before = members()
+        subprocess.run(["docker", "container", "restart", "--time", "12", container],
+                       check=True, timeout=20, stdout=subprocess.DEVNULL)
     new = inspect_service()
     if new == old:
         raise RuntimeError("SQL container start time did not change")
@@ -75,7 +94,17 @@ if sys.argv[1] == "restart":
         raise RuntimeError("companion host changed during SQL restart")
     state_file.write_text(json.dumps([new, baseline]))
     print(f"Migration SQL restarted {image} {old} -> {new} membership readable")
-elif sys.argv[1] == "verify":
+elif action == "starts":
+    expected = json.load(sys.stdin)
+    if len(expected) != 3 or not all(re.fullmatch(r"sql-start-[0-9a-f-]{36}", k) for k in expected):
+        raise RuntimeError("unexpected workflow fixture IDs")
+    ids = ",".join(f"'{k}'" for k in expected)
+    key = "LOWER(HEX(run_id))" if mysql else "encode(run_id,'hex')"
+    actual = query_rows(f"SELECT workflow_id, {key}, next_event_id FROM executions WHERE workflow_id IN ({ids});\n")
+    if sorted(actual) != sorted([k, v.replace("-", ""), "4"] for k, v in expected.items()):
+        raise RuntimeError(f"unexpected durable runs: {actual}")
+    print(f"SQL start rows verified {image} requests=3 runs=3 next_event_id=4")
+elif action == "verify":
     started, baseline = json.loads(state_file.read_text())
     if inspect_service() != started:
         raise RuntimeError("SQL restarted again during recovery")
