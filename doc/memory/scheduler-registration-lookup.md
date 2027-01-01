@@ -244,6 +244,22 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Retry and Continue-As-New in one scheduled chain
+
+Focused `scheduler_claim_retry_continue` [Actions run 53092615509](https://github.com/auenkr/temporal-rs/actions/runs/53092615509)
+passed both orders at `84e76f769`. The pinned Go controls authored both links.
+With sequential History swaps, Go Continue-As-New then Rust retry produced
+attempts 1 → 1 → 2; Rust retry then Go Continue-As-New produced 1 → 2 → 1.
+The continuation explicitly carries the retry policy but clears the prior
+failure. Retry starts carry the exact failure, and both mixed retry tasks
+were scheduled after the one-second backoff deadline.
+
+Each chain retained the first run ID, predecessor links and original buffered
+action. Intermediate callbacks stayed on standby at attempt zero. Across SQL
+lease transfer and restarts, the 65 + 5 + 5 events yielded one final success;
+missing and stale links were rejected. No runtime, registration or lookup
+limit changes were needed. Rust authoring Continue-As-New is not tested here.
+
 ## Mixed-author workflow retries
 
 Focused `scheduler_claim_mixed_retry` [Actions run 53088667106](https://github.com/auenkr/temporal-rs/actions/runs/53088667106)
