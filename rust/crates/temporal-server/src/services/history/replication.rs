@@ -1,6 +1,7 @@
 //! One inbound Admin replication stream per mapped shard pair and enabled peer.
 use super::{ShardContext, ShardController};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 use temporal_client::history::{ClusterShardId, encode_cluster_shards};
@@ -33,6 +34,47 @@ use temporal_proto::temporal::server::api::{
 };
 use tokio_stream::StreamExt;
 use tokio_util::task::AbortOnDropHandle;
+
+// Keep a small exact set, then mark overflow IDs in a fixed-size filter.
+// Collisions can only defer an independent workflow until redelivery. Never
+// clear a bit or evict a failed ID while the stream is live. Each reconnect
+// gets a fresh seed so a collision does not permanently starve the same ID.
+struct BlockedWorkflows {
+    exact: HashSet<String>,
+    seed: RandomState,
+    bits: [u64; 128],
+}
+
+impl BlockedWorkflows {
+    fn new() -> Self {
+        Self {
+            exact: HashSet::new(),
+            seed: RandomState::new(),
+            bits: [0; 128],
+        }
+    }
+
+    fn positions(&self, id: &str) -> [usize; 2] {
+        let hash = self.seed.hash_one(id);
+        [hash as usize, (hash >> 32) as usize].map(|n| n % (64 * self.bits.len()))
+    }
+
+    fn insert(&mut self, id: String) {
+        if self.exact.len() < 32 {
+            self.exact.insert(id);
+        } else {
+            for bit in self.positions(&id) {
+                self.bits[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.exact.contains(id)
+            || (self.exact.len() == 32
+                && self.positions(id).iter().all(|&bit| self.bits[bit / 64] & (1 << (bit % 64)) != 0))
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Receiver {
@@ -219,10 +261,7 @@ impl Receiver {
         // the first independent import would repeatedly revisit the same
         // unacknowledged prefix. Share one deadline across all later batches.
         let mut blocked: Option<(String, Error)> = None;
-        // Keep all runs of each failed workflow ordered. Bound the temporary
-        // set even when a peer sends a large batch of unavailable snapshots.
-        const MAX_BLOCKED_WORKFLOWS: usize = 32;
-        let mut blocked_workflows = HashSet::new();
+        let mut blocked_workflows = BlockedWorkflows::new();
         let mut deadline = tokio::time::Instant::now();
         loop {
             if let Some((_, error)) = &blocked
@@ -262,7 +301,8 @@ impl Receiver {
                 .iter()
                 .map(|t| t.source_task_id)
                 .min();
-            for task in batch.replication_tasks {
+            let mut tasks = batch.replication_tasks.into_iter().peekable();
+            while let Some(task) = tasks.next() {
                 if let Some((_, error)) = &blocked {
                     // Check within a coalesced batch too. Let an in-flight
                     // write finish, but never start another after the deadline.
@@ -344,35 +384,62 @@ impl Receiver {
                             continue;
                         }
                     }
-                    let result =
-                        Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
+                    // Join a bounded group before consuming another task for
+                    // any of its workflows. Never detach writes from the shard.
+                    let mut group = vec![(raw.workflow_id.clone(), task.source_task_id, snapshot)];
+                    while delayed && group.len() < 8 {
+                        let Some(next) = tasks.peek() else { break };
+                        let Some(other) = next.raw_task_info.as_ref() else { break };
+                        let Some(SyncWorkflowStateTaskAttributes(attrs)) = &next.attributes else { break };
+                        let Some(state) = &attrs.workflow_state else { break };
+                        if other.namespace_id != raw.namespace_id
+                            || other.version != raw.version
+                            || next.task_type != task.task_type
+                            || next.priority != task.priority
+                            || !attrs.is_force_replication
+                            || blocked_workflows.contains(&other.workflow_id)
+                            || group.iter().any(|(id, _, _)| id == &other.workflow_id)
+                        {
+                            break;
+                        }
+                        validate_snapshot_source(other, state, next.source_task_id, local_name)?;
+                        if workflow_shard(&other.namespace_id, &other.workflow_id, self.shards) != local
+                            || workflow_shard(&other.namespace_id, &other.workflow_id, source_count) != server.shard_id
+                        {
+                            return Err(Error::invalid_argument("wrong grouped snapshot shard"));
+                        }
+                        let id = other.workflow_id.clone();
+                        let next = tasks.next().expect("peeked task");
+                        let Some(SyncWorkflowStateTaskAttributes(attrs)) = next.attributes else { unreachable!() };
+                        group.push((id, next.source_task_id, attrs));
+                    }
+                    let writes = group.into_iter().map(|(id, task_id, snapshot)| {
+                        let request = ReplicateWorkflowStateRequest {
                             namespace_id: raw.namespace_id.clone(),
                             workflow_state: snapshot.workflow_state,
                             remote_cluster: remote.to_owned(),
                             is_force_replication: snapshot.is_force_replication,
                             is_close_transfer_task_acked: snapshot.is_close_transfer_task_acked,
-                        }))
-                        .await;
-                    if let Err(error) = result {
-                        if delayed
-                            && matches!(&error, Error::Service(status) if status.code() == tonic::Code::Unavailable)
-                        {
-                            if blocked_workflows.len() >= MAX_BLOCKED_WORKFLOWS {
-                                return Err(error);
-                            }
-                            blocked_workflows.insert(raw.workflow_id.clone());
-                            if blocked.is_none() {
-                                deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                                blocked = Some((raw.namespace_id.clone(), error));
-                            }
-                            continue;
+                        };
+                        async move {
+                            let result = Box::pin(api.replicate_workflow_state(request)).await;
+                            (id, task_id, result)
                         }
-                        return Err(error);
+                    });
+                    for (id, task_id, result) in futures_util::future::join_all(writes).await {
+                        if let Err(error) = result {
+                            if delayed && matches!(&error, Error::Service(status) if status.code() == tonic::Code::Unavailable) {
+                                blocked_workflows.insert(id);
+                                if blocked.is_none() {
+                                    deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                                    blocked = Some((raw.namespace_id.clone(), error));
+                                }
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                        tracing::info!(task_id, "applied LOW workflow snapshot");
                     }
-                    tracing::info!(
-                        task_id = task.source_task_id,
-                        "applied LOW workflow snapshot"
-                    );
                     continue;
                 }
                 if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
@@ -699,6 +766,22 @@ impl Progress {
 mod tests {
     use super::*;
     use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
+
+    #[test]
+    fn blocked_workflows_never_forgets_an_earlier_run_on_overflow() {
+        let mut blocked = BlockedWorkflows::new();
+        for i in 0..1024 {
+            let id = format!("workflow-{i}");
+            blocked.insert(id.clone());
+            blocked.insert(id);
+            if matches!(i + 1, 31 | 32 | 33 | 64 | 1024) {
+                assert_eq!(blocked.exact.len(), (i + 1).min(32));
+                for prior in 0..=i {
+                    assert!(blocked.contains(&format!("workflow-{prior}")));
+                }
+            }
+        }
+    }
 
     #[test]
     fn snapshot_source_must_match_closed_run_and_tip() {

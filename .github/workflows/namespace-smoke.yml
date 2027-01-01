@@ -341,6 +341,14 @@ jobs:
         if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
+      - name: Check bounded LOW tracking and report scoped formatting
+        if: contains(inputs.fixture, '-progress-m3-n64b-') && matrix.peers == 'immediate-gap-receiver'
+        working-directory: rust
+        run: |
+          rustup component add rustfmt
+          rustfmt --edition 2024 crates/temporal-server/src/services/history/replication.rs
+          git diff -- crates/temporal-server/src/services/history/replication.rs
+          cargo test --locked -p temporal-server --lib blocked_workflows_never_forgets_an_earlier_run_on_overflow
       - name: Verify timed standalone dispatch replay
         if: inputs.fixture == 'delivery-queued-rust'
         working-directory: rust
