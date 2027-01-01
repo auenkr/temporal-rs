@@ -22,6 +22,9 @@ import (
 // The only input after bind is one release byte. Reports go out on fd 3,
 // separate from ordinary logs. Neither a task nor a cursor crosses back in.
 type rawReport struct {
+	High    int64
+	Low     int64
+	Shard   int
 	Stream  int32
 	Run     string
 	Kind    string
@@ -103,15 +106,28 @@ func runRawRelay(args []string) error {
 	return server.Serve(listener)
 }
 
+type reverseLane struct {
+	live atomic.Pointer[reverseStream]
+	run  atomic.Pointer[string]
+	ack  atomic.Int64
+	task atomic.Int64
+}
+
+func (r *rawProcess) lane(shard int) *reverseLane {
+	if shard == 1 {
+		return &r.reverseLane
+	}
+	return &r.other[shard-2]
+}
+
 // The controller observes all generations, including acknowledgements sent
 // before the replacement has rediscovered the blocked task.
 type rawProcess struct {
+	reverseLane
+	other   [3]reverseLane
+	targets [4]int64
 	prior   *reverseStream
-	live    atomic.Pointer[reverseStream]
-	run     atomic.Pointer[string]
 	reverse bool
-	ack     atomic.Int64
-	task    atomic.Int64
 	cmd     *exec.Cmd
 	input   io.WriteCloser
 	drained chan struct{}
@@ -140,9 +156,12 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 	if r.reverse {
 		direction = "reverse"
 	}
-	r.ack.Store(0)
-	r.task.Store(0)
-	r.run.Store(nil)
+	for shard := 1; shard <= 4; shard++ {
+		lane := r.lane(shard)
+		lane.ack.Store(0)
+		lane.task.Store(0)
+		lane.run.Store(nil)
+	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "raw-relay", r.address, direction)
 	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdout, os.Stderr, []*os.File{write}
 	r.input, err = cmd.StdinPipe()
@@ -167,10 +186,12 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 	fmt.Printf("fresh raw relay direction=%s pid=%d address=%s\n", direction, cmd.Process.Pid, r.address)
 	go func() {
 		defer close(r.drained)
-		defer r.live.Store(nil)
+		for shard := 1; shard <= 4; shard++ {
+			defer r.lane(shard).live.Store(nil)
+		}
 		defer read.Close()
 		var done chan struct{}
-		var latest int32
+		var latest [5]int32
 		for {
 			var event rawReport
 			if err := decoder.Decode(&event); err != nil {
@@ -179,26 +200,31 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				}
 				return
 			}
+			var lane *reverseLane
+			if event.Shard >= 1 && event.Shard <= 4 {
+				lane = r.lane(event.Shard)
+			}
 			switch event.Kind {
 			case "reverse-open":
-				if event.Stream > latest {
-					latest = event.Stream
-					r.ack.Store(0)
-					r.live.Store(&reverseStream{id: latest})
+				if event.Stream > latest[event.Shard] {
+					latest[event.Shard] = event.Stream
+					lane.ack.Store(0)
+					lane.live.Store(&reverseStream{id: event.Stream})
 				}
 			case "reverse-close":
-				if event.Stream == latest {
-					r.live.Store(nil)
-					r.ack.Store(0)
+				if event.Stream == latest[event.Shard] {
+					lane.live.Store(nil)
+					lane.ack.Store(0)
 				}
 			case "reverse-ack":
-				if current := r.live.Load(); current != nil && current.id == event.Stream {
+				if current := lane.live.Load(); current != nil && current.id == event.Stream {
+					current.positions.Store(&[2]int64{event.High, event.Low})
 					current.ack.Store(event.ID)
-					r.ack.Store(event.ID)
+					lane.ack.Store(event.ID)
 				}
 			case "reverse-task":
-				r.run.Store(&event.Run)
-				r.task.CompareAndSwap(0, event.ID)
+				lane.run.CompareAndSwap(nil, &event.Run)
+				lane.task.CompareAndSwap(0, event.ID)
 			case "ack":
 				p.observe(event.ID)
 			case "blocked":

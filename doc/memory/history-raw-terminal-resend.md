@@ -215,3 +215,171 @@ Both lanes verified reverse history equality, forward gap safety, linked
 histories and mutable state after two duplicate deliveries. This check is
 specific to the isolated single-scope reader and does not alter runtime
 failback behavior. No cancellation suite or arbitrary delay was required.
+
+## Four-shard failback with one lagging reader
+
+[Actions 53056047772](https://github.com/auenkr/temporal-rs/actions/runs/53056047772)
+passed at `fc7583427` from `1b60a19f9`. Select `multi_shard_readiness` in
+the focused workflow. Both lanes repeat the sequential History and relay
+handoffs. The fixture holds shard 1's termination and starts independent
+workflows on shards 2–4 while standby owns the namespace. Match each task
+to its run and compare the two-event histories on both clusters with
+redirection disabled before releasing the held termination.
+
+The observer reads all four shard rows in one ordered PostgreSQL SELECT.
+For shard S it requires a live matching stream, acknowledgement and queue
+3 reader `(1<<32)|S` both strictly past that shard's task. Check stream
+identity again after the read. The four results are combined with AND.
+The targets survive in the observer only, never in a replacement relay.
+This assumes four equally mapped shards with one scope per reader.
+
+- Go targets in shard order were 3145769, 3145733, 3145754, 3145780.
+  Held wire and persisted positions were 3145728, 3145736, 3145756,
+  3145782. Even though shard 4 exceeded shard 1's numeric target the
+  overall result was false. Shard 1 reached 3145770 after release.
+- Mixed targets were 3145778, 3145769, 3145733, 3145733. Held positions
+  were 3145774, 3145772, 3145736, 3145736. The result was false with
+  three healthy shards. Shard 1 reached 3145790 after release.
+
+Both lanes returned true only with all four covered, rejected the stale
+covering acknowledgement and verified all four original targets again on
+fresh streams after reconnect. The existing forward gap, linked history,
+mutable state, duplicate and reverse history assertions passed. Only the
+fixture creates workflows. The readiness check is read-only.
+
+## Unequal reverse readers
+
+[Focused run 53057115406](https://github.com/auenkr/temporal-rs/actions/runs/53057115406)
+at `a22a7bc3d` passed all four jobs. Select `unequal_readiness` in History
+early terminal resend to reproduce one direction with both Go and mixed
+owners. Counts run from standby to active after promotion. Each sequential
+owner had to acknowledge all four live pairs. The relay compares the actual
+server and client shard headers with pinned Go `common.MapShardID` in both
+directions. The Rust receiver opened the same pairs as Go and the Rust
+sender delivered the three healthy histories while holding 1→1.
+
+- `2to4` mapped 1→1, 2→2, 1→3, 2→4. Mixed 1→3 reached 3145788 while
+  1→1 remained at 3145774 against target 3145778. Sharing a source did
+  not allow the faster reader to satisfy the held reader. After release
+  1→1 reached 3145788. Go moved from 3145784 to 3145798 for 3145789.
+- `4to2` mapped 1→1, 2→2, 3→1, 4→2. Sharing destination 1 still requires
+  separate source rows. Mixed 1→1 moved from 3145759 to 3145766 for
+  3145764. Go moved from 3145830 to 3145836 for 3145835.
+
+Each sample reads one PostgreSQL snapshot of the reverse source rows,
+queue 3, reader `(1 << 32) | destinationShard` for active cluster ID 1.
+Exactly one scope is required. Missing readers and multiple scopes fail
+closed. Tiered and split predicate scopes are outside this proof. For each
+pair the eval separately zeroes its persisted position and marks its stream
+stale on copies of a covering observation. Both controls reject readiness
+without touching storage. Stopping the relay also invalidated the real
+covering 1→1 stream. A fresh relay covered all original targets in every job.
+
+Counts must be positive and one must divide the other. For example 3→4
+is unsupported and must be excluded before calling the mapping helpers.
+The four-slot fixture covers 4→4, 2→4 and 4→2 only. The larger shard ID
+indexes each pair and determines the workflow hash bucket. The check is
+read-only and scoped to the observed tasks, with no global cutover guarantee.
+
+## Tiered reverse readiness with sequential owners
+
+[Focused run 53058063354](https://github.com/auenkr/temporal-rs/actions/runs/53058063354)
+at `48058e587` passed the Go baseline and mixed lane. Select `tiered_readiness`
+in History early terminal resend. This mode uses four equally mapped shards
+and enables `history.EnableReplicationTaskTieredProcessing` in both clusters.
+It supersedes the single-scope restriction above only in this mode.
+
+Pinned Go `service/history/replication/stream_sender.go` stores overall,
+high and low in slots 0, 1 and 2. `priorityScopeIndex` in
+`replication_reader_group.go` uses those slots for restart. For failback
+we require both priorities. The reverse wire acknowledgement must contain
+both positions and their minimum as overall. `durableNext` checks the same
+minimum through `tieredPositions`, universal immediate ranges ending at
+MaxInt64 and no predicate groups. Require exactly three scopes in this mode
+even though Go can resume from a single legacy cursor. Unknown extra scopes,
+predicate partitions and reader-group extensions need separate semantics.
+The observer only reads persisted state. It never edits acknowledgements.
+
+**Live evidence.** Go replaced Go twice. The mixed forward receiver ran
+Rust → Go → Rust while the source ran Go → Rust → Go. All four reverse
+streams had fresh acknowledgements at each owner. With the termination
+held and the other three readers covered, all three positions on reader
+1 were 3145728 for Go (target 3145745) and 3145740 for mixed (target
+3145744). Both reached 3145746 after release. Stopping the relay rejected
+those covering values as stale. New relays covered the same targets again.
+
+**Synthetic evidence.** The captured live triples above had equal priority
+positions. On a private clone of the covering reader before and after
+reconnect, lower each priority in turn to the target while keeping the
+other priority and live wire acknowledgement advanced. An unchanged overall
+is inconsistent and rejected. Correcting overall to the target yields a
+valid but behind reader. Advancing both lagging positions by one restores
+readiness. Empty, truncated, nil-entry and extra-scope controls also fail
+closed. This does not establish live priority skew or tiered unequal-shard
+coverage. No shared polling implementation or production service changed.
+
+## Live priority lag on unequal tiered readers
+
+[Focused run 53058843533](https://github.com/auenkr/temporal-rs/actions/runs/53058843533)
+at `271733f53` passed all four jobs with pinned Go and sequential mixed
+owners. Enable `tiered_readiness` and select `unequal_readiness` as `2to4`
+or `4to2` in History early terminal resend. Equal counts retain the prior
+whole-stream hold.
+
+The isolated reverse relay buffers the high-priority termination on 1→1
+and any following high frames in order. It forwards unmodified low frames
+until their exclusive watermark passes the target, then waits for release.
+A low frame already delivered before the termination can also cover it.
+The receiver generates its own acknowledgements. The observer requires
+high ≤ target < low both on the current stream and in the SQL checkpoint,
+with overall equal to the minimum. Each other mapped pair must independently
+cover its own task. Sharing a source (1→3) or destination (3→1) cannot
+compensate for the held reader.
+
+Observed live high and low positions agreed on wire and disk. Readiness was
+false in every held sample. The last column gives the overall position after
+release and again with a fresh relay over the original targets.
+
+| Reverse counts | Owners | Target | Held high | Advanced low | Recovered |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2→4 | Go | 3145815 | 3145728 | 3145816 | 3145824 |
+| 2→4 | Mixed | 3145814 | 3145809 | 3145815 | 3145834 |
+| 4→2 | Go | 3145816 | 3145811 | 3145817 | 3145817 |
+| 4→2 | Mixed | 3145814 | 3145809 | 3145815 | 3145816 |
+
+All four jobs rejected the stopped relay's covering acknowledgement before
+reconnect. The live split proves high-priority lag while low progresses.
+Low-only lag and malformed scope layouts remain synthetic controls on
+cloned observations. No acknowledgements or persisted values were forged.
+
+## Live LOW snapshot lag with later HIGH history
+
+[Focused run 53059832702](https://github.com/auenkr/temporal-rs/actions/runs/53059832702)
+at `f86b45ef2` passed both unequal mappings for pinned Go and mixed
+sequential owners. Choose `low-2to4` or `low-4to2` under `unequal_readiness`
+to enable this tiered mode. These live observations supersede the previous
+limitation on LOW-only lag.
+
+First replicate the retry successor's termination and compare its exact
+history. On the promoted standby, call `GenerateLastHistoryReplicationTasks`
+for that closed run targeting active. The 1→1 relay holds the actual forced
+LOW `SyncWorkflowState` frame and subsequent LOW frames in order. Check
+priority, run, source task ID, force flags and destination. After observing
+the held task, start another workflow hashing to the same pair. Require a
+later HIGH history task and exact destination history before release.
+The other three mapped readers also have to cover their independent tasks.
+
+| Mapping | Owners | LOW task and held LOW position | Later HIGH task | Held HIGH position | Recovered minimum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2→4 | Go | 3145766 | 3145770 | 3145771 | 3145783 |
+| 2→4 | Mixed | 3145803 | 3145809 | 3145810 | 3145820 |
+| 4→2 | Go | 3145746 | 3145751 | 3145752 | 3145765 |
+| 4→2 | Mixed | 3145746 | 3145752 | 3145753 | 3145755 |
+
+Wire and persisted positions agreed during the hold. Equality with the LOW
+task still means pending. Every lane remained unready until release and
+durable coverage, rejected stale coverage after relay shutdown and recovered
+on fresh streams at the same minimum. This is a closed snapshot for an
+already replicated run, so it exercises delivery and checkpointing without
+proving missing-run bootstrap. The final mixed reverse sender was Rust and
+the receiver Go. Malformed reader controls still use private copies.
