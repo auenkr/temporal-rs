@@ -244,6 +244,58 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Retry and Continue-As-New in one scheduled chain
+
+Focused `scheduler_claim_retry_continue` [Actions run 53092615509](https://github.com/auenkr/temporal-rs/actions/runs/53092615509)
+passed both orders at `84e76f769`. The pinned Go controls authored both links.
+With sequential History swaps, Go Continue-As-New then Rust retry produced
+attempts 1 → 1 → 2; Rust retry then Go Continue-As-New produced 1 → 2 → 1.
+The continuation explicitly carries the retry policy but clears the prior
+failure. Retry starts carry the exact failure, and both mixed retry tasks
+were scheduled after the one-second backoff deadline.
+
+Each chain retained the first run ID, predecessor links and original buffered
+action. Intermediate callbacks stayed on standby at attempt zero. Across SQL
+lease transfer and restarts, the 65 + 5 + 5 events yielded one final success;
+missing and stale links were rejected. No runtime, registration or lookup
+limit changes were needed. Rust authoring Continue-As-New is not tested here.
+
+## Mixed-author workflow retries
+
+Focused `scheduler_claim_mixed_retry` [Actions run 53088667106](https://github.com/auenkr/temporal-rs/actions/runs/53088667106)
+passed all four cases at `e56d32bbf`: Go then Rust and Rust then Go authoring
+attempts 2 and 3, each with eventual success and exhausted failure against
+pinned Go controls. `SwapHistory` stops the prior owner before starting the
+next. The order names identify who issued each successor, not who fired its
+backoff timer. Across eight mixed successors, persisted task scheduling was
+1.909087–3.581095 ms after the one-second backoff deadline; task starts linked
+to their scheduled events and were never earlier. This is not a latency bound.
+
+Both intermediate callbacks stayed on standby with zero attempts. The original
+action remained pending through the 65- and 5-event histories. Each candidate
+rejected missing and stale links on restart, then retained one final outcome
+and one action across lease recovery and replay. No runtime change was needed;
+the lookup limits and disabled production registration remain unchanged.
+
+## Rust-authored workflow retries
+
+Focused `scheduler_claim_retry` [Actions run 53084443987](https://github.com/auenkr/temporal-rs/actions/runs/53084443987)
+passed both success and exhaustion at `c4db7229b`. After SQL lease transfer,
+sequential Rust History owners authored attempts 2 and 3 in the candidate;
+pinned Go authored both in the control. Both lanes showed 65 and 5 events
+on the two pending runs, standby callbacks with zero attempts, matching
+forward/back links, retry initiators and continued failures. The last five
+events contained exactly one close. Success or the exact exhausted failure
+survived restart and duplicate delivery as one action on the original run.
+Both candidates rejected missing and stale links on independent restarts.
+
+Previously only timeout retries copied standby scheduler callbacks. A failed
+retry must leave the old callback dormant and register its successor under
+the new create request ID while preserving the original `sched-auto-` token.
+This path requires the instrumented chain feature, committed PostgreSQL
+fixture and grant workflow prefix. Lookup budgets and production registration
+are unchanged. The earlier Go-authored mixed comparison is recorded below.
+
 ## Workflow retry receipt chains
 
 Focused `scheduler_claim_retry` [Actions run 53080864279](https://github.com/auenkr/temporal-rs/actions/runs/53080864279)

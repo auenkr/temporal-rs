@@ -16,6 +16,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -46,6 +47,23 @@ func samePendingAction(previous, current *schedulespb.BufferedStart, owner strin
 		previous.BackoffTime = current.BackoffTime
 	}
 	return proto.Equal(previous, current)
+}
+
+func checkRetryDispatch(events []*historypb.HistoryEvent, attempt int32) error {
+	if len(events) < 3 || events[0].EventTime == nil || events[1].EventTime == nil || events[2].EventTime == nil {
+		return fmt.Errorf("incomplete retry dispatch for attempt %d", attempt)
+	}
+	start := events[0].GetWorkflowExecutionStartedEventAttributes()
+	delay := start.GetFirstWorkflowTaskBackoff().AsDuration()
+	due := events[0].EventTime.AsTime().Add(delay)
+	scheduled := events[1].EventTime.AsTime()
+	started := events[2].EventTime.AsTime()
+	if start.GetAttempt() != attempt || delay != time.Second || events[1].GetWorkflowTaskScheduledEventAttributes() == nil ||
+		events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[1].EventId || scheduled.Before(due) || started.Before(scheduled) {
+		return fmt.Errorf("invalid retry dispatch attempt=%d delay=%v due=%v scheduled=%v started=%v", attempt, delay, due, scheduled, started)
+	}
+	fmt.Printf("scheduler retry attempt=%d backoff=%v scheduled-after-due=%v\n", attempt, delay, scheduled.Sub(due))
+	return nil
 }
 
 func SchedulerEarly(original string) Scenario {
@@ -105,8 +123,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	target := s.Schedule.Action.GetStartWorkflow()
 	wantStatus := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	var wantFailure *failurepb.Failure
-	outcome := os.Getenv("SCHEDULER_RECEIPT_OUTCOME")
+	outcome, order, _ := strings.Cut(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "-")
 	retrying := outcome == "retry_success" || outcome == "retry_failure"
+	mixedContinuation := outcome == "retry_success" && (order == "retry-can" || order == "can-retry")
+	if order != "" && !mixedContinuation && (!retrying || (order != "go-rust" && order != "rust-go")) {
+		return fmt.Errorf("invalid scheduler retry order %q", order)
+	}
 	if retrying {
 		target.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumInterval: durationpb.New(time.Second), BackoffCoefficient: 1, MaximumAttempts: 3}
 	}
@@ -497,15 +519,33 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	if err := source(false); err != nil {
 		return err
 	}
+	routed := original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" && strings.HasPrefix(id, "chain-reverse-retry-grant-")
+	if routed {
+		env.Cluster.SchedulerGrantPostgres = true
+		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
+	}
+	attempt := int32(1)
 	if continued {
-		for hop := 1; hop <= 2; hop++ {
-			err := run(cluster.Go, func(_ schedulerpb.SchedulerServiceClient) error {
+		authors := [2]string{cluster.Go, cluster.Go}
+		if routed && retrying {
+			authors = [2]string{cluster.Rust, cluster.Rust}
+			switch order {
+			case "go-rust", "can-retry":
+				authors[0] = cluster.Go
+			case "rust-go", "retry-can":
+				authors[1] = cluster.Go
+			}
+		}
+		for index, author := range authors {
+			hop := index + 1
+			retryHop := retrying && !(order == "can-retry" && hop == 1 || order == "retry-can" && hop == 2)
+			err := run(author, func(_ schedulerpb.SchedulerServiceClient) error {
 				previous := terminalRun
 				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}
 				var failed *failurepb.Failure
-				if retrying {
+				if retryHop {
 					var err error
-					failed, err = failAttempt(blocker, previous, hop)
+					failed, err = failAttempt(blocker, previous, int(attempt))
 					if err != nil {
 						return err
 					}
@@ -513,7 +553,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
 					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 						ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
-							WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: input,
+							WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: input, RetryPolicy: target.RetryPolicy,
 						},
 					},
 				}); err != nil {
@@ -524,20 +564,31 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return fmt.Errorf("missing continuation history: %v", err)
 				}
 				terminalRun = events[len(events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
-				if retrying {
+				if attempt > 1 {
+					if err := checkRetryDispatch(events, attempt); err != nil {
+						return err
+					}
+				}
+				if retryHop {
+					attempt++
 					link := events[len(events)-1].GetWorkflowExecutionFailedEventAttributes()
 					if link.GetRetryState() != enumspb.RETRY_STATE_IN_PROGRESS || !proto.Equal(link.GetFailure(), failed) {
 						return fmt.Errorf("invalid retry link: %v", link)
 					}
 					terminalRun = link.GetNewExecutionRunId()
+				} else {
+					attempt = 1
 				}
 				if terminalRun == "" || terminalRun == previous || terminalRun == start.RunId {
 					return fmt.Errorf("invalid continuation from %s to %s", previous, terminalRun)
 				}
 				first, err := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, terminalRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
 				attrs := first.GetWorkflowExecutionStartedEventAttributes()
-				if retrying && (attrs.GetAttempt() != int32(hop+1) || attrs.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(attrs.GetContinuedFailure(), failed)) {
+				if retryHop && (attrs.GetAttempt() != attempt || attrs.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(attrs.GetContinuedFailure(), failed)) {
 					return fmt.Errorf("invalid retry start: %v", attrs)
+				}
+				if mixedContinuation && !retryHop && (attrs.GetAttempt() != 1 || attrs.GetInitiator() == enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || attrs.GetContinuedFailure() != nil || !proto.Equal(attrs.GetRetryPolicy(), target.RetryPolicy)) {
+					return fmt.Errorf("invalid continuation reset: %v", attrs)
 				}
 				if err != nil || attrs.GetContinuedExecutionRunId() != previous || attrs.GetFirstExecutionRunId() != start.RunId || len(attrs.GetCompletionCallbacks()) != 1 {
 					return fmt.Errorf("invalid successor start %v: %v", attrs, err)
@@ -551,7 +602,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return fmt.Errorf("intermediate callback triggered %v: %v", cb, err)
 				}
 				targetCount++
-				fmt.Printf("scheduler continuation %s -> %s events=%d pending\n", previous, terminalRun, len(events))
+				fmt.Printf("scheduler continuation %s -> %s events=%d pending author=%s attempt=%d\n", previous, terminalRun, len(events), author, attrs.GetAttempt())
 				return schedulerTargetCount(ctx, ns, id, targetCount)
 			})
 			if err != nil {
@@ -608,10 +659,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
 	}
 	owners := []string{original, original, cluster.Go}
-	routed := original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" && strings.HasPrefix(id, "chain-reverse-retry-grant-")
 	if routed {
-		env.Cluster.SchedulerGrantPostgres = true
-		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
 		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
 		if continued {
 			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Rust, cluster.Go}
@@ -823,6 +871,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			}
 			if phase == len(owners)-1 {
 				if os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
+					var dispatch []*historypb.HistoryEvent
 					iter := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, terminalRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 					var count, signals, completions int
 					for iter.HasNext() {
@@ -831,6 +880,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 							return err
 						}
 						count++
+						if attempt > 1 && count <= 3 {
+							dispatch = append(dispatch, event)
+						}
 						if event.EventId != int64(count) {
 							return fmt.Errorf("history gap at %d: %d", count, event.EventId)
 						}
@@ -848,6 +900,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 							if len(result.GetResult().GetPayloads()) != 1 || !proto.Equal(result.Result.Payloads[0], want) || !proto.Equal(event.EventTime, finished.Completed.CloseTime) {
 								return fmt.Errorf("receipt differs from terminal event %d", count)
 							}
+						}
+					}
+					if attempt > 1 {
+						if err := checkRetryDispatch(dispatch, attempt); err != nil {
+							return err
 						}
 					}
 					base := 5
