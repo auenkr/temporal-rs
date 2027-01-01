@@ -16,6 +16,19 @@ mod tasks;
 
 pub(super) struct Executions(pub(super) Arc<Session>);
 
+// A coordinator write timeout leaves the outcome uncertain. Keep it distinct
+// from an unavailable replica set, as Go does for UpdateWorkflowExecution.
+fn execution_write_error(error: scylla::errors::ExecutionError) -> PersistenceError {
+    use scylla::errors::{DbError, ExecutionError, RequestAttemptError};
+    match error {
+        ExecutionError::LastAttemptError(RequestAttemptError::DbError(
+            DbError::WriteTimeout { .. },
+            reason,
+        )) => PersistenceError::Timeout(reason),
+        other => unavailable(other),
+    }
+}
+
 const DLQ: &str = "shard_id=? AND type=5 AND namespace_id=10000000-6000-f000-f000-000000000000 AND workflow_id=? AND run_id=30000000-6000-f000-f000-000000000000 AND visibility_ts=946684800000";
 const CURRENT: Uuid = Uuid::from_u128(0x30000000_0000_f000_f000_000000000001);
 const KEY: &str = "shard_id=? AND type=1 AND namespace_id=? AND workflow_id=? AND run_id=? AND visibility_ts=946684800000 AND task_id=-10";
@@ -76,7 +89,7 @@ impl Writes {
         let rows =
             db.0.batch(&self.batch, self.args)
                 .await
-                .map_err(unavailable)?
+                .map_err(execution_write_error)?
                 .into_rows_result()
                 .map_err(unavailable)?;
         let specs = rows.column_specs();

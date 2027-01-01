@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -129,6 +130,9 @@ func cassandraLiveCut(t *testing.T, ctx context.Context, c *restoreCluster, sign
 	ring("quorum-loss")
 	got := <-result
 	code := status.Code(got.err)
+	if strings.Contains(status.Convert(got.err).Message(), "Operation timed out") && code != codes.DeadlineExceeded {
+		t.Fatalf("coordinator write timeout mapped to %v: %v", code, got.err)
+	}
 	t.Logf("%s owner %d in-flight signal %v in %v", signal.SignalName, owner.Process.Pid, got.err, got.elapsed)
 	if got.elapsed > 15*time.Second || (code != codes.Unavailable && code != codes.DeadlineExceeded) {
 		t.Fatal("unexpected outage result", got.err)
