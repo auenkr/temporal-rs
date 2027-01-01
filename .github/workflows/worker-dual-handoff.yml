@@ -1,8 +1,23 @@
 name: Simultaneous Worker claims and journal outage
 on:
-  push:
-    branches: [wip/jan01-reaped-52050a59d]
-    paths: [.github/workflows/worker-dual-handoff.yml]
+  workflow_dispatch:
+    inputs:
+      delay_source_exit:
+        description: Suspend the source through both database restarts before confirmed exit
+        type: boolean
+        default: false
+      inflight:
+        description: Hold one live cancellation through each outage and delay exit until restoration
+        type: boolean
+        default: false
+      lose_reply:
+        description: Discard the admitted cancellation success and allow only exact retries after restoration
+        type: boolean
+        default: false
+      loss_window:
+        description: Discard the original success and all exact retry replies for three seconds with both stores offline
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -25,10 +40,10 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       RESTORE_ORDER: ${{ matrix.restore }}
-      DELAY_SOURCE_EXIT: "true"
-      INFLIGHT: "true"
-      LOSE_REPLY: "true"
-      LOSS_WINDOW: "true"
+      DELAY_SOURCE_EXIT: ${{ (inputs.delay_source_exit || inputs.inflight || inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
+      INFLIGHT: ${{ (inputs.inflight || inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
+      LOSE_REPLY: ${{ (inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
+      LOSS_WINDOW: ${{ inputs.loss_window && 'true' || 'false' }}
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: clean
       MEMBERSHIP_CHANGE: ${{ matrix.change }}
