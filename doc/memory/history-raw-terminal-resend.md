@@ -686,3 +686,35 @@ ID 23. Database mutable state retained both signal IDs with no buffered events,
 pending activities or scheduled workflow task through both duplicate deliveries.
 Stored rows and the newer current run survived replay. Reconnect readiness
 passed in every case.
+
+## Retried activity in a mixed signal buffer
+
+[Focused Actions run 53075383396](https://github.com/auenkr/temporal-rs/actions/runs/53075383396)
+passed all eight isolated cases at `420031816` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-mixed-retry-{2to4,4to2}`.
+
+With task 11 held and the first signal buffered, the worker failed schedule
+6 on attempt one. `mixed-retry-worker` polled the same activity, execution
+and input with a new token on attempt two. The persisted start and flushed
+event 14 both carried the exact `TransientMixed` application failure,
+including source, run-specific message and binary details. No terminal
+activity failure was emitted. Keep each outstanding schedule's retry policy
+until its result arrives. Check the attempt limit and non-retryable error
+types against that schedule even when several other events intervene.
+
+All senders persisted six events and reported zero pending activities before
+flush. Signals 13 and 15 alternated with starts 14 and 16. Results 17 and 18
+linked to schedules 6 and 5 respectively, followed by task 19 and close 22.
+Both signal request IDs, exact payloads and all 22 events survived bootstrap
+and two duplicate deliveries. Receivers reported Completed, next ID 23 and
+no pending work. Replay preserved the newer current run and row versions.
+All reconnects reached readiness. Ownership and linkage guards are unchanged.
+This case covers a single retryable application failure. Timeout retries and
+attempts beyond two remain outside the validated path.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145893 / 3145910 | 3145847 / 3145870 |
+| Rust → Go | 3145843 / 3145870 | 3145824 / 3145833 |
+| Go → Rust | 4194387 / 4194414 | 4194387 / 4194400 |
+| Rust → Rust | 3145845 / 3145862 | 3145840 / 3145859 |
