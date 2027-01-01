@@ -11,19 +11,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - trial: burstgo
+          - trial: burstgo2
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
-          - trial: wavego
-            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
-          - trial: wavego2
-            path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source
-          - trial: burstbase
+          - trial: burstjoin
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
-          - trial: burstbase2
+          - trial: burstjoin2
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
-          - trial: wavebase
+          - trial: wavejoin
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
-          - trial: wavebase2
+          - trial: wavejoin2
             path: completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source
     uses: ./.github/workflows/namespace-smoke.yml
     with:

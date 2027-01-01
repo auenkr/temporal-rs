@@ -328,6 +328,15 @@ impl Receiver {
                     let Some(Messages(more)) = &next.attributes else {
                         break;
                     };
+                    // Live Go traffic interleaves empty lane updates with
+                    // individual snapshots. While the ACK is pinned these
+                    // updates have no work to order and nothing to publish.
+                    if blocked.is_some() && more.replication_tasks.is_empty() {
+                        progress.advance(more)?;
+                        let (size, _) = pending.pop_front().expect("peeked update");
+                        buffered -= size;
+                        continue;
+                    }
                     if more.priority != batch.priority
                         || more.replication_tasks.len() != 1
                         || !matches!(
