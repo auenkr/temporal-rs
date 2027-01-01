@@ -26,7 +26,7 @@ use temporal_persistence::PersistenceError;
 use temporal_proto::temporal::server::api::historyservice::v1::*;
 use tonic::{Request, Response, Status};
 
-use crate::engine::WorkflowApi;
+use crate::engine::{Matching, WorkflowApi};
 use crate::error::{Error, Result};
 use crate::shard::{Controller, Engine, EngineFactory, ShardContext, ShardImplFactory, TaskMap};
 
@@ -130,7 +130,10 @@ pub struct HistoryHandler {
     pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
     pub nexus_endpoints: temporal_persistence::manager::NexusEndpointManager,
     pub clients: Arc<dyn temporal_client::Bean>,
+    /// Repeats requests, like Go's `resource.MatchingClient`.
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
+    /// Does not. For sticky queries.
+    pub raw_matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
     pub task_queues: temporal_persistence::manager::HistoryTaskQueueManager,
@@ -484,24 +487,26 @@ macro_rules! workflow_methods {
                     let execution=input.request.as_ref().and_then(|r|r.execution.as_ref()).ok_or_else(||Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine=self.engine(&input.namespace_id,&execution.workflow_id).await.map_err(|e|self.status(e))?;
                     let api=engine.workflows().ok_or_else(||Status::unimplemented("workflow engine not configured"))?;
-                    api.query_workflow(input, &self.matching, &self.dynamic_config, deadline).await.map(Response::new).map_err(|e|self.status(e))
+                    api.query_workflow(input, &self.raw_matching, &self.matching, &self.dynamic_config, deadline).await.map(Response::new).map_err(|e|self.status(e))
                 }).await
             }
 
             async fn execute_multi_operation(&self, request: Request<ExecuteMultiOperationRequest>) -> std::result::Result<Response<ExecuteMultiOperationResponse>, Status> {
                 let (headers, _, input) = request.into_parts();
+                let deadline = crate::engine::query_deadline::deadline(&headers, chrono::Utc::now());
                 temporal_common::headers::scope::scope(headers, async {
                     if input.namespace_id.is_empty() {
                         return Err(Status::invalid_argument("Namespace not set on request."));
                     }
                     let engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|e| self.status(e))?;
                     let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                    Box::pin(api.execute_multi_operation(input, self.matching.as_ref())).await.map(Response::new).map_err(|e| self.status(e))
+                    Box::pin(api.execute_multi_operation(input, Matching { client: self.matching.as_ref(), deadline })).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
             }
 
             async fn update_workflow_execution(&self, request: Request<UpdateWorkflowExecutionRequest>) -> std::result::Result<Response<UpdateWorkflowExecutionResponse>, Status> {
                 let (headers, _, input) = request.into_parts();
+                let deadline = crate::engine::query_deadline::deadline(&headers, chrono::Utc::now());
                 temporal_common::headers::scope::scope(headers, async {
                     if input.namespace_id.is_empty() {
                         return Err(Status::invalid_argument("Namespace not set on request."));
@@ -509,7 +514,7 @@ macro_rules! workflow_methods {
                     let execution = input.request.as_ref().and_then(|r| r.workflow_execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                     let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                    api.update_workflow_execution(input, self.matching.as_ref()).await.map(Response::new).map_err(|e| self.status(e))
+                    api.update_workflow_execution(input, Matching { client: self.matching.as_ref(), deadline }).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
             }
 

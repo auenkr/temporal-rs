@@ -19,7 +19,11 @@ use super::schedulers::Schedulers;
 
 struct Transfer {
     shard: Weak<dyn ShardContext>,
+    /// Like Go, tasks of workflows use clients that do not repeat requests, because the queue repeats
+    /// the task. CHASM and the limiters use those that do.
+    raw_matching: Arc<dyn MatchingClient>,
     matching: Arc<dyn MatchingClient>,
+    raw_history: Arc<dyn HistoryClient>,
     history: Arc<dyn HistoryClient>,
     frontend:Arc<dyn temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService>,
     config:Arc<temporal_dynamicconfig::Collection>,
@@ -132,7 +136,7 @@ impl Transfer {
                 Some(ChildTransfer::Schedule(request)) => Some(request),
                 Some(ChildTransfer::Start(request)) => {
                     let response = match self
-                        .history
+                        .raw_history
                         .start_workflow_execution(tonic::Request::new(*request))
                         .await
                     {
@@ -147,7 +151,7 @@ impl Transfer {
                 }
             };
             if let Some(request) = next {
-                self.history
+                self.raw_history
                     .schedule_workflow_task(tonic::Request::new(request))
                     .await
                     .map_err(ServiceError::from)?;
@@ -158,7 +162,7 @@ impl Transfer {
             if let Some(transfer) = api.prepare_cancel_transfer(task).await? {
                 let request = tonic::Request::new(transfer.request.clone());
                 let answer = self
-                    .history
+                    .raw_history
                     .request_cancel_workflow_execution(request)
                     .await;
                 let answer = answer.map(drop).map_err(ServiceError::from);
@@ -169,10 +173,10 @@ impl Transfer {
         if matches!(task.kind, TaskKind::SignalExecution { .. }) {
             if let Some(transfer) = api.prepare_signal_transfer(task).await? {
                 let request = tonic::Request::new(transfer.request.clone());
-                let answer = self.history.signal_workflow_execution(request).await;
+                let answer = self.raw_history.signal_workflow_execution(request).await;
                 let answer = answer.map(drop).map_err(ServiceError::from);
                 if api.finish_signal(task, &transfer, answer).await? {
-                    self.history
+                    self.raw_history
                         .remove_signal_mutable_state(tonic::Request::new(transfer.forget_request()))
                         .await
                         .map_err(ServiceError::from)?;
@@ -220,17 +224,17 @@ impl Transfer {
                         continue;
                     }
                     CloseTransfer::Notify(req) => self
-                        .history
+                        .raw_history
                         .record_child_execution_completed(tonic::Request::new(*req))
                         .await
                         .map(drop),
                     CloseTransfer::Terminate(req) => self
-                        .history
+                        .raw_history
                         .terminate_workflow_execution(tonic::Request::new(*req))
                         .await
                         .map(drop),
                     CloseTransfer::Cancel(req) => self
-                        .history
+                        .raw_history
                         .request_cancel_workflow_execution(tonic::Request::new(*req))
                         .await
                         .map(drop),
@@ -248,12 +252,12 @@ impl Transfer {
         }
         if matches!(task.kind, TaskKind::Activity { .. }) {
             if let Some(request) = api.prepare_activity_transfer(task).await? {
-                dispatch::activity_task(api, self.matching.as_ref(), request).await?;
+                dispatch::activity_task(api, self.raw_matching.as_ref(), request).await?;
             }
             return Ok(());
         }
         if let Some(request) = api.prepare_workflow_transfer(task).await? {
-            dispatch::workflow_task(api, self.matching.as_ref(), request).await?;
+            dispatch::workflow_task(api, self.raw_matching.as_ref(), request).await?;
         }
         Ok(())
     }
@@ -276,20 +280,24 @@ pub fn build(
     host: Host,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
 ) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
-    let matching = shared.raw_matching().map_err(|e| e.to_string())?;
+    let raw_matching = shared.raw_matching().map_err(|e| e.to_string())?;
+    let matching = shared.matching().map_err(|e| e.to_string())?;
     let callbacks = Arc::new(super::callback::Delivery::new(shared)?);
     let endpoints = shared
         .persistence
         .nexus_endpoint_manager()
         .map_err(|err| err.to_string())?;
-    let history = shared.clients.history();
-    let frontend = shared.clients.frontend();
+    let raw_history = shared.clients.history();
+    let history = shared.history();
+    let frontend = shared.frontend();
     let config = shared.dynamic_config.clone();
     let schedulers = host.schedulers.clone();
     let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
         let transfer = Arc::new(Transfer {
             shard: Arc::downgrade(shard),
+            raw_matching: raw_matching.clone(),
             matching: matching.clone(),
+            raw_history: raw_history.clone(),
             history: history.clone(),
             frontend: frontend.clone(),
             config: config.clone(),
@@ -298,6 +306,7 @@ pub fn build(
             &host,
             shard,
             transfer,
+            raw_matching.clone(),
             matching.clone(),
             visibility.clone(),
             callbacks.clone(),
