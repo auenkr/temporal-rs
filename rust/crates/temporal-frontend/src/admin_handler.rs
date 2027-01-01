@@ -270,10 +270,9 @@ impl AdminHandler {
             }
             return Ok(ListClusterMembersResponse::default());
         };
-        let within = temporal_common::timestamp::from_proto_duration(
-            request.last_heartbeat_within.as_ref(),
-        )
-        .to_std();
+        let within =
+            temporal_common::timestamp::from_proto_duration(request.last_heartbeat_within.as_ref())
+                .to_std();
         let after = request.session_started_after_time;
         let members = GetClusterMembersRequest {
             last_heartbeat_within: (!within.is_zero()).then_some(within),

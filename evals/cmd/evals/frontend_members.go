@@ -52,10 +52,15 @@ func pairedFrontendMembers(ctx context.Context, goConn *grpc.ClientConn) error {
 			}
 			members = page
 		}
+		peer := rustConn
+		if conn == rustConn {
+			peer = goConn
+		}
+		reader := admin.NewAdminServiceClient(peer)
 		for _, role := range []enums.ClusterMemberRole{enums.CLUSTER_MEMBER_ROLE_HISTORY, 77} {
 			for _, length := range []int{1, 15, 16, 17} {
 				token := append(append([]byte(nil), members.NextPageToken...), 0)[:length]
-				page, err := client.ListClusterMembers(ctx, &admin.ListClusterMembersRequest{Role: role, NextPageToken: token})
+				page, err := reader.ListClusterMembers(ctx, &admin.ListClusterMembersRequest{Role: role, NextPageToken: token})
 				if length == 16 {
 					if err != nil || len(page.GetActiveMembers()) != 0 || len(page.GetNextPageToken()) != 0 {
 						return fmt.Errorf("role %d tail %v: %v", role, page, err)
