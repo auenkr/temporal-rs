@@ -52,7 +52,7 @@ impl Lane {
     }
 }
 
-pub(super) fn positions(state: &pb::QueueReaderState) -> Result<[i64; 3]> {
+pub(crate) fn positions(state: &pb::QueueReaderState) -> Result<[i64; 3]> {
     if !state.predicate_groups.is_empty() || !matches!(state.scopes.len(), 1 | 3) {
         return Err(Error::NotPorted("isolated replication reader scopes"));
     }

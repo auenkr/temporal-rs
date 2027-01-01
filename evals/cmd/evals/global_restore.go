@@ -75,7 +75,11 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 		if label == "history-rust" {
 			mode = "new"
 		}
-		cmd.Env = append(cmd.Env, "TEMPORAL_HISTORY_REQUIRED_READER="+mode+":1:1")
+		policy := mode + ":1:1"
+		if os.Getenv("CANCEL_MAPPING") != "" {
+			policy = fmt.Sprintf("%s:1:all:%d", mode, cancelShardCount("active"))
+		}
+		cmd.Env = append(cmd.Env, "TEMPORAL_HISTORY_REQUIRED_READER="+policy)
 	}
 	if c.name == "active" && strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") && len(services) == 1 && services[0] == "history" {
 		cmd.Env = append(cmd.Env, "TRANSFER_PHASE="+label)
@@ -205,6 +209,9 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if os.Getenv("RAW_MULTI_READY") == "true" {
 		standby, active := reverseCounts()
 		c.env = append(c.env, fmt.Sprintf("NUM_HISTORY_SHARDS=%d", map[string]int{"active": active, "standby": standby}[c.name]))
+	}
+	if os.Getenv("CANCEL_MAPPING") != "" {
+		c.env = append(c.env, fmt.Sprintf("NUM_HISTORY_SHARDS=%d", cancelShardCount(c.name)))
 	}
 	if unequalCleanup() {
 		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
@@ -1610,6 +1617,9 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 // After the swap this also proves the reverse direction of the Rust bridge.
 func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoch time.Time) error {
 	standby, expected := reverseCounts()
+	if os.Getenv("CANCEL_MAPPING") != "" {
+		standby, expected = cancelShardCount("standby"), cancelShardCount("active")
+	}
 	address := "127.0.0.1:7234"
 	if remote == "active" {
 		expected = standby

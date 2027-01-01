@@ -1000,3 +1000,123 @@ zero shard update intervals and ordinary initial ACK readiness; they lack
 the pre-ACK seed and missing-reader fence. Stock Go failures above remain
 reproducible separately. SQL fault injection and restoration are disposable
 eval operations only, not runtime repair or production activation.
+
+## Required readers for unequal shard counts
+
+`TEMPORAL_HISTORY_REQUIRED_READER` also accepts `new:1:all:4` on a two-shard
+Rust sender or `new:1:all:2` on a four-shard sender (remote cluster ID 1).
+Use `existing` instead of `new` on replacement. Only these two unequal
+layouts are accepted in `all` mode. The original numeric single-shard form
+and unset behavior are unchanged. Tiered streams remain unsupported here.
+
+History uses `map_shard` to seed each source shard's full reader set in
+its creation record. Acquisition validates every mapped cursor on that
+shard before engine startup. Stream open checks the configured target count,
+mapping, ownership and all durable sibling cursors against their own live
+positions. Trimming preserves the set; cleanup cannot pass its slowest
+durable reader. This is per-source-shard admission, not a cluster-wide lock.
+
+[53061386460](https://github.com/auenkr/temporal-rs/actions/runs/53061386460)
+at `6f2200a22` passed both `probe=rollback`, `cancellation_stream=mapped`
+jobs, Rust sender → pinned Go receiver after promotion, Rust Matching stable.
+All four streams withheld their first ACK before killing and reaping History.
+Each persisted cursor was 1, with exact reader counts:
+
+* 2→4: 1→{1,3}, 2→{2,4}. Removing 1→3 blocked acquisition and warm
+  reconnect for 1→1 even though its own reader remained present.
+* 4→2: {1,3}→1, {2,4}→2. Removing 1→1 blocked its source independently
+  of the other source serving target 1.
+
+Both immediate worker acknowledgments produced task 3145735. With the
+checkpoint missing, passive history stayed at 10 without delivery or ACK
+past the task. After exact CAS restoration, both reached 13 events and
+ACK 3145736, one delivery on 1→1 and no sibling history. The final check
+waited for durable progression after a further reconnect. Only 1→1 carried
+workflow history; the other mappings were checked for seeds and isolation.
+
+## Tiered required reader scopes
+
+This supersedes the single-lane restriction above. With an explicit required
+reader policy and `history.EnableReplicationTaskTieredProcessing` enabled,
+Rust seeds three canonical immediate scopes in the new shard row. Pinned
+Go `stream_sender.go` and `replication_reader_group.go:priorityScopeIndex`
+order them as `[min(high, low), high, low]`. Required readers reject missing
+lanes rather than treating a single scope as proof of both. This is not an
+in-place mode migration. Unprotected readers retain the normal fallback.
+
+Acquisition validates the configured scope count, canonical ranges and
+predicates, aggregate minimum and range limits. Reconnect bounds each
+durable lane by its own live position, not by the slower lane. Cleanup uses
+the aggregate minimum. Changing tier mode under a required reader does not
+authorize a different layout on reconnect.
+
+[53062600614](https://github.com/auenkr/temporal-rs/actions/runs/53062600614)
+at `a9c32d601` passed both `probe=rollback`, `cancellation_stream=tiered`
+jobs with Rust History sending to pinned Go after promotion, stable Rust
+Matching, no fixture admission gate and normal shard persistence timing.
+After killing History before the first reverse ACK, both rows held `[1,1,1]`.
+The eval removed the low scope or raised the aggregate above the minimum.
+Rust refused cold acquisition and warm reconnect in each case. Between
+faults the eval installed valid unequal positions `[1,2,1]` or `[1,1,2]`
+below the first allocated task. Acquisition preserved them through the
+next restart; these were controlled inputs, not naturally induced lag.
+
+During the warm fault the immediate cancellation was already durable but
+passive history stayed at 10 with no delivery or ACK past the task. Restoring
+the valid row delivered high task 3145735 once, with 13 events and ACK
+3145736 across another reconnect. Final success required the durable minimum
+past the task. These equal-shard jobs did not exercise a low-priority payload
+or a combined unequal-shard/tiered topology.
+
+## Tiered mapped low History delivery across sender loss
+
+[53063698235](https://github.com/auenkr/temporal-rs/actions/runs/53063698235)
+at `b12623e73` passed both `probe=rollback`, `cancellation_stream=tiered-mapped`
+jobs (Rust History → pinned Go, 2→4 and 4→2, stable Rust Matching). The
+existing runtime policy handled the combination without service changes.
+All four mapped readers had `[1,1,1]` before the first ACK. Removing the
+low scope on 1→1 blocked cold acquisition and warm reconnect with the
+immediate cancellation pending; exact row restoration allowed recovery.
+
+The isolated eval selected LOW by CAS-changing only the priority of the
+stored cancellation HistoryV2 task 3145735 (events 11–13) before opening
+the stream. This is not evidence that normal cancellations default to LOW.
+Rust read and converted the real task; the relay checked LOW on the frame,
+task and raw task info. It withheld the first low payload and later low
+watermarks crossing it, leaving high frames and Go ACKs unmodified. No
+fixture admission gate, synthetic split cursor or injected ACK was used.
+
+Both jobs persisted `[3145730,3145736,3145730]` with passive history still
+at 10. After killing and reaping the sender, range 3→4 preserved that split.
+The replacement emitted the low payload again; only this transmission
+reached Go. A further reconnect showed aggregate ACK 4194304, one delivery,
+13 exact events and no sibling History deliveries. Final success required
+the durable minimum beyond the task, not just high-lane progress. Payload
+traffic was on 1→1; the other mappings checked initialization and isolation.
+
+## Natural migration priority replaces the LOW task rewrite
+
+[53065009136](https://github.com/auenkr/temporal-rs/actions/runs/53065009136)
+at `88d9feb45` passed all four `probe=rollback`, `cancellation_stream=tiered-mapped`
+jobs: pinned Go and Rust senders, each 2→4 and 4→2, pinned Go receiver,
+stable Rust Matching. The current scenario no longer updates replication
+task rows. The Rust-only checkpoint loss probes still fault shard metadata.
+
+All four sources stored ordinary cancellation History 3145735 with priority
+Unspecified, sent as HIGH. After Go applied the 13 events, the eval invoked
+`GenerateLastHistoryReplicationTasks` on the still-running workflow targeting
+`active`. Both sources generated LOW History 3145736 for [11,14) and LOW
+SyncHSM 3145737. This matches Go `workflow/task_generator.go` and Rust
+`engine/reset/repair.rs`. The gap was in Rust stream conversion, not priority
+assignment: the companion HSM task previously fell through to unsupported
+non-HistoryV2. The tiered LOW arm now checks target clusters and uses the
+existing SyncHSM converter (including buffered-event guard) and raw task info.
+
+With migration payloads withheld, each sender persisted overall/high/low
+`[3145736,3145738,3145736]`. After sequential restart (range 3→4), the
+relay saw each real LOW payload once on the resumed path and no duplicate
+ordinary HIGH delivery. A further reconnect reached aggregate ACK 4194304;
+final success required the durable minimum beyond SyncHSM and the same 13
+passive events. Go controls used zero shard update intervals; Rust retained
+normal timing. The LOW History intentionally repeats the latest batch, not
+a second cancellation. This tests source migration, not receiver bootstrap.

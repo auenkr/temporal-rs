@@ -57,6 +57,7 @@ config! {
     replication_cleanup_interval: Duration, ShardId = REPLICATION_TASK_PROCESSOR_CLEANUP_INTERVAL;
     replication_cleanup_jitter: f64, ShardId = REPLICATION_TASK_PROCESSOR_CLEANUP_JITTER_COEFFICIENT;
     replication_merge_successor: bool, Global = REPLICATION_ENABLE_UPDATE_WITH_NEW_TASK_MERGE;
+    replication_tiered: bool, Global = ENABLE_REPLICATION_TASK_TIERED_PROCESSING;
     shard_finalizer_timeout: Duration, Global = SHARD_FINALIZER_TIMEOUT;
     shard_first_update_interval: Duration, Global = SHARD_FIRST_UPDATE_INTERVAL;
     shard_io_concurrency: i64, Global = SHARD_IO_CONCURRENCY;

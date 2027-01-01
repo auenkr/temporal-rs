@@ -301,7 +301,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
 	trace := r.cancelStream
-	if !firstShard {
+	sourceShard := strings.Join(md.Get("temporal-server-shard-id"), "")
+	targetShard := strings.Join(md.Get("temporal-client-shard-id"), "")
+	sibling := trace != nil && os.Getenv("CANCEL_MAPPING") != "" && (!firstShard || targetShard != "1")
+	if sibling {
+		trace = &cancelStreamTrace{mode: "runtime", bootstrap: trace.bootstrap}
+	} else if !firstShard {
 		trace = nil
 	}
 	if trace != nil && trace.hold.Load() {
@@ -382,14 +387,18 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				state := req.GetSyncReplicationState()
 				fmt.Printf("cancel receiver stream=%d base=%d high=%d\n", stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
 				if bootstrap := trace.bootstrap; bootstrap != nil && !bootstrap.restarted.Load() {
-					bootstrap.firstOnce.Do(func() { close(bootstrap.first) })
+					bootstrap.firstAck(sourceShard, targetShard)
 					<-ctx.Done()
 					return
 				}
 				if up.Send(req) != nil {
 					return
 				}
-				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				high := state.GetHighPriorityState().GetInclusiveLowWatermark()
+				if mappedLow() {
+					high = 0
+				}
+				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), high)
 				continue
 			}
 			if r.loss != nil && firstShard {
@@ -557,11 +566,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if trace != nil {
 			batch := resp.GetMessages()
 			fmt.Printf("cancel sender stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.GetExclusiveHighWatermark(), batch.GetPriority(), len(batch.GetReplicationTasks()))
+			if trace.low.withhold(batch) {
+				continue
+			}
 			if err := down.SendMsg(resp); err != nil {
 				return err
 			}
 			for _, task := range batch.GetReplicationTasks() {
 				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
+					if sibling {
+						trace.bootstrap.wrongShard.Store(true)
+					}
 					trace.deliver(stream, run, task.SourceTaskId)
 				}
 			}

@@ -1,6 +1,7 @@
 //! History replication. A reader position always denotes the first
 //! task still needed, while GetReplicationStatus reports the last one applied.
 mod lanes;
+pub(crate) use lanes::positions;
 use super::*;
 use crate::queues::{Iterator as TaskIterator, Range, ShardTaskSource};
 use crate::shard::{replication_reader_id, to_persistence_task_key};
@@ -154,23 +155,27 @@ impl HistoryHandler {
         shard.engine().await.map_err(|e| self.status(e))?;
         let reader = replication_reader_id(i64::from(client.cluster_id), client.shard_id);
         let tiered = ENABLE_REPLICATION_TASK_TIERED_PROCESSING.get(&self.dynamic_config);
-        if shard.required_reader() == Some(reader)
-            && (tiered.get() || target_count != services.config.shard_count)
+        let required = shard.required_readers()
+            .filter(|policy| policy.cluster == i64::from(client.cluster_id));
+        if let Some(policy) = required
+            && (tiered.get() != policy.tiered
+                || target_count != policy.target_count
+                || !policy.ids.contains(&reader))
         {
             return Err(Status::failed_precondition(
-                "required reader needs equal single-lane shards",
+                "required reader mapping or priority mode changed",
             ));
         }
         let positions = match reader_position(shard.as_ref(), reader).map_err(|e| self.status(e))? {
             Some(positions) => positions,
-            None if shard.required_reader() == Some(reader) => {
+            None if required.is_some() => {
                 return Err(Status::failed_precondition(
                     "missing required replication reader",
                 ));
             }
             None => [end(shard.as_ref()); 3],
         };
-        if shard.required_reader() == Some(reader) {
+        if let Some(policy) = required {
             let durable = services
                 .shard_manager
                 .get_or_create_shard(server.shard_id, None)
@@ -179,10 +184,16 @@ impl HistoryHandler {
             if durable.range_id != shard.range_id() || durable.owner != shard.owner() {
                 return Err(Status::unavailable("required reader ownership changed"));
             }
-            crate::shard::required_cursor(&durable, reader, positions[0]).map_err(|error| {
-                tracing::error!(reader, %error, "Rejected unsafe replication reconnect");
-                Status::failed_precondition("unsafe required replication checkpoint")
-            })?;
+            for &id in &policy.ids {
+                let live = reader_position(shard.as_ref(), id)
+                    .map_err(|e| self.status(e))?
+                    .ok_or_else(|| Status::failed_precondition("missing mapped reader"))?;
+                crate::shard::required_cursor(&durable, id, live, policy.tiered).map_err(|error| {
+                    tracing::error!(reader = id, %error, "Rejected unsafe replication reconnect");
+                    Status::failed_precondition("unsafe required replication checkpoint")
+                })?;
+            }
+            tracing::info!(reader, ?positions, "Required replication stream positions");
         }
         let lanes = if tiered.get() {
             vec![
@@ -575,6 +586,33 @@ impl Sender {
             snapshot.is_force_replication = raw.is_force_replication;
             payload.raw_task_info = Some(raw);
             return Ok(Some(payload));
+        }
+        if let TaskKind::SyncHsm {
+            priority: TaskPriority::Low,
+            target_clusters,
+        } = &task.kind
+            && self.lanes.len() == 2
+        {
+            if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
+                return Ok(None);
+            }
+            let raw = crate::tasks::serialization::to_replication(&task)?
+                .ok_or_else(|| Error::internal("missing HSM migration task"))?;
+            let info = ReplicationTaskInfo {
+                task_type: TaskType::ReplicationSyncHsm as i32,
+                task_id: task.task_id,
+                namespace_id: key.namespace_id.clone(),
+                workflow_id: key.workflow_id.clone(),
+                run_id: key.run_id.clone(),
+                priority: TaskPriority::Low as i32,
+                ..Default::default()
+            };
+            let mut payload =
+                super::replication_sync::convert(&*self.shard, info, task.visibility_time).await?;
+            if let Some(payload) = &mut payload {
+                payload.raw_task_info = Some(raw);
+            }
+            return Ok(payload);
         }
         if let TaskKind::SyncActivity {
             version,
