@@ -129,7 +129,14 @@ func (b *memberBalancer) interruptionCase(ctx context.Context, db *sql.DB, nsID 
 		reply = &wf.SignalWithStartWorkflowExecutionResponse{}
 		initial++
 	}
-	check := func(runID string, events int, closed bool) error {
+	check := interruptionRows(ctx, db, nsID, start)
+	return b.manualInterruption(ctx, api, start, method, req, reply, initial, side, after, sws, check)
+}
+
+type checkInterruption func(string, int, bool) error
+
+func interruptionRows(ctx context.Context, db *sql.DB, nsID uuid.UUID, start *wf.StartWorkflowExecutionRequest) checkInterruption {
+	return func(runID string, events int, closed bool) error {
 		query := memberSQL(`SELECT e.run_id,c.run_id,e.next_event_id,c.create_request_id,c.status FROM executions e
 			LEFT JOIN current_executions c USING (shard_id,namespace_id,workflow_id)
 			WHERE e.namespace_id=? AND e.workflow_id=?`)
@@ -160,6 +167,10 @@ func (b *memberBalancer) interruptionCase(ctx context.Context, db *sql.DB, nsID 
 		}
 		return nil
 	}
+}
+
+func (b *memberBalancer) manualInterruption(ctx context.Context, api wf.WorkflowServiceClient, start *wf.StartWorkflowExecutionRequest, method string, req, reply proto.Message, initial, side int, after, sws bool, check checkInterruption) error {
+	ns := start.Namespace
 	type startResult interface {
 		GetRunId() string
 		GetFirstExecutionRunId() string
@@ -195,6 +206,15 @@ func (b *memberBalancer) interruptionCase(ctx context.Context, db *sql.DB, nsID 
 	if link.GetRunId() != run.RunId || link.GetRequestIdRef().GetRequestId() != signal.RequestId {
 		return fmt.Errorf("unexpected signal link %v", link)
 	}
+	if err := finishInterruption(ctx, api, start, signal, run, initial, sws, check); err != nil {
+		return err
+	}
+	fmt.Printf("Interrupted %s first=%d after=%t run=%s events=%d rows=1\n", method, side, after, run.RunId, initial+4)
+	return nil
+}
+
+func finishInterruption(ctx context.Context, api wf.WorkflowServiceClient, start *wf.StartWorkflowExecutionRequest, signal *wf.SignalWorkflowExecutionRequest, run *common.WorkflowExecution, initial int, sws bool, check checkInterruption) error {
+	ns := start.Namespace
 	if err := gapWorkflowTask(ctx, api, ns, start.TaskQueue, run, nil, int64(initial+2), false); err != nil {
 		return err
 	}
@@ -228,6 +248,5 @@ func (b *memberBalancer) interruptionCase(ctx context.Context, db *sql.DB, nsID 
 	if err := check(run.RunId, len(want), true); err != nil {
 		return err
 	}
-	fmt.Printf("Interrupted %s first=%d after=%t run=%s events=%d rows=1\n", method, side, after, run.RunId, len(want))
 	return nil
 }
