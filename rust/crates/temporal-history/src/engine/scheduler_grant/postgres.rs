@@ -27,12 +27,19 @@ fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequ
 }
 
 pub(in crate::engine) async fn validate_callback_task(
+    shard: &dyn ShardContext,
     task: &WorkflowKey,
     request: &api::CompleteNexusOperationChasmRequest,
 ) -> Result<()> {
     let mut db = connect().await?;
     let (grant, _, phase) = snapshot(&mut db).await?;
-    if phase != "resumed" || callback_target(&grant, request)? != *task {
+    let mut target = callback_target(&grant, request)?;
+    if phase == "resumed" {
+        let token = request.completion.as_ref().ok_or_else(|| Error::invalid_argument("missing callback"))?;
+        let route = ComponentRef::deserialize(&token.component_ref)?;
+        target.run_id = history::receipt(shard, &target, &route, &token.request_id).await?.0;
+    }
+    if phase != "resumed" || target != *task {
         return Err(Error::invalid_argument("scheduler callback target mismatch"));
     }
     Ok(())
@@ -61,7 +68,7 @@ pub(in crate::engine) async fn routed_target(
         || start.request_id != completion.request_id {
         return Err(invalid());
     }
-    let expected = history::receipt(shard, &target, reference, &start.request_id).await?;
+    let (_, expected) = history::receipt(shard, &target, reference, &start.request_id).await?;
     if completion != &expected {
         return Err(invalid());
     }

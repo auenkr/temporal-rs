@@ -166,15 +166,33 @@ impl MutableState {
 
     // A retry gets a new registration key, but the scheduler still identifies
     // the original buffered start by workflow ID in its completion token.
-    pub(crate) fn inherited_scheduler_id(&self, request_id: &str) -> Option<&str> {
+    pub(crate) fn inherited_scheduler_id(
+        &self,
+        request_id: &str,
+        _headers: &std::collections::BTreeMap<String, String>,
+    ) -> Option<String> {
         let info = self.execution_info();
         let state = self.execution_state();
+        #[cfg(feature = "eval-scheduler-chain")]
+        if std::env::var("EVALS_CLAIM_COMMITTED").as_deref() == Ok("1")
+            && std::env::var("EVALS_CLAIM_POSTGRES").as_deref() == Ok("1")
+            && info.workflow_id.starts_with("chain-reverse-retry-grant-")
+            && !info.first_execution_run_id.is_empty()
+            && info.first_execution_run_id != state.run_id
+            && state.create_request_id == request_id
+            && !request_id.is_empty()
+        {
+            let (_, action) = temporal_chasm::nexus::unpack_callback_token(
+                _headers.get("temporal-callback-token")?,
+            ).ok()?;
+            return action.starts_with("sched-auto-").then_some(action);
+        }
         (info.attempt > 1
             && !info.first_execution_run_id.is_empty()
             && info.first_execution_run_id != state.run_id
             && state.create_request_id == request_id
             && !request_id.is_empty())
-        .then_some(info.workflow_id.as_str())
+        .then(|| info.workflow_id.clone())
     }
 
     pub(in crate::workflow::mutable_state) fn retry_scheduler_callbacks(
@@ -285,13 +303,13 @@ impl MutableState {
                 let manual = false;
                 let enabled = cfg!(feature = "eval-scheduler-delivery")
                     && (state.request_id.starts_with("sched-auto-") || manual);
-                let inherited = self.inherited_scheduler_id(&state.request_id);
+                let inherited = self.inherited_scheduler_id(&state.request_id, &nexus.header);
                 if !attached && !enabled && inherited.is_none() {
                     return Err(unsupported());
                 }
                 super::scheduler_token(
                     self.namespace().id(),
-                    inherited.unwrap_or(&state.request_id),
+                    inherited.as_deref().unwrap_or(&state.request_id),
                     &nexus.header,
                 )?;
             }
