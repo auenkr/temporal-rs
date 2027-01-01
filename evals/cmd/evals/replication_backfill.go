@@ -67,6 +67,7 @@ type gapRelay struct {
 	middleOutage      atomic.Pointer[middleOutage]
 	middleRestored    atomic.Bool
 	retryReplay       atomic.Pointer[retryReplay]
+	replaced          atomic.Bool
 	updateQueue       *updateQueueProbe
 	alterStart        atomic.Pointer[snapshotStartOverride]
 	snapshotBarrier   atomic.Pointer[snapshotBarrier]
@@ -253,7 +254,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		outage := r.middleOutage.Load()
 		middle := r.reverseReport != nil && outage != nil && req.GetExecution().GetRunId() == outage.runID
 		if middle && !r.middleRestored.Load() {
-			if outage.hits.Add(1) == 1 {
+			if outage.hits.Add(1) == 1 || r.replaced.Load() {
 				r.reverseReport(rawReport{Kind: "middle-unavailable", Run: outage.runID, ID: req.EndEventId})
 			}
 			return status.Error(codes.Unavailable, "synthetic middle history outage")
@@ -614,6 +615,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	split := reverseShard == 1 && rawSplitPriority()
 	holdLow := split && os.Getenv("RAW_HOLD_LOW") == "true"
 	replay := r.retryReplay.Load()
+	replacement := r.replaced.Load()
 	if replay != nil {
 		split = false
 	}
@@ -839,6 +841,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 			}
 		}
+		if batch := resp.GetMessages(); batch != nil && reverseShard != 0 && os.Getenv("RAW_OUTAGE_PROGRESS") == "true" {
+			keep := batch.ReplicationTasks[:0]
+			for _, task := range batch.ReplicationTasks {
+				if strings.HasPrefix(task.GetHistoryTaskAttributes().GetWorkflowId(), "outage-progress-") {
+					// Only the later forced LOW snapshot may populate the receiver.
+					continue
+				}
+				raw := task.GetRawTaskInfo()
+				if strings.HasPrefix(raw.GetWorkflowId(), "outage-progress-") {
+					snapshot := task.GetSyncWorkflowStateTaskAttributes()
+					if batch.Priority != enums.TASK_PRIORITY_LOW || task.Priority != batch.Priority || raw.TaskId != task.SourceTaskId || !snapshot.GetIsForceReplication() || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId {
+						return fmt.Errorf("invalid unrelated LOW %d", task.SourceTaskId)
+					}
+					r.reverseReport(rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId})
+				}
+				keep = append(keep, task)
+			}
+			batch.ReplicationTasks = keep
+		}
 		if batch := resp.GetMessages(); batch != nil && holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" && batch.Priority == enums.TASK_PRIORITY_HIGH {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
@@ -943,6 +964,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 									return fmt.Errorf("unexpected LOW redelivery %s %d", raw.RunId, task.SourceTaskId)
 								}
 								fmt.Printf("bootstrap LOW redelivery stream=%d id=%d run=%s\n", stream, task.SourceTaskId, raw.RunId)
+								if replacement {
+									r.reverseReport(rawReport{Kind: "replacement-task", Run: raw.RunId, ID: task.SourceTaskId, Stream: stream})
+								}
 								continue
 							}
 							data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
@@ -962,7 +986,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 								}
 								midFrame, middleTip = resp, snapshot.WorkflowState.NextEventId-1
 								if os.Getenv("RAW_MIDDLE_OUTAGE") == "true" {
-									if os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true" {
+									if os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true" || os.Getenv("RAW_SWAP_RECEIVER") == "true" {
 										r.retryReplay.Store(&retryReplay{rootRun, middleRun, map[string]int64{nextRun: r.firstID.Load(), rootRun: rootID, middleRun: task.SourceTaskId}})
 									}
 									r.middleOutage.Store(&middleOutage{runID: middleRun})

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	server "go.temporal.io/server/common"
 	"google.golang.org/grpc/metadata"
@@ -218,4 +220,101 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 		}
 	}
 	return r.waitAll(ctx, standby, true)
+}
+
+// Prepare closed workflows while the source is active. Their ordinary HIGH
+// history is withheld, and no LOW import is requested until both swaps finish.
+func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluster) error {
+	b := r.bootstrap
+	for i := range r.probes {
+		req := smokeStartRequest(b.name)
+		for {
+			req.WorkflowId = "outage-progress-" + uuid.NewString()
+			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(i) {
+				break
+			}
+		}
+		start, err := source.workflow.StartWorkflowExecution(ctx, req)
+		if err != nil {
+			return err
+		}
+		run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		if _, err := source.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{
+			Namespace: b.name, WorkflowExecution: run, Reason: "independent LOW " + run.RunId,
+		}); err != nil {
+			return err
+		}
+		want, err := fullLocalHistory(ctx, source.workflow, b.name, run)
+		if err != nil || len(want.GetEvents()) != 3 || want.Events[2].GetWorkflowExecutionTerminatedEventAttributes() == nil {
+			return fmt.Errorf("independent history %d: %v", i, err)
+		}
+		r.probes[i] = &rawBootstrap{name: b.name, ns: b.ns, run: run, want: want, receiver: b.receiver}
+	}
+	return nil
+}
+
+func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreCluster, held bool, blocked int64) error {
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	if held {
+		for _, probe := range r.probes {
+			if err := probe.absent(local); err != nil {
+				return err
+			}
+			generated, err := adminservice.NewAdminServiceClient(source.conn).GenerateLastHistoryReplicationTasks(local, &adminservice.GenerateLastHistoryReplicationTasksRequest{
+				Namespace: probe.name, Execution: probe.run, TargetClusters: []string{probe.receiver.name},
+			})
+			if err != nil || generated.GetHistoryLength() != int64(len(probe.want.Events)) {
+				return fmt.Errorf("generate independent LOW: %v %v", generated, err)
+			}
+		}
+	}
+	started := time.Now()
+	return awaitRestore(local, "independent LOW progress", func(call context.Context) error {
+		samples, _, err := r.sampleAll(call, source, false)
+		if err != nil {
+			return err
+		}
+		if held && (r.maxLow.Load() > blocked || samples[0].persisted > blocked || r.recovered.Load() != nil) {
+			source.terminal.unsafe.Store(true)
+			return fmt.Errorf("unsafe independent progress blocked=%d low=%d persisted=%d", blocked, r.maxLow.Load(), samples[0].persisted)
+		}
+		samePending := false
+		for i, probe := range r.probes {
+			var id int64
+			if observed, ok := r.probeIDs.Load(probe.run.RunId); ok {
+				event := observed.(*rawReport)
+				id = event.ID
+				if event.Shard != i+1 || id <= 0 || (i == 0 && id <= r.task.Load()) {
+					return fmt.Errorf("unexpected independent task pair=%d id=%d", event.Shard, id)
+				}
+			}
+			rows, err := probe.rows(call)
+			if err != nil {
+				return err
+			}
+			visible := rows != "0|0|0"
+			if visible {
+				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
+				if err != nil || !proto.Equal(got, probe.want) || id == 0 {
+					return fmt.Errorf("independent current history pair=%d id=%d: %v", i+1, id, err)
+				}
+			}
+			s := samples[i]
+			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, i+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
+			if held && i == 0 && !visible {
+				// Still sample the healthy pair on this pass.
+				samePending = true
+			}
+			if (!held || i == 1) && (!visible || !s.ready(id)) {
+				return fmt.Errorf("waiting for independent pair %d", i+1)
+			}
+		}
+		if samePending {
+			return fmt.Errorf("unrelated same-shard workflow still blocked")
+		}
+		if held && time.Since(started) < 8*time.Second {
+			return fmt.Errorf("observing same-shard progress")
+		}
+		return nil
+	})
 }

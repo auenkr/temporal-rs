@@ -80,6 +80,24 @@ func runRawRelay(args []string) error {
 		}
 		close(releaseEvent)
 		if os.Getenv("RAW_TAIL_FIRST") == "true" && args[1] == "reverse" {
+			if os.Getenv("RAW_SWAP_RECEIVER") == "true" {
+				for {
+					if _, err := io.ReadFull(os.Stdin, release[:]); err != nil {
+						return
+					}
+					switch release[0] {
+					case 2:
+						close(rootRelease)
+					case 3:
+						close(midRelease)
+					case 4:
+						relay.middleRestored.Store(true)
+					case 5:
+						relay.replaced.Store(true)
+						report(rawReport{Kind: "swap-ready", Stream: relay.streams.Load()})
+					}
+				}
+			}
 			restore := func() bool {
 				if _, err := io.ReadFull(os.Stdin, release[:]); err != nil || release[0] != 4 {
 					return false
@@ -152,6 +170,10 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
+	probes    [2]*rawBootstrap
+	probeIDs  sync.Map
+	senderPID int
+	sender    string
 	captured  atomic.Pointer[[]byte]
 	tailState atomic.Pointer[[]byte]
 	midState  atomic.Pointer[[]byte]
@@ -159,6 +181,9 @@ type rawProcess struct {
 	recovered atomic.Pointer[rawReport]
 	tailID    atomic.Int64
 	maxLow    atomic.Int64
+	swapReady atomic.Bool
+	cutoff    int32
+	redeliver sync.Map
 	other     [3]reverseLane
 	targets   [4]int64
 	prior     *reverseStream
@@ -260,6 +285,15 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
+			case "swap-ready":
+				r.cutoff = event.Stream
+				r.redeliver.Clear()
+				r.failed.Store(nil)
+				r.swapReady.Store(true)
+			case "replacement-task":
+				if event.Stream > r.cutoff {
+					r.redeliver.Store(event.ID, &event)
+				}
 			case "middle-unavailable":
 				r.failed.Store(&event)
 			case "middle-restored":
@@ -271,6 +305,10 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
+			case "probe-low":
+				if prior, loaded := r.probeIDs.LoadOrStore(event.Run, &event); loaded && prior.(*rawReport).ID != event.ID {
+					p.unsafe.Store(true)
+				}
 			case "reverse-task":
 				lane.run.CompareAndSwap(nil, &event.Run)
 				lane.task.CompareAndSwap(0, event.ID)

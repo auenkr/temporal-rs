@@ -1265,23 +1265,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 								return err
 							}
 						}
-						if err := bootstrap.verifyFirst(ctx, false); err != nil {
-							return err
-						}
-						if _, err := standby.terminal.reverse.input.Write([]byte{2}); err != nil {
-							return err
-						}
-						if bootstrap.middle != nil {
-							if err := bootstrap.verifyFirst(ctx, true); err != nil {
+						// A replacement Go receiver can apply the newest and oldest
+						// during the outage, before it requests the middle itself.
+						if !(early && os.Getenv("RAW_SWAP_RECEIVER") == "true" && os.Getenv("RAW_SWAP_TO_RUST") != "true") {
+							if err := standby.terminal.reverse.releasePredecessors(ctx); err != nil {
 								return err
 							}
-							if _, err := standby.terminal.reverse.input.Write([]byte{3}); err != nil {
+						}
+						if outage && !early {
+							if err := standby.terminal.reverse.restoreMiddle(ctx, standby, false); err != nil {
 								return err
-							}
-							if outage && !early {
-								if err := standby.terminal.reverse.restoreMiddle(ctx, standby, false); err != nil {
-									return err
-								}
 							}
 						}
 					}
@@ -1331,7 +1324,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						return err
 					}
 					since := time.Time{}
-					if os.Getenv("RAW_BOOTSTRAP_RUST_PAIR") != "true" {
+					if os.Getenv("RAW_BOOTSTRAP_RUST_PAIR") != "true" && os.Getenv("RAW_FIXED_GO") != "true" {
 						if err := replacePromotedHistory(ctx, standby, "rust", "go", "bootstrap-sender"); err != nil {
 							return err
 						}
@@ -1368,11 +1361,22 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 							return err
 						}
 						if os.Getenv("RAW_BOOTSTRAP") == "true" {
+							if os.Getenv("RAW_FIXED_GO") == "true" || os.Getenv("RAW_SWAP_BOTH") == "true" {
+								standby.terminal.reverse.senderPID = standby.peers[0].Process.Pid
+								if err := standby.terminal.reverse.checkSender(standby, "before-chain"); err != nil {
+									return err
+								}
+							}
 							bootstrap, err = newRawBootstrap(local, standby, active, name)
 							if err != nil {
 								return err
 							}
 							standby.terminal.reverse.bootstrap = bootstrap
+							if os.Getenv("RAW_OUTAGE_PROGRESS") == "true" {
+								if err := standby.terminal.reverse.seedOutageProbes(local, standby); err != nil {
+									return err
+								}
+							}
 							snapshotRun = bootstrap.run
 						}
 						if bootstrap != nil && bootstrap.next != nil && os.Getenv("RAW_TAIL_FIRST") == "true" {

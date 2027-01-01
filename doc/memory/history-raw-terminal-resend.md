@@ -961,3 +961,205 @@ work and preserved current ownership through duplicate replay before and after
 ID reuse. Stale streams failed readiness and fresh streams covered the final
 target. These isolated sequential-owner cases cover transient Unavailable,
 not permanent history loss or concurrent owners.
+
+## Graceful receiver replacement with middle history unavailable
+
+[Actions 53086765088](https://github.com/auenkr/temporal-rs/actions/runs/53086765088)
+passed all eight isolated jobs at `feeb66d5a`. Use `-three-outage-swap-go-`
+or `-three-outage-swap-rust-` for the replacement. The sender stays Rust.
+`completed` starts with a Go receiver and `rust-pair-completed` with Rust.
+The receiver receives SIGTERM, exits successfully and loses its stream before
+the next verified executable starts on the same database with a new PID.
+
+The table records the actual source shard 1 reader cursor before shutdown
+(equal to the stopped sample), while the replacement still encounters the
+outage, the replacement's blocked task ID, and the reconnect LOW watermark.
+A cursor equal to a task ID still leaves that task outstanding.
+
+| Receiver | Layout | Before / stopped | Replacement | Blocked | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- |
+| Go → Go | 2→4 | 3145856 | 3145859 | 3145859 | 3145876 |
+| Go → Go | 4→2 | 3145890 | 3145893 | 3145893 | 3145902 |
+| Go → Rust | 2→4 | 3145854 | 3145855 | 3145855 | 3145872 |
+| Go → Rust | 4→2 | 3145859 | 3145859 | 3145859 | 3145868 |
+| Rust → Go | 2→4 | 3145872 | 3145872 | 3145875 | 3145892 |
+| Rust → Go | 4→2 | 3145856 | 3145858 | 3145859 | 3145868 |
+| Rust → Rust | 2→4 | 3145856 | 3145856 | 3145857 | 3145886 |
+| Rust → Rust | 4→2 | 3145870 | 3145870 | 3145871 | 3145882 |
+
+Go initially stored the completed newest run as current and the exact oldest
+history as noncurrent. Both replacements retained them. Rust initially left
+all runs absent. Rust replacements stayed blocked on the newest task, while
+Go replacements installed the newest and oldest before blocking on the middle.
+The original newest IDs for Rust → Go were 3145873 and 3145857 respectively.
+
+Recovery was automatic. The relay observed the original blocked ID on a new
+source stream and a new failed middle read before restoration. It gated import
+order and availability without resubmitting tasks, changing ACKs or injecting
+captured snapshots. Only after normal catch-up did the fixture explicitly
+replay duplicate RPCs before and after ID reuse. All jobs matched the 11/5/5
+events and links, preserved current ownership, drained work, rejected stale
+readiness and reconnected. No production change was needed. The swap is
+sequential and graceful. Concurrent ownership and permanent loss are untested.
+
+## Fixed pinned Go sender during graceful receiver replacement
+
+[Actions 53088106960](https://github.com/auenkr/temporal-rs/actions/runs/53088106960)
+passed all eight jobs at `0760fb0ad` with Go submodule
+`6f1263af4e13f70502187053004d4680d582e043`. Choose the `-go-source-` suffix
+before the layout in the outage swap options. `completed` starts the receiver
+on Go, `rust-completed` on Rust. Both use `immediate-gap-go` and leave the
+sender in place. The harness checks the Go executable and unchanged sender PID
+before the retry chain, during the outage, after replacement and on reconnect.
+
+The first two numeric columns are persisted source reader observations.
+Shutdown left the prior cursor unchanged in every job. The blocked column
+identifies the task pending at the replacement before source restoration.
+
+| Receiver | Layout | Before / stopped | Replacement | Blocked | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- |
+| Go → Go | 2→4 | 3145861 | 3145863 | 3145863 | 3145890 |
+| Go → Go | 4→2 | 3145857 | 3145859 | 3145859 | 3145878 |
+| Go → Rust | 2→4 | 3145839 | 3145839 | 3145839 | 3145856 |
+| Go → Rust | 4→2 | 3145839 | 3145839 | 3145839 | 3145862 |
+| Rust → Go | 2→4 | 3145861 | 3145861 | 3145863 | 3145884 |
+| Rust → Go | 4→2 | 3145861 | 3145862 | 3145863 | 3145872 |
+| Rust → Rust | 2→4 | 3145883 | 3145883 | 3145883 | 3145906 |
+| Rust → Rust | 4→2 | 3145903 | 3145903 | 3145903 | 3145924 |
+
+Both senders showed the same visibility and recovery behavior. Go receivers
+kept the newest current and the oldest noncurrent across both replacements.
+Rust initially left all three absent. Rust → Rust remained blocked on the
+newest, while Rust → Go received original task 3145861 in both layouts and
+installed the newest and oldest before stalling on the middle. Neither the
+wire LOW nor the persisted cursor passed the blocked task. The new stream
+redelivered the original ID automatically with the source still unavailable.
+The fixture gated availability and import order. Explicit duplicate RPCs ran
+only after catch-up, before and after ID reuse. Exact 11/5/5-event histories,
+links, pending-work drain, stale rejection and reconnect passed. This adds
+sequential coverage to Rust-sender run 53086765088 without a production fix.
+
+## Sequential replacement of both History roles during the outage
+
+[Actions 53089347544](https://github.com/auenkr/temporal-rs/actions/runs/53089347544)
+passed 12 isolated jobs at `75b0c0a49`. Select `-source-both-sender-first-`
+or `-source-both-receiver-first-` before the unequal layout. Both roles
+change in the indicated direction. Go → Go is the process restart control.
+Each old executable was verified and reaped after SIGTERM before launching
+its replacement. The first replacement had to demonstrate recovery of the
+blocked task while the outage continued before the second role could stop.
+
+For each handoff, clear relay observations after exit and require the original
+blocked task ID on a stream newer than the cutoff. The source reader alone
+redelivers tasks. The relay gates import order and middle-history availability.
+No snapshot reinjection, cursor adjustment or task regeneration assists
+recovery. Explicit duplicate RPCs run only after normal catch-up.
+
+The two persisted columns are the source reader after each replacement,
+with middle history still unavailable. The two blocked IDs follow the same
+order. A cursor equal to an ID keeps the task outstanding.
+
+| Both roles | First | Layout | Persisted 1 | Persisted 2 | Blocked 1 / 2 | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go → Go | sender | 2→4 | 3145861 | 3145863 | 3145863 / 3145863 | 4194304 |
+| Go → Go | sender | 4→2 | 3145837 | 3145839 | 3145839 / 3145839 | 4194308 |
+| Go → Go | receiver | 2→4 | 3145859 | 3145859 | 3145859 / 3145859 | 4194304 |
+| Go → Go | receiver | 4→2 | 3145863 | 3145863 | 3145863 / 3145863 | 4194308 |
+| Go → Rust | sender | 2→4 | 3145927 | 3145929 | 3145929 / 3145929 | 4194304 |
+| Go → Rust | sender | 4→2 | 3145861 | 3145862 | 3145863 / 3145863 | 4194304 |
+| Go → Rust | receiver | 2→4 | 3145883 | 3145883 | 3145883 / 3145883 | 4194304 |
+| Go → Rust | receiver | 4→2 | 3145857 | 3145858 | 3145859 / 3145859 | 4194304 |
+| Rust → Go | sender | 2→4 | 3145886 | 3145888 | 3145887 / 3145889 | 4194308 |
+| Rust → Go | sender | 4→2 | 3145836 | 3145838 | 3145837 / 3145839 | 4194308 |
+| Rust → Go | receiver | 2→4 | 3145872 | 3145872 | 3145873 / 3145873 | 4194308 |
+| Rust → Go | receiver | 4→2 | 3145858 | 3145858 | 3145859 / 3145859 | 4194308 |
+
+Go starts with the newest current and the oldest noncurrent. Like the Go
+control, Go → Rust preserved both across either order. Rust initially had no
+runs. Replacing only its sender left the newest blocked. The Go receiver
+then installed newest and oldest and stalled on the middle. In receiver-first
+order that transition occurred before the sender swap. Wire LOW and persisted
+progress never passed the outstanding task. All jobs recovered exact 11/5/5
+events and links, preserved current history through duplicate replay and ID
+reuse, drained pending work, rejected stale readiness and reconnected. No
+production change was needed. Concurrent owners remain outside this evidence.
+
+## Opposite-direction handoffs and Rust restart controls
+
+[Actions 53092360581](https://github.com/auenkr/temporal-rs/actions/runs/53092360581)
+passed 12 isolated cases at `238574e47`. The `-cross-` choices send the two
+roles to opposite languages. The `rust-pair` choice with `swap-rust-rust-source`
+restarts both Rust processes. Each row names the sender first in each pair.
+Persisted values and blocked IDs follow the actual order of handoffs.
+
+| Sender/receiver | First | Layout | Persisted 1 / 2 | Blocked 1 / 2 | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- |
+| Go/Rust → Rust/Go | sender | 2→4 | 3145881 / 3145882 | 3145881 / 3145883 | 4194304 |
+| Go/Rust → Rust/Go | sender | 4→2 | 3145837 / 3145838 | 3145837 / 3145839 | 4194304 |
+| Go/Rust → Rust/Go | receiver | 2→4 | 3145903 / 3145903 | 3145905 / 3145905 | 4194304 |
+| Go/Rust → Rust/Go | receiver | 4→2 | 3145884 / 3145885 | 3145885 / 3145885 | 4194304 |
+| Rust/Go → Go/Rust | sender | 2→4 | 3145909 / 3145909 | 3145909 / 3145909 | 4194308 |
+| Rust/Go → Go/Rust | sender | 4→2 | 3145859 / 3145859 | 3145859 / 3145859 | 3145860 |
+| Rust/Go → Go/Rust | receiver | 2→4 | 3145855 / 3145855 | 3145855 / 3145855 | 4194304 |
+| Rust/Go → Go/Rust | receiver | 4→2 | 3145889 / 3145889 | 3145889 / 3145889 | 4194308 |
+| Rust/Rust → Rust/Rust | sender | 2→4 | 3145872 / 3145872 | 3145873 / 3145873 | 4194304 |
+| Rust/Rust → Rust/Rust | sender | 4→2 | 3145836 / 3145836 | 3145837 / 3145837 | 4194304 |
+| Rust/Rust → Rust/Rust | receiver | 2→4 | 3145852 / 3145852 | 3145853 / 3145853 | 4194304 |
+| Rust/Rust → Rust/Rust | receiver | 4→2 | 3145870 / 3145870 | 3145871 / 3145871 | 4194304 |
+
+All 24 handoffs verified the old executable and clean exit before starting its
+replacement. Each required the original outstanding ID on a newer stream while
+middle history remained unavailable. The fixture gated reads without injecting
+tasks or advancing cursors. The Go receiver could install the newest and oldest
+while the Rust receiver initially left all runs absent. A Rust replacement
+preserved both runs already installed by Go. All-Rust controls kept all three
+absent until restoration. Wire LOW and persisted ACKs stayed at or below the
+outstanding ID. The 4→2 Rust/Go sender-first case reconnected with LOW only one
+past the final target, even though HIGH was 4194304. Check both independently.
+
+All cases recovered exact 11/5/5-event histories and links, preserved the
+current run through duplicate replay and ID reuse, drained work and rejected
+stale readiness before reconnect. No production change was needed. This covers
+sequential ownership and transient source unavailability only.
+
+## Unrelated LOW progress while middle history is unavailable
+
+Use `-first-progress-` choices for the two opposite-direction migrations and
+Go restart control, both orders and both layouts. Pre-create two independent
+three-event terminated histories and withhold their normal HIGH deliveries.
+After both sequential handoffs and before restoring the missing middle, use
+the source Admin API to enqueue each forced LOW once. Pair 1 shares both
+shards with the blocked workflow. Pair 2 shares neither. Check exact current
+history independently of fresh wire and durable reader coverage. Task IDs may
+coincide across readers and must be interpreted per pair.
+
+[Baseline 936d0af08](https://github.com/auenkr/temporal-rs/actions/runs/53093888956)
+completed all 12 scenarios. Two Rust receiver jobs subsequently failed artifact
+upload because their names exceeded 256 characters. The progress-only prefix
+was shortened. All eight final Go receivers showed both probes before restore.
+All four final Rust receivers received the same-pair task but left it absent
+through the roughly 8–9 second observation. Pair 2 was visible and covered in
+all 12. All recovered after restoration. This isolates a same-pair delay.
+
+[Focused Rust receiver rerun 501b20fbc](https://github.com/auenkr/temporal-rs/actions/runs/53095805521)
+passed all four with both probes required visible during the outage. On a
+transient Unavailable from delayed forced LOW import, Rust now allows up to
+two seconds to encounter one unrelated delayed snapshot in the same namespace.
+It skips further snapshots of the blocked workflow for source redelivery and
+publishes no new cursor before reconnect. Existing ownership, mapping, source
+and branch validation still apply. This is bounded progress for one independent
+workflow. It does not establish fairness for a backlog or for other task types.
+
+| Layout | First | First observed same-pair visibility (ms) | Held durable 1 | Held durable 2 | Reconnected durable 1 |
+| --- | --- | --- | --- | --- | --- |
+| 2→4 | sender | 2354 | 3145853 | 4194305 | 4194305 |
+| 2→4 | receiver | 97 | 3145903 | 4194305 | 4194309 |
+| 4→2 | sender | 123 | 3145853 | 4194305 | 4194309 |
+| 4→2 | receiver | 113 | 3145889 | 4194305 | 4194305 |
+
+Times are polling observations after enqueue, not service latencies. Both
+probe IDs were 4194304 on separate queues. Pair 1 stayed pinned at the missing
+middle while pair 2 advanced. The disconnected Rust stream had no fresh wire
+ACK at the final outage sample. After restoration both readers covered their
+own tasks and both histories matched before and after relay reconnect. The
+11/5/5 retry chain, duplicate replay across ID reuse and drain also passed.
