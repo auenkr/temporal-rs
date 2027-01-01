@@ -18,6 +18,7 @@ const (
 )
 
 type lateOverload struct {
+	live     *liveArrivals
 	replace  func(context.Context) error
 	inserted [2]time.Time
 	ack      cleanupLevel
@@ -58,6 +59,9 @@ func (b *reconnectBatch) insertAndReplace(ctx context.Context, pending map[strin
 		}
 		e.lastHot = level.id
 		fmt.Printf("late insert key=%s weight=%g receipts=%d pending=%d level=%v\n", key, f.weight(key), lateReceipts, len(pending), level)
+	}
+	if late.live != nil {
+		return b.replaceWithArrivals(ctx, pending)
 	}
 	if err := late.replace(ctx); err != nil {
 		return err

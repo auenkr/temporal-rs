@@ -324,6 +324,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			// occurs with both probes queued on that implementation.
 			target := next
 			next = strings.Split(pollPair, "-")[1]
+			if os.Getenv("MATCHING_LIVE_ARRIVALS") == "true" {
+				batch.fair.eviction.late.live = &liveArrivals{}
+			}
 			batch.fair.eviction.late.replace = func(ctx context.Context) error {
 				pid := peer.PIDs()["matching"]
 				fmt.Printf("late handover pair=%s from=%s to=%s pid=%d\n", pollPair, next, target, pid)
@@ -338,6 +341,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				}
 				if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
 					return err
+				}
+				if live := batch.fair.eviction.late.live; live != nil {
+					if err := live.barrier(ctx, batch.queue, "single"); err != nil {
+						return err
+					}
 				}
 				next = target
 				if err := rejoin(pid); err != nil {

@@ -47,6 +47,20 @@ fn goes_to_backlog(error: &Error) -> bool {
     }
 }
 
+// Both Matching add RPCs use durationpb.AsDuration in Go. Only zero means
+// no expiry. An already elapsed timeout must stay expired when spooled.
+fn task_expiry(now: i64, timeout: Option<prost_types::Duration>) -> Option<prost_types::Timestamp> {
+    let timeout = timeout?;
+    let second = i128::from(crate::clock::NANOS_PER_SECOND);
+    let delta = (i128::from(timeout.seconds) * second + i128::from(timeout.nanos))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+    let expiry = i128::from(now) + delta;
+    (delta != 0).then(|| prost_types::Timestamp {
+        seconds: expiry.div_euclid(second) as i64,
+        nanos: expiry.rem_euclid(second) as i32,
+    })
+}
+
 impl Engine {
     pub async fn add(
         self: &Arc<Self>,
@@ -62,10 +76,7 @@ impl Engine {
             nanos: n.rem_euclid(1_000_000_000) as i32,
         };
         info.create_time = Some(timestamp(now));
-        info.expiry_time = timeout
-            .and_then(|t| std::time::Duration::try_from(t).ok())
-            .filter(|t| !t.is_zero())
-            .map(|t| timestamp(now.saturating_add(crate::clock::duration_nanos(t))));
+        info.expiry_time = task_expiry(now, timeout);
         let session = info.session_directive.as_ref();
         let m = self.load_for_task(&p, session, call.deadline).await?;
         if session.is_some_and(|session| session.is_exclusive_worker_assigned)
@@ -543,6 +554,36 @@ mod tests {
     use super::*;
     use std::time::Duration as StdDuration;
     use temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope;
+
+    #[test]
+    fn signed_task_expiry() {
+        let now = 1_700_000_000_000_000_005;
+        assert_eq!(task_expiry(now, None), None);
+        for (seconds, nanos) in [
+            (0, 0),
+            (0, -6),
+            (-1, -1),
+            (1, 999_999_999),
+            (-315_576_000_000, 0),
+            (315_576_000_000, 0),
+        ] {
+            let timeout = prost_types::Duration { seconds, nanos };
+            match task_expiry(now, Some(timeout)) {
+                None => {
+                    assert_eq!((seconds, nanos), (0, 0));
+                    println!("expiry none");
+                }
+                Some(t) => {
+                    assert!((0..1_000_000_000).contains(&t.nanos));
+                    assert_eq!(
+                        crate::clock::proto_nanos(&t) < now,
+                        seconds < 0 || nanos < 0
+                    );
+                    println!("expiry {} {}", t.seconds, t.nanos);
+                }
+            }
+        }
+    }
 
     #[test]
     fn failed_tasks_are_dropped_only_if_trying_again_does_not_help() {

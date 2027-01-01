@@ -1,4 +1,4 @@
-//! Matching RPCs. Methods without a port return the generated UNIMPLEMENTED status.
+//! Matching service RPC handlers.
 
 mod telemetry;
 
