@@ -55,6 +55,13 @@ impl SideEffectTaskHandler for Execute {
 }
 
 pub fn period(schedule: &Schedule) -> Option<i64> {
+    if schedule.state.as_ref()?.paused || schedule.policies.as_ref()?.overlap_policy != ScheduleOverlapPolicy::AllowAll as i32 {
+        return None;
+    }
+    fixed_period(schedule)
+}
+
+pub(super) fn fixed_period(schedule: &Schedule) -> Option<i64> {
     let state = schedule.state.as_ref()?;
     let spec = schedule.spec.as_ref()?;
     let [interval] = spec.interval.as_slice() else {
@@ -63,8 +70,7 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
     let duration = interval.interval?;
     let window = schedule.policies.as_ref()?.catchup_window;
     let Action::StartWorkflow(target) = schedule.action.as_ref()?.action.as_ref()?;
-    if state.paused
-        || (!state.limited_actions && state.remaining_actions != 0)
+    if (!state.limited_actions && state.remaining_actions != 0)
         || state.remaining_actions < 0
         || duration.nanos != 0
         || !(5..=86400).contains(&duration.seconds)
@@ -78,7 +84,7 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
         || *schedule.policies.as_ref()?
             != (SchedulePolicies {
                 catchup_window: window,
-                overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
+                overlap_policy: schedule.policies.as_ref()?.overlap_policy,
                 ..Default::default()
             })
         || target.workflow_id.is_empty()
@@ -395,7 +401,6 @@ fn waiting(b: &BufferedStart) -> bool {
         && b.start_time.is_none()
         && b.completed.is_none()
         && !b.has_callback
-        && !b.manual
         && b.overlap_policy == ScheduleOverlapPolicy::AllowAll as i32
 }
 
@@ -407,18 +412,23 @@ pub(super) fn pending<'a>(
     root: Handle<Scheduler>,
 ) -> Result<&'a [BufferedStart], ServiceError> {
     let s = ctx.data(root)?;
-    let period = s.schedule.as_ref().and_then(period).ok_or_else(invalid)?;
+    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
+    let interval = fixed_period(schedule).ok_or_else(invalid)?;
+    let automatic = period(schedule).is_some();
     let (generator, i) = super::listing::components(ctx, root)?;
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let supported = |b: &BufferedStart| {
+        if b.manual {
+            return waiting(b) && manual::valid(s,b);
+        }
         let (Some(time), Some(created)) = (b.actual_time, info.create_time) else {
             return false;
         };
         let fire = from_proto_timestamp(Some(&time));
         // Go leaves the desired time empty.
-        waiting(b)
+        automatic && waiting(b)
             && time.nanos == 0
-            && time.seconds.rem_euclid(period) == 0
+            && time.seconds.rem_euclid(interval) == 0
             && fire > from_proto_timestamp(Some(&created))
             && updated(info).is_none_or(|t| fire > from_proto_timestamp(Some(&t)))
             && fire <= from_proto_timestamp(generator.last_processed_time.as_ref())
@@ -459,6 +469,10 @@ pub(super) fn request(
     s: &SchedulerState,
     b: &BufferedStart,
 ) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    if b.manual {
+        if !waiting(b) || !manual::valid(s, b) { return Err(invalid()); }
+        return start_request(s, b, Vec::new()).map_err(|e| ServiceError::internal(e.to_string()));
+    }
     // Each limited action advances the token. A start keeps the one from when it was buffered,
     // while others of the same run and of later ones are taken.
     const OTHERS: i64 = 2000;

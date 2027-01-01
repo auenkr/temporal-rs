@@ -1,6 +1,9 @@
 name: CHASM method evidence
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/chasm-manual-actions]
+    paths: ['rust/**', 'evals/core-parity/**', '.github/workflows/chasm-methods.yml']
 permissions:
   contents: read
 jobs:
@@ -52,6 +55,7 @@ jobs:
           mkdir -p bin results
           gofmt evals/core-parity/chasm.go.inc > results/chasm_methods.go
           gofmt evals/core-parity/chasm_cross.go.inc > results/chasm_cross.go
+          gofmt evals/core-parity/chasm_manual.go.inc > results/chasm_manual.go
           cp results/chasm_*.go evals/internal/scenarios/
           sed -i '/selected := scenarios.All/a\ if os.Getenv("EVALS_SCENARIO")=="chasm_methods" {selected=[]scenarios.Scenario{scenarios.CHASMMethods(impl["history"])}}' evals/cmd/evals/main.go
           grep -F 'scenarios.CHASMMethods' evals/cmd/evals/main.go
@@ -62,6 +66,11 @@ jobs:
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd rust
           rustup toolchain install --no-self-update
+          mkdir -p ../results/formatted
+          for file in crates/temporal-chasm/src/scheduler/{manual,active,operator,listing,invoker,generator}.rs crates/temporal-history/src/handler/scheduler.rs; do
+            cp --parents "$file" ../results/formatted/
+            rustfmt --edition 2024 --config skip_children=true "../results/formatted/$file"
+          done
           cargo build --locked -p temporal-server
       - name: Compare isolated History owners
         working-directory: evals
@@ -78,6 +87,7 @@ jobs:
           done
           python3 core-parity/check_chasm.py ../results || failed=1
           python3 core-parity/check_cross.py ../results || failed=1
+          python3 core-parity/check_manual.py ../results || failed=1
           exit "$failed"
       - name: Check standalone retry timers
         working-directory: rust

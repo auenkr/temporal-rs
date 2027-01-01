@@ -183,6 +183,7 @@ impl SchedulerService for HistoryHandler {
         &self,
         request: Request<pb::PatchScheduleRequest>,
     ) -> Result<Response<pb::PatchScheduleResponse>, Status> {
+        #[cfg(feature = "eval-scheduler-chain")]
         use temporal_proto::temporal::api::schedule::v1::SchedulePatch;
         let req = request.into_inner();
         let f = req
@@ -193,42 +194,18 @@ impl SchedulerService for HistoryHandler {
             .patch
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing patch"))?;
-        let op = if (!patch.pause.is_empty() || !patch.unpause.is_empty())
-            && *patch
-                == (SchedulePatch {
-                    pause: patch.pause.clone(),
-                    unpause: patch.unpause.clone(),
-                    ..Default::default()
-                }) {
-            Operation::Update(Change::Patch {
-                request_id: &f.request_id,
-                patch,
-            })
-        } else {
-            #[cfg(not(feature = "eval-scheduler-chain"))]
-            return Err(Status::unimplemented(
-                "only pause and unpause patches are supported",
-            ));
-            #[cfg(feature = "eval-scheduler-chain")]
-            {
-                let trigger = patch
-                    .trigger_immediately
-                    .as_ref()
-                    .ok_or_else(|| Status::unimplemented("requires an immediate trigger"))?;
-                if f.request_id.is_empty()
-                    || *patch
-                        != (SchedulePatch {
-                            trigger_immediately: Some(trigger.clone()),
-                            ..Default::default()
-                        })
-                {
-                    return Err(Status::unimplemented(
-                        "only isolated immediate triggers are supported",
-                    ));
-                }
-                Operation::Trigger(&f.request_id, trigger.overlap_policy)
-            }
-        };
+        if patch.time_skipping_config.is_some() {
+            return Err(Status::unimplemented("scheduler time skipping"));
+        }
+        let op = Operation::Update(Change::Patch {request_id: &f.request_id, patch});
+        // Keep the existing feature-only callback path for tracked triggers.
+        #[cfg(feature = "eval-scheduler-chain")]
+        let op = if let Some(trigger) = &patch.trigger_immediately
+            && !f.request_id.is_empty() && f.schedule_id.starts_with("chain-buffer-")
+            && *patch == (SchedulePatch { trigger_immediately: Some(trigger.clone()), ..Default::default() })
+        {
+            Operation::Trigger(&f.request_id, trigger.overlap_policy)
+        } else { op };
         self.scheduler_reservation(&req.namespace_id, &f.schedule_id, op)
             .await?;
         Ok(Response::new(pb::PatchScheduleResponse {

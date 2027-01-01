@@ -184,7 +184,7 @@ pub fn describe_hourly(
         && isolated_hourly(&schedule);
     let updated = s.info.as_ref().and_then(|i| i.update_time).is_some()
         && schedule.state.as_ref().is_some_and(|v| v.paused)
-        && invoker.buffered_starts.is_empty();
+        && (invoker.buffered_starts.is_empty() || active::pending(ctx, root).is_ok());
     if (period.is_none() && !isolated && !updated)
         || s.closed
         || s.sentinel
@@ -206,12 +206,14 @@ pub fn describe_hourly(
     info.state_size_bytes = size;
     info.future_action_times = generator.future_action_times.clone();
     // Before the first generator task, compute the same UTC boundaries without a write.
-    if let Some(period) = period {
+    if period.is_some() || updated {
         info.buffer_size = invoker
             .buffered_starts
             .iter()
             .filter(|b| b.run_id.is_empty())
             .count() as i64;
+    }
+    if let Some(period) = period {
         if fresh && info.future_action_times.is_empty() {
             info.future_action_times = active::upcoming(s, period, ctx.now())?;
         }
