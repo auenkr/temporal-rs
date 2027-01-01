@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	historypb "go.temporal.io/api/history/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	rep "go.temporal.io/api/replication/v1"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -230,6 +232,7 @@ func TestS3DirectRestart(t *testing.T) {
 		return true
 	})
 	run := uuid.MustParse(execution.RunId).String()
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	move := func(address, owner string, next, count int64) {
 		t.Helper()
 		peer, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -249,7 +252,10 @@ func TestS3DirectRestart(t *testing.T) {
 			}
 			v := s.GetVersionHistories()
 			items := v.Histories[v.CurrentVersionHistoryIndex].Items
-			return len(items) > 0 && items[len(items)-1].EventId == count && items[len(items)-1].Version == version
+			if len(items) == 0 || items[len(items)-1].EventId != count || items[len(items)-1].Version != version {
+				t.Fatalf("%s expected event %d at version %d, got %v", owner, count, version, items)
+			}
+			return true
 		})
 		_, err = service.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
 			Namespace: ns, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: owner},
@@ -261,6 +267,26 @@ func TestS3DirectRestart(t *testing.T) {
 				return err == nil && d.FailoverVersion == next && d.GetReplicationConfig().GetActiveClusterName() == owner
 			})
 		}
+		// DescribeNamespace can precede the local History ownership change.
+		// Use a missing run on the same workflow shard and forbid forwarding.
+		previous, current := service, standby.workflow
+		if owner == "active" {
+			previous, current = current, previous
+		}
+		probe := &wf.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: uuid.NewString()},
+			SignalName: "probe", RequestId: uuid.NewString(),
+		}
+		wait("local ownership on "+owner, func() bool {
+			_, err := previous.SignalWorkflowExecution(local, probe)
+			for _, detail := range status.Convert(err).Details() {
+				if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == ns && d.ActiveCluster == owner {
+					_, err = current.SignalWorkflowExecution(local, probe)
+					return status.Code(err) == codes.NotFound
+				}
+			}
+			return false
+		})
 		version = next
 		t.Logf("owner %s version %d after %d events", owner, next, count)
 	}
@@ -275,7 +301,7 @@ func TestS3DirectRestart(t *testing.T) {
 			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(strings.Repeat("x", 830000))}}},
 		}
 		wait("active signal", func() bool {
-			_, err := writer.SignalWorkflowExecution(ctx, signal)
+			_, err := writer.SignalWorkflowExecution(local, signal)
 			return err == nil
 		})
 	}
@@ -305,7 +331,7 @@ BEGIN
 END $$;
 CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION reject_retention();`, run))
 	wait("active termination", func() bool {
-		_, err := service.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "restart"})
+		_, err := service.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "restart"})
 		return err == nil
 	})
 	read := func(skip bool) (*historypb.History, bool, error) {
