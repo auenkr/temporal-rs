@@ -20,9 +20,9 @@ func (s *executableSuite) TestVisibilityJoinedFailures() {
 		errors.Join(bad, bad), errors.Join(bad, down), errors.Join(down, bad),
 		errors.Join(down, serviceerror.NewNotFound("missing")), errors.Join(serviceerror.NewInternal("internal"), bad),
 		errors.Join(down, serviceerror.NewDataLoss("loss")),
-        errors.Join(serviceerror.NewDataLoss("loss"), down),
-        errors.Join(errors.New("plain"), bad),
-        errors.Join(bad, &serviceerror.ResourceExhausted{Message:"limited"}),
+		errors.Join(serviceerror.NewDataLoss("loss"), down),
+		errors.Join(errors.New("plain"), bad),
+		errors.Join(bad, &serviceerror.ResourceExhausted{Message: "limited"}),
 	} {
 		st := serviceerror.ToStatus(failure)
 		fmt.Printf("visibility-status %d %d %q\n", i, st.Code(), st.Message())

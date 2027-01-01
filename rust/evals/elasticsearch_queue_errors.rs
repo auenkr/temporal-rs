@@ -35,11 +35,14 @@ async fn visibility_joined_failures() {
         (down(), P::DataLoss("loss".into())),
         (P::DataLoss("loss".into()), down()),
         (P::Other("plain".into()), bad()),
-        (bad(), P::ResourceExhausted {
-            cause: Default::default(),
-            scope: Default::default(),
-            msg: "limited".into(),
-        }),
+        (
+            bad(),
+            P::ResourceExhausted {
+                cause: Default::default(),
+                scope: Default::default(),
+                msg: "limited".into(),
+            },
+        ),
     ]
     .into_iter()
     .enumerate()
