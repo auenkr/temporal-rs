@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,7 +18,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
-	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
@@ -28,7 +26,9 @@ import (
 	ms "go.temporal.io/server/api/matchingservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -229,7 +229,7 @@ func (r *cassandraCombined) repeatedTasks(name string) {
 		attempt, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 		task, err := r.c.workflow.PollWorkflowTaskQueue(attempt, &wf.PollWorkflowTaskQueueRequest{Namespace: "restart", TaskQueue: queue, Identity: "restart"})
 		cancel()
-		if _, late := errors.AsType[*serviceerror.DeadlineExceeded](err); !late {
+		if status.Code(err) != codes.DeadlineExceeded {
 			require.NoError(r.t, err)
 		}
 		if len(task.GetTaskToken()) == 0 {
@@ -266,8 +266,9 @@ func TestCassandraCombined(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || !ok {
 		t.Skip("requires disposable Actions services")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 22*time.Minute)
-	defer cancel()
+	// The context of the test ends before its servers are stopped.
+	ctx, cancel := context.WithTimeout(context.Background(), 22*time.Minute)
+	t.Cleanup(cancel)
 	r := startCombined(t, ctx)
 	took := map[string][]string{}
 	deploy := func(name string) {
@@ -323,8 +324,9 @@ func TestCassandraCombinedJoins(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || old == "" {
 		t.Skip("requires disposable Actions services")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
-	defer cancel()
+	// The context of the test ends before its servers are stopped.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	t.Cleanup(cancel)
 	r := startCombined(t, ctx)
 	row := fmt.Sprintf("| %s | %s |", old, replacement)
 	replace := func(cmd *exec.Cmd, process string, survivors ...string) *exec.Cmd {
@@ -361,14 +363,14 @@ func TestCassandraCombinedJoins(t *testing.T) {
 		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		_, err := op.NewOperatorServiceClient(r.c.conn).DeleteNamespace(attempt, &op.DeleteNamespaceRequest{Namespace: "doomed"})
-		if _, gone := errors.AsType[*serviceerror.NamespaceNotFound](err); gone {
+		if status.Code(err) == codes.NotFound {
 			return nil
 		}
 		return err
 	}))
 	require.NoError(t, awaitRestore(ctx, "namespace gone", func(attempt context.Context) error {
 		_, err := r.c.workflow.DescribeNamespace(attempt, &wf.DescribeNamespaceRequest{Namespace: "doomed"})
-		if _, gone := errors.AsType[*serviceerror.NamespaceNotFound](err); gone {
+		if status.Code(err) == codes.NotFound {
 			return nil
 		}
 		return fmt.Errorf("described: %v", err)

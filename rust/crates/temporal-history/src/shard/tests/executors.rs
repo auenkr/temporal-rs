@@ -773,9 +773,7 @@ async fn a_rejected_update_leaves_no_trace() {
             client: &matching,
             deadline: None,
         };
-        api.update_workflow_execution(update, client)
-            .await
-            .unwrap()
+        api.update_workflow_execution(update, client).await.unwrap()
     };
     let (updated, answer) = tokio::join!(Box::pin(caller), Box::pin(worker));
     let outcome = updated.response.unwrap().outcome.unwrap();
