@@ -77,3 +77,44 @@ schedule failure followed by a new workflow task. All four earlier rejection
 histories survived takeover. The fixture uses Go Frontend and Matching with
 loopback traffic and permissive auth. It does not test denied authorization,
 namespace deletion mid-operation, retargeting or Rust peer implementations.
+
+## Worker endpoint revisions and configured policy
+
+Use the opt-in `delivery-policy` choice in `history-direct-reapply.yml`.
+Pinned Go 6f1263af4 resolves the endpoint ID at invocation and cancellation
+in `service/history/hsm/nexusoperations/executors.go`. Frontend resolves the
+current worker namespace and queue in `nexus_operation_http_handler.go`.
+Both start and cancel call `interceptRequest` in `nexus_handler.go` even
+when the target namespace equals the workflow namespace. Rust already
+reloads the worker by ID. Its direct Matching path now checks authorization
+on every classic workflow dispatch, including retargets back to the source.
+The standalone policy and external endpoint guards are unchanged.
+
+Only the Actions fixture pauses lookup, using a Go overlay and a temporary
+Rust build edit. A scheduled operation points at a source queue. After
+observing the lookup barrier the harness moves the endpoint to a separate
+worker namespace, then back to a fresh source queue before failing start
+attempt one. After History replacement it moves to another worker queue
+for cancellation and back to another source queue for the cancel retry.
+Each response uses the original poll namespace. The same endpoint ID reaches
+version five. The operation keeps its original scheduling link, request ID,
+source completion reference and token. Duplicate completion leaves the
+13-event history unchanged. Empty polls are bounded observations.
+
+[Run 53157042300](https://github.com/auenkr/temporal-rs/actions/runs/53157042300)
+at `336db69513cd400440413786e3e699b88be645d6` reached version five both
+ways. Go recorded a terminal UNAUTHORIZED handler failure with message
+`permission denied`. The first Rust policy probe raced membership. Wait
+for a workflow history read after each replacement before issuing commands.
+The policy phase uses the default authorizer and mapper with ephemeral
+fixture keys for the harness. The worker dispatch has no caller credentials.
+
+[Run 53157742844](https://github.com/auenkr/temporal-rs/actions/runs/53157742844)
+passed at `c52a9b2a73e04351c1fa21f22d92f30f0ca63a1e`. Both History owners
+recorded the same denial for same- and cross-namespace starts, linked to
+schedule 5 with a new workflow task at 7 and no worker delivery. Both
+retarget sequences passed with empty polls on all five queues after
+completion. Synchronous success and buffered completion (12 events)
+also passed in both namespaces. This covers cancellation under permissive
+policy. Denial during cancellation, endpoint deletion, HTTP callback
+ingress and Rust Frontend or Matching remain untested here.
