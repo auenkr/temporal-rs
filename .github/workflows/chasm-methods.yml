@@ -1,6 +1,9 @@
 name: CHASM method evidence
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/chasm-method-parity]
+    paths: ['rust/**', 'evals/core-parity/**', '.github/workflows/chasm-methods.yml']
 permissions:
   contents: read
 jobs:
@@ -61,6 +64,11 @@ jobs:
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd rust
           rustup toolchain install --no-self-update
+          mkdir -p ../results/formatted
+          for file in crates/temporal-chasm/src/scheduler/operator.rs crates/temporal-history/src/{engine/{scheduler,standalone},handler/scheduler,workflow/mutable_state/{standalone,standalone/{dispatch,retry}}}.rs; do
+            cp --parents "$file" ../results/formatted/
+            rustfmt --edition 2024 --config skip_children=true "../results/formatted/$file"
+          done
           cargo build --locked -p temporal-server
       - name: Compare isolated History owners
         working-directory: evals
@@ -77,6 +85,9 @@ jobs:
           done
           python3 core-parity/check_chasm.py ../results || failed=1
           exit "$failed"
+      - name: Check standalone retry timers
+        working-directory: rust
+        run: cargo test --locked -p temporal-history --lib standalone_retry::
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

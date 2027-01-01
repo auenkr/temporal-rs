@@ -789,7 +789,7 @@ impl MutableState {
 impl MutableState {
     pub(crate) fn update_schedule(
         &mut self,
-        request: &temporal_proto::temporal::api::workflowservice::v1::UpdateScheduleRequest,
+        request: scheduler::Change<'_>,
         metrics: &Handler,
     ) -> Result<bool> {
         const MAX_AGE_NS: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
@@ -802,7 +802,7 @@ impl MutableState {
             tasks: Vec::new(),
         };
         let mut tree = Tree::load(registry()?, &backend, nodes)?;
-        let id = &request.request_id;
+        let id = request.request_id();
         if !id.is_empty() && tree.has_request_id(id, now, MAX_AGE_NS)? {
             return Ok(false);
         }
@@ -824,10 +824,10 @@ impl MutableState {
             &mut backend,
             &ComponentRef::default(),
             Intent::Progress,
-            |ctx, root| scheduler::update(ctx, root, request),
+            |ctx, root| request.apply(ctx, root),
         )?;
         if !id.is_empty() {
-            tree.attach_request_id(&backend, id.clone(), 50, MAX_AGE_NS)?;
+            tree.attach_request_id(&backend, id.to_owned(), 50, MAX_AGE_NS)?;
         }
         Self::commit_tree(tree, &mut backend)?;
         Ok(true)

@@ -35,14 +35,12 @@ with (root / "methods.tsv").open("w") as out:
         assert set(pids) == {"initial", "recovered"} and len(set(pids.values())) == 2
         for name, path in methods.items():
             codes = {c["code"] for c in calls if c["method"] == path}
-            expected = {"Unimplemented" if owner == "rust" and name == "PatchSchedule" else "OK"}
+            expected = {"OK"}
             if name in errors:
                 expected.add(errors[name])
             print(owner, path, ",".join(sorted(codes)), sep="\t", file=out)
-            if owner == "go" and name == "DescribeSchedule":
+            if name == "DescribeSchedule":
                 expected.add("FailedPrecondition")
-            if owner == "rust" and name in {"StartActivityExecution", "PauseActivityExecution", "UpdateActivityExecutionOptions"}:
-                expected.add("Unimplemented")
             if codes != expected:
                 failed.append((owner, name, codes, expected))
 assert not failed, failed
