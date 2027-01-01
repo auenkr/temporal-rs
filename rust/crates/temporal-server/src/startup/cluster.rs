@@ -545,7 +545,9 @@ mod tests {
             rpc_address: address.into(),
             ..Default::default()
         };
-        settings.cluster_information.insert("active".into(), current);
+        settings
+            .cluster_information
+            .insert("active".into(), current);
         config
     }
 
@@ -591,7 +593,12 @@ mod tests {
             apply(&mut config, &manager(&store)).await.unwrap();
             // The number of shards cannot change. The address can.
             assert_eq!(config.persistence.num_history_shards, 8);
-            rows.push(manager(&store).get_cluster_metadata("active").await.unwrap());
+            rows.push(
+                manager(&store)
+                    .get_cluster_metadata("active")
+                    .await
+                    .unwrap(),
+            );
         }
         let first = Stored::<ClusterMetadata>::from_blob(&winner.cluster_metadata).unwrap();
         for row in rows {

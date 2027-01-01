@@ -393,7 +393,10 @@ impl Operator {
 }
 
 fn is_elasticsearch(store: &dyn VisibilityManager) -> bool {
-    store.store_names().first().is_some_and(|n| n == ELASTICSEARCH)
+    store
+        .store_names()
+        .first()
+        .is_some_and(|n| n == ELASTICSEARCH)
 }
 
 /// Whether every namespace can use this name for a field of the cluster.
