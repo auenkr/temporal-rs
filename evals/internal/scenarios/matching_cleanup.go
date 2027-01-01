@@ -175,6 +175,9 @@ func (b *reconnectBatch) afterWave(ctx context.Context, wave int, pending map[st
 				if err := b.checkStreamWrite(wave-refillWave, len(pending)); err != nil {
 					return err
 				}
+				if b.fair.eviction.late != nil && wave-refillWave == lateWave {
+					return b.insertAndReplace(ctx, pending)
+				}
 			}
 			fmt.Printf("cleanup wave=%d original_rows=%d pending=%d first_pending=%d last_id=%d\n", wave, old, len(pending), first, b.cleanup.lastID)
 			if wave == refillWave {

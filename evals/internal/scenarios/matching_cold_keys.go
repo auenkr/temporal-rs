@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"go.temporal.io/sdk/client"
 )
@@ -34,11 +35,15 @@ func (b *reconnectBatch) checkStreamWrite(step, backlog int) error {
 	f := b.fair
 	width := b.hotPerWave()
 	added := step * width
-	if len(b.runs) != probeEnd+added || backlog != probeEnd-refillAfter+added-step*batchPollers {
+	base := probeEnd
+	if f.eviction.late != nil && step <= lateWave {
+		base -= 2
+	}
+	if len(b.runs) != base+added || backlog != base-refillAfter+added-step*batchPollers {
 		return fmt.Errorf("hot wave %d submitted=%d backlog=%d", step, len(b.runs), backlog)
 	}
 	if step == 1 {
-		f.eviction.lastHot = f.levels[b.runs[probeEnd-1].GetID()].id
+		f.eviction.lastHot = f.levels[b.runs[base-1].GetID()].id
 	}
 	// History may enqueue this wave in a different order than submission.
 	levels := make([]cleanupLevel, 0, width)
@@ -60,7 +65,11 @@ func (b *reconnectBatch) checkStreamWrite(step, backlog int) error {
 }
 
 func (f *fairCleanup) checkColdPasses(refill []client.WorkflowRun, pending map[string]client.WorkflowRun) error {
-	if len(refill) != hotExtra+4 {
+	wantCount := hotExtra + 4
+	if f.eviction.late != nil {
+		wantCount -= 2
+	}
+	if len(refill) != wantCount {
 		return fmt.Errorf("cold refill size %d", len(refill))
 	}
 	for i, run := range refill {
@@ -88,9 +97,11 @@ func (f *fairCleanup) checkColdPasses(refill []client.WorkflowRun, pending map[s
 }
 
 type coldPositions struct {
-	hot  int
-	pos  [2]int
-	left [2]int
+	inserted int
+	hot      int
+	pos      [2]int
+	left     [2]int
+	delayMS  [2]int64
 }
 
 func (p *coldPositions) record(b *reconnectBatch, id string, remaining int) {
@@ -101,10 +112,23 @@ func (p *coldPositions) record(b *reconnectBatch, id string, remaining int) {
 	if b.fair.keys[id] == "promoted" {
 		p.hot++
 	}
+	start := probeEnd - 2
+	late := b.fair.eviction.late
+	if late != nil {
+		start = lateStart
+		if n < start+2 {
+			return
+		}
+		p.inserted = lateReceipts
+	}
 	for i := range p.pos {
 		// The evicted key also has an original task. Match the refill ID.
-		if id == b.runs[probeEnd-2+i].GetID() {
+		if id == b.runs[start+i].GetID() {
 			p.pos[i] = n - remaining
+			if late != nil {
+				p.delayMS[i] = time.Since(late.inserted[i]).Milliseconds()
+				fmt.Printf("late receipt probe=%d delay_receipts=%d delay_ms=%d\n", i, p.pos[i]-p.inserted, p.delayMS[i])
+			}
 			p.left[i] = hotExtra + 2 + (n - probeEnd) - p.hot
 			fmt.Printf("cold receipt probe=%d key=%s pass=%d position=%d hot_remaining=%d replenished=%d\n", i, b.fair.keys[id], b.fair.levels[id].pass, p.pos[i], p.left[i], n-probeEnd)
 		}
@@ -115,8 +139,9 @@ func (p coldPositions) compare(pair string, extra int) error {
 	trial := os.Getenv("MATCHING_RECONNECT_TRIAL")
 	path := filepath.Join(os.Getenv("RESULTS"), "cold-control-"+trial+".txt")
 	control := p.pos
+	controlMS := p.delayMS
 	if pair == "go-go" {
-		if err := os.WriteFile(path, []byte(fmt.Sprint(p.pos[0], " ", p.pos[1])), 0644); err != nil {
+		if err := os.WriteFile(path, []byte(fmt.Sprintln(p.pos[0], p.pos[1], p.delayMS[0], p.delayMS[1])), 0644); err != nil {
 			return err
 		}
 	} else {
@@ -124,14 +149,20 @@ func (p coldPositions) compare(pair string, extra int) error {
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Sscan(string(data), &control[0], &control[1]); err != nil {
+		if _, err := fmt.Sscan(string(data), &control[0], &control[1], &controlMS[0], &controlMS[1]); err != nil {
 			return err
 		}
+	}
+	if p.inserted != 0 {
+		fmt.Printf("late delay pair=%s trial=%s ms=%v go_ms=%v\n", pair, trial, p.delayMS, controlMS)
 	}
 	fmt.Printf("cold delivery pair=%s trial=%s evicted_fresh=%v go_control=%v hot=%d\n", pair, trial, p.pos, control, p.hot)
 	// Receipt 116 precedes the final replenishment. Require at least one
 	// earlier replenishment as well when streaming.
 	for i, pos := range p.pos {
+		if p.inserted != 0 && (pos <= p.inserted || control[i] <= p.inserted || pos-p.inserted > control[i]-p.inserted+2*batchPollers) {
+			return fmt.Errorf("late probe %d delay=%d Go=%d", i, pos-p.inserted, control[i]-p.inserted)
+		}
 		if p.hot != hotExtra+2+extra || pos <= refillAfter || extra > 0 && pos <= refillAfter+batchPollers || p.left[i] < hotExtra/2 || pos > 116 || pos > control[i]+2*batchPollers {
 			return fmt.Errorf("cold delivery outside bound: %v control=%v hot=%d", p.pos, control, p.hot)
 		}
