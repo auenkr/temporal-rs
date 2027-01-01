@@ -763,6 +763,11 @@ func globalRestore() (err error) {
 		if err := waitForReplicationAcks(ctx, remote, streamEpoch, time.Time{}); err != nil {
 			return err
 		}
+		if swapLow() && remote == active.name {
+			if err := waitForReplicationAcks(ctx, standby.name, streamEpoch, time.Time{}); err != nil {
+				return fmt.Errorf("forward readers before callback registration: %w", err)
+			}
+		}
 		return activityFailover(ctx, active, standby, name)
 	}
 	if os.Getenv("REMOTE_NAMESPACE") == "true" {
