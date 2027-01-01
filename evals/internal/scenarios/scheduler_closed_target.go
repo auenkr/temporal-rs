@@ -164,7 +164,7 @@ func (t *closedTarget) check(ctx context.Context, want string) error {
 
 // duplicate delivers a second and different result with the original token.
 func (t *closedTarget) duplicate(ctx context.Context) error {
-	if err := replayExhaustedCompletion(ctx, t.callback); err != nil {
+	if err := replayCompletion(ctx, t.callback, t.start.RequestId); err != nil {
 		return fmt.Errorf("duplicate callback: %w", err)
 	}
 	return t.check(ctx, t.state)
