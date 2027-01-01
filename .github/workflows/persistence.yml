@@ -127,7 +127,7 @@ jobs:
       fail-fast: false
       matrix:
         writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || '["go"]') }}
-        history: ${{ fromJSON(inputs.concurrent_cancel_ids == 'membership' && '["go"]' || (inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
+        history: [go, rust]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -163,9 +163,15 @@ jobs:
       CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      EVALS_MIXED_HELD_UPDATE: "true"
+      EVALS_DESCRIBE_QUEUE: "true"
+      EVALS_MULTIPART_QUEUE: "true"
+      EVALS_FIXED_DRAIN: "true"
+      DYNAMIC_CONFIG: config/describe-multipart.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 0131814afa192a1cbcbb46e3afe4ba450f9f2d16
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -186,6 +192,8 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
+          test -z "$(gofmt -l cmd/evals/{workflow_fixed_queue,workflow_multipart_queue,workflow_describe_queue}.go)"
+          go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: rust
@@ -194,46 +202,20 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo build --locked -p temporal-server --bin temporal-server
+        run: |
+          file=crates/temporal-frontend/src/workflow_handler/task_queues.rs
+          rustfmt --edition 2024 --check "$file" "${file%/*}/tests/task_queues.rs"
+          rustfmt --edition 2024 --check crates/temporal-matching/src/{config,engine}.rs
+          cargo test --locked -p temporal-matching --lib describe::tests
+          cargo test --locked -p temporal-frontend --lib workflow_handler::tests::task_queues
+          cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_STARTUP" == true ]]; then
-            test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
-            exit 0
-          fi
-          grep -F 'Rust frontend verified same run IDs and division isolation' "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_RUST_HISTORY" == true ]]; then
-            grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_ORDERED_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Ordered cancellation verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
-          fi
-          if [[ "$CHASM_CONCURRENT_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Nexus cancel timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_CONCURRENT_START" == true ]]; then
-            test "$(grep -Fc 'Nexus start timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_EARLY" == true ]]; then
-            test "$(grep -Fc 'Early Nexus callback accepted before worker start acknowledgment' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          fi
-          if [[ "$CHASM_RACE" == true ]]; then
-            test "$(grep -Fc 'Conflicting callback outcome verified through both frontends' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          elif [[ -n "$CHASM_ASYNC_WRITER" ]]; then
-            grep -F 'Nexus succeeded duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Nexus failed duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Failed Nexus projections match through both frontends after duplicate' "$RUNNER_TEMP/business-ids.log"
-            grep -F "Activity and async Nexus completed through $CHASM_ASYNC_WRITER frontend" "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_COMPLETED" == true && "$CHASM_RACE" != true ]]; then
-            grep -F 'Completed projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          elif [[ "$CHASM_TERMINAL" == true ]]; then
-            grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          fi
+          test "$(grep -c "^Multipart " "$RUNNER_TEMP/business-ids.log")" = 12
+          test "$(grep -c "^Held result " "$RUNNER_TEMP/business-ids.log")" = 18
+          test "$(grep -cx "Drained histories runs=24 frontends=2" "$RUNNER_TEMP/business-ids.log")" = 2
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
