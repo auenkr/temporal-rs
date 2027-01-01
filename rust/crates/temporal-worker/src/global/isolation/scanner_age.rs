@@ -386,7 +386,9 @@ async fn transient_handoff() {
     let namespace = "evals-transient";
     for phase in ["open", "closed"] {
         for source in ["send", "go", "rust", "stale"] {
-            if source == "stale" && phase == "closed" { continue; }
+            if source == "stale" && phase == "closed" {
+                continue;
+            }
             let sender = source == "send";
             let inventory = Arc::new(Paged {
                 trial: if sender {
@@ -411,7 +413,11 @@ async fn transient_handoff() {
             let (tx, mut rx) = tokio::sync::watch::channel(None);
             context.heartbeat = Some(tx);
             if !sender {
-                let file=if source=="stale" {"stale.json".to_owned()} else {format!("{source}-{phase}.json")};
+                let file = if source == "stale" {
+                    "stale.json".to_owned()
+                } else {
+                    format!("{source}-{phase}.json")
+                };
                 let data = fs::read(dir.join(file)).unwrap();
                 let saved: serde_json::Value = serde_json::from_slice(&data).unwrap();
                 context.info.heartbeat_details = Some(value::single(value::json(&saved)));
@@ -479,7 +485,11 @@ async fn transient_handoff() {
 
 fn recovery_inventory(sender: bool) -> Arc<Paged> {
     Arc::new(Paged {
-        trial: if sender {Trial::TransientSender} else {Trial::HealthyReceiver},
+        trial: if sender {
+            Trial::TransientSender
+        } else {
+            Trial::HealthyReceiver
+        },
         reads: Mutex::default(),
         inspected: Mutex::default(),
         release: tokio::sync::Semaphore::new(1),
@@ -491,55 +501,81 @@ fn recovery_inventory(sender: bool) -> Arc<Paged> {
 async fn stale_cursor_cannot_skip_unaccounted_rows() {
     // A stale page-two token with zeroed progress, and counters whose sum
     // hides a negative field, must both restart the full-page inventory.
-    for (page,success,errors) in [(0,0,0),(2,201,-1)] {
-        let inventory=recovery_inventory(false);
-        let mut registry=Registry::new();
-        history::register_activities(&mut registry, inventory.clone(),4.try_into().unwrap(),std::time::Duration::ZERO);
-        let mut context=history_context("evals-transient");
-        context.info.attempt=2;
-        context.info.heartbeat_details=Some(value::single(value::json(&serde_json::json!({
+    for (page, success, errors) in [(0, 0, 0), (2, 201, -1)] {
+        let inventory = recovery_inventory(false);
+        let mut registry = Registry::new();
+        history::register_activities(
+            &mut registry,
+            inventory.clone(),
+            4.try_into().unwrap(),
+            std::time::Duration::ZERO,
+        );
+        let mut context = history_context("evals-transient");
+        context.info.attempt = 2;
+        context.info.heartbeat_details = Some(value::single(value::json(&serde_json::json!({
             "CurrentPage":page,"SuccessCount":success,"ErrorCount":errors,"SkipCount":0,"NextPageToken":"Ag=="
         }))));
-        let result=registry.dispatch_for_test(context,None).await.unwrap().unwrap().unwrap();
-        let counts:serde_json::Value=value::from_json(value::first(Some(&result))).unwrap();
-        assert_eq!(counts["SuccessCount"],201);
-        assert_eq!(counts["CurrentPage"],3);
-        assert_eq!(counts["ErrorCount"],0);
-        let mut seen=inventory.inspected.lock().unwrap().clone();
+        let result = registry
+            .dispatch_for_test(context, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let counts: serde_json::Value = value::from_json(value::first(Some(&result))).unwrap();
+        assert_eq!(counts["SuccessCount"], 201);
+        assert_eq!(counts["CurrentPage"], 3);
+        assert_eq!(counts["ErrorCount"], 0);
+        let mut seen = inventory.inspected.lock().unwrap().clone();
         seen.sort_unstable();
-        assert_eq!(seen,(0..201).collect::<Vec<_>>());
+        assert_eq!(seen, (0..201).collect::<Vec<_>>());
     }
 }
 
 // Only the ignored Actions fixture calls this. No server startup path is changed.
-async fn live_scanner(namespace:String) {
-    use std::{env,path::PathBuf,time::Duration as StdDuration};
-    assert_eq!(env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
-    let suffix=namespace.strip_prefix("evals-scanner-resume-").unwrap();
-    assert_eq!(suffix.len(),36);
-    assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit() || b==b'-'));
-    let role=env::var("SCANNER_ROLE").unwrap();
-    assert!(matches!(role.as_str(),"sender"|"receiver"));
-    let inventory=recovery_inventory(role=="sender");
-    let mut registry=Registry::new();
-    history::register_activities(&mut registry,inventory.clone(),4.try_into().unwrap(),StdDuration::ZERO);
+async fn live_scanner(namespace: String) {
+    use std::{env, path::PathBuf, time::Duration as StdDuration};
+    assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let suffix = namespace.strip_prefix("evals-scanner-resume-").unwrap();
+    assert_eq!(suffix.len(), 36);
+    assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    let role = env::var("SCANNER_ROLE").unwrap();
+    assert!(matches!(role.as_str(), "sender" | "receiver"));
+    let inventory = recovery_inventory(role == "sender");
+    let mut registry = Registry::new();
+    history::register_activities(
+        &mut registry,
+        inventory.clone(),
+        4.try_into().unwrap(),
+        StdDuration::ZERO,
+    );
     registry.run_activities_as(scanner::activity_caller());
-    let mut config=scanner::worker_config(&namespace,"scanner-rust",&Collection::noop());
-    config.task_queue=history::TASK_QUEUE.into();
-    config.max_heartbeat_throttle_interval=StdDuration::from_millis(200);
-    let frontend=Frontend::new(Connection::new(Target::Host("127.0.0.1:7233".into()),Options::default()).unwrap());
-    let stop=CancellationToken::new();
-    let task=tokio::spawn(worker::run(frontend,config,Arc::new(registry),stop.clone()));
-    let done=PathBuf::from(env::var("SCANNER_DONE").unwrap());
-    tokio::time::timeout(StdDuration::from_secs(60),async{
-        while !done.exists() && !task.is_finished(){tokio::time::sleep(StdDuration::from_millis(100)).await;}
-    }).await.unwrap();
+    let mut config = scanner::worker_config(&namespace, "scanner-rust", &Collection::noop());
+    config.task_queue = history::TASK_QUEUE.into();
+    config.max_heartbeat_throttle_interval = StdDuration::from_millis(200);
+    let frontend = Frontend::new(
+        Connection::new(Target::Host("127.0.0.1:7233".into()), Options::default()).unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(worker::run(
+        frontend,
+        config,
+        Arc::new(registry),
+        stop.clone(),
+    ));
+    let done = PathBuf::from(env::var("SCANNER_DONE").unwrap());
+    tokio::time::timeout(StdDuration::from_secs(60), async {
+        while !done.exists() && !task.is_finished() {
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
     stop.cancel();
     task.await.unwrap().unwrap();
-    assert_eq!(role,"receiver");
-    let mut seen=inventory.inspected.lock().unwrap().clone();
+    assert_eq!(role, "receiver");
+    let mut seen = inventory.inspected.lock().unwrap().clone();
     seen.sort_unstable();
-    let first=env::var("SCANNER_START").unwrap().parse::<usize>().unwrap();
-    assert_eq!(seen,(first..201).collect::<Vec<_>>());
+    let first = env::var("SCANNER_START").unwrap().parse::<usize>().unwrap();
+    assert_eq!(seen, (first..201).collect::<Vec<_>>());
     println!("Rust scanner verified [{first},201)");
 }
