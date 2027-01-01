@@ -25,7 +25,6 @@ jobs:
     env:
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: clean
-      MIXED_CASE: ${{ matrix.scenario }}
       ARM: ${{ matrix.scenario == 'go-source' && 'gggg' || 'gggr' }}
       CANARY_BATCH_MEMBERSHIP: 'true'
       CANARY_BATCH_ALIGNED: 'true'
@@ -118,15 +117,13 @@ jobs:
           failed=0
           (cd evals && ../bin/canary-cluster "$arm") || failed=1
           psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d "canary_$arm" -f "$journal/journal_export.sql" > results/journal.txt
-          if [[ -f results/plan.json ]]; then
+          if [[ "$failed" == 0 ]]; then
             psql "$TEMPORAL_WORKER_BATCH_JOURNAL_URL" -X -v ON_ERROR_STOP=1 -c 'BEGIN; LOCK TABLE batch_journal.intent IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(7); ROLLBACK' &
             locker=$!
             sleep 1
             if timeout 6 "$HANDOFF" < results/plan.json 2> results/timeout.txt; then exit 1; fi
             grep -F 'handoff timeout' results/timeout.txt
             wait "$locker"
-          fi
-          if [[ "$failed" == 0 ]]; then
             DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
               bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt"
             grep -Fx "$arm SQL verified executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3" "$RESULTS/sql-$arm.txt"
