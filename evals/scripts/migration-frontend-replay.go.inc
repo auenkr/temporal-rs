@@ -361,18 +361,22 @@ type retryObservation struct {
 }
 
 func completedMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) {
-	return runMigrationSeed(ctx, input, 15*time.Second, 0)
+	return runMigrationSeed(ctx, input, 15*time.Second, 0, 1)
 }
 
 func heartbeatMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) {
-	return runMigrationSeed(ctx, input, 110*time.Second, 100*time.Second)
+	return runMigrationSeed(ctx, input, 110*time.Second, 100*time.Second, 1)
 }
 
-func runMigrationSeed(ctx workflow.Context, input []byte, timeout, heartbeat time.Duration) ([]byte, error) {
+func lostMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) {
+	return runMigrationSeed(ctx, input, 100*time.Second, 30*time.Second, 2)
+}
+
+func runMigrationSeed(ctx workflow.Context, input []byte, timeout, heartbeat time.Duration, attempts int32) ([]byte, error) {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: timeout,
 		HeartbeatTimeout:    heartbeat,
-		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: attempts},
 	})
 	var result []byte
 	if err := workflow.ExecuteActivity(ctx, "TransformSeed", append([]byte("activity:"), input...)).Get(ctx, &result); err != nil {
@@ -397,10 +401,11 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	}
 	queue := ns + "-completed-" + writer
 	stage := os.Getenv("SEED_STAGE")
+	loss := os.Getenv("MIGRATION_LOSS") == "true"
 	heartbeat := os.Getenv("MIGRATION_HEARTBEAT") == "true"
 	pause, finish := false, false
 	if inflight {
-		require.Contains(t, []string{"control", "go-rust", "rust-go", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
+		require.Contains(t, []string{"pause-control", "finish-control", "control", "go-rust", "rust-go", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
 		pause, finish = strings.HasPrefix(stage, "pause-"), strings.HasPrefix(stage, "finish-")
 		direction := strings.TrimPrefix(strings.TrimPrefix(stage, "pause-"), "finish-")
 		queue = ns + "-" + direction
@@ -426,7 +431,11 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		defer mu.Unlock()
 		deliveries[key]++
 	}
-	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns, Identity: queue}
+	identity := queue
+	if loss {
+		identity += "-" + stage
+	}
+	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns, Identity: identity}
 	matching := inflight || os.Getenv("MIGRATION_MATCHING") == "true"
 	if matching {
 		observe := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
@@ -465,10 +474,39 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	cli, err := client.DialContext(ctx, opts)
 	require.NoError(t, err)
 	defer cli.Close()
-	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true, LocalActivityWorkerOnly: pause})
+	if loss && finish {
+		raw, err := os.ReadFile(prefix + ".run")
+		require.NoError(t, err)
+		desc, err := cli.DescribeWorkflowExecution(ctx, fmt.Sprintf("migration-%d", ids[0]), string(raw))
+		require.NoError(t, err)
+		require.Len(t, desc.PendingActivities, 1)
+		p := desc.PendingActivities[0]
+		require.Equal(t, enums.PENDING_ACTIVITY_STATE_STARTED, p.GetState())
+		require.EqualValues(t, 1, p.GetAttempt())
+		require.Equal(t, queue+"-pause-"+strings.TrimPrefix(stage, "finish-"), p.GetLastWorkerIdentity())
+		want, err := converter.GetDefaultDataConverter().ToPayloads(progress)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(want, p.GetHeartbeatDetails()))
+		require.NotNil(t, p.GetLastHeartbeatTime())
+		if os.Getenv("MIGRATION_CRASH") == "true" {
+			data, err := os.ReadFile(prefix + ".pending.pb")
+			require.NoError(t, err)
+			var prior workflowpb.PendingActivityInfo
+			require.NoError(t, proto.Unmarshal(data, &prior))
+			require.Equal(t, prior.GetActivityId(), p.GetActivityId())
+			require.True(t, proto.Equal(prior.GetLastStartedTime(), p.GetLastStartedTime()))
+			require.True(t, proto.Equal(prior.GetLastHeartbeatTime(), p.GetLastHeartbeatTime()))
+			require.True(t, proto.Equal(prior.GetHeartbeatDetails(), p.GetHeartbeatDetails()))
+			t.Logf("Migration recovered heartbeat stage=%s run=%s activity=%s attempt=%d", stage, raw, p.GetActivityId(), p.GetAttempt())
+		}
+	}
+	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true, LocalActivityWorkerOnly: pause && !loss})
 	seed := completedMigrationSeed
 	if heartbeat {
 		seed = heartbeatMigrationSeed
+	}
+	if loss {
+		seed = lostMigrationSeed
 	}
 	w.RegisterWorkflowWithOptions(seed, workflow.RegisterOptions{Name: kind})
 	w.RegisterActivityWithOptions(func(ctx context.Context, input []byte) ([]byte, error) {
@@ -476,7 +514,15 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			info := activity.GetInfo(ctx)
 			record("execute/" + info.WorkflowExecution.RunID + "/" + info.ActivityID)
 		}
-		if heartbeat {
+		if loss && finish {
+			var saved []byte
+			if err := activity.GetHeartbeatDetails(ctx, &saved); err != nil {
+				return nil, fmt.Errorf("missing saved progress: %w", err)
+			}
+			if activity.GetInfo(ctx).Attempt != 2 || !bytes.Equal(saved, progress) {
+				return nil, fmt.Errorf("unexpected retry attempt or progress")
+			}
+		} else if heartbeat {
 			activity.RecordHeartbeat(ctx, progress)
 			begun <- activity.GetInfo(ctx)
 			select {
@@ -506,7 +552,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			require.NoError(t, err)
 		}
 		var prefixEvents []*historypb.HistoryEvent
-		if heartbeat {
+		if heartbeat && !finish {
 			var info activity.Info
 			select {
 			case info = <-begun:
@@ -531,7 +577,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				require.Equal(t, enums.PENDING_ACTIVITY_STATE_STARTED, p.GetState())
 				require.Equal(t, info.ActivityID, p.GetActivityId())
 				require.EqualValues(t, 1, p.GetAttempt())
-				require.Equal(t, queue, p.GetLastWorkerIdentity())
+				require.Equal(t, identity, p.GetLastWorkerIdentity())
 				return p
 			}
 			before := pending()
@@ -548,6 +594,29 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				prefixEvents = append(prefixEvents, e)
 			}
 			require.Contains(t, []int{5, 6}, len(prefixEvents))
+			if loss {
+				if os.Getenv("MIGRATION_CRASH") == "true" {
+					data, err := proto.Marshal(before)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(prefix+".pending.pb", data, 0600))
+				}
+				require.Len(t, prefixEvents, 5)
+				require.Equal(t, info.ActivityID, prefixEvents[4].GetActivityTaskScheduledEventAttributes().GetActivityId())
+				data, err := proto.Marshal(&historypb.History{Events: prefixEvents})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(prefix+".before.pb", data, 0600))
+				require.NoError(t, os.WriteFile(prefix+".run", []byte(run.GetRunID()), 0600))
+				mu.Lock()
+				defer mu.Unlock()
+				require.Zero(t, completions)
+				require.Equal(t, map[string]int{
+					fmt.Sprintf("workflow/%s/%d", run.GetRunID(), prefixEvents[2].EventId): 1,
+					"activity/" + run.GetRunID() + "/" + info.ActivityID:                   1,
+					"execute/" + run.GetRunID() + "/" + info.ActivityID:                    1,
+				}, deliveries)
+				// Deliberately bypass SDK shutdown while the activity is blocked.
+				os.Exit(74)
+			}
 			if stage != "control" {
 				require.NoError(t, os.WriteFile(prefix+".ready", nil, 0600))
 				for {
@@ -619,14 +688,19 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		require.Equal(t, queue, scheduled.GetTaskQueue().GetName())
 		started := e[5].GetActivityTaskStartedEventAttributes()
 		require.Equal(t, e[4].EventId, started.GetScheduledEventId())
-		require.EqualValues(t, 1, started.GetAttempt())
+		if loss {
+			require.EqualValues(t, 2, started.GetAttempt())
+			require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, started.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+		} else {
+			require.EqualValues(t, 1, started.GetAttempt())
+		}
 		done := e[6].GetActivityTaskCompletedEventAttributes()
 		require.Equal(t, e[4].EventId, done.GetScheduledEventId())
 		require.Equal(t, e[5].EventId, done.GetStartedEventId())
 		completed := e[10].GetWorkflowExecutionCompletedEventAttributes()
 		if heartbeat {
-			require.Equal(t, queue, started.GetIdentity())
-			require.Equal(t, queue, done.GetIdentity())
+			require.Equal(t, identity, started.GetIdentity())
+			require.Equal(t, identity, done.GetIdentity())
 			for i, event := range prefixEvents {
 				require.True(t, proto.Equal(event, e[i]), "event %d changed", i+1)
 			}
@@ -653,7 +727,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		data, err := json.Marshal(semantic)
 		require.NoError(t, err)
 		path := filepath.Join(dir, "go-completed-control.json")
-		if writer == "go" && !finish && (!heartbeat || stage == "control") {
+		if stage == "finish-control" || (writer == "go" && !finish && (!heartbeat || stage == "control")) {
 			require.NoError(t, os.WriteFile(path, data, 0600))
 		} else {
 			control, err := os.ReadFile(path)
@@ -676,7 +750,11 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		require.Equal(t, wantDeliveries, deliveries)
 		if heartbeat {
 			require.Equal(t, 1, completions)
-			t.Logf("Migration heartbeat verified stage=%s runs=%v attempt=1 original_token=true completions=%d", stage, runs, completions)
+			if loss {
+				t.Logf("Migration heartbeat retry verified stage=%s runs=%v attempt=2 timeout=heartbeat progress=restored completions=%d", stage, runs, completions)
+			} else {
+				t.Logf("Migration heartbeat verified stage=%s runs=%v attempt=1 original_token=true completions=%d", stage, runs, completions)
+			}
 		}
 		t.Logf("Migration deliveries verified writer=%s stage=%s workflow_tasks=%d activity_tasks=%d executions=%d", writer, stage, len(deliveries)-2*len(ids), len(ids), len(ids))
 	}

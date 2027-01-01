@@ -106,7 +106,7 @@ on:
       reset_fences:
         description: Select a focused SQL persistence or live migration Frontend comparison
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight]
         default: "false"
   workflow_call:
     inputs:
@@ -152,6 +152,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       SQL_HOST: 127.0.0.1
+      MIGRATION_CRASH: ${{ endsWith(inputs.reset_fences, '_crash_loss_heartbeat_inflight') }}
+      MIGRATION_LOSS: ${{ endsWith(inputs.reset_fences, '_loss_heartbeat_inflight') }}
       MIGRATION_HEARTBEAT: ${{ endsWith(inputs.reset_fences, '_heartbeat_inflight') }}
       MIGRATION_INFLIGHT: ${{ endsWith(inputs.reset_fences, '_inflight') }}
       MIGRATION_MATCHING: ${{ endsWith(inputs.reset_fences, '_matching_completed_history_ties') }}
@@ -234,15 +236,23 @@ jobs:
           if [[ "$MIGRATION_FRONTEND" == true ]]; then
             cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
             if [[ "$MIGRATION_INFLIGHT" == true ]]; then
-              if [[ "$MIGRATION_HEARTBEAT" == true ]]; then
+              if [[ "$MIGRATION_LOSS" == true ]]; then
+                test "$(grep -Fc 'Migration worker lost' "$RUNNER_TEMP/business-ids.log")" -eq 3
+                test "$(grep -Fc 'Migration heartbeat retry verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
+              elif [[ "$MIGRATION_HEARTBEAT" == true ]]; then
                 test "$(grep -Fc 'Migration heartbeat verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
               else
                 test "$(grep -Fc 'Migration durable pause' "$RUNNER_TEMP/business-ids.log")" -eq 2
               fi
               test "$(grep -Fc 'Migration completed writer verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
               test "$(grep -Fc 'Migration deliveries verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
-              test "$(grep -Fc 'Migration History handoff' "$RUNNER_TEMP/business-ids.log")" -eq 2
-              test "$(grep -Fc 'matching takeover impl=' "$RUNNER_TEMP/business-ids.log")" -eq 2
+              if [[ "$MIGRATION_CRASH" == true ]]; then
+                test "$(grep -Fc 'Migration History crash recovered' "$RUNNER_TEMP/business-ids.log")" -eq 3
+                test "$(grep -Fc 'Migration recovered heartbeat' "$RUNNER_TEMP/business-ids.log")" -eq 3
+              else
+                test "$(grep -Fc 'Migration History handoff' "$RUNNER_TEMP/business-ids.log")" -eq 2
+                test "$(grep -Fc 'matching takeover impl=' "$RUNNER_TEMP/business-ids.log")" -eq 2
+              fi
               exit 0
             fi
             test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
