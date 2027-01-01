@@ -2,7 +2,7 @@ use std::{env, time::Duration};
 
 use aws_sdk_s3::{
     Client, Config,
-    config::{Credentials, Region, timeout::TimeoutConfig},
+    config::{Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use prost::Message;
@@ -171,7 +171,16 @@ impl<'a> Bucket<'a> {
                     Err(e) => return Err(e),
                 }
             } else {
-                let head = self.client.head_object().bucket(&self.name).key(&key);
+                // Pinned Go numbers the first retry from one. Match its full-jitter
+                // windows (0–2s, 0–4s) for History probes without changing other calls.
+                let retry = RetryConfig::standard().with_initial_backoff(Duration::from_secs(2));
+                let head = self
+                    .client
+                    .head_object()
+                    .bucket(&self.name)
+                    .key(&key)
+                    .customize()
+                    .config_override(Config::builder().retry_config(retry));
                 match head.send().await {
                     Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
                     Err(error) => {
