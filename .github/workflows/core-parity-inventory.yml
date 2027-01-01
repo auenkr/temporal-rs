@@ -1,9 +1,6 @@
 name: Core parity inventory
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/core-parity-inventory]
-    paths: [.github/workflows/core-parity-inventory.yml, 'evals/core-parity/**']
 permissions:
   contents: read
 jobs:
