@@ -1241,3 +1241,22 @@ The fresh task ID varied (4194309 or 4194310), so compare actual IDs, not
 offsets. After reconnect, both histories (13 and 2 events), callback identity,
 fresh current run and cluster-local create request IDs remained unchanged.
 All aggregate ACKs and durable minima reached 5242880. No runtime fix needed.
+
+## Fresh LOW migration between selective ACK and return
+
+Focused Actions `53084916033` (`786e96371`, rollback, Rust Matching,
+`cancellation_stream=tiered-swap-return-low`) passed all eight combinations
+of Go→Rust→Go and Rust→Go→Rust, 2→4 and 4→2 shards, HIGH or LOW held.
+After the selective ACK the intermediate owner called the migration API
+again on the running callback workflow. Fresh LOW History 4194304 and
+SyncHSM 4194305 matched source rows and prior payloads. Pinned Go reported
+LOW 4194306 before shutdown even when that ACK was withheld upstream.
+
+With HIGH pending, durable overall/high/low reached `[2097152,2097152,4194306]`;
+only HIGH cancellation replayed on return. With LOW pending the split was
+`[3145737,4194306,3145737]`; the older unacknowledged SyncHSM replayed
+before the fresh LOW History and SyncHSM, once each. The original acknowledged
+LOW History never repeated. Only within-lane order is asserted. All 13 events
+and the passive callback tree including local request ID and zero attempts
+were unchanged, and aggregate ACK and durable minimum reached 5242880.
+These are new task IDs for equal state, not a newer callback transition.
