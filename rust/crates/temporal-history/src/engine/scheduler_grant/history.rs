@@ -4,7 +4,7 @@ use temporal_common::shard::workflow_shard;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::WorkflowKeyRequest;
 use temporal_persistence::version_history;
-use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus as Status;
+use temporal_proto::temporal::api::enums::v1::{ContinueAsNewInitiator, RetryState, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::failure::v1::{CanceledFailureInfo, Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -32,6 +32,7 @@ pub(super) async fn receipt(
     let mut pages = 0;
     let mut total = 0;
     let mut previous = String::new();
+    let mut retry = None;
     let mut seen = std::collections::HashSet::new();
     loop {
         if seen.len() >= 16 || !seen.insert(lookup.run_id.clone()) {
@@ -115,7 +116,13 @@ pub(super) async fn receipt(
         if !previous.is_empty() && std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("stale-link") {
             previous = lookup.run_id.clone();
         }
-        if start.continued_execution_run_id != previous {
+        if start.continued_execution_run_id != previous || start.attempt != info.attempt
+            || match retry.take() {
+                Some((attempt, policy, failure)) => start.initiator() != ContinueAsNewInitiator::Retry
+                    || start.attempt != attempt || start.retry_policy != policy || start.continued_failure != failure,
+                None => start.initiator() == ContinueAsNewInitiator::Retry,
+            }
+        {
             return Err(Error::invalid_argument("inconsistent scheduler run link"));
         }
         total += tip.event_id;
@@ -123,11 +130,22 @@ pub(super) async fn receipt(
         if close.event_time.is_none() || close.event_time != info.close_time {
             return Err(invalid());
         }
-        if execution.status() == Status::ContinuedAsNew {
-            let Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(link)) = close.attributes else {
-                return Err(invalid());
-            };
-            let mut successor = link.new_execution_run_id;
+        let successor = match (execution.status(), close.attributes.as_ref()) {
+            (Status::ContinuedAsNew, Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(link))) => Some(&link.new_execution_run_id),
+            (Status::Failed, Some(Attributes::WorkflowExecutionFailedEventAttributes(link)))
+                if link.retry_state() == RetryState::InProgress => {
+                    let policy = start.retry_policy.as_ref().ok_or_else(invalid)?;
+                    if link.failure.is_none() || start.attempt < 1
+                        || (policy.maximum_attempts > 0 && start.attempt >= policy.maximum_attempts)
+                    {
+                        return Err(invalid());
+                    }
+                    retry = Some((start.attempt.checked_add(1).ok_or_else(invalid)?, start.retry_policy, link.failure.clone()));
+                    Some(&link.new_execution_run_id)
+                }
+            _ => None,
+        };
+        if let Some(mut successor) = successor.cloned() {
             if std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("missing-link") {
                 successor.clear();
             }
@@ -147,7 +165,10 @@ pub(super) async fn receipt(
                     Outcome::Success(payload.unwrap_or_default())
                 }
             (Status::Failed, Attributes::WorkflowExecutionFailedEventAttributes(failed))
-                if failed.new_execution_run_id.is_empty() => {
+                if failed.new_execution_run_id.is_empty()
+                    && (start.initiator() != ContinueAsNewInitiator::Retry
+                        || (failed.retry_state() == RetryState::MaximumAttemptsReached
+                            && start.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == start.attempt))) => {
                     Outcome::Failure(failed.failure.ok_or_else(invalid)?)
                 }
             (Status::Canceled, Attributes::WorkflowExecutionCanceledEventAttributes(canceled)) => {
