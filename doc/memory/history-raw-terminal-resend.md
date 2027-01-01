@@ -619,3 +619,36 @@ Every receiver matched the exact history including distinct binary results,
 returned Completed with next ID 21 and had zero pending activity rows. Both
 duplicate deliveries left stored rows unchanged, including after workflow ID
 reuse by a newer run. Every reconnect reached readiness.
+
+## Delayed bootstrap after buffering two activity results
+
+[Focused Actions run 53072444344](https://github.com/auenkr/temporal-rs/actions/runs/53072444344)
+passed all eight isolated cases at `53e0fd837` against Go `6f1263af4`.
+Use `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-{2to4,4to2}`.
+
+Schedule 7 completed first. The worker held the workflow task started at 11
+while completing schedules 6 and 5. Describe reported two started activities
+before those completions and zero pending afterward. Visible history still
+ended at 11. Decoding PostgreSQL buffered_events showed two start/result
+pairs with negative IDs, the expected schedule links and distinct binary
+results. Completing the held task cleared the buffer.
+
+The flush put both starts before both completions. Task completion 12 was
+followed by starts 13 and 14 for schedules 6 and 5, then results 15 and 16.
+Match results by schedule and assigned start ID across the entire flush.
+The next workflow task was 17/18/19 and workflow completion was 20. The
+Rust validator consumes each outstanding schedule once and checks the
+workflow task links. Ownership and root restrictions are unchanged.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145814 / 3145845 | 3145814 / 3145837 |
+| Rust → Go | 3145830 / 3145857 | 3145849 / 3145858 |
+| Go → Rust | 4194377 / 4194394 | 4194379 / 4194392 |
+| Rust → Rust | 3145834 / 3145851 | 3145833 / 3145842 |
+
+All receivers matched the exact history and binary results, reported next ID
+21 and Completed, and had zero pending activity rows. Two duplicate snapshots
+preserved row versions and the newer current run after ID reuse. All regained
+readiness after reconnect. This covers first-attempt successes flushed by a
+command-free task. Mixed buffered event types and retries remain unverified.
