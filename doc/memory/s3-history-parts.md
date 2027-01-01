@@ -457,3 +457,74 @@ There is no pinned Go writer GET timing target. The archived Frontend GET
 override remains separate. On upgrades recheck the operation trace and
 three-attempt boundary without asserting jitter samples. Coverage is limited
 to direct recovery on fake S3, excluding heartbeat resume and stream errors.
+
+## Valid history part with conflicting event content
+
+[Focused run 53080975568](https://github.com/auenkr/temporal-rs/actions/runs/53080975568)
+at f474de2cb passed the shared-client test and 27 sequential cases. In four
+`conflict` cases, stop the first writer after the final object is stored but
+before confirmation. Save the verified bytes and re-encode only event 7's
+termination reason from `restart` to `fixture-conflict` in loopback S3.
+Decode against a separate clone of live history to prove the header, event
+IDs, versions and all other fields still match. Keep the SQL retention gate.
+
+* Go → Go and Rust → Go used HEAD only. Pinned Go 6f1263af4 attempted
+  retention while the conflicting bytes were present. After allowing cleanup
+  in the disposable database, both Frontends returned the altered event as
+  archived. A successful read or matching header cannot prove source fidelity.
+* Go → Rust and Rust → Rust repeated HEAD and GET for all three parts. After
+  at least two passes, SkipArchival still returned all seven original events,
+  the same task joined both execution rows and retention had never been
+  attempted. After fixture repair, Rust reverified and cleanup completed.
+
+The fixture alone restored the saved part before Rust cleanup or after both
+readers observed Go cleanup. No service attempted a recovery PUT. All four
+returned the original seven events in 4/2/1 pages and exchanged both version
+11 cursors in both directions after restoration. This is manual repair from
+known-good bytes, not automatic reconstruction. Preserve Rust's body check.
+If pinned Go adds verification, revisit the control expectation. This test
+covers a synthetic conflict before direct recovery, not later storage damage.
+
+## Graceful handoff after Rust has detected a conflict
+
+[Focused run 53083764907](https://github.com/auenkr/temporal-rs/actions/runs/53083764907)
+at adacda9be passed 29 sequential cases and the isolated client policy test.
+The two `handoff` cases start with the original Rust writer interrupted after
+final storage, then inject the synthetic termination reason conflict. A new
+Rust History process completed at least two verification passes. Both
+Frontends read all seven original events with SkipArchival. Stop this detector
+with SIGTERM and require clean exit before launching the next History owner.
+The complete category 5 task row (row_to_json) matched its pre-detection
+snapshot, still joined the execution and current execution, and the retention
+attempt sequence remained untouched. Start a new request trace boundary here.
+
+* Rust → Go. Go performed HEAD only and attempted retention before repair.
+  After the fixture allowed cleanup both Frontends returned the altered
+  reason. Graceful exit did not transfer an effective veto to pinned Go.
+* Rust → Rust. A fresh process independently repeated body verification at
+  least twice. Both Frontends still read the original live events and no
+  retention attempt occurred until fixture repair.
+
+Both reached the blocked retention transaction with the original scheduled
+row unchanged. Immediately after execution deletion each database still had
+one matching physical task row. This snapshot says nothing about eventual
+queue acknowledgement or row cleanup. After restoring the saved bytes both
+cases returned seven exact archived events, exchanged both version 11 cursors
+in both directions and recorded zero recovery PUTs.
+
+### Operational handoff guidance
+
+Keep affected archival work on a verifying owner while a mismatch is open.
+Preserve the primary and independent known-good bytes. Avoid moving this work
+to HEAD-only Go until the conflict has been resolved and checked against the
+source. Compare decoded headers, event content, order and part boundaries.
+Use the approved recovery process for repair, then confirm successful writer
+verification and exact paginated reads. If primary cleanup already occurred,
+use an independently trusted source for recovery. Object existence, a pending
+row, clean shutdown and agreement between readers cannot establish integrity.
+
+These results cover sequential direct History replacement with Go replication
+peers, a synthetic final-part conflict and loopback storage. The SQL gate and
+saved-byte swap are test controls only. No durable quarantine was implemented
+or inferred outside the observed task and handoff. Concurrent owners, later
+storage mutations and long-term retry or DLQ behavior remain untested.
