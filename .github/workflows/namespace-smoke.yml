@@ -341,13 +341,6 @@ jobs:
         if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
-      - name: Report scoped cancellation formatting
-        if: contains(inputs.fixture, '-n64wavedlshapework-')
-        run: |
-          rustup component add rustfmt
-          rustfmt --edition 2024 rust/crates/temporal-history/src/engine/replication/state/remote.rs
-          gofmt -w evals/cmd/evals/raw_cancel_work.go
-          git diff -- rust/crates/temporal-history/src/engine/replication/state/remote.rs evals/cmd/evals/raw_cancel_work.go
       - name: Verify timed standalone dispatch replay
         if: inputs.fixture == 'delivery-queued-rust'
         working-directory: rust

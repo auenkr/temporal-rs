@@ -879,6 +879,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if batch := resp.GetMessages(); batch != nil && reverseShard != 0 && os.Getenv("RAW_OUTAGE_PROGRESS") == "true" {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
+				if os.Getenv("RAW_CANCEL_WORK") == "true" && strings.HasPrefix(task.GetSyncActivityTaskAttributes().GetWorkflowId(), "outage-progress-") {
+					continue
+				}
 				if strings.HasPrefix(task.GetHistoryTaskAttributes().GetWorkflowId(), "outage-progress-") {
 					// Only the later forced LOW snapshot may populate the receiver.
 					continue

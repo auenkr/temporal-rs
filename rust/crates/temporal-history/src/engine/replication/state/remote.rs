@@ -1640,7 +1640,9 @@ impl CancelReplay {
                 let work = if closing { commands } else { &batch[1..] };
                 if !closing && work.len() > 1 {
                     // A cancellation buffered behind a running workflow task.
-                    let [request, schedule] = work else { return Err(invalid()) };
+                    let [request, schedule] = work else {
+                        return Err(invalid());
+                    };
                     if self.requested
                         || request.event_type() != EventType::WorkflowExecutionCancelRequested
                         || schedule.event_type() != EventType::WorkflowTaskScheduled
@@ -1663,8 +1665,9 @@ impl CancelReplay {
                             if timer.workflow_task_completed_event_id != done.event_id
                                 || timer.timer_id.is_empty()
                                 || event.event_time.is_none()
-                                || crate::time::from_proto_duration(timer.start_to_fire_timeout.as_ref())
-                                    <= crate::time::Duration::ZERO
+                                || crate::time::from_proto_duration(
+                                    timer.start_to_fire_timeout.as_ref(),
+                                ) <= crate::time::Duration::ZERO
                             {
                                 return Err(invalid());
                             }
@@ -1673,7 +1676,8 @@ impl CancelReplay {
                                 return Ok(TimerFire);
                             }
                             if snapshot.timer_infos.get(&timer.timer_id).is_none_or(|row| {
-                                row.started_event_id != event.event_id || row.version != event.version
+                                row.started_event_id != event.event_id
+                                    || row.version != event.version
                             }) {
                                 return Err(invalid());
                             }
@@ -1684,7 +1688,10 @@ impl CancelReplay {
                             if !closing {
                                 return Ok(ActivityStart(event.event_id));
                             }
-                            let row = snapshot.activity_infos.get(&event.event_id).ok_or_else(invalid)?;
+                            let row = snapshot
+                                .activity_infos
+                                .get(&event.event_id)
+                                .ok_or_else(invalid)?;
                             if row.scheduled_event_batch_id != done.event_id
                                 || row.version != event.version
                                 || row.attempt != 1
@@ -1701,7 +1708,8 @@ impl CancelReplay {
                 }
                 let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
                 let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
-                if !closing || end.event_id != last
+                if !closing
+                    || end.event_id != last
                     || close.workflow_task_completed_event_id != done.event_id
                     || self.requested != info.cancel_requested
                     || self.activities != info.activity_count
@@ -1710,7 +1718,11 @@ impl CancelReplay {
                 {
                     return Err(invalid());
                 }
-                Ok(if commands.is_empty() { Closed } else { PendingClosed })
+                Ok(if commands.is_empty() {
+                    Closed
+                } else {
+                    PendingClosed
+                })
             }
             (TimerFire, [fire, schedule])
                 if fire.event_type() == EventType::TimerFired
@@ -1727,11 +1739,21 @@ impl CancelReplay {
             }
             (ActivityStart(_) | ActivityCompletion(_, _), _) => {
                 let mut completed = 0;
-                phase.completed_activity(batch, previous, last, &mut completed, &mut Default::default())
+                phase.completed_activity(
+                    batch,
+                    previous,
+                    last,
+                    &mut completed,
+                    &mut Default::default(),
+                )
             }
-            (Start, [_, _]) | (TaskStart | InputReceived(_), [ _ ])
-                if batch.last().is_some_and(|e| matches!(e.event_type(),
-                    EventType::WorkflowTaskScheduled | EventType::WorkflowTaskStarted)) =>
+            (Start, [_, _]) | (TaskStart | InputReceived(_), [_])
+                if batch.last().is_some_and(|e| {
+                    matches!(
+                        e.event_type(),
+                        EventType::WorkflowTaskScheduled | EventType::WorkflowTaskStarted
+                    )
+                }) =>
             {
                 phase.validate(batch, status, last, "")
             }
@@ -1953,11 +1975,18 @@ impl WorkflowApi {
         let namespace = services.namespaces.by_id(&info.namespace_id).await?;
         let delayed_cancel = forced
             && status == WorkflowExecutionStatus::Canceled
-            && !fork && !chain && !child && !pending_child && !scheduled
-            && !info.has_retry_policy && info.attempt == 1
-            && outgoing.is_none() && info.signal_count == 0
+            && !fork
+            && !chain
+            && !child
+            && !pending_child
+            && !scheduled
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && outgoing.is_none()
+            && info.signal_count == 0
             && snapshot.signal_requested_ids.is_empty()
-            && info.child_execution_count == 0 && info.update_count == 0
+            && info.child_execution_count == 0
+            && info.update_count == 0
             && info.update_infos.is_empty()
             && namespace.active_cluster_name() == services.clusters.current_cluster_name()
             && namespace.immediately_follows_version(last.version);
@@ -2225,13 +2254,14 @@ impl WorkflowApi {
             && last.event_id > info.signal_count
             && last.event_id - info.signal_count >= 5
             && (last.event_id - info.signal_count) % 3 == 2;
-        let cancellation = delayed_cancel || (status == WorkflowExecutionStatus::Canceled
-            && !fork
-            && !linked
-            && (!scheduled || cron_cancel)
-            && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
-            && matches!(last.event_id, 5 | 6 | 9)
-            && info.cancel_requested == (last.event_id != 5));
+        let cancellation = delayed_cancel
+            || (status == WorkflowExecutionStatus::Canceled
+                && !fork
+                && !linked
+                && (!scheduled || cron_cancel)
+                && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
+                && matches!(last.event_id, 5 | 6 | 9)
+                && info.cancel_requested == (last.event_id != 5));
         let update = !info.update_infos.is_empty() || info.update_count != 0;
         let continued_update =
             update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
@@ -2371,19 +2401,20 @@ impl WorkflowApi {
         let linked_child = continued_child || retrying_child || recurring_child;
         // A plain terminal workflow task can also fail or cancel its run.
         // Keep linked runs and outstanding work on their own ancestry paths.
-        let plain_terminal = delayed_cancel || (!successor
-            && !linked
-            && !scheduled
-            && !info.has_retry_policy
-            && info.attempt == 1
-            && !pending_work
-            && !update
-            && outgoing.is_none()
-            && info.signal_count == 0
-            && info.activity_count == 0
-            && info.user_timer_count == 0
-            && info.child_execution_count == 0
-            && status == WorkflowExecutionStatus::Failed
+        let plain_terminal = delayed_cancel
+            || (!successor
+                && !linked
+                && !scheduled
+                && !info.has_retry_policy
+                && info.attempt == 1
+                && !pending_work
+                && !update
+                && outgoing.is_none()
+                && info.signal_count == 0
+                && info.activity_count == 0
+                && info.user_timer_count == 0
+                && info.child_execution_count == 0
+                && status == WorkflowExecutionStatus::Failed
                 && !info.cancel_requested
                 && last.event_id == 5);
         // A LOW snapshot may be the first delivery of a closed root after
@@ -3645,7 +3676,7 @@ impl WorkflowApi {
                 &execution.create_request_id,
                 batches,
                 NewRun::default(),
-                (pending_work || outgoing.is_some()).then_some(&snapshot),
+                (pending_work || outgoing.is_some() || delayed_cancel).then_some(&snapshot),
             )?;
             if signaled {
                 for id in &snapshot.signal_requested_ids {
