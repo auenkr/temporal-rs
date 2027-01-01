@@ -140,26 +140,28 @@ func metadataBoundaries(t *testing.T, db *sql.DB, cfg config.SQL) {
 		defer holder.Rollback()
 		var one int
 		require.NoError(t, holder.QueryRowContext(ctx, "SELECT 1 FROM "+table+" FOR UPDATE").Scan(&one))
-		start(2)
 		result := make(chan error, 1)
 		go func() { result <- write(math.MinInt64, 12) }()
 		waiters := "SELECT COUNT(DISTINCT REQUESTING_THREAD_ID) FROM performance_schema.data_lock_waits"
 		if cfg.PluginName == sqlplugin.PluginNamePostgreSQL {
 			waiters = "SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0"
 		}
-		require.Eventually(t, func() bool {
-			var n int
-			return db.QueryRowContext(ctx, waiters).Scan(&n) == nil && n == 2
-		}, 10*time.Second, 20*time.Millisecond)
+		waitFor := func(expected int) {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				var n int
+				return db.QueryRowContext(ctx, waiters).Scan(&n) == nil && n == expected
+			}, 10*time.Second, 20*time.Millisecond)
+		}
+		waitFor(1)
+		start(2)
+		waitFor(2)
 		require.NoError(t, holder.Rollback())
 		goErr := <-result
 		rustWon := done(2)
-		require.Equal(t, rustWon, goErr != nil)
+		require.NoError(t, goErr)
+		require.False(t, rustWon)
 		winner := byte(12)
-		if rustWon {
-			require.ErrorAs(t, goErr, new(*serviceerror.Unavailable))
-			winner = 22
-		}
 		check(math.MinInt64+1, winner)
 		start(3)
 		require.False(t, done(3))
