@@ -59,7 +59,7 @@ func seedChildQueue(ctx context.Context, ns, queue string, kind enums.TaskQueueT
 	return err
 }
 
-func checkChildMembership(ctx context.Context, client wf.WorkflowServiceClient, name, ns string, once bool) error {
+func checkChildMembership(ctx context.Context, client wf.WorkflowServiceClient, name, ns string, once, malformed bool) error {
 	parent, child := smokeStartRequest(name), smokeStartRequest(name)
 	if err := seedChildQueue(ctx, ns, child.TaskQueue.Name, enums.TASK_QUEUE_TYPE_ACTIVITY); err != nil {
 		return err
@@ -77,9 +77,27 @@ func checkChildMembership(ctx context.Context, client wf.WorkflowServiceClient, 
 		Namespace: name, WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue,
 		WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout, VersioningOverride: childOverride(once),
 	}
+	if malformed {
+		if once {
+			attrs.VersioningOverride.GetOneTime().TargetDeploymentVersion = nil
+		} else {
+			attrs.VersioningOverride.GetPinned().Version = nil
+		}
+	}
 	spawn := &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
 		Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: attrs}}
 	_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: parent.Identity, Commands: []*command.Command{spawn}})
+	if malformed {
+		if status.Code(err) != codes.InvalidArgument {
+			return fmt.Errorf("malformed override status: %v", err)
+		}
+		history, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || len(history.GetEvents()) != 5 || history.Events[3].GetWorkflowTaskFailedEventAttributes().GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES {
+			return fmt.Errorf("malformed override history: %v: %v", history, err)
+		}
+		fmt.Printf("malformed override rejected once=%t\n", once)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -314,6 +332,23 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 	if !proto.Equal(closed.Events[0].GetWorkflowExecutionStartedEventAttributes().GetVersioningOverride(), attrs.VersioningOverride) {
 		return fmt.Errorf("child start override mismatch")
 	}
+	if targeted {
+		key := uuid.MustParse(execution.RunId)
+		raw, err := db.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex')", key[:]))
+		if err != nil {
+			return err
+		}
+		var stored persistence.WorkflowExecutionInfo
+		data, err := hex.DecodeString(raw)
+		var expected *workflow.VersioningOverride
+		if !deleted {
+			expected = attrs.VersioningOverride
+		}
+		if err != nil || proto.Unmarshal(data, &stored) != nil || !proto.Equal(stored.GetVersioningInfo().GetVersioningOverride(), expected) {
+			return fmt.Errorf("unexpected closed override once=%t: %v", deleted, stored.GetVersioningInfo())
+		}
+		fmt.Printf("child override after completion once=%t target=%s verified\n", deleted, target)
+	}
 	if hold != "" || relay != nil {
 		if !proto.Equal(closed.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
 			return fmt.Errorf("wrong committed child result")
@@ -414,8 +449,10 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=10 AND c.status=1 AND p.in
 		fmt.Printf("unrelated current protected parent=%s child=%s stale=%s\n", reused.RunId, next.RunId, execution.RunId)
 	}
 	if targeted {
-		if err := checkChildMembership(ctx, c, name, ns, deleted); err != nil {
-			return fmt.Errorf("child membership: %w", err)
+		for _, malformed := range []bool{false, true} {
+			if err := checkChildMembership(ctx, c, name, ns, deleted, malformed); err != nil {
+				return fmt.Errorf("child membership: %w", err)
+			}
 		}
 		if err := checkChildContinuation(ctx, c, name, ns, deleted); err != nil {
 			return fmt.Errorf("child continuation: %w", err)

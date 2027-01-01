@@ -554,7 +554,9 @@ impl WorkflowApi {
                     .task_queue
                     .as_ref()
                     .ok_or_else(|| Error::invalid_argument("Missing child task queue."))?;
-                reactivation = versions.validate(namespace.id(), &queue.name, value).await?;
+                reactivation = versions
+                    .validate(namespace.id(), &queue.name, value)
+                    .await?;
             }
         }
         let request = &*request;
@@ -755,6 +757,9 @@ impl WorkflowApi {
         };
         pointer.release()?;
         if response.started
+            && keys::ENABLE_VERSION_REACTIVATION_SIGNALS
+                .get(&self.dynamic)
+                .get()
             && let Some((id, revision)) = reactivation
             && let Some(versions) = &self.reset_versions
         {
