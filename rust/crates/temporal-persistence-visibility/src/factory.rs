@@ -135,42 +135,30 @@ async fn elasticsearch_manager(
             endpoint.set_path(&url.path);
             Ok(endpoint)
         };
-    let mut endpoint = parse(first)?;
-    let mut others = rest
-        .iter()
-        .map(parse)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let transport=|settings:&temporal_config::elasticsearch::Url| -> std::result::Result<(reqwest::Client,reqwest::Url),String> {
+    let mut url=parse(settings)?;
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(tls) = es.tls.as_ref().filter(|tls| tls.enabled) {
         use base64::{Engine, engine::general_purpose::STANDARD};
         // reqwest uses the URL host for SNI and verification. For a DNS
         // override on literal IP endpoints pin that name to the original IP
         // and preserve each explicit port. Never resolve the override via DNS.
-        let mut pinned = None;
-        let mut direct = false;
-        for url in std::iter::once(&mut endpoint).chain(&mut others) {
-            if url.scheme() != "https" {
-                return Err("Elasticsearch TLS requires HTTPS".into());
-            }
-            let name = tls.server_name.as_str();
-            if name.is_empty() || url.host_str() == Some(name) {
-                direct = true;
-                continue;
-            }
+        if url.scheme()!="https" {return Err("Elasticsearch TLS requires HTTPS".into());}
+        let name=tls.server_name.as_str();
+        if !name.is_empty() && url.host_str()!=Some(name) {
             let ip = url
                 .host_str()
                 .unwrap_or_default()
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .map_err(|_| "Elasticsearch serverName override requires IP endpoints")?;
-            if pinned.replace(ip).is_some_and(|old| old != ip)
-                || name.parse::<std::net::IpAddr>().is_ok()
+            if name.parse::<std::net::IpAddr>().is_ok()
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
             {
                 return Err(
-                    "Elasticsearch serverName requires a DNS name and one target IP".into(),
+                    "Elasticsearch serverName requires a DNS name".into(),
                 );
             }
             url.set_host(Some(name))
@@ -180,11 +168,6 @@ async fn elasticsearch_manager(
                 .is_some_and(|domain| domain.eq_ignore_ascii_case(name))
             {
                 return Err("invalid Elasticsearch serverName".into());
-            }
-        }
-        if let Some(ip) = pinned {
-            if direct {
-                return Err("cannot mix DNS and pinned IP Elasticsearch endpoints".into());
             }
             builder = builder.no_proxy().resolve(
                 &tls.server_name.to_ascii_lowercase(),
@@ -236,7 +219,11 @@ async fn elasticsearch_manager(
         }
     }
     let client = builder.build().map_err(|e| e.to_string())?;
-    let http = HttpBulkTransport::with_endpoints(client, endpoint, others, !es.disable_gzip)
+    Ok((client,url))
+    };
+    let endpoint=transport(first)?;
+    let others=rest.iter().map(transport).collect::<std::result::Result<Vec<_>,_>>()?;
+    let http = HttpBulkTransport::with_clients(endpoint, others, !es.disable_gzip)
         .basic_auth(es.username.clone(), es.password.clone());
     let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
     let processor = BulkProcessor::new(

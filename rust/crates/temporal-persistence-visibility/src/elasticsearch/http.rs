@@ -51,8 +51,7 @@ impl BulkRequest {
 /// connection pooling, TLS and timeouts. Use a client with redirects disabled.
 #[derive(Clone)]
 pub struct HttpBulkTransport {
-    client: Client,
-    endpoints: Arc<[Url]>,
+    endpoints: Arc<[(Client, Url)]>,
     cursor: Arc<AtomicUsize>,
     gzip: bool,
     auth: Option<(String, String)>,
@@ -69,18 +68,21 @@ impl HttpBulkTransport {
         others: impl IntoIterator<Item = Url>,
         gzip: bool,
     ) -> Self {
+        Self::with_clients((client.clone(),first),others.into_iter().map(|url|(client.clone(),url)),gzip)
+    }
+
+    pub(crate) fn with_clients(first:(Client,Url),others:impl IntoIterator<Item=(Client,Url)>,gzip:bool)->Self {
         let endpoints = std::iter::once(first)
             .chain(others)
-            .map(|mut base| {
+            .map(|(client,mut base)| {
                 let path = format!("{}/_bulk", base.path().trim_end_matches('/'));
                 base.set_path(&path);
                 base.set_query(None);
                 base.set_fragment(None);
-                base
+                (client,base)
             })
             .collect();
         Self {
-            client,
             endpoints,
             cursor: Arc::default(),
             gzip,
@@ -110,9 +112,8 @@ impl HttpBulkTransport {
         loop {
             let endpoint = self.endpoint(previous);
             previous = Some(endpoint);
-            let mut request = self
-                .client
-                .post(self.endpoints[endpoint].clone())
+            let (client,url)=&self.endpoints[endpoint];
+            let mut request = client.post(url.clone())
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .body(body.to_vec());
             if let Some((user, password)) = &self.auth {
@@ -194,7 +195,8 @@ impl HttpBulkTransport {
         let response = loop {
             let endpoint = self.endpoint(previous);
             previous = Some(endpoint);
-            let mut url = self.endpoints[endpoint].clone();
+            let (client,base)=&self.endpoints[endpoint];
+            let mut url=base.clone();
             url.path_segments_mut()
                 .map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
                 .pop()
@@ -204,12 +206,12 @@ impl HttpBulkTransport {
                 url.set_query(Some("allow_partial_search_results=false"));
             }
             let mut request = if let Some(body) = body {
-                self.client
+                client
                     .post(url)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?)
             } else {
-                self.client.get(url)
+                client.get(url)
             };
             if let Some((user, password)) = &self.auth {
                 request = request.basic_auth(user, Some(password));

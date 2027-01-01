@@ -1,5 +1,6 @@
 """Compare isolated History owners using the same pending rows and one ES store each."""
 from contextlib import ExitStack, contextmanager, nullcontext
+import base64
 import gzip
 import http.client
 import http.server
@@ -18,6 +19,7 @@ results = Path(os.environ['NODE_RESULTS'])
 tmp = Path(os.environ['RUNNER_TEMP'])
 items = []
 routes = {}
+mirror = False
 
 
 class Recorder(http.server.BaseHTTPRequestHandler):
@@ -47,7 +49,19 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 return
         omit = {'connection', 'transfer-encoding', 'content-length', 'host'}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in omit}
-        conn = http.client.HTTPConnection('127.0.0.1', 19200, timeout=15)
+        if mirror and operation == '_bulk':
+            other = http.client.HTTPConnection('127.0.0.1', 19202, timeout=15)
+            try:
+                other.request(self.command, self.path, body, headers)
+                copy = other.getresponse()
+                data = copy.read()
+                if copy.getheader('Content-Encoding') == 'gzip':
+                    data = gzip.decompress(data)
+                assert copy.status == 200 and not json.loads(data)['errors'], data
+            finally:
+                other.close()
+        backend = 19202 if route and port % 2 and operation in ('_search', '_count') else 19200
+        conn = http.client.HTTPConnection('127.0.0.1', backend, timeout=15)
         try:
             conn.request(self.command, self.path, body, headers)
             res = conn.getresponse()
@@ -74,7 +88,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
 
 def endpoints(template, first):
     # The single URL must be ignored when the list is present.
-    return template.replace('        url:\n', f'''        tls:
+    template = template.replace('        url:\n', f'''        tls:
           enabled: true
           enableHostVerification: true
           serverName: "visibility.test"
@@ -85,9 +99,14 @@ def endpoints(template, first):
           - scheme: "https"
             host: "127.0.0.1:{first}"
           - scheme: "https"
-            host: "127.0.0.1:{first+1}"
+            host: "127.0.0.2:{first+1}"
         url:
 ''').replace('127.0.0.1:19201', '127.0.0.1:19299')
+    if '_live_remove_' in template:
+        for kind, file in [('cert', 'client.pem'), ('key', 'client.key'), ('ca', 'ca.pem')]:
+            encoded = base64.b64encode((tmp / file).read_bytes()).decode()
+            template = template.replace(f'{kind}File: "{tmp / file}"', f'{kind}Data: "{encoded}"')
+    return template
 
 
 class TLSRoute(http.server.ThreadingHTTPServer):
@@ -113,17 +132,25 @@ def identity(name):
 
 
 @contextmanager
-def frontend_routes():
+def frontend_routes(index=None):
+    global mirror
     with ExitStack() as stack:
         for first in (19210, 19212, 19214):
             client = ssl.PEM_cert_to_DER_cert((tmp / 'client.pem').read_text())
             route = dict(client=client, target=None, down=None, events=[], context=identity('trusted'), rejected=[])
             for port in (first, first+1):
                 routes[port] = route
-                server = stack.enter_context(TLSRoute(('127.0.0.1', port), Recorder))
+                host = '127.0.0.2' if port % 2 else '127.0.0.1'
+                server = stack.enter_context(TLSRoute((host, port), Recorder))
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 stack.callback(server.shutdown)
-        yield
+        if index:
+            es('/' + index, {'mappings': mapping(True)}, port=19202)
+            mirror = True
+        try:
+            yield
+        finally:
+            mirror = False
 
 
 def verify_failover(language, first, operation):
@@ -147,8 +174,8 @@ def clone(source, name):
     sql(name, f"UPDATE schema_version SET db_name='{name}'")
 
 
-def es(path, body=None, missing=False):
-    conn = http.client.HTTPConnection('127.0.0.1', 19200, timeout=15)
+def es(path, body=None, missing=False, port=19200):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
     try:
         conn.request('GET' if body is None else 'PUT', path, None if body is None else json.dumps(body),
                      {'Content-Type': 'application/json'})
@@ -468,12 +495,21 @@ def matching_handoff(first, second):
                   SELECT range_id,task_queue_id FROM task_queues_v2) q WHERE {queue}"""))
                 assert current > previous, (owner, current, previous)
                 previous = current
-        rows = sql(db, f"""SELECT encode(data,'hex') FROM (
-              SELECT data,task_queue_id FROM tasks UNION ALL
-              SELECT data,task_queue_id FROM tasks_v2) t WHERE {queue}""").splitlines()
-        assert len(rows) == n+1, rows
-        for doc in list(failures)[:n+1]:
-            assert any(doc.split('~')[1].encode().hex() in row for row in rows)
+                rows = sql(db, f"""SELECT encode(data,'hex') FROM (
+                      SELECT data,task_queue_id FROM tasks UNION ALL
+                      SELECT data,task_queue_id FROM tasks_v2) t WHERE {queue}""").splitlines()
+                assert len(rows) == n+1, rows
+                for doc in list(failures)[:n+1]:
+                    assert any(doc.split('~')[1].encode().hex() in row for row in rows)
+                if n == 1:
+                    history = tmp / 'probe-history.yaml'
+                    history.write_text(template.replace('7936', '7938').replace('127.0.0.1:8000', '127.0.0.1:8002'))
+                    with services(history, log, 'history') as proc:
+                        deadline = time.monotonic() + 45
+                        while state(db)[1]:
+                            assert time.monotonic() < deadline and proc.poll() is None
+                            time.sleep(.2)
+                        subprocess.run([tmp / 'visibility-redrive', 'poll', *failures], check=True, timeout=50)
         print(db, owner, 'Matching stopped cleanly, range', current, 'tasks', len(rows))
 
 
@@ -545,7 +581,7 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    with (frontend_routes() if remove else nullcontext()), active_companions(db, index), ExitStack() as readers:
+    with (frontend_routes(index) if remove else nullcontext()), active_companions(db, index), ExitStack() as readers:
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
             if remove and phase == 'remaining':
                 readers.enter_context(rust_frontend(db, index))
