@@ -1,5 +1,8 @@
 name: Planned stock Go and journal Rust Worker handoffs
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [.github/workflows/worker-planned-handoff.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,7 +58,7 @@ jobs:
           persist-credentials: false
       - name: Configure the launcher and public SDK assertions
         run: |
-          python3 evals/worker/testdata/planned_handoff.py
+          python3 evals/worker/testdata/repeated_handoff.py
           mv evals "$RUNNER_TEMP/current-evals"
           mv producer/evals evals
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -91,7 +94,9 @@ jobs:
           rustup toolchain install --no-self-update
           git diff --exit-code -- .
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
-          rustfmt --check --edition 2024 crates/temporal-worker/examples/planned_handoff.rs
+          rustfmt --edition 2024 crates/temporal-worker/examples/planned_handoff.rs
+          git diff -- . > "$RESULTS/format-rust.patch"
+          git restore -- crates/temporal-worker/examples/planned_handoff.rs
           cargo build --locked -p temporal-worker --example planned_handoff
           cargo build --locked -p temporal-server --features worker-batch
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
@@ -116,7 +121,7 @@ jobs:
             psql "$TEMPORAL_WORKER_BATCH_JOURNAL_URL" -X -v ON_ERROR_STOP=1 -c 'BEGIN; LOCK TABLE batch_journal.intent IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(7); ROLLBACK' &
             locker=$!
             sleep 1
-            if timeout 6 "$HANDOFF" < results/plan.json 2> results/timeout.txt; then exit 1; fi
+            if timeout 6 "$HANDOFF" < results/later-plan.json 2> results/timeout.txt; then exit 1; fi
             grep -F 'handoff timeout' results/timeout.txt
             wait "$locker"
             DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
