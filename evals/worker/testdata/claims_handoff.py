@@ -154,7 +154,10 @@ def cutover(current, epoch, root, launcher):
     if delayed:
         # The external launcher owns this child. Model its registration in
         # the disposable admission row, with no other claim masking the PID.
-        assert sql(f"UPDATE eval_admission SET child_pending=true,child_pid={pid} WHERE owner='{owner}' AND epoch={epoch} AND NOT child_pending AND child_pid IS NULL RETURNING epoch") == number
+        current.expect('ok', 'reserve-external')
+        current.expect('ok', f'register-external {pid}')
+        current.expect('denied', f'register-external {pid + 1}')
+        assert sql(f"SELECT child_pid FROM eval_admission WHERE owner='{owner}' AND epoch={epoch} AND child_pending") == str(pid)
     else:
         sql("INSERT INTO eval_ecs_claims VALUES ('fixture','canary','never-sent')")
     peer = Supervisor()
@@ -245,13 +248,25 @@ def cutover(current, epoch, root, launcher):
         recovery.expect('denied', 'recover')
         successor.expect('denied', 'acquire')
         assert not replacement.exists() and sql(state) == before
-        assert sql(f'UPDATE eval_admission SET child_pending=false,child_pid=NULL WHERE {pending} RETURNING epoch') == number
+        resolve = f'resolve-reaped {owner} {epoch} {pid}'
+        recovery.expect('denied', f'resolve-reaped {uuid.uuid4()} {epoch} {pid}')
+        recovery.expect('denied', f'resolve-reaped {owner} {epoch + 1} {pid}')
+        recovery.expect('denied', f'resolve-reaped {owner} {epoch} {pid + 1}')
+        sql("INSERT INTO eval_ecs_claims VALUES ('fixture','canary','never-sent')")
+        recovery.expect('denied', resolve)
+        assert sql(f'SELECT epoch FROM eval_admission WHERE {pending}') == number
+        assert sql("DELETE FROM eval_ecs_claims WHERE target='fixture' AND owner='canary' AND operation='never-sent' RETURNING target") == 'fixture'
+        recovery.expect('ok', resolve)
+        recovery.expect('denied', resolve)
+        assert sql(state) == before and not replacement.exists()
         print(f'epoch={epoch} explicitly resolved reaped PID={pid}', flush=True)
     else:
         assert sql("DELETE FROM eval_ecs_claims WHERE target='fixture' AND owner='canary' AND operation='never-sent' RETURNING target") == 'fixture'
     successor.expect('denied', 'acquire')
     recovery.expect('ok', 'recover')
     successor.expect('ok', 'acquire')
+    if delayed:
+        recovery.expect('denied', resolve)
     after = sql(state)
     assert after.split('|')[0] != owner and int(after.split('|')[1]) == epoch + 1
     recovery.expect('already-released', 'recover')

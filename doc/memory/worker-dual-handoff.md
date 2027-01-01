@@ -188,3 +188,45 @@ selected the fault settings directly. Manual controls were restored afterward.
 History remained available in these isolated loopback fixtures. Permanent
 loss of History evidence and autonomous takeover are outside this result.
 No production change was required.
+
+## Namespace ownership and external process recovery on batch 11
+
+Base `52050a59d6000f02494306739e541dd0c78eb695` pins Go
+`6f1263af4e13f70502187053004d4680d582e043`. Only the dual-store fixtures
+and their notes were carried forward from `8c7ecc225`. Keep the batch 11
+journal implementation.
+
+Go's service.go starts membership and the system and per-namespace managers.
+PerNamespaceWorkerManager unregisters callbacks and waits for background
+loops on stop. Its worker checks allocation and namespace identity, retries
+after rate limiting and stops the previous Worker before starting the next.
+The Rust manager already serialized drains, but could use a plan computed
+before waiting for capacity or draining a previous Worker. Recheck placement
+after both waits while retaining the reservation for the same ownership
+period. This also checks cancellation and namespace identity again.
+
+[Actions 53145718584](https://github.com/auenkr/temporal-rs/actions/runs/53145718584)
+on `e53ad6cd5ae4efe09238c78c07e93b12777cfb31` ran the regression against
+its parent's runtime first. It observed the stale component start after
+ownership moved during drain. All four namespace runtime tests passed with
+the change, including fresh reacquisition, retry and independent per-host
+placement. The test controls the ring inside Rust. It does not establish
+distributed exclusion across independently polling processes.
+
+[Mixed recovery 53145541005](https://github.com/auenkr/temporal-rs/actions/runs/53145541005)
+tested supervisor commit `52149ee2efbf140a6bc135c6e68346675540df6c`
+before the separate namespace change. All four loss-window jobs passed
+both source directions and restoration orders. Each artifact showed two
+successful resolutions and twelve denials, three distinct releases, eleven
+unique requests and 11/11 credits with two controls. SQL showed eleven
+canceled and three completed executions per job.
+
+The fixture now registers the launcher's existing child via Reserve and
+Register. After the original supervisor is joined and the launcher confirms
+the child's exit, ResolveReaped clears only the matching pending reservation.
+A wrong owner, epoch, PID, outstanding synthetic claim, duplicate resolution
+and replay after succession were each denied. Recovery and acquisition remain
+separate. The loopback supervisor trusts its external caller to substantiate
+the reap. A missing database backend alone cannot establish process exit.
+There is no automatic orphan cleanup, production provider integration or
+shared polling. Manual defaults remain off.

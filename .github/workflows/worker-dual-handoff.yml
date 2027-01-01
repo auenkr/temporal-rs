@@ -141,8 +141,10 @@ jobs:
           git diff --exit-code -- .
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
           rustfmt --check --edition 2024 crates/temporal-worker/examples/planned_handoff.rs
+          rustfmt --check --edition 2024 crates/temporal-worker/src/deployment/ecs_loopback/supervisor.rs evals/ecs_supervisor.rs
           cargo build --locked -p temporal-worker --example planned_handoff --features batch-journal,ecs-loopback-eval
           cargo build --locked -p temporal-server --features worker-batch,temporal-worker/batch-journal,temporal-worker/ecs-loopback-eval
+          cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib runtime::tests::
           cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/claims-path"
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
       - name: Exercise the runtime Worker against stock Go peers
