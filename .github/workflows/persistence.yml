@@ -106,7 +106,7 @@ on:
       reset_fences:
         description: Select a focused SQL persistence or live migration Frontend comparison
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight, migration_mysql_live_loss_heartbeat_inflight, migration_postgres_live_loss_heartbeat_inflight, migration_mysql_starts_live_loss_heartbeat_inflight, migration_postgres_starts_live_loss_heartbeat_inflight]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight, migration_mysql_live_loss_heartbeat_inflight, migration_postgres_live_loss_heartbeat_inflight, migration_mysql_starts_live_loss_heartbeat_inflight, migration_postgres_starts_live_loss_heartbeat_inflight, migration_mysql_trace_starts_live_loss_heartbeat_inflight, migration_postgres_trace_starts_live_loss_heartbeat_inflight]
         default: "false"
   workflow_call:
     inputs:
@@ -152,6 +152,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       SQL_HOST: 127.0.0.1
+      MIGRATION_SQL_TRACE: ${{ endsWith(inputs.reset_fences, '_trace_starts_live_loss_heartbeat_inflight') }}
       MIGRATION_SQL_STARTS: ${{ endsWith(inputs.reset_fences, '_starts_live_loss_heartbeat_inflight') }}
       MIGRATION_LIVE_SQL: ${{ endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
       MIGRATION_SQL_RESTART: ${{ endsWith(inputs.reset_fences, '_restart_crash_loss_heartbeat_inflight') || endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
@@ -207,7 +208,12 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          flags=()
+          if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
+            python3 ../evals/scripts/migration-sql-trace.py
+            flags+=("-overlay=$RUNNER_TEMP/sql-trace.json")
+          fi
+          go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - if: startsWith(inputs.reset_fences, 'migration_')
         working-directory: go
@@ -240,6 +246,10 @@ jobs:
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           if [[ "$MIGRATION_FRONTEND" == true ]]; then
             cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
+            if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
+              grep -hF "SQL History invoke" "$RESULTS"/namespace-logs/*frontend*.log > "$RESULTS/sql-history-trace.log"
+              test "$(grep -Fc "phase=down " "$RESULTS/migration-frontend.log")" -eq 4
+            fi
             if [[ "$MIGRATION_INFLIGHT" == true ]]; then
               if [[ "$MIGRATION_LIVE_SQL" == true ]]; then
                 if [[ "$MIGRATION_SQL_STARTS" == true ]]; then
@@ -345,6 +355,7 @@ jobs:
             evals/cmd/evals/migration_frontend.go
             evals/scripts/migration-frontend-replay.go.inc
             results/migration-frontend.log
+            results/sql-history-trace.log
             results/migration-capture/
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
