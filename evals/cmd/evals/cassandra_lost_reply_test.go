@@ -53,7 +53,6 @@ type matchingRelay struct {
 }
 
 type lostAdd struct {
-	requests [][]byte
 	replies  int
 	cut      time.Time
 	repeated chan struct{} // closed after the reply to the second request
@@ -101,14 +100,13 @@ func (r *matchingRelay) arm(key string) *lostAdd {
 }
 
 // answered notes a reply of Matching, and reports whether it must be lost.
-func (r *matchingRelay) answered(key, caller string, request []byte) bool {
+func (r *matchingRelay) answered(key, caller string) bool {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	lost := r.armed[key]
 	if lost == nil {
 		return false
 	}
-	lost.requests = append(lost.requests, request)
 	lost.replies++
 	switch lost.replies {
 	case 1:
@@ -144,7 +142,7 @@ func startMatchingRelay(t *testing.T) *matchingRelay {
 			var header, trailer metadata.MD
 			err := conn.Invoke(metadata.NewOutgoingContext(ctx, incoming.Copy()), method, &request, &reply, grpc.Header(&header), grpc.Trailer(&trailer))
 			key := addedTask(method[strings.LastIndex(method, "/")+1:], request)
-			if caller, ok := peer.FromContext(ctx); ok && err == nil && key != "" && r.answered(key, caller.Addr.String(), request) {
+			if caller, ok := peer.FromContext(ctx); ok && err == nil && key != "" && r.answered(key, caller.Addr.String()) {
 				return errors.New("the connection is cut")
 			}
 			_ = stream.SetHeader(header)
@@ -190,16 +188,22 @@ func lostReplyWorkflow(ctx workflow.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := workflow.ExecuteActivity(startupActivityOptions(ctx), "count").Get(ctx, nil); err != nil {
-		return err
+	activities := workflow.WithTaskQueue(startupActivityOptions(ctx), workflow.GetInfo(ctx).TaskQueueName+"-activities")
+	for range 2 {
+		if err := workflow.ExecuteActivity(activities, "count").Get(ctx, nil); err != nil {
+			return err
+		}
 	}
 	workflow.GetSignalChannel(ctx, "finish").Receive(ctx, nil)
 	return nil
 }
 
 // Matching takes a task and History does not hear of it, because the connection
-// between them breaks. History has to add the task again, and the worker must
-// see one task. Go alone leaves the same events.
+// between them breaks. History has to add a task again that no worker has yet,
+// and the worker must see one task. Go alone leaves the same events.
+//
+// If a worker has the task already, Go and Rust differ unnoticed: for an
+// activity Go adds the task again, which Matching then drops, and Rust does not.
 func TestCassandraLostMatchingReply(t *testing.T) {
 	history, matching := os.Getenv("HISTORY"), os.Getenv("MATCHING")
 	if os.Getenv("GITHUB_ACTIONS") != "true" || history == "" {
@@ -237,25 +241,44 @@ func TestCassandraLostMatchingReply(t *testing.T) {
 	// The events of each task are in the list below.
 	lostStart := relay.arm("AddWorkflowTask " + id + " 2")
 	lostActivity := relay.arm("AddActivityTask " + id + " 5")
-	lostUpdate := relay.arm("AddWorkflowTask " + id + " 11")
-	var ran atomic.Int32
+	lostRunning := relay.arm("AddActivityTask " + id + " 11")
+	lostUpdate := relay.arm("AddWorkflowTask " + id + " 17")
+	row := fmt.Sprintf("| %s | %s |", history, matching)
+	repeated := func(name string, lost *lostAdd) {
+		t.Helper()
+		select {
+		case <-lost.repeated:
+		case <-time.After(time.Minute):
+			t.Fatalf("History did not repeat the task of the %s", name)
+		}
+		relay.lock.Lock()
+		defer relay.lock.Unlock()
+		t.Logf("%s: %d requests", name, lost.replies)
+		row += fmt.Sprintf(" %d |", lost.replies)
+	}
+	run, err := sdk.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, lostReplyWorkflow)
+	require.NoError(t, err)
+	// Nobody polls yet, so that Matching stores both tasks.
+	repeated("start", lostStart)
 	w := worker.New(sdk, id, worker.Options{DisableEagerActivities: true})
 	w.RegisterWorkflow(lostReplyWorkflow)
-	w.RegisterActivityWithOptions(func(ctx context.Context) error {
+	require.NoError(t, w.Start())
+	defer w.Stop()
+	repeated("activity", lostActivity)
+	var ran atomic.Int32
+	activities := worker.New(sdk, id+"-activities", worker.Options{DisableWorkflowWorker: true})
+	activities.RegisterActivityWithOptions(func(ctx context.Context) error {
 		ran.Add(1)
-		// The second task arrives while the first one runs.
+		// A second task would arrive while the first one runs.
 		select {
-		case <-lostActivity.repeated:
+		case <-time.After(5 * time.Second):
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}, activity.RegisterOptions{Name: "count"})
-	require.NoError(t, awaitRestore(ctx, "SDK worker started", func(context.Context) error { return w.Start() }))
-	defer w.Stop()
-
-	run, err := sdk.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, lostReplyWorkflow)
-	require.NoError(t, err)
+	require.NoError(t, activities.Start())
+	defer activities.Stop()
 	events := func(ctx context.Context) (found []string, err error) {
 		iter := sdk.GetWorkflowHistory(ctx, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for iter.HasNext() {
@@ -268,6 +291,8 @@ func TestCassandraLostMatchingReply(t *testing.T) {
 		return found, nil
 	}
 	want := []string{"WorkflowExecutionStarted",
+		"WorkflowTaskScheduled", "WorkflowTaskStarted", "WorkflowTaskCompleted",
+		"ActivityTaskScheduled", "ActivityTaskStarted", "ActivityTaskCompleted",
 		"WorkflowTaskScheduled", "WorkflowTaskStarted", "WorkflowTaskCompleted",
 		"ActivityTaskScheduled", "ActivityTaskStarted", "ActivityTaskCompleted",
 		"WorkflowTaskScheduled", "WorkflowTaskStarted", "WorkflowTaskCompleted"}
@@ -288,21 +313,12 @@ func TestCassandraLostMatchingReply(t *testing.T) {
 	require.Equal(t, "poked", answer)
 	updated := time.Since(began)
 
-	row := fmt.Sprintf("| %s | %s |", history, matching)
-	for _, lost := range []struct {
-		name string
-		*lostAdd
-	}{{"start", lostStart}, {"activity", lostActivity}, {"update", lostUpdate}} {
-		select {
-		case <-lost.repeated:
-		case <-time.After(time.Minute):
-			t.Fatalf("History did not repeat the task of the %s", lost.name)
-		}
-		relay.lock.Lock()
-		t.Logf("%s: %d requests, the last one %d bytes", lost.name, lost.replies, len(lost.requests[lost.replies-1]))
-		row += fmt.Sprintf(" %d |", lost.replies)
-		relay.lock.Unlock()
-	}
+	repeated("update", lostUpdate)
+	relay.lock.Lock()
+	whileRunning := lostRunning.replies
+	relay.lock.Unlock()
+	require.Equal(t, map[string]int{"go": 2, "rust": 1}[history], whileRunning, "requests for the running activity")
+	row += fmt.Sprintf(" %d |", whileRunning)
 	require.NoError(t, sdk.SignalWorkflow(ctx, id, run.GetRunID(), "finish", nil))
 	closing, closed := context.WithTimeout(ctx, time.Minute)
 	defer closed()
@@ -313,8 +329,8 @@ func TestCassandraLostMatchingReply(t *testing.T) {
 	found, err := events(ctx)
 	require.NoError(t, err)
 	require.Equal(t, want, found)
-	require.EqualValues(t, 1, ran.Load(), "the activity ran again")
+	require.EqualValues(t, 2, ran.Load(), "an activity ran again")
 	// Later tasks still arrive.
 	r.served(time.Now())
-	summarize(t, "| History | Matching | Requests for the start | For the activity | For the update | Update took |", row+fmt.Sprintf(" %.1f s |", updated.Seconds()))
+	summarize(t, "| History | Matching | Requests for the start | For the activity | For the update | For the running activity | Update took |", row+fmt.Sprintf(" %.1f s |", updated.Seconds()))
 }

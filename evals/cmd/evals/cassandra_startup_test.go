@@ -46,7 +46,7 @@ func startupActivityOptions(ctx workflow.Context) workflow.Context {
 	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		// Cassandra can lose and regain its quorum in between.
 		StartToCloseTimeout: 7 * time.Minute,
-		RetryPolicy:       &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 3},
+		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 3},
 	})
 }
 
