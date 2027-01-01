@@ -145,3 +145,34 @@ hot receipts outstanding. Exact delivery, SQL cleanup and restart checks passed.
 The [cold-key experiment](matching-poll-metrics.md#cold-and-returning-keys-under-a-hot-backlog-2027-01-01)
 covers finite backlog and one observed eviction victim. It leaves continuous
 arrivals and abrupt sticky retirement open.
+
+### Weighted eviction under replenishment, 2027-01-01
+
+[Actions 53084577107](https://github.com/auenkr/temporal-rs/actions/runs/53084577107)
+covered two distinct weighted victims across all four graceful transitions.
+Both probes matched Go at positions 101 and 102 before replenishment ended.
+All 1,288 workflows passed exact receipt, history, cleanup and restart checks.
+The [replenishment experiment](matching-poll-metrics.md#distinct-weighted-victims-during-bounded-replenishment-2027-01-01)
+adds one workflow per four receipts for 24 waves. Sustained overload and
+abrupt sticky retirement remain unverified.
+
+### Capped overload after graceful replacement, 2027-01-01
+
+[Actions 53088782011](https://github.com/auenkr/temporal-rs/actions/runs/53088782011)
+verified SQL-backed backlog growth from 117 to 141 in both weight orders
+for each graceful pairing. Returning and fresh keys matched Go at receipt
+positions 101 and 102 before the last 20 hot arrivals. All 2,056 workflows
+passed exact delivery, cleanup and restart checks. The [overload test](matching-poll-metrics.md#bounded-overload-with-weighted-probes-2027-01-01)
+uses 24 bounded waves and leaves indefinite overload and abrupt sticky
+retirement unverified.
+
+### Late arrivals queued across graceful replacement, 2027-01-01
+
+[Actions 53093248264](https://github.com/auenkr/temporal-rs/actions/runs/53093248264)
+verified both weight orders across all four transitions with 125 pending
+workflows at handover. The returning and fresh probes matched Go at the
+49th and 50th receipts after insertion. All 100 counters and pending rows
+survived, and all 2,056 workflows passed delivery, cleanup and restart checks.
+The [late arrival test](matching-poll-metrics.md#late-weighted-arrivals-across-a-queued-handover-2027-01-01)
+pauses arrivals and polling during replacement. Continuous arrivals during
+the swap and abrupt sticky retirement remain unverified.

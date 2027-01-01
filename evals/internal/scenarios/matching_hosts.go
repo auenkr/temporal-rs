@@ -319,6 +319,36 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			}
 			return eventually(ctx, 45*time.Second, checkOwners)
 		}
+		if batch != nil && batch.streaming() && batch.fair.eviction.late != nil {
+			// Restore the original implementation first so the measured swap
+			// occurs with both probes queued on that implementation.
+			target := next
+			next = strings.Split(pollPair, "-")[1]
+			batch.fair.eviction.late.replace = func(ctx context.Context) error {
+				pid := peer.PIDs()["matching"]
+				fmt.Printf("late handover pair=%s from=%s to=%s pid=%d\n", pollPair, next, target, pid)
+				if err := peer.StopService("matching"); err != nil {
+					return err
+				}
+				if err := batch.checkAck(ctx, "late-stop", 0, 0); err != nil {
+					return err
+				}
+				if err := membership(1); err != nil {
+					return err
+				}
+				if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+					return err
+				}
+				next = target
+				if err := rejoin(pid); err != nil {
+					return err
+				}
+				if err := eventually(ctx, 30*time.Second, batch.check); err != nil {
+					return err
+				}
+				return batch.checkAck(ctx, "late-rejoin", 0, 0)
+			}
+		}
 		if err := rejoin(previous); err != nil {
 			return err
 		}

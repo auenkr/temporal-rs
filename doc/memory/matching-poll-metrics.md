@@ -648,3 +648,122 @@ All 1,096 workflows had one validated receipt and exact history counts.
 Final acknowledgements survived restart, both task stores emptied, and
 all eight direct restart polls were empty with zero backlog. No production
 change was indicated.
+
+## Distinct weighted victims during bounded replenishment, 2027-01-01
+
+`matching_cold_stream` extends the real-workflow cold-key comparison. It
+keeps the private fair queue, default checkpoint and deletion intervals,
+four pollers, strict receipt checks and same-trial Go control. Trial one
+places `tie-000` first at weight 2. Trial two rotates the starting key to
+`tie-037` and places `tie-036` last among the 100 initial keys at weight 4.
+SQL barriers and task IDs verify those positions. The other 99 keys have
+weight 1. Pinned Go `fair_task_writer.go` computes the stride from weight,
+so the unique minima are 500 and 250. A promotion at pass 2000 must evict
+that minimum. Both checkpoints must omit the intended victim. After 20
+receipts the returning key uses the completed pass floor of 1000, following
+`counter/map.go` and `counter/hybrid.go`.
+
+One more real hot workflow is submitted after every four receipts from 24
+through 116 inclusive. Each of the 24 writes must be visible in SQL before
+the next wave, with an increasing ID and a 2000 pass increment. Both probes
+must arrive after the first addition and by receipt 116, before the final
+addition. The earlier hot backlog and Go-relative bounds still apply. This
+is bounded, wave-paced replenishment without an asynchronous producer or
+instrumented counter traffic. It tests continued arrivals during drain,
+not an indefinitely overloaded queue.
+
+[Actions 53084577107](https://github.com/auenkr/temporal-rs/actions/runs/53084577107)
+passed on `d8b504a93` against Go `6f1263af4e13f70502187053004d4680d582e043`.
+Go → Go, Go → Rust, Rust → Go and Rust → Rust each evicted `tie-000`
+in trial one and `tie-036` in trial two. All eight queues delivered the
+returning and fresh probes at positions 101 and 102 respectively, both at
+pass 1000 with 54 hot tasks outstanding. Twenty additions had persisted
+and four more followed. All 192 replenishments passed the SQL checks,
+ending at pass 116000 on every queue. Each queue drained 58 hot workflows
+among 161 total. All 1,288 real workflows passed exact receipt and history
+checks. Both SQL task tables emptied, the final acknowledgement survived
+restart and all eight restart polls were empty with zero backlog. No Rust
+fix was indicated. Each insertion order was tested once per pairing.
+
+## Bounded overload with weighted probes, 2027-01-01
+
+`matching_cold_overload` reuses the dedicated fair queue and graceful
+replacement controls from `matching_cold_stream`. It submits five real
+hot workflows after each four successful receipts for 24 waves. Every
+pending workflow must have a distinct matching SQL row before the next
+wave. Completed rows awaiting deletion are excluded. The outstanding
+count must grow by one per wave. The check sorts each new group by SQL
+task ID because History may dispatch in a different order from submission.
+It requires a 2000 pass increment per hot write across and within waves.
+The drain crosses the initial refill count a second time, so the initial
+pass replay also checks the total submitted count to identify that phase.
+
+Trial one uses weight 2 for returning `tie-000` and 4 for `fresh`. Trial
+two uses weight 4 for returning `tie-036` and 2 for `fresh`. The fresh key
+can encounter a seeded counter. Its pass check uses the actual stride
+and the completed floor of 1000. Both probes must arrive during load
+by receipt 116, no more than two waves behind the same-trial Go control.
+The producer is paced by completed waves and stops at a fixed cap. This
+measures overload by arrivals per receipt, not requests per second or
+behavior under unbounded load.
+
+[Actions 53088782011](https://github.com/auenkr/temporal-rs/actions/runs/53088782011)
+passed on `7873a5192` against pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
+Both weight orders passed for Go → Go, Go → Rust, Rust → Go and Rust → Rust.
+Each queue grew from 117 to 141 outstanding workflows over 120 additions
+and 96 receipts. The returning and fresh probes arrived at positions 101
+and 102 respectively at pass 1000 in every trial. Both arrived after 100
+additions with 134 hot tasks outstanding, before the last 20 additions.
+All 960 additions across the eight queues passed their SQL checks. Each
+queue reached hot pass 308000 and drained all 257 workflows. All 2,056
+receipts and histories passed exact checks. Both task tables emptied,
+final acknowledgements survived restart and all eight restart polls were
+empty with zero backlog. No production change was indicated.
+
+## Late weighted arrivals across a queued handover, 2027-01-01
+
+`matching_late_overload` first restarts the same root implementation to
+identify the actual victim of top-100 eviction. It holds back the returning
+and fresh workflows from the initial refill. Eight waves of five hot arrivals
+per four receipts grow the SQL-confirmed pending set from 115 to 123.
+Polling pauses for 68 seconds before insertion so the next write samples
+counters after the ordinary jittered timer in pinned Go `fair_task_writer.go`.
+This pause is excluded from probe delay. The synthetic scenario and drain
+budgets each allow two extra minutes for that interval and a second graceful
+handover. Server defaults, per-poll limits and receipt checks stay unchanged.
+
+At 52 completed receipts, the harness serializes both new SQL allocations.
+The returning key ties the floor and triggers migration without displacing
+a top entry according to `counter/map.go` and `counter/hybrid.go`. The fresh
+key follows that sample. With 125 outstanding tasks the harness stops the
+root, checks the fair acknowledgement and all 100 counters, replaces the
+process, waits for both resolvers and the queue owners, and checks the
+checkpoint and pending bytes before polling again. Later hot writes must
+continue from the sampled pass of 148000 in increments of 2000.
+
+Delay in receipt positions is one-based from insertion, with the original
+absolute limit of 116 and two-wave allowance against the same-trial Go
+control. Elapsed delay runs from each SQL confirmation through receipt
+processing, including replacement and reconnection. Wall times are recorded
+for comparison without treating one observation as a latency guarantee.
+
+[Actions 53093248264](https://github.com/auenkr/temporal-rs/actions/runs/53093248264)
+passed on `3eac7382b` against Go `6f1263af4e13f70502187053004d4680d582e043`.
+Every transition delivered the returning and fresh probes at the 49th and
+50th receipts after insertion (absolute positions 101 and 102). Elapsed
+milliseconds below list returning / fresh in each trial.
+
+| Root transition | Weights 2 / 4 | Weights 4 / 2 |
+| --- | ---: | ---: |
+| Go → Go | 7021 / 6993 | 6398 / 6368 |
+| Go → Rust | 6599 / 6572 | 4781 / 4752 |
+| Rust → Go | 6436 / 6408 | 7581 / 7555 |
+| Rust → Rust | 4356 / 4325 | 4598 / 4571 |
+
+Each queue grew from 115 to 123 before insertion, held 125 tasks at
+handover and reached 141 after wave 24. All 100 counters survived at
+the expected values. The checkpoint was pass 1000 with ID 52 in trial
+one and ID 51 in trial two. The hot pass advanced from 148000 to 308000.
+All 2,056 workflows passed receipt and history checks. Both task tables
+emptied, the final acknowledgement survived restart and all eight restart
+polls returned empty with zero backlog. No production fix was indicated.
