@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 25f7872b9586280b484e6ab0338a04baa30997d2
+          ref: 43e1cda0cca9e757a0803adcff435bf22a29dcc6
           persist-credentials: false
           submodules: true
       - run: rustup toolchain install --no-self-update
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 25f7872b9586280b484e6ab0338a04baa30997d2
+          ref: 43e1cda0cca9e757a0803adcff435bf22a29dcc6
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -67,6 +67,7 @@ jobs:
       - run: python3 evals/core-parity/audit.py inventory
       - run: |
           cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
+          cmp inventory/roles.tsv doc/memory/core-parity/roles.tsv
           cp doc/memory/core-parity/chasm-fixed/*.jsonl inventory/
           python3 evals/core-parity/check_chasm.py inventory
           cmp inventory/methods.tsv doc/memory/core-parity/chasm-fixed/methods.tsv
