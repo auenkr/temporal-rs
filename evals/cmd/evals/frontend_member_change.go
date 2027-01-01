@@ -57,14 +57,30 @@ func changingMemberPages(ctx context.Context, ns string, clients [2]admin.AdminS
 		return err
 	}
 	defer db.Close()
+	var lb *memberBalancer
+	readers := clients
+	if os.Getenv("EVALS_MEMBER_LB") == "true" {
+		b, cleanup, err := newMemberBalancer(ns)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		lb = b
+		for i := range readers {
+			readers[i] = admin.NewAdminServiceClient(lb.conn)
+		}
+	}
 	var tokens [2][]byte
-	for i, api := range clients {
+	for i, api := range readers {
 		page, err := api.ListClusterMembers(ctx, &admin.ListClusterMembersRequest{RpcAddress: memberIP, PageSize: 2})
 		cursor := uuid.MustParse(m[2].HostId)
 		if err != nil || !proto.Equal(page, &admin.ListClusterMembersResponse{ActiveMembers: []*clusters.ClusterMember{m[1], m[2]}, NextPageToken: cursor[:]}) {
 			return fmt.Errorf("initial side %d page %v: %v", i, page, err)
 		}
 		tokens[i] = page.NextPageToken
+	}
+	if lb != nil && lb.counts() != [2]int64{1, 1} {
+		return fmt.Errorf("first pages failed to reach both backends: %v", lb.counts())
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -112,7 +128,7 @@ func changingMemberPages(ctx context.Context, ns string, clients [2]admin.AdminS
 	old := &admin.ListClusterMembersResponse{ActiveMembers: []*clusters.ClusterMember{m[4], m[5], m[6]}}
 	updated := &admin.ListClusterMembersResponse{ActiveMembers: []*clusters.ClusterMember{m[8], refreshed}}
 	tail := func(call context.Context, side int, allowed ...*admin.ListClusterMembersResponse) error {
-		res, err := clients[side].ListClusterMembers(call, &admin.ListClusterMembersRequest{RpcAddress: memberIP, NextPageToken: tokens[1-side], PageSize: 4})
+		res, err := readers[side].ListClusterMembers(call, &admin.ListClusterMembersRequest{RpcAddress: memberIP, NextPageToken: tokens[1-side], PageSize: 4})
 		for _, want := range allowed {
 			if err == nil && proto.Equal(res, want) {
 				fmt.Printf("Membership continuation side=%d committed=%t\n", side, want == updated)
@@ -125,6 +141,9 @@ func changingMemberPages(ctx context.Context, ns string, clients [2]admin.AdminS
 		if err := tail(ctx, side, old); err != nil {
 			return err
 		}
+	}
+	if lb != nil && lb.counts() != [2]int64{2, 2} {
+		return fmt.Errorf("cross-listener cursor routing failed: %v", lb.counts())
 	}
 	// Each RPC sees a complete statement view. There is no cross-page snapshot.
 	start := make(chan struct{})
@@ -156,7 +175,7 @@ func changingMemberPages(ctx context.Context, ns string, clients [2]admin.AdminS
 				req.LastHeartbeatWithin = durationpb.New(15 * time.Minute)
 				want = []*clusters.ClusterMember{refreshed}
 			}
-			page, err := clients[side].ListClusterMembers(call, req)
+			page, err := readers[side].ListClusterMembers(call, req)
 			if err != nil || !proto.Equal(page, &admin.ListClusterMembersResponse{ActiveMembers: want}) {
 				return fmt.Errorf("side %d recent=%t got %v: %v", side, recent, page, err)
 			}
@@ -168,26 +187,53 @@ func changingMemberPages(ctx context.Context, ns string, clients [2]admin.AdminS
 			return err
 		}
 	}
+	if lb != nil {
+		if err := lb.replay(ctx, -1); err != nil {
+			return err
+		}
+	}
 	if err := restart(func(side int) error {
 		address := []string{cluster.FrontendAddress, signalRustAddress}[side]
-		return awaitRestoreFor(ctx, 45*time.Second, "Sole Frontend verified "+address, func(call context.Context) error {
+		if err := awaitRestoreFor(ctx, 45*time.Second, "Sole Frontend verified "+address, func(call context.Context) error {
 			info, err := clients[side].DescribeCluster(call, &admin.DescribeClusterRequest{})
 			if err != nil {
 				return err
 			}
 			for _, ring := range info.GetMembershipInfo().GetRings() {
 				if ring.Role == "frontend" && ring.MemberCount == 1 && len(ring.Members) == 1 && ring.Members[0].Identity == address {
-					return check(call, side)
+					return nil
 				}
 			}
 			return fmt.Errorf("waiting for sole frontend %s: %v", address, info.GetMembershipInfo())
-		})
+		}); err != nil {
+			return err
+		}
+		if err := check(ctx, side); err != nil {
+			return err
+		}
+		if lb != nil {
+			return lb.replay(ctx, side)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
 	for side := range clients {
 		if err := check(ctx, side); err != nil {
 			return err
+		}
+	}
+	if lb != nil {
+		if err := lb.replay(ctx, -1); err != nil {
+			return err
+		}
+		if err := lb.finish(ctx); err != nil {
+			return err
+		}
+		if os.Getenv("EVALS_MEMBER_LOSS") == "true" {
+			if err := lb.verifyInterruptions(ctx, ns); err != nil {
+				return err
+			}
 		}
 	}
 	fmt.Println("Membership mutation and sequential failover verified")
