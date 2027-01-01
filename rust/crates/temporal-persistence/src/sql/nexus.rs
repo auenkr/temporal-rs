@@ -42,7 +42,7 @@ async fn increment_table_version(tx: &mut Tx<'_>, last_known: i64) -> Result<Res
 async fn update_table_version(tx: &mut Tx<'_>, last_known: i64) -> Result<i64, DbError> {
     tx.exec(
         "UPDATE nexus_endpoints_partition_status SET version = ? WHERE version = ?",
-        args![last_known + 1, last_known],
+        args![last_known.wrapping_add(1), last_known],
     )
     .await
 }
@@ -77,7 +77,13 @@ impl SqlNexusEndpointStore {
             tx.exec(
                 "UPDATE nexus_endpoints SET data = ?, data_encoding = ?, version = ? \
                  WHERE id = ? AND version = ?",
-                args![data, encoding, endpoint.version + 1, id, endpoint.version],
+                args![
+                    data,
+                    encoding,
+                    endpoint.version.wrapping_add(1),
+                    id,
+                    endpoint.version
+                ],
             )
             .await
         };

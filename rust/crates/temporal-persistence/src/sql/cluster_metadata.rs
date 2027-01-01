@@ -164,7 +164,13 @@ impl ClusterMetadataStore for SqlClusterMetadataStore {
                     tx.exec(
                         "UPDATE cluster_metadata_info SET data = ?, data_encoding = ?, \
                          version = ? WHERE metadata_partition = ? AND cluster_name = ?",
-                        args![data, encoding, stored + 1, PARTITION, &request.cluster_name],
+                        args![
+                            data,
+                            encoding,
+                            stored.wrapping_add(1),
+                            PARTITION,
+                            &request.cluster_name
+                        ],
                     )
                     .await
                 }
