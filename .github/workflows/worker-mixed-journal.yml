@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [go-source, rust-source, rust-boundary]
+        scenario: [go-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:

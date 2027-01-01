@@ -8,7 +8,7 @@ ns = data['before.json']['worker']['namespace']
 ids = data['runs.json']
 job_run = ids['cancel-job']
 requested = set(data['requested.json'])
-pages, intents, barrier, denied, trace = [json.loads(line) for line in (root / 'journal.txt').read_text().splitlines()]
+pages, intents, barrier, denied, trace = [json.loads(line) if line else None for line in (root / 'journal.txt').read_text().splitlines()]
 require(not denied and not trace, 'unexpected journal decisions')
 for name in targets + controls:
     run = ids[name]
@@ -25,6 +25,7 @@ job = data[job_run+'.json']['events']
 started, = [e['activityTaskStartedEventAttributes'] for e in job if 'activityTaskStartedEventAttributes' in e]
 require(started['identity'] == data['second'] and started['attempt'] == 2, 'replacement attempt')
 if arm == 'gggg':
+    require(data['batch.json']['state'] == 'BATCH_OPERATION_STATE_FAILED', 'public failure')
     require(not pages and not intents and not barrier, 'unexpected first-dispatch evidence')
     failed, = [e['activityTaskFailedEventAttributes']['failure'] for e in job if 'activityTaskFailedEventAttributes' in e]
     require(failed['applicationFailureInfo']['type'] == 'BatchJournalError' and

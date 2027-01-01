@@ -22,6 +22,12 @@ if scenario == 'go-source':
     path.write_text(tail[0] +  '''if err := c.GetWorkflow(ctx, job, "").Get(ctx,nil); err == nil || !strings.Contains(err.Error(),"missing or mismatched first-dispatch page") {
         return fmt.Errorf("expected missing selection failure: %v",err)
     }
+    desc,err:=svc.DescribeBatchOperation(ctx,&api.DescribeBatchOperationRequest{Namespace:ns,JobId:job})
+    if err!=nil{return err}
+    if desc.State!=enum.BATCH_OPERATION_STATE_FAILED || desc.JobId!=job || desc.Query!=query || desc.CompleteOperationCount!=0 || desc.FailureOperationCount!=0 || desc.TotalOperationCount!=0 {return fmt.Errorf("unexpected failed Describe: %v",desc)}
+    raw,err:=protojson.Marshal(desc)
+    if err!=nil{return err}
+    if err:=os.WriteFile(filepath.Join(dir,"batch.json"),raw,0600);err!=nil{return err}
     jobInfo,err:=c.DescribeWorkflowExecution(ctx,job,"")
     if err!=nil{return err}
     ids["cancel-job"]=jobInfo.GetWorkflowExecutionInfo().GetExecution().GetRunId()
@@ -33,7 +39,7 @@ if scenario == 'go-source':
 }
 
 ''')
-    for unused in ('"path/filepath"', '"go.temporal.io/sdk/temporal"', '"google.golang.org/protobuf/encoding/protojson"', '"google.golang.org/protobuf/proto"'):
+    for unused in ('"go.temporal.io/sdk/temporal"', '"google.golang.org/protobuf/proto"'):
         edit(batch, unused, '')
     edit(checker, "('final', expected)", "('final', requested)")
 else:
