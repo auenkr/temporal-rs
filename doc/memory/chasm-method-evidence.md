@@ -31,6 +31,14 @@ running-attempt option edits, or mixed-owner recovery. The runtime changes
 are limited to the CHASM scheduler and standalone activity paths. The public
 Frontend and classic scheduler are unchanged.
 
+[Inventory and timer run 53151700502](https://github.com/auenkr/temporal-rs/actions/runs/53151700502)
+on `5271fb159` verified the 342 cited RPC rows and 44 owner-method status
+sets byte for byte after runner formatting. The added standalone retry test
+passed for resume at 30 and 90 seconds around a 60-second delay. It checks
+old-stamp rejection, timer versus immediate delivery and the pickup deadline
+five seconds after the later of resume and original delivery. The manual
+CHASM workflow includes this test in its standalone retry filter.
+
 ## Original results before fixes
 
 [Run 53149038829](https://github.com/auenkr/temporal-rs/actions/runs/53149038829)
@@ -42,7 +50,7 @@ precedence when the same method also succeeded on a narrower input.
 Only PatchSchedule lacked a Rust success. A green gate requires these known
 differences to reproduce. Review and update expectations when fixing them.
 
-The [ledger](core-parity/rpc.tsv) gives one classification per method.
+The [ledger](core-parity/rpc.tsv) retains the original classification for each method.
 [Go trace](core-parity/chasm/go.jsonl), [Rust trace](core-parity/chasm/rust.jsonl)
 and [status sets](core-parity/chasm/methods.tsv) are copied from the
 [artifact](https://github.com/auenkr/temporal-rs/actions/runs/53149038829/artifacts/18405457199)
