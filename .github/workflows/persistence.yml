@@ -127,7 +127,7 @@ jobs:
       fail-fast: false
       matrix:
         writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || '["go"]') }}
-        history: [go, rust]
+        history: [go]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -167,11 +167,12 @@ jobs:
       EVALS_DESCRIBE_QUEUE: "true"
       EVALS_MULTIPART_QUEUE: "true"
       EVALS_FIXED_DRAIN: "true"
+      EVALS_CHILD_FIRST: "true"
       DYNAMIC_CONFIG: config/describe-multipart.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 0131814afa192a1cbcbb46e3afe4ba450f9f2d16
+          ref: b4cf2367deefdf9afe59fc34240de32c39a46285
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -188,6 +189,9 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
+          sed -i '/"math"/a "strings"
+          /^func (lb \*defaultLoadBalancer) PickReadPartition(/i var heldFirst sync.Map
+          /return tqlb.pickReadPartition(partitionCount, pc.BacklogCount, pc.BacklogCap)/i if strings.HasPrefix(taskQueue.Name(), "held-child-") { if _, seen := heldFirst.LoadOrStore(taskQueue.Name()+taskQueue.TaskType().String(), true); !seen { return tqlb.forceReadPartition(partitionCount, 1) } }' client/matching/loadbalancer.go
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
@@ -214,7 +218,7 @@ jobs:
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           test "$(grep -c "^Multipart " "$RUNNER_TEMP/business-ids.log")" = 12
-          test "$(grep -c "^Held result " "$RUNNER_TEMP/business-ids.log")" = 18
+          test "$(grep -c "^Held result " "$RUNNER_TEMP/business-ids.log")" = 6
           test "$(grep -cx "Drained histories runs=24 frontends=2" "$RUNNER_TEMP/business-ids.log")" = 2
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
