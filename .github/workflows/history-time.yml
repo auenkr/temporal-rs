@@ -56,13 +56,17 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           if [[ "$TIME_REBUILD" == true ]]; then
-            rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset/repair,workflow/mutable_state/{mod,rebuild,time_skipping,transaction}}.rs
+            rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset/repair,workflow/mutable_state/{mod,rebuild,reset,time_skipping,transaction}}.rs
           else
             cargo fmt -p temporal-history -p temporal-server --check
           fi
           test -z "$(gofmt -l ../evals/internal/scenarios/history_time*.go ../evals/internal/scenarios/history_baseline.go ../evals/internal/scenarios/workflows.go ../evals/cmd/evals/main.go)"
           cargo build --locked -p temporal-server
-          if [[ "$TIME_REBUILD" != true ]]; then cargo test --locked -p temporal-history --lib; fi
+          if [[ "$TIME_REBUILD" == true ]]; then
+            cargo test --locked -p temporal-history --lib time_skipping_
+          else
+            cargo test --locked -p temporal-history --lib
+          fi
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -86,7 +90,7 @@ jobs:
               ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
               jq -e '.status=="passed"' "$RESULTS/$side.json"
               grep '^TIME_REBUILD ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
-              test "$(wc -l < "$RESULTS/$side.txt")" = 12
+              test "$(wc -l < "$RESULTS/$side.txt")" = 16
             done
             diff -u "$RESULTS/"{go,rust}.txt
             exit 0

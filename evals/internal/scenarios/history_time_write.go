@@ -28,11 +28,14 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 	w.runs = map[string]string{}
 	ids := []string{"waitWorkflow", "timerWorkflow"}
 	if os.Getenv("TIME_REBUILD") == "true" {
-		ids = append(ids, "pendingTimer")
+		ids = append(ids, "pendingTimer", "pendingForward")
 	}
 	for _, id := range ids {
 		req := &wf.StartWorkflowExecutionRequest{Namespace: e.Namespace, WorkflowId: id, RequestId: uuid.NewString(), WorkflowType: &common.WorkflowType{Name: id}, TaskQueue: &tq.TaskQueue{Name: taskQueue}, WorkflowRunTimeout: durationpb.New(24 * time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second), TimeSkippingConfig: &common.TimeSkippingConfig{Enabled: true, FastForwardConfig: &common.FastForwardConfig{Id: "forward", Duration: durationpb.New(30 * time.Minute)}}}
-		if id != "waitWorkflow" {
+		if id == "pendingForward" {
+			req.WorkflowType.Name = "waitWorkflow"
+			req.TaskQueue.Name = "unpolled-" + uuid.NewString()
+		} else if id != "waitWorkflow" {
 			duration := 10 * time.Minute
 			if id == "pendingTimer" {
 				duration = 40 * time.Minute
@@ -49,6 +52,9 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 			return fmt.Errorf("start %s: %w", id, err)
 		}
 		w.runs[id] = started.RunId
+		if id == "pendingForward" {
+			continue
+		}
 		if id == "timerWorkflow" {
 			if err := e.Client.GetWorkflow(ctx, id, started.RunId).Get(ctx, nil); err != nil {
 				return fmt.Errorf("timer completion: %w", err)

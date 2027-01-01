@@ -142,6 +142,19 @@ impl MutableState {
         Ok(())
     }
 
+    // Full rebuild discards the tasks generated while replaying the start.
+    pub(super) fn refresh_forward_timer(&mut self) {
+        if self.is_running()
+            && let Some(ts) = self.execution_info.time_skipping_info.as_ref()
+            && ts.config.as_ref().is_some_and(|config| config.enabled)
+            && let Some(ff) = ts.fast_forward_info.as_ref()
+            && !ff.has_reached
+            && let Some(target) = ff.target_time.as_ref()
+        {
+            self.schedule_forward(time_value(Some(target)));
+        }
+    }
+
     fn schedule_forward(&mut self, target: Time) {
         let versioned_transition = self
             .execution_info
@@ -203,7 +216,7 @@ impl MutableState {
             Some(target) => {
                 let now = time_value(event.event_time.as_ref());
                 let elapsed = sub(time_value(Some(target)), now);
-                if elapsed < Duration::ZERO || elapsed > self.settings.max_skip {
+                if elapsed < Duration::ZERO || elapsed > self.settings.max_skip - self.skipped() {
                     return Err(invalid());
                 }
                 Some(elapsed)
