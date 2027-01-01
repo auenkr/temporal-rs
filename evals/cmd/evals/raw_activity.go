@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +17,7 @@ import (
 	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -92,7 +95,7 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	}
 	var scheduled, picked, completed int64
 	for _, event := range want.Events {
-		if event.GetActivityTaskFailedEventAttributes() != nil {
+		if event.GetActivityTaskFailedEventAttributes() != nil || event.GetActivityTaskTimedOutEventAttributes() != nil {
 			return nil, fmt.Errorf("intermediate failure persisted as terminal activity event")
 		}
 		if attrs := event.GetActivityTaskScheduledEventAttributes(); attrs != nil {
@@ -135,10 +138,15 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	mixed := os.Getenv("RAW_ACTIVITY_MIXED") == "true"
 	retryMixed := os.Getenv("RAW_ACTIVITY_MIXED_RETRY") == "true"
 	const retryWorker = "mixed-retry-worker"
+	heartbeat := os.Getenv("RAW_ACTIVITY_MIXED_HEARTBEAT") == "true"
+	finalWorker, attempts := retryWorker, int32(2)
+	if heartbeat {
+		finalWorker, attempts = "mixed-heartbeat-worker", 3
+	}
 	var prior *failure.Failure
 	validStart := func(i int, a *history.ActivityTaskStartedEventAttributes) bool {
 		if retryMixed && i == 1 {
-			return prior != nil && a.GetAttempt() == 2 && a.GetIdentity() == retryWorker && proto.Equal(a.GetLastFailure(), prior)
+			return prior != nil && a.GetAttempt() == attempts && a.GetIdentity() == finalWorker && proto.Equal(a.GetLastFailure(), prior)
 		}
 		return a.GetAttempt() == 1 && a.GetLastFailure() == nil
 	}
@@ -158,6 +166,10 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			ActivityId: id, ActivityType: &common.ActivityType{Name: "binary"}, TaskQueue: req.TaskQueue,
 			Input: payload(byte(i + 1)), StartToCloseTimeout: durationpb.New(time.Minute),
 			RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1},
+		}
+		if heartbeat && i == 1 {
+			a.HeartbeatTimeout = durationpb.New(4 * time.Second)
+			a.RetryPolicy.MaximumAttempts = attempts
 		}
 		commands = append(commands, &command.Command{CommandType: api.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}})
 	}
@@ -207,6 +219,29 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 				return nil, fmt.Errorf("mixed retry pickup attempt=%d: %v", next.GetAttempt(), err)
 			}
 			tokens[ids[i]] = next.TaskToken
+			if heartbeat {
+				beat := payload(11)
+				ack, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: next.TaskToken, Identity: worker, Details: beat})
+				if err != nil || ack.GetCancelRequested() {
+					return nil, fmt.Errorf("mixed heartbeat: %v", err)
+				}
+				if err := checkMixedAttempt(ctx, source, run, ids[i], 2, prior, beat); err != nil {
+					return nil, err
+				}
+				// Leave attempt two running until the server's heartbeat timer fires.
+				worker = finalWorker
+				third, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: worker})
+				if err != nil || !proto.Equal(third.GetWorkflowExecution(), run) || third.ActivityId != ids[i] || third.Attempt != 3 || len(third.TaskToken) == 0 || bytes.Equal(third.TaskToken, next.TaskToken) || !proto.Equal(third.Input, payload(2)) || !proto.Equal(third.HeartbeatDetails, beat) {
+					return nil, fmt.Errorf("mixed heartbeat pickup attempt=%d: %v", third.GetAttempt(), err)
+				}
+				prior = &failure.Failure{Message: "activity Heartbeat timeout", Source: "Server", FailureInfo: &failure.Failure_TimeoutFailureInfo{
+					TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: api.TIMEOUT_TYPE_HEARTBEAT},
+				}}
+				if err := checkMixedAttempt(ctx, source, run, ids[i], 3, prior, beat); err != nil {
+					return nil, err
+				}
+				tokens[ids[i]] = third.TaskToken
+			}
 		}
 		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
 			Namespace: name, TaskToken: tokens[ids[i]], Identity: worker, Result: results[i],
@@ -299,7 +334,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	var task, pending, started int64
 	var intermediate int64
 	for _, event := range want.Events {
-		if event.GetActivityTaskFailedEventAttributes() != nil {
+		if event.GetActivityTaskFailedEventAttributes() != nil || event.GetActivityTaskTimedOutEventAttributes() != nil {
 			return nil, fmt.Errorf("unexpected terminal parallel activity failure")
 		}
 		if event.GetWorkflowTaskScheduledEventAttributes() != nil {
@@ -331,7 +366,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			if i >= len(ids) || a.WorkflowTaskCompletedEventId != task || task == 0 || a.ActivityId != ids[i] || !proto.Equal(a.Input, payload(byte(i+1))) {
 				return nil, fmt.Errorf("wrong parallel schedule %d", event.EventId)
 			}
-			if retryMixed && i == 1 && (a.GetRetryPolicy().GetMaximumAttempts() != 2 || a.RetryPolicy.InitialInterval.AsDuration() != time.Second) {
+			if retryMixed && i == 1 && (a.GetRetryPolicy().GetMaximumAttempts() != attempts || a.RetryPolicy.InitialInterval.AsDuration() != time.Second || (heartbeat && a.HeartbeatTimeout.AsDuration() != 4*time.Second)) {
 				return nil, fmt.Errorf("wrong mixed retry policy")
 			}
 			scheduled = append(scheduled, event.EventId)
@@ -344,6 +379,9 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 				return nil, fmt.Errorf("activity start escaped buffer %d", event.EventId)
 			}
 			starts[a.ScheduledEventId] = event.EventId
+			if a.Attempt == 3 {
+				fmt.Printf("bootstrap mixed schedule=%d start=%d attempt=%d worker=%s timeout=%v\n", a.ScheduledEventId, event.EventId, a.Attempt, a.Identity, a.LastFailure.GetTimeoutFailureInfo().TimeoutType)
+			}
 			if a.Attempt == 2 {
 				fmt.Printf("bootstrap mixed retry schedule=%d start=%d attempt=%d worker=%s failure=%s\n", a.ScheduledEventId, event.EventId, a.Attempt, a.Identity, a.LastFailure.GetApplicationFailureInfo().GetType())
 			}
@@ -378,4 +416,28 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	}
 	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v intermediate=%d workflowTask=%d/%d/%d\n", scheduled, starts, completed, intermediate, pending, started, task)
 	return &rawBootstrap{name, ns, run, want, receiver}, nil
+}
+
+func checkMixedAttempt(ctx context.Context, source *restoreCluster, run *common.WorkflowExecution, activity string, attempt int32, prior *failure.Failure, beat *common.Payloads) error {
+	id := uuid.MustParse(run.RunId)
+	rows, err := (&workerCluster{restoreCluster: source}).sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM activity_info_maps WHERE run_id=decode('%x','hex')", id[:]))
+	if err != nil {
+		return err
+	}
+	for _, row := range strings.Fields(rows) {
+		data, err := hex.DecodeString(row)
+		a := &pb.ActivityInfo{}
+		if err != nil || proto.Unmarshal(data, a) != nil {
+			return fmt.Errorf("invalid persisted activity")
+		}
+		if a.ActivityId != activity {
+			continue
+		}
+		if a.Attempt != attempt || a.StartedEventId == 0 || !proto.Equal(a.RetryLastFailure, prior) || !proto.Equal(a.LastHeartbeatDetails, beat) || a.LastHeartbeatUpdateTime == nil {
+			return fmt.Errorf("persisted mixed attempt=%d failure=%v details=%v time=%v", a.Attempt, a.RetryLastFailure, a.LastHeartbeatDetails, a.LastHeartbeatUpdateTime)
+		}
+		fmt.Printf("bootstrap persisted schedule=%d attempt=%d failure=%s heartbeat=exact\n", a.ScheduledEventId, a.Attempt, a.RetryLastFailure.Message)
+		return nil
+	}
+	return fmt.Errorf("missing persisted activity %s", activity)
 }

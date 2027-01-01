@@ -147,12 +147,19 @@ impl RootBatch {
     fn check_attempt(
         attrs: &ActivityTaskStartedEventAttributes,
         policy: Option<&RetryPolicy>,
+        heartbeat: bool,
     ) -> Result<()> {
         match (attrs.attempt, attrs.last_failure.as_ref(), policy) {
             (1, None, _) => Ok(()),
             (2, Some(failure), Some(policy))
                 if (policy.maximum_attempts == 0 || policy.maximum_attempts >= attrs.attempt)
                     && application_failure(Some(failure))
+                    && is_retryable(Some(failure), &policy.non_retryable_error_types) => Ok(()),
+            (3, Some(failure), Some(policy))
+                if heartbeat
+                    && (policy.maximum_attempts == 0 || policy.maximum_attempts >= attrs.attempt)
+                    && matches!(failure.failure_info.as_ref(), Some(FailureInfo::TimeoutFailureInfo(info))
+                        if info.timeout_type() == TimeoutType::Heartbeat && info.last_heartbeat_details.is_none())
                     && is_retryable(Some(failure), &policy.non_retryable_error_types) => Ok(()),
             _ => Err(Error::invalid_argument("invalid completed activity attempt")),
         }
@@ -161,7 +168,7 @@ impl RootBatch {
     fn parallel_result(
         start: &HistoryEvent,
         done: &HistoryEvent,
-        outstanding: &mut std::collections::BTreeMap<i64, Option<RetryPolicy>>,
+        outstanding: &mut std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
     ) -> Result<()> {
         let picked = ActivityTaskStartedEventAttributes::of(start)?;
         let result = ActivityTaskCompletedEventAttributes::of(done)?;
@@ -172,9 +179,9 @@ impl RootBatch {
         {
             return Err(Error::invalid_argument("invalid parallel activity result"));
         }
-        let policy = outstanding.remove(&picked.scheduled_event_id)
+        let (policy, heartbeat) = outstanding.remove(&picked.scheduled_event_id)
             .ok_or_else(|| Error::invalid_argument("unknown parallel activity schedule"))?;
-        Self::check_attempt(picked, policy.as_ref())
+        Self::check_attempt(picked, policy.as_ref(), heartbeat)
     }
 
     // A retry-enabled activity can persist its start together with its
@@ -185,7 +192,7 @@ impl RootBatch {
         previous: Option<&Stored<HistoryEvent>>,
         last: i64,
         completed: &mut i64,
-        outstanding: &mut std::collections::BTreeMap<i64, Option<RetryPolicy>>,
+        outstanding: &mut std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid completed activity chain");
         match (self, batch) {
@@ -200,8 +207,10 @@ impl RootBatch {
                     }
                     Self::check_activity_schedule(schedule, done.event_id)?;
                     let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+                    let heartbeat = attrs.heartbeat_timeout.as_ref()
+                        .is_some_and(|d| d.seconds > 0 || (d.seconds == 0 && d.nanos > 0));
                     if !names.insert(&attrs.activity_id)
-                        || outstanding.insert(schedule.event_id, attrs.retry_policy.clone()).is_some()
+                        || outstanding.insert(schedule.event_id, (attrs.retry_policy.clone(), heartbeat)).is_some()
                     {
                         return Err(invalid());
                     }
@@ -298,7 +307,7 @@ impl RootBatch {
                 }
                 let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
                 let policy = ActivityTaskScheduledEventAttributes::of(event)?.retry_policy.as_ref();
-                Self::check_attempt(attrs, policy)?;
+                Self::check_attempt(attrs, policy, false)?;
                 let next = Self::ActivityCompletion(schedule, start.event_id);
                 if rest.is_empty() {
                     Ok(next)
