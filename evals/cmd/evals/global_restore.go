@@ -1241,6 +1241,23 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					return err
 				}
 				if os.Getenv("RAW_MULTI_READY") == "true" && successor == "retry" {
+					if os.Getenv("RAW_HOLD_LOW") == "true" {
+						if err := awaitRestore(local, "HIGH termination before LOW snapshot", func(call context.Context) error {
+							got, err := fullLocalHistory(call, active.workflow, name, takeover)
+							if err != nil || !proto.Equal(got, closed) {
+								return fmt.Errorf("waiting for termination: %v", err)
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
+						generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
+							Namespace: name, Execution: takeover, TargetClusters: []string{active.name},
+						})
+						if err != nil || generated.GetHistoryLength() != int64(len(closed.Events)) {
+							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
+						}
+					}
 					if err := standby.terminal.reverse.seedHealthy(ctx, standby, active, name, takeover.RunId); err != nil {
 						return err
 					}

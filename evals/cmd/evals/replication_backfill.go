@@ -495,8 +495,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var delayed []*adminservice.StreamWorkflowReplicationMessagesResponse
 	var earlier *replicationspb.ReplicationTask
 	split := reverseShard == 1 && rawSplitPriority()
-	var lowEnd int64
-	var heldHigh []*adminservice.StreamWorkflowReplicationMessagesResponse
+	holdLow := split && os.Getenv("RAW_HOLD_LOW") == "true"
+	heldPriority, freePriority := enums.TASK_PRIORITY_HIGH, enums.TASK_PRIORITY_LOW
+	if holdLow {
+		heldPriority, freePriority = freePriority, heldPriority
+	}
+	var freeEnd, marker int64
+	var heldFrames []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
 		if err != nil {
@@ -505,8 +510,8 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			return err
 		}
-		if split && resp.GetMessages().GetPriority() == enums.TASK_PRIORITY_LOW {
-			lowEnd = resp.GetMessages().GetExclusiveHighWatermark()
+		if split && resp.GetMessages().GetPriority() == freePriority {
+			freeEnd = resp.GetMessages().GetExclusiveHighWatermark()
 		}
 		if r.stall != nil && firstShard && r.stall.paused.Load() {
 			if tasks := resp.GetMessages().GetReplicationTasks(); len(tasks) > 0 {
@@ -688,6 +693,24 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 				if reverseShard > 1 && strings.HasPrefix(a.GetWorkflowId(), "ready-shard-") {
 					r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: a.RunId})
+				}
+				if holdLow {
+					snapshot := task.GetSyncWorkflowStateTaskAttributes()
+					raw := task.GetRawTaskInfo()
+					if snapshot != nil && strings.HasPrefix(raw.GetWorkflowId(), "gap-") {
+						if batch.Priority != heldPriority || task.Priority != heldPriority || raw.Priority != heldPriority || !snapshot.GetIsForceReplication() || !raw.IsForceReplication || raw.TaskId != task.SourceTaskId || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId || len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != "active" {
+							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
+						}
+						if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
+							fmt.Printf("live LOW snapshot held id=%d run=%s\n", task.SourceTaskId, raw.RunId)
+							r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: raw.RunId})
+						}
+					}
+					if strings.HasPrefix(a.GetWorkflowId(), "live-high-") && batch.Priority == freePriority && task.Priority == freePriority && task.SourceTaskId > r.firstID.Load() {
+						marker = task.SourceTaskId
+						fmt.Printf("live HIGH marker id=%d run=%s\n", marker, a.RunId)
+					}
+					continue
 				}
 				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
 					continue
@@ -982,20 +1005,20 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			batch.ReplicationTasks = keep
 		}
-		// Preserve order within each priority. Forward real low frames until
-		// their watermark covers the held termination, then wait for release.
+		// Keep each priority ordered. In LOW hold mode require a later HIGH
+		// history payload before waiting for the controller's release byte.
 		if split && r.firstID.Load() > 0 {
 			switch resp.GetMessages().GetPriority() {
-			case enums.TASK_PRIORITY_HIGH:
-				heldHigh = append(heldHigh, resp)
-			case enums.TASK_PRIORITY_LOW:
+			case heldPriority:
+				heldFrames = append(heldFrames, resp)
+			case freePriority:
 				if err := down.SendMsg(resp); err != nil {
 					return err
 				}
 			default:
 				return fmt.Errorf("unknown tiered priority")
 			}
-			if lowEnd <= r.firstID.Load() {
+			if freeEnd <= r.firstID.Load() || (holdLow && (marker == 0 || freeEnd <= marker)) {
 				continue
 			}
 			select {
@@ -1003,12 +1026,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			for _, frame := range heldHigh {
+			for _, frame := range heldFrames {
 				if err := down.SendMsg(frame); err != nil {
 					return err
 				}
 			}
-			heldHigh, split = nil, false
+			heldFrames, split = nil, false
 			continue
 		}
 		if err := down.SendMsg(resp); err != nil {

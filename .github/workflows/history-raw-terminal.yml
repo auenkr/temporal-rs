@@ -1,50 +1,17 @@
 name: History early terminal resend
 on:
-  workflow_dispatch:
-    inputs:
-      tiered_readiness:
-        description: Check tiered readers, holding high priority for unequal shard counts
-        type: boolean
-        default: false
-      unequal_readiness:
-        description: Reverse shard counts for single or tiered readers
-        type: choice
-        options: [disabled, 2to4, 4to2]
-        default: disabled
-      multi_shard_readiness:
-        description: Require all four reverse shards with one held termination
-        type: boolean
-        default: false
-      failback_readiness:
-        description: Check held, stale and reconnected reverse progress on both relay replacements
-        type: boolean
-        default: false
-      both_relays:
-        description: Replace both relays during joint History downtime
-        type: boolean
-        default: false
-      relay_restart:
-        description: Replace the forward relay during joint History downtime
-        type: boolean
-        default: false
-      joint_downtime:
-        description: Stop both History owners before either restart (overrides source_restart and restart)
-        type: boolean
-        default: false
-      source_restart:
-        description: Replace the source before each standby replacement when restart is enabled
-        type: boolean
-        default: false
-      restart:
-        description: Crash and replace the standby twice before releasing event 3
-        type: boolean
-        default: true
+  push:
+    branches: [t3/appointy-history-reverse-pagination]
 permissions:
   contents: read
   actions: read
 jobs:
   resend:
+    strategy:
+      fail-fast: false
+      matrix:
+        direction: [2to4, 4to2]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: ${{ inputs.tiered_readiness && format('raw-terminal-restart-source-joint-relays-ready-multi-tiered{0}', inputs.unequal_readiness != 'disabled' && format('-{0}', inputs.unequal_readiness) || '') || inputs.unequal_readiness != 'disabled' && format('raw-terminal-restart-source-joint-relays-ready-multi-{0}', inputs.unequal_readiness) || inputs.multi_shard_readiness && 'raw-terminal-restart-source-joint-relays-ready-multi' || inputs.failback_readiness && 'raw-terminal-restart-source-joint-relays-ready' || inputs.both_relays && 'raw-terminal-restart-source-joint-relays' || inputs.relay_restart && 'raw-terminal-restart-source-joint-relay' || inputs.joint_downtime && 'raw-terminal-restart-source-joint' || inputs.restart && inputs.source_restart && 'raw-terminal-restart-source' || inputs.restart && 'raw-terminal-restart' || 'raw-terminal' }}
+      fixture: raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-${{ matrix.direction }}

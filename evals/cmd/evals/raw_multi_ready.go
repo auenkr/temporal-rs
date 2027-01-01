@@ -107,12 +107,16 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster, hel
 		if held && rawSplitPriority() && samples[0].fresh {
 			wire := streams[0].positions.Load()
 			target := r.targets[0]
-			if ids[1] > target || (wire != nil && wire[0] > target) {
-				standby.terminal.unsafe.Store(true)
-				return samples, false, fmt.Errorf("high priority passed held termination %d", target)
+			blocked, free := 0, 1
+			if os.Getenv("RAW_HOLD_LOW") == "true" {
+				blocked, free = 1, 0
 			}
-			if wire == nil || wire[1] <= target || ids[2] <= target {
-				return samples, false, fmt.Errorf("waiting for live low priority past %d, wire=%v persisted=%v", target, wire, ids)
+			if ids[blocked+1] > target || (wire != nil && wire[blocked] > target) {
+				standby.terminal.unsafe.Store(true)
+				return samples, false, fmt.Errorf("priority index %d passed held task %d", blocked, target)
+			}
+			if wire == nil || wire[free] <= target || ids[free+1] <= target {
+				return samples, false, fmt.Errorf("waiting for priority index %d past %d, wire=%v persisted=%v", free, target, wire, ids)
 			}
 			fmt.Printf("live priority split target=%d wire high/low=%v persisted=%v\n", target, *wire, ids)
 		}
@@ -171,10 +175,17 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 		return err
 	}
 	r.targets[0] = r.task.Load()
-	for i := 1; i < len(r.targets); i++ {
+	start := 1
+	if os.Getenv("RAW_HOLD_LOW") == "true" {
+		start = 0
+	}
+	for i := start; i < len(r.targets); i++ {
 		req := smokeStartRequest(name)
 		for {
 			req.WorkflowId = "ready-shard-" + uuid.NewString()
+			if i == 0 {
+				req.WorkflowId = "live-high-" + uuid.NewString()
+			}
 			if farm.Fingerprint32([]byte(desc.NamespaceInfo.Id+"_"+req.WorkflowId))%4 == uint32(i) {
 				break
 			}
@@ -191,7 +202,7 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 		lane := r.lane(i + 1)
 		if err := awaitRestore(local, fmt.Sprintf("healthy reverse shard %d", i+1), func(call context.Context) error {
 			observed := lane.run.Load()
-			if observed == nil || *observed != started.RunId || lane.task.Load() <= 0 {
+			if i != 0 && (observed == nil || *observed != started.RunId || lane.task.Load() <= 0) {
 				return fmt.Errorf("waiting for run %s on shard %d", started.RunId, i+1)
 			}
 			got, err := fullLocalHistory(call, active.workflow, name, execution)
@@ -202,7 +213,9 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 		}); err != nil {
 			return err
 		}
-		r.targets[i] = lane.task.Load()
+		if i != 0 {
+			r.targets[i] = lane.task.Load()
+		}
 	}
 	return r.waitAll(ctx, standby, true)
 }
