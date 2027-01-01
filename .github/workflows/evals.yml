@@ -743,6 +743,7 @@ jobs:
         env:
           DBNAME: temporal_negative
           VISIBILITY_DBNAME: temporal_visibility_negative
+          SCHEDULER_OWNER_TLS: ''
           UNPORTED: ${{ steps.selection.outputs.unported }}
         run: ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
       - uses: ./.github/actions/rust-release
