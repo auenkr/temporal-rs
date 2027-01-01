@@ -112,10 +112,11 @@ func replaceDuringDrain(ctx context.Context, ns string, first, peer wf.WorkflowS
 }
 
 type drainGroup struct {
-	key  string
-	q    *tq.TaskQueue
-	runs map[string]*common.WorkflowExecution
-	req  *wf.ShutdownWorkerRequest
+	key      string
+	identity string
+	q        *tq.TaskQueue
+	runs     map[string]*common.WorkflowExecution
+	req      *wf.ShutdownWorkerRequest
 }
 
 func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.WorkflowServiceClient, count int, lifetime time.Duration) error {
@@ -129,10 +130,16 @@ func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.Work
 		return err
 	}
 	key := uuid.NewString()
+	if g.identity == "" {
+		g.identity = key
+	}
 	q := &tq.TaskQueue{Name: "drain-" + key, Kind: enums.TASK_QUEUE_KIND_NORMAL}
+	if g.q != nil {
+		q.Name = g.q.Name
+	}
 	sticky := &tq.TaskQueue{Name: key, NormalName: q.Name, Kind: enums.TASK_QUEUE_KIND_STICKY}
 	opts := &session.WorkerSessionOptions{Admission: &session.WorkerSessionOptions_MultiSession{MultiSession: &session.MultiSessionOptions{}}}
-	poll := &wf.PollWorkflowTaskQueueRequest{Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q, SessionOptions: opts}
+	poll := &wf.PollWorkflowTaskQueueRequest{Namespace: ns, Identity: g.identity, WorkerInstanceKey: key, TaskQueue: q, SessionOptions: opts}
 	runs := map[string]*common.WorkflowExecution{}
 	for range count {
 		req := smokeStartRequest(ns)
@@ -148,7 +155,7 @@ func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.Work
 			return fmt.Errorf("initial poll %v: %v", r.GetWorkflowExecution(), err)
 		}
 		if _, err := first.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-			Namespace: ns, TaskToken: r.TaskToken, Identity: key,
+			Namespace: ns, TaskToken: r.TaskToken, Identity: g.identity,
 			StickyAttributes: &tq.StickyExecutionAttributes{WorkerTaskQueue: sticky, ScheduleToStartTimeout: durationpb.New(time.Second)},
 		}); err != nil {
 			return err
@@ -184,7 +191,7 @@ func (g *drainGroup) prepare(ctx context.Context, ns string, first, peer wf.Work
 	}
 	g.key, g.q, g.runs = key, q, runs
 	g.req = &wf.ShutdownWorkerRequest{
-		Namespace: ns, Identity: key, WorkerInstanceKey: key, TaskQueue: q.Name, StickyTaskQueue: key,
+		Namespace: ns, Identity: g.identity, WorkerInstanceKey: key, TaskQueue: q.Name, StickyTaskQueue: key,
 		WorkerHeartbeat: &workerpb.WorkerHeartbeat{WorkerInstanceKey: key, TaskQueue: q.Name, Status: enums.WORKER_STATUS_SHUTDOWN, SessionOptions: opts},
 	}
 	return nil
