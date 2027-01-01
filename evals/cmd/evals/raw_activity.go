@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	command "go.temporal.io/api/command/v1"
@@ -128,6 +129,10 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 
 func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster, name, ns string, run *common.WorkflowExecution, req *wf.StartWorkflowExecutionRequest, respond func(...*command.Command) error, payload func(byte) *common.Payloads) (*rawBootstrap, error) {
 	ids := []string{"first", "second"}
+	interleaved := os.Getenv("RAW_ACTIVITY_INTERLEAVED") == "true"
+	if interleaved {
+		ids = append(ids, "third")
+	}
 	var commands []*command.Command
 	for i, id := range ids {
 		a := &command.ScheduleActivityTaskCommandAttributes{
@@ -147,19 +152,37 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.Attempt != 1 || len(task.TaskToken) == 0 || tokens[task.ActivityId] != nil {
 			return nil, fmt.Errorf("parallel activity pickup: %v", err)
 		}
-		if (task.ActivityId != ids[0] || !proto.Equal(task.Input, payload(1))) && (task.ActivityId != ids[1] || !proto.Equal(task.Input, payload(2))) {
+		i := slices.Index(ids, task.ActivityId)
+		if i < 0 || !proto.Equal(task.Input, payload(byte(i+1))) {
 			return nil, fmt.Errorf("wrong parallel input for %q", task.ActivityId)
 		}
 		tokens[task.ActivityId] = task.TaskToken
 	}
-	for i := 1; i >= 0; i-- {
+	for i := len(ids) - 1; i >= 0; i-- {
 		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
-			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: payload(byte(i + 3)),
+			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: payload(byte(len(ids) + i + 1)),
 		}); err != nil {
 			return nil, fmt.Errorf("complete %s: %w", ids[i], err)
 		}
+		if interleaved && i == len(ids)-1 {
+			if err := respond(); err != nil {
+				return nil, fmt.Errorf("intermediate workflow task: %w", err)
+			}
+			desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: name, Execution: run})
+			if err != nil || len(desc.GetPendingActivities()) != i {
+				return nil, fmt.Errorf("intermediate pending count=%d: %v", len(desc.GetPendingActivities()), err)
+			}
+			remaining := map[string]bool{}
+			for _, a := range desc.PendingActivities {
+				if !slices.Contains(ids[:i], a.ActivityId) || remaining[a.ActivityId] || a.State != api.PENDING_ACTIVITY_STATE_STARTED || a.Attempt != 1 {
+					return nil, fmt.Errorf("unexpected pending activity %q state=%v attempt=%d", a.ActivityId, a.State, a.Attempt)
+				}
+				remaining[a.ActivityId] = true
+			}
+			fmt.Printf("bootstrap intermediate started=%v\n", remaining)
+		}
 	}
-	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: payload(5)}
+	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: payload(byte(2*len(ids)+1))}
 	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}); err != nil {
 		return nil, err
 	}
@@ -171,6 +194,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	starts := map[int64]int64{}
 	var completed []int64
 	var task, pending, started int64
+	var intermediate int64
 	for _, event := range want.Events {
 		if event.GetWorkflowTaskScheduledEventAttributes() != nil {
 			pending = event.EventId
@@ -186,32 +210,38 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 				return nil, fmt.Errorf("wrong workflow completion %d", event.EventId)
 			}
 			task = event.EventId
+			if len(completed) > 0 && len(completed) < len(ids) {
+				if !interleaved || len(completed) != 1 || intermediate != 0 {
+					return nil, fmt.Errorf("unexpected intermediate workflow task %d", task)
+				}
+				intermediate = task
+			}
 		}
 		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
 			i := len(scheduled)
-			if i >= 2 || a.WorkflowTaskCompletedEventId != task || task == 0 || a.ActivityId != ids[i] || !proto.Equal(a.Input, payload(byte(i+1))) {
+			if i >= len(ids) || a.WorkflowTaskCompletedEventId != task || task == 0 || a.ActivityId != ids[i] || !proto.Equal(a.Input, payload(byte(i+1))) {
 				return nil, fmt.Errorf("wrong parallel schedule %d", event.EventId)
 			}
 			scheduled = append(scheduled, event.EventId)
 		}
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
-			if len(scheduled) != 2 || (a.ScheduledEventId != scheduled[0] && a.ScheduledEventId != scheduled[1]) || starts[a.ScheduledEventId] != 0 || a.Attempt != 1 || a.LastFailure != nil {
+			if len(scheduled) != len(ids) || !slices.Contains(scheduled, a.ScheduledEventId) || starts[a.ScheduledEventId] != 0 || a.Attempt != 1 || a.LastFailure != nil {
 				return nil, fmt.Errorf("wrong parallel start %d", event.EventId)
 			}
 			starts[a.ScheduledEventId] = event.EventId
 		}
 		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
-			i := 1 - len(completed)
-			if len(scheduled) != 2 || i < 0 || a.ScheduledEventId != scheduled[i] || a.StartedEventId == 0 || a.StartedEventId != starts[scheduled[i]] || !proto.Equal(a.Result, payload(byte(i+3))) {
+			i := len(ids) - 1 - len(completed)
+			if len(scheduled) != len(ids) || i < 0 || a.ScheduledEventId != scheduled[i] || a.StartedEventId == 0 || a.StartedEventId != starts[scheduled[i]] || !proto.Equal(a.Result, payload(byte(len(ids)+i+1))) {
 				return nil, fmt.Errorf("wrong parallel result %d", event.EventId)
 			}
 			completed = append(completed, a.ScheduledEventId)
 		}
 	}
 	last := want.Events[len(want.Events)-1].GetWorkflowExecutionCompletedEventAttributes()
-	if len(completed) != 2 || last.GetWorkflowTaskCompletedEventId() != task || !proto.Equal(last.GetResult(), payload(5)) {
+	if len(completed) != len(ids) || (interleaved && intermediate == 0) || last.GetWorkflowTaskCompletedEventId() != task || !proto.Equal(last.GetResult(), payload(byte(2*len(ids)+1))) {
 		return nil, fmt.Errorf("incomplete parallel workflow")
 	}
-	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v workflowTask=%d/%d/%d\n", scheduled, starts, completed, pending, started, task)
+	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v intermediate=%d workflowTask=%d/%d/%d\n", scheduled, starts, completed, intermediate, pending, started, task)
 	return &rawBootstrap{name, ns, run, want, receiver}, nil
 }

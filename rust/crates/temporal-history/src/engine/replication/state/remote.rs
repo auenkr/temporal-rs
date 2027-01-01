@@ -34,8 +34,8 @@ enum RootBatch {
     InputCompletion(i64),
     TaskCompletion,
     ActivityStart(i64),
-    ParallelStarts(i64, i64),
-    ParallelRemaining(i64, i64),
+    Parallel(Option<i64>),
+    ParallelTask(i64),
     ActivityCompletion(i64, i64),
     Termination,
     RunTimeout,
@@ -166,43 +166,63 @@ impl RootBatch {
         previous: Option<&Stored<HistoryEvent>>,
         last: i64,
         completed: &mut i64,
+        outstanding: &mut std::collections::BTreeSet<i64>,
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid completed activity chain");
         match (self, batch) {
-            (Self::TaskCompletion, [done, first, second])
-                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            (Self::TaskCompletion, [done, schedules @ ..])
+                if schedules.len() > 1 && done.event_type() == EventType::WorkflowTaskCompleted =>
             {
                 self.check_completion(done)?;
-                for schedule in [first, second] {
+                let mut names = std::collections::BTreeSet::new();
+                for schedule in schedules {
                     if schedule.event_type() != EventType::ActivityTaskScheduled {
                         return Err(invalid());
                     }
                     Self::check_activity_schedule(schedule, done.event_id)?;
+                    let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+                    if !names.insert(&attrs.activity_id) || !outstanding.insert(schedule.event_id) {
+                        return Err(invalid());
+                    }
                 }
-                if ActivityTaskScheduledEventAttributes::of(first)?.activity_id
-                    == ActivityTaskScheduledEventAttributes::of(second)?.activity_id
-                {
-                    return Err(invalid());
-                }
-                Ok(Self::ParallelStarts(first.event_id, second.event_id))
+                Ok(Self::Parallel(None))
             }
-            // Retry-enabled starts are persisted with their results. Only the
-            // first result schedules a workflow task, which stays pending.
-            (Self::ParallelStarts(a, b), [start, done, task])
-                if task.event_type() == EventType::WorkflowTaskScheduled =>
+            // A result schedules a task only when there isn't one pending.
+            // More results can arrive before that task starts or after it finishes.
+            (Self::Parallel(pending), [start, done, tail @ ..])
+                if start.event_type() == EventType::ActivityTaskStarted =>
             {
-                let id = Self::parallel_result(start, done)?;
-                let remaining = if id == a { b } else if id == b { a } else { return Err(invalid()) };
-                WorkflowTaskScheduledEventAttributes::of(task)?;
-                *completed += 1;
-                Ok(Self::ParallelRemaining(remaining, task.event_id))
-            }
-            (Self::ParallelRemaining(id, task), [start, done]) => {
-                if Self::parallel_result(start, done)? != id {
+                if !outstanding.remove(&Self::parallel_result(start, done)?) {
                     return Err(invalid());
                 }
+                let task = match (pending, tail) {
+                    (None, [task]) if task.event_type() == EventType::WorkflowTaskScheduled => {
+                        WorkflowTaskScheduledEventAttributes::of(task)?;
+                        task.event_id
+                    }
+                    (Some(id), []) => id,
+                    _ => return Err(invalid()),
+                };
                 *completed += 1;
-                Ok(Self::InputReceived(task))
+                if outstanding.is_empty() {
+                    Ok(Self::InputReceived(task))
+                } else {
+                    Ok(Self::Parallel(Some(task)))
+                }
+            }
+            (Self::Parallel(Some(task)), [start])
+                if start.event_type() == EventType::WorkflowTaskStarted =>
+            {
+                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != task {
+                    return Err(invalid());
+                }
+                Ok(Self::ParallelTask(task))
+            }
+            (Self::ParallelTask(task), [done])
+                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            {
+                Self::InputCompletion(task).check_completion(done)?;
+                Ok(Self::Parallel(None))
             }
             (Self::TaskCompletion, [done, schedule])
                 if done.event_type() == EventType::WorkflowTaskCompleted
@@ -242,7 +262,7 @@ impl RootBatch {
                 if rest.is_empty() {
                     Ok(next)
                 } else {
-                    next.completed_activity(rest, None, last, completed)
+                    next.completed_activity(rest, None, last, completed, outstanding)
                 }
             }
             (Self::ActivityCompletion(schedule, started), [done, next])
@@ -1998,6 +2018,7 @@ impl WorkflowApi {
         };
         let mut batches: Vec<Vec<Stored<HistoryEvent>>> = Vec::new();
         let mut completed_count = 0;
+        let mut outstanding = std::collections::BTreeSet::new();
         let mut expected = 1;
         let mut phase = if child && !successor && !recurring_child {
             RootBatch::ChildStart
@@ -2032,6 +2053,7 @@ impl WorkflowApi {
                         batches.last().and_then(|prior| prior.last()),
                         last.event_id,
                         &mut completed_count,
+                        &mut outstanding,
                     )?
                 } else if update && phase == RootBatch::TaskCompletion {
                     RootBatch::closed_update(&batch, &batches, last.event_id, info)?
@@ -2371,7 +2393,7 @@ impl WorkflowApi {
                 break;
             }
         }
-        if completed_activities && completed_count != info.activity_count {
+        if completed_activities && (!outstanding.is_empty() || completed_count != info.activity_count) {
             return Err(Error::invalid_argument("snapshot activity count mismatch"));
         }
         if expected != snapshot.next_event_id {

@@ -96,6 +96,9 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 	wantActivities := int64(1)
 	if os.Getenv("RAW_ACTIVITY_PARALLEL") == "true" {
 		wantActivities = 2
+		if os.Getenv("RAW_ACTIVITY_INTERLEAVED") == "true" {
+			wantActivities = 3
+		}
 	}
 	if os.Getenv("RAW_ACTIVITY_ROOT") == "true" && (request.WorkflowState.GetExecutionInfo().GetActivityCount() != wantActivities || len(request.WorkflowState.ActivityInfos) != 0) {
 		return fmt.Errorf("snapshot has inconsistent completed activity state")
