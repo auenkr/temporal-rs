@@ -176,3 +176,11 @@ survived, and all 2,056 workflows passed delivery, cleanup and restart checks.
 The [late arrival test](matching-poll-metrics.md#late-weighted-arrivals-across-a-queued-handover-2027-01-01)
 pauses arrivals and polling during replacement. Continuous arrivals during
 the swap and abrupt sticky retirement remain unverified.
+
+### Continuous arrivals during sequential replacement
+
+[Run 53148102216](https://github.com/auenkr/temporal-rs/actions/runs/53148102216)
+closed the paused-arrivals gap above for the bounded private queue. See
+[Matching live arrivals](matching-live-arrivals.md) for the signed expiry
+fix, 176 additional arrivals and 2,232 verified workflow histories.
+Polling during the handover and abrupt sticky retirement remain open.
