@@ -42,7 +42,8 @@ func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
 	transient := os.Getenv("ARCHIVE_MODE") == "transient"
 	verification := os.Getenv("ARCHIVE_MODE") == "verify"
-	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification
+	conflict := os.Getenv("ARCHIVE_MODE") == "conflict"
+	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
 	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
@@ -520,7 +521,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		return parts, strings.Join(trace, " ")
 	}
-	verify := func(parts [][]byte) []*historypb.History {
+	verify := func(parts [][]byte, expected *historypb.History) []*historypb.History {
 		t.Helper()
 		var pages []*historypb.History
 		bounds := [...]int{0, 4, 6, 7}
@@ -540,15 +541,15 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			for _, batch := range blob.Body {
 				page.Events = append(page.Events, batch.Events...)
 			}
-			if !proto.Equal(page, &historypb.History{Events: live.Events[start:end]}) {
-				t.Fatalf("part %d differs from live events %d through %d", i, start+1, end)
+			if !proto.Equal(page, &historypb.History{Events: expected.Events[start:end]}) {
+				t.Fatalf("part %d differs from expected events %d through %d", i, start+1, end)
 			}
 			pages = append(pages, page)
 		}
 		return pages
 	}
 	committed, boundary := snapshot(heldIndex + 1)
-	verify(committed)
+	verify(committed, live)
 	wantBoundary := "HEAD0 PUT0 HEAD1 PUT1"
 	if final {
 		wantBoundary += " HEAD2 PUT2"
@@ -557,6 +558,37 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatalf("unexpected crash boundary %s", boundary)
 	}
 	t.Logf("task %s survived %s shutdown with execution and no retention attempt", task, first)
+	var altered *historypb.History
+	var damaged []byte
+	finalKey := fmt.Sprintf("%s%d/2", prefix, version)
+	if conflict {
+		altered = proto.Clone(live).(*historypb.History)
+		attrs := altered.Events[6].GetWorkflowExecutionTerminatedEventAttributes()
+		if attrs.GetReason() != "restart" {
+			t.Fatal("unexpected original termination reason")
+		}
+		attrs.Reason = "fixture-conflict"
+		blob := &archiverpb.HistoryBlob{}
+		encoder := codec.NewJSONPBEncoder()
+		check(encoder.Decode(committed[2], blob))
+		blob.Body[0].Events[0].GetWorkflowExecutionTerminatedEventAttributes().Reason = attrs.Reason
+		damaged, err = encoder.Encode(blob)
+		check(err)
+		mu.Lock()
+		objects[finalKey] = damaged
+		mu.Unlock()
+		injected, _ := snapshot(3)
+		verify(injected, altered)
+	}
+	restore := func() {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if !bytes.Equal(objects[finalKey], damaged) || strings.Join(puts, " ") != "0 1 2" {
+			t.Fatal("conflicting part was overwritten or upload retried before fixture repair")
+		}
+		objects[finalKey] = bytes.Clone(committed[2])
+	}
 	mu.Lock()
 	measuring = outage
 	verifying = verification
@@ -567,6 +599,19 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatal("archival writer was not replaced")
 	}
 	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
+	if conflict && second == cluster.Rust {
+		wait("second verification of conflicting content", func() bool {
+			_, requests := snapshot(3)
+			return strings.Count(requests, "HEAD0 GET0 HEAD1 GET1 HEAD2 GET2") >= 2
+		})
+		primary, archived, err := read(true)
+		check(err)
+		if archived || !proto.Equal(primary, live) || sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
+			t.Fatal("Rust failed to preserve live history and task during content conflict")
+		}
+		t.Log("Rust rejected mismatched body, seven live events intact without retention before repair")
+		restore()
+	}
 	if verification {
 		select {
 		case <-ready:
@@ -617,7 +662,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatal("execution or task lost before retention transaction could commit")
 	}
 	parts, retry := snapshot(3)
+	goConflict := conflict && second == cluster.Go
 	for i, original := range committed {
+		if goConflict && i == 2 {
+			original = damaged
+		}
 		if !bytes.Equal(original, parts[i]) {
 			t.Fatalf("recovery changed part %d", i)
 		}
@@ -673,16 +722,20 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	} else if !strings.HasPrefix(retry, boundary+" "+want) {
 		t.Fatalf("unexpected direct retry %s", retry)
 	}
-	pages := verify(parts)
+	expected := live
+	if goConflict {
+		if strings.Contains(retry, "GET") {
+			t.Fatal("Go verification now reads content, revisit conflict control")
+		}
+		expected = altered
+		t.Log("Go scheduled retention after HEAD-only checks with conflicting body still stored")
+	}
+	pages := verify(parts, expected)
 	t.Logf("verified object close version %d and part versions %v before retention", version, partVersions)
 	sql("UPDATE gate SET blocked=false")
 	wait("live retention", func() bool {
 		_, _, err := read(true)
 		return status.Code(err) == codes.NotFound && sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", run)) == "0"
-	})
-	wait("archived read", func() bool {
-		after, archived, err := read(false)
-		return err == nil && archived && proto.Equal(live, after)
 	})
 	// Reconnect after each replacement. Keep the original cursor bytes from
 	// both page boundaries and exercise each independently on the next reader.
@@ -704,6 +757,27 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			return status.Code(err) == codes.NotFound
 		})
 	}
+	if goConflict {
+		for _, reader := range []string{cluster.Go, cluster.Rust} {
+			if reader != impl["frontend"] {
+				replace(reader)
+			}
+			after, archived, err := read(false)
+			check(err)
+			if !archived || !proto.Equal(after, altered) {
+				t.Fatalf("%s did not return the exact stored conflict", reader)
+			}
+			t.Logf("%s frontend returned altered reason after Go cleanup", reader)
+		}
+		restore()
+		parts, _ = snapshot(3)
+		pages = verify(parts, live)
+		replace(cluster.Go)
+	}
+	wait("archived read", func() bool {
+		after, archived, err := read(false)
+		return err == nil && archived && proto.Equal(live, after)
+	})
 	// Add separate immutable generations only after deletion. Expected pages
 	// come from the verified live events, independently of the S3 encoding.
 	versions := map[int64][]*historypb.History{version: pages}
