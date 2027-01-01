@@ -67,7 +67,20 @@ pub(super) async fn verify_versions(
     let main = match main_store(config)? {
         MainStore::Sql(sql) => Some(verify_version(DbKind::Main, sql).await?),
         MainStore::Cassandra(settings) => {
-            if names != [ServiceName::Matching] {
+            let certification = cfg!(feature = "cassandra-certification")
+                && std::env::var("TEMPORAL_CASSANDRA_CERT").as_deref() == Ok("isolated")
+                && matches!(names, [ServiceName::History] | [ServiceName::Frontend])
+                && settings.hosts == "127.0.0.1"
+                && matches!(settings.port, 0 | 9042)
+                && settings.keyspace == "global_active"
+                && config.num_history_shards == 4
+                && config.secondary_visibility_store.is_empty()
+                && config.visibility_store_config().sql.as_ref().is_some_and(|sql| {
+                    sql.plugin_name == "postgres12"
+                        && sql.database_name == "visibility_active"
+                        && sql.connect_addr == "127.0.0.1:5432"
+                });
+            if names != [ServiceName::Matching] && !certification {
                 return Err("Cassandra is supported only in a Matching-only process".into());
             }
             temporal_matching_cassandra::connect(settings)

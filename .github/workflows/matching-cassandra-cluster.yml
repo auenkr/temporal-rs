@@ -18,6 +18,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
+      postgres:
+        image: postgres:16
+        ports: ["5432:5432"]
+        env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
       cassandra:
         image: cassandra:4.1
         ports: ["9042:9042"]
@@ -103,3 +108,35 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: cargo check --locked -p temporal-server --lib
+      - name: Isolated History certification
+        if: inputs.shards && github.ref_name == 't3/appointy-cassandra-history-cert'
+        env:
+          CASSANDRA: ${{ job.services.cassandra.id }}
+          CASSANDRA_CERT: isolated
+          GO_SERVER: ${{ github.workspace }}/bin/server
+          RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+          RESULTS: ${{ github.workspace }}/results
+          SQL_PLUGIN: postgres12
+          SQL_HOST: 127.0.0.1
+          SQL_PORT: "5432"
+          SQL_USER: temporal
+          SQL_PASSWORD: temporal
+          DYNAMIC_CONFIG: config/global-restore.yaml
+          CGO_ENABLED: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          mkdir -p bin results/namespace-logs
+          docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE global_active WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
+          docker exec -i "$CASSANDRA" cqlsh -k global_active < go/schema/cassandra/temporal/schema.cql
+          docker exec "$CASSANDRA" cqlsh -k global_active -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('global_active','1.13');"
+          (cd go && go build -o "$GO_SERVER" ./cmd/server && go build -o ../bin/sql ./cmd/tools/sql)
+          bin/sql --db visibility_active create
+          bin/sql --db visibility_active setup-schema -v 0.0
+          bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+          (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features cassandra-certification)
+          cd evals
+          go test -count=1 -v -run '^TestCassandraHistoryCertification$' ./cmd/evals
+      - if: failure()
+        run: |
+          for log in results/namespace-logs/*.log; do echo "$log"; tail -12 "$log" | cut -c1-600; done
