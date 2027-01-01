@@ -203,7 +203,11 @@ impl NexusRequest {
             CancelOperationRequest, Link, StartOperationRequest, request::Variant,
         };
         let variant = match self.kind {
-            NexusRequestKind::Start { input, completion, link } => {
+            NexusRequestKind::Start {
+                input,
+                completion,
+                link,
+            } => {
                 let link = temporal_nexus::link::NexusLink::from_workflow_event(&link)
                     .ok_or_else(|| Error::internal("invalid Nexus event link"))?;
                 Variant::StartOperation(StartOperationRequest {
@@ -212,8 +216,15 @@ impl NexusRequest {
                     request_id: self.request_id,
                     payload: input,
                     callback: SYSTEM_CALLBACK_URL.into(),
-                    callback_header: [(CALLBACK_TOKEN_HEADER.into(), callback_token::encode(&completion))].into(),
-                    links: vec![Link { url: link.url.to_string(), r#type: link.r#type }],
+                    callback_header: [(
+                        CALLBACK_TOKEN_HEADER.into(),
+                        callback_token::encode(&completion),
+                    )]
+                    .into(),
+                    links: vec![Link {
+                        url: link.url.to_string(),
+                        r#type: link.r#type,
+                    }],
                 })
             }
             NexusRequestKind::Cancel { operation_token } => {
@@ -722,8 +733,15 @@ impl WorkflowApi {
                         operation_token: token,
                         links,
                     },
-                    InvocationResult::Succeeded { result, links } => NexusStartOutcome::Succeeded { result, links },
-                    InvocationResult::Canceled(cause) => NexusStartOutcome::Unsuccessful(Unsuccessful { is_canceled: true, cause }),
+                    InvocationResult::Succeeded { result, links } => {
+                        NexusStartOutcome::Succeeded { result, links }
+                    }
+                    InvocationResult::Canceled(cause) => {
+                        NexusStartOutcome::Unsuccessful(Unsuccessful {
+                            is_canceled: true,
+                            cause,
+                        })
+                    }
                     InvocationResult::Failed(cause) => NexusStartOutcome::Rejected(cause),
                     InvocationResult::AttemptFailed(err) => NexusStartOutcome::Retry(err),
                     InvocationResult::TimedOut(err) => {

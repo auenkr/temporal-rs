@@ -212,8 +212,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           if [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
-            rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/engine/{commands,machines,workflow_task_completion}.rs crates/temporal-history/src/workflow/mutable_state/machines.rs crates/temporal-server/src/services/history/{background,nexus_cancel}.rs
-            git diff -- . 
+            rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/engine/{commands,machines,workflow_task_completion}.rs crates/temporal-history/src/workflow/mutable_state/machines.rs crates/temporal-server/src/services/history/{background,nexus_cancel}.rs
           fi
           cargo build --locked -p temporal-server --bin temporal-server
           if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
@@ -248,6 +247,14 @@ jobs:
             printf '\nhistory.enableResetWorkflowRequestIdDeduplication:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
+          if [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
+            grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
+            for target in GO_SERVER RUST_SERVER; do
+              grep -Fx "Nexus delivery verified target=$target buffered=false events=13" "$RESULTS/reapply.trace"
+              grep -Fx "Nexus delivery verified target=$target buffered=true events=12" "$RESULTS/reapply.trace"
+              grep -Fx "Nexus synchronous success owner=$target" "$RESULTS/reapply.trace"
+            done
+          fi
           expected=8
           if [[ "$REAPPLY_EXTERNAL_RESET" == true ]]; then
             for target in GO_SERVER RUST_SERVER; do

@@ -288,8 +288,13 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		}
 		for _, buffered := range []bool{false, true} {
 			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
-				if err := nexusDelivery(ctx, active, db, name, target, buffered); err != nil {
+				if err := nexusDelivery(ctx, active, db, name, target, buffered, false); err != nil {
 					return fmt.Errorf("Nexus delivery target=%s buffered=%t: %w", target, buffered, err)
+				}
+				if !buffered {
+					if err := nexusDelivery(ctx, active, db, name, target, false, true); err != nil {
+						return fmt.Errorf("Nexus synchronous owner=%s: %w", target, err)
+					}
 				}
 			}
 		}

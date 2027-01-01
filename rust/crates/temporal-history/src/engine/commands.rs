@@ -317,14 +317,21 @@ impl Commands<'_> {
                 if spec.name != attrs.endpoint {
                     continue;
                 }
-                let target = spec.target.as_ref().and_then(|target| target.variant.as_ref());
-                if !matches!(target, Some(Variant::Worker(worker)) if worker.namespace_id == ns.id() && !worker.task_queue.is_empty()) {
+                let target = spec
+                    .target
+                    .as_ref()
+                    .and_then(|target| target.variant.as_ref());
+                if !matches!(target, Some(Variant::Worker(worker)) if worker.namespace_id == ns.id() && !worker.task_queue.is_empty())
+                {
                     return Err(Error::NotPorted("nonlocal Nexus workflow target").into());
                 }
                 return self.commit_nexus_schedule(attrs, entry.id);
             }
             if page.next_page_token.is_empty() {
-                return Err(fail(cause, format!("endpoint {:?} not found", attrs.endpoint)));
+                return Err(fail(
+                    cause,
+                    format!("endpoint {:?} not found", attrs.endpoint),
+                ));
             }
             query.next_page_token = page.next_page_token;
             query.last_known_table_version = page.table_version;
@@ -344,20 +351,46 @@ impl Commands<'_> {
         let name = self.state.namespace().name();
         let cause = Cause::BadScheduleNexusOperationAttributes;
         for (field, len, limit) in [
-            ("Service", attrs.service.len(), config::MAX_SERVICE_NAME_LENGTH.get(self.dynamic).value(name)),
-            ("Operation", attrs.operation.len(), config::MAX_OPERATION_NAME_LENGTH.get(self.dynamic).value(name)),
+            (
+                "Service",
+                attrs.service.len(),
+                config::MAX_SERVICE_NAME_LENGTH
+                    .get(self.dynamic)
+                    .value(name),
+            ),
+            (
+                "Operation",
+                attrs.operation.len(),
+                config::MAX_OPERATION_NAME_LENGTH
+                    .get(self.dynamic)
+                    .value(name),
+            ),
         ] {
             if len as i64 > limit {
-                return Err(fail(cause, format!("ScheduleNexusOperationCommandAttributes.{field} exceeds length limit of {limit}")));
+                return Err(fail(
+                    cause,
+                    format!(
+                        "ScheduleNexusOperationCommandAttributes.{field} exceeds length limit of {limit}"
+                    ),
+                ));
             }
         }
         for (field, timeout) in [
-            ("ScheduleToCloseTimeout", &mut attrs.schedule_to_close_timeout),
-            ("ScheduleToStartTimeout", &mut attrs.schedule_to_start_timeout),
+            (
+                "ScheduleToCloseTimeout",
+                &mut attrs.schedule_to_close_timeout,
+            ),
+            (
+                "ScheduleToStartTimeout",
+                &mut attrs.schedule_to_start_timeout,
+            ),
             ("StartToCloseTimeout", &mut attrs.start_to_close_timeout),
         ] {
             temporal_common::timestamp::validate_and_cap(timeout.as_mut()).map_err(|err| {
-                fail(cause, format!("ScheduleNexusOperationCommandAttributes.{field} is invalid: {err}"))
+                fail(
+                    cause,
+                    format!("ScheduleNexusOperationCommandAttributes.{field} is invalid: {err}"),
+                )
             })?;
         }
         self.limits.payload(
@@ -365,16 +398,22 @@ impl Commands<'_> {
             attrs.input.as_ref().map_or(0, size::payload),
             "ScheduleNexusOperationCommandAttributes.Input exceeds size limit",
         )?;
-        let limit = config::MAX_CONCURRENT_OPERATIONS.get(self.dynamic).value(name);
+        let limit = config::MAX_CONCURRENT_OPERATIONS
+            .get(self.dynamic)
+            .value(name);
         if nexus::operation_count(self.state.machines()) as i64 >= limit {
             return Err(fail(
                 Cause::PendingNexusOperationsLimitExceeded,
-                format!("workflow has reached the pending nexus operation limit of {limit} for this namespace"),
+                format!(
+                    "workflow has reached the pending nexus operation limit of {limit} for this namespace"
+                ),
             ));
         }
         let run = self.state.execution_info().workflow_run_timeout;
         let mut close = from_proto_duration(attrs.schedule_to_close_timeout.as_ref());
-        let max = config::MAX_OPERATION_SCHEDULE_TO_CLOSE_TIMEOUT.get(self.dynamic).value(name);
+        let max = config::MAX_OPERATION_SCHEDULE_TO_CLOSE_TIMEOUT
+            .get(self.dynamic)
+            .value(name);
         let run = from_proto_duration(run.as_ref());
         if run > Duration::ZERO && (close == Duration::ZERO || close > run) {
             close = run;
@@ -384,7 +423,10 @@ impl Commands<'_> {
             close = max;
             attrs.schedule_to_close_timeout = Some(to_proto_duration(close));
         }
-        for timeout in [&mut attrs.schedule_to_start_timeout, &mut attrs.start_to_close_timeout] {
+        for timeout in [
+            &mut attrs.schedule_to_start_timeout,
+            &mut attrs.start_to_close_timeout,
+        ] {
             if close > Duration::ZERO && from_proto_duration(timeout.as_ref()) > close {
                 *timeout = attrs.schedule_to_close_timeout;
             }
@@ -405,7 +447,9 @@ impl Commands<'_> {
             },
             |_| {},
         );
-        self.state.apply_nexus_event(batch, &event).map_err(Error::from)?;
+        self.state
+            .apply_nexus_event(batch, &event)
+            .map_err(Error::from)?;
         Ok(event.event_id)
     }
 
@@ -429,7 +473,12 @@ impl Commands<'_> {
             Ok(()) => {}
             Err(hsm::Error::NotFound(_)) if buffered => {}
             Err(hsm::Error::AlreadyExists(_)) => {
-                return Err(fail(cause, format!("cancelation was already requested for an operation with scheduled event ID {id}")));
+                return Err(fail(
+                    cause,
+                    format!(
+                        "cancelation was already requested for an operation with scheduled event ID {id}"
+                    ),
+                ));
             }
             Err(error) => return Err(Error::from(error).into()),
         }

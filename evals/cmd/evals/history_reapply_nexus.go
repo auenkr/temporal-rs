@@ -26,7 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, target string, buffered bool) error {
+func nexusDelivery(suite context.Context, active *restoreCluster, db *workerCluster, name, target string, buffered, synchronous bool) error {
 	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
 	defer cancel()
 	client := active.workflow
@@ -81,6 +81,13 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		defer stop()
 		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
 	}
+	retry := func(job *wf.PollNexusTaskQueueResponse) error {
+		_, err := client.RespondNexusTaskFailed(ctx, &wf.RespondNexusTaskFailedRequest{
+			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+			Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
+		})
+		return err
+	}
 	var callback string
 	for attempt := 1; attempt <= 2; attempt++ {
 		job, err := pollNexus()
@@ -88,12 +95,8 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		if err != nil || req.GetRequestId() != scheduled.RequestId || !proto.Equal(req.GetPayload(), payload) || req.GetService() != "test" || req.GetOperation() != "echo" {
 			return fmt.Errorf("start attempt=%d request=%v: %v", attempt, req, err)
 		}
-		if attempt == 1 {
-			_, err = client.RespondNexusTaskFailed(ctx, &wf.RespondNexusTaskFailedRequest{
-				Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
-				Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
-			})
-			if err != nil {
+		if attempt == 1 && !synchronous {
+			if err := retry(job); err != nil {
 				return err
 			}
 			continue
@@ -104,12 +107,28 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 			}
 		}
 		success := &nexus.StartOperationResponse{Variant: &nexus.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexus.StartOperationResponse_Async{OperationToken: "test-token"}}}
+		if synchronous {
+			success.Variant = &nexus.StartOperationResponse_SyncSuccess{SyncSuccess: &nexus.StartOperationResponse_Sync{Payload: payload}}
+		}
 		_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
 			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Response: &nexus.Response{Variant: &nexus.Response_StartOperation{StartOperation: success}},
 		})
 		if err != nil {
 			return err
+		}
+		if synchronous {
+			return awaitRestoreFor(ctx, 15*time.Second, "Nexus synchronous success owner="+target, func(call context.Context) error {
+				h, err := fullLocalHistory(call, client, name, run)
+				if err != nil || len(h.GetEvents()) != 7 || h.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("synchronous history: %v: %v", h, err)
+				}
+				done := h.Events[5].GetNexusOperationCompletedEventAttributes()
+				if done.GetScheduledEventId() != 5 || done.GetRequestId() != scheduled.RequestId || !proto.Equal(done.GetResult(), payload) {
+					return fmt.Errorf("synchronous result %v", done)
+				}
+				return nil
+			})
 		}
 	}
 	token, err := commonnexus.DecodeCallbackToken(callback)
@@ -172,6 +191,14 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		if err != nil || job.GetRequest().GetCancelOperation().GetOperationToken() != "test-token" {
 			return fmt.Errorf("cancel poll %v: %v", job.GetRequest(), err)
 		}
+		if err := retry(job); err != nil {
+			return err
+		}
+		again, err := pollNexus()
+		if err != nil || !proto.Equal(again.GetRequest().GetCancelOperation(), job.Request.GetCancelOperation()) {
+			return fmt.Errorf("cancel retry %v: %v", again.GetRequest(), err)
+		}
+		job = again
 		_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
 			Namespace: name, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Response: &nexus.Response{Variant: &nexus.Response_CancelOperation{CancelOperation: &nexus.CancelOperationResponse{}}},
@@ -193,7 +220,11 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 		}
 	}
 	final, err := fullLocalHistory(ctx, client, name, run)
-	if err != nil || len(final.GetEvents()) < 11 || final.Events[9].GetNexusOperationCancelRequestedEventAttributes().GetScheduledEventId() != 5 {
+	want := 13
+	if buffered {
+		want = 12
+	}
+	if err != nil || len(final.GetEvents()) != want || final.Events[9].GetNexusOperationCancelRequestedEventAttributes().GetScheduledEventId() != 5 || final.Events[9].GetNexusOperationCancelRequestedEventAttributes().GetWorkflowTaskCompletedEventId() != 9 {
 		return fmt.Errorf("operation history %v: %v", final, err)
 	}
 	count := 0
