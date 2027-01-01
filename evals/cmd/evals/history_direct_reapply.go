@@ -282,6 +282,54 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 		}
 	}
+	if os.Getenv("REAPPLY_NEXUS_DELIVERY") == "true" {
+		if mode != "sender" || active.address != "127.0.0.1:7233" {
+			return fmt.Errorf("Nexus delivery needs isolated History peers")
+		}
+		workers := []string{name}
+		if os.Getenv("REAPPLY_NEXUS_CROSS") == "true" {
+			worker := "nexus-worker-" + uuid.NewString()
+			if _, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+				Namespace: worker, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+			}); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "isolated Nexus worker namespace ready", func(call context.Context) error {
+				desc, err := active.workflow.DescribeNamespace(call, &wf.DescribeNamespaceRequest{Namespace: worker})
+				if err != nil || desc.GetNamespaceInfo().GetId() == "" || desc.NamespaceInfo.Id == ns {
+					return fmt.Errorf("worker namespace not distinct: %v", err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			workers = append(workers, worker)
+		}
+		for _, worker := range workers {
+			for _, buffered := range []bool{false, true} {
+				for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+					if err := nexusDelivery(ctx, active, db, name, ns, worker, target, buffered, false); err != nil {
+						return fmt.Errorf("Nexus delivery worker=%s target=%s buffered=%t: %w", worker, target, buffered, err)
+					}
+					if !buffered {
+						if err := nexusDelivery(ctx, active, db, name, ns, worker, target, false, true); err != nil {
+							return fmt.Errorf("Nexus synchronous owner=%s: %w", target, err)
+						}
+						if worker != name {
+							if err := missingNexusEndpoint(ctx, active.workflow, name, target); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+		}
+		if os.Getenv("REAPPLY_NEXUS_POLICY") == "true" {
+			if err := nexusPolicy(ctx, active, db, name, ns, workers[1], execution); err != nil {
+				return err
+			}
+		}
+	}
 	if os.Getenv("REAPPLY_EXTERNAL_RESET") == "true" {
 		if mode != "sender" || active.address != "127.0.0.1:7233" {
 			return fmt.Errorf("external reset requires isolated Rust and Go peers")

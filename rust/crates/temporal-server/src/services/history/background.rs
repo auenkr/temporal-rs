@@ -196,6 +196,41 @@ impl Background {
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
+            TaskKind::StateMachineTimer { .. } => api.process_machine_timers(task).await?,
+            TaskKind::StateMachineOutbound { info, .. }
+                if matches!(
+                    info.r#type.as_str(),
+                    "nexusoperations.Invocation" | "nexusoperations.Cancelation"
+                ) =>
+            {
+                let namespace = shard
+                    .services()
+                    .namespaces
+                    .by_id(&task.workflow_key.namespace_id)
+                    .await?;
+                if !namespace.is_active_in(&shard.current_cluster_name()) {
+                    return Err(TaskError::Retry);
+                }
+                let started = tokio::time::Instant::now();
+                if let Some(request) = api.load_nexus_request(task).await? {
+                    let outcome = super::nexus_cancel::dispatch(
+                        super::nexus_cancel::DispatchClients {
+                            workflow: true,
+                            matching: self.matching.as_ref(),
+                            endpoints: &self.endpoints,
+                            http: &self.callbacks.http,
+                        },
+                        &self.config,
+                        namespace.as_ref(),
+                        shard.as_ref(),
+                        self.authorizer.as_ref(),
+                        started,
+                        request.into_delivery()?,
+                    )
+                    .await?;
+                    api.save_workflow_nexus_delivery(task, outcome).await?;
+                }
+            }
             TaskKind::WorkflowTaskTimeout(_)
             | TaskKind::ActivityTimeout { .. }
             | TaskKind::TimeSkippingFastForward { .. }
@@ -228,6 +263,7 @@ impl Background {
                         .await?;
                     let outcome = super::nexus_cancel::dispatch(
                         super::nexus_cancel::DispatchClients {
+                            workflow: false,
                             matching: self.matching.as_ref(),
                             endpoints: &self.endpoints,
                             http: &self.callbacks.http,
