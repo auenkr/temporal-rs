@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 10f6bece9d7daaef575f00251b132285702a187c
+          ref: fa7070bd3f97ced96f928823a72f8f578e4e369f
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -170,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 10f6bece9d7daaef575f00251b132285702a187c
+          ref: fa7070bd3f97ced96f928823a72f8f578e4e369f
           submodules: true
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -178,7 +178,7 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: |
-          test "$(git rev-parse HEAD)" = 10f6bece9d7daaef575f00251b132285702a187c
+          test "$(git rev-parse HEAD)" = fa7070bd3f97ced96f928823a72f8f578e4e369f
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --bin temporal-server
@@ -230,7 +230,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 10f6bece9d7daaef575f00251b132285702a187c
+          ref: fa7070bd3f97ced96f928823a72f8f578e4e369f
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -249,7 +249,7 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           (cd ../pinned && sha256sum -c history.sha256 && chmod +x history && cp history.sha history.sha256 "$RESULTS/")
-          test "$(cat "$RESULTS/history.sha")" = 10f6bece9d7daaef575f00251b132285702a187c
+          test "$(cat "$RESULTS/history.sha")" = fa7070bd3f97ced96f928823a72f8f578e4e369f
           rustup toolchain install --no-self-update
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           git rev-parse HEAD > "$RESULTS/revision"
@@ -360,7 +360,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 10f6bece9d7daaef575f00251b132285702a187c
+          ref: fa7070bd3f97ced96f928823a72f8f578e4e369f
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -436,7 +436,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 10f6bece9d7daaef575f00251b132285702a187c
+          ref: fa7070bd3f97ced96f928823a72f8f578e4e369f
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
