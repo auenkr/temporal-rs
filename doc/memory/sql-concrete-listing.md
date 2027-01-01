@@ -580,3 +580,44 @@ internal wait or proving a Rust status conversion bug. Rust already maps
 initialized/acquiring shards to Unavailable in `shard/context.rs`. Avoid
 changing pool or RPC defaults on this evidence. All 12 stable-ID requests
 again had one SQL run each, exact histories and subsequent fresh progress.
+
+## Refused connections during History branch creation
+
+At `3086b0dd4`, [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53078077138)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53078730874)
+traced the pending Rust call through engine lookup, the IO permit, shard
+readiness and transaction acquisition. In `sql-rust-wait.log` use workflow ID
+through `stage=acquired`, then the detached task ID to follow `stage=pool`.
+Both short and long requests reached the pool within milliseconds. Neither
+got a connection during downtime. MySQL waited before `AppendHistoryNodes`
+and PostgreSQL before the guarded `CreateWorkflowExecution` transaction.
+The MySQL short write continued after client expiry until the detached
+write timeout. Shard acquisition had succeeded before the pool wait.
+
+Pinned Go `service/history/shard/context_impl.go` calls `errorByState` in
+`CreateWorkflowExecution`. `handleWriteErrorLocked` can transition to lost
+on an uncertain write, so acquiring shards promptly return Unavailable.
+Rust `shard/write.rs` and `shard/context.rs` have equivalent checks, but
+SQLx 0.8.6 `pool/inner.rs` retries ConnectionRefused inside acquisition.
+Until the pool returns, the write cannot report failure to shard handling.
+
+At `6379024d5` new branch transactions use an opt-in SQLx acquisition that
+returns a refused dial before BEGIN. The vendored crate's provenance and
+patch surface are in `rust/vendor/sqlx-core/TEMPORAL.md`. The shared
+new-branch append path also applies to other callers creating a branch.
+Normal pool acquisitions, SQLite, timeouts, other dial failures, transaction
+ordering and existing Temporal retry policies are unchanged.
+
+| Focused rerun | Go 800 ms / 5 s | Rust 800 ms / 5 s |
+| --- | --- | --- |
+| [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53079515256) | 508 / 448 ms | 334 / 353 ms |
+| [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53080202885) | 478 / 530 ms | 353 / 323 ms |
+
+All eight confirmed-down calls returned Unavailable with live contexts.
+Each had four Frontend-to-History attempts. Rust first reported connection
+refused, then shard status unknown three times. The trace selectors above
+now require retries and a server error before expiry. Across the two runs
+all 12 stable requests had one execution row each, exact three-event
+histories and consistent run IDs. All four heartbeat recoveries and fresh
+workflows passed. This covers explicit TCP refusal on stopped containers.
+It does not establish behavior for dropped packets or exhausted pools.
