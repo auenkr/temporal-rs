@@ -611,6 +611,7 @@ impl WorkflowApi {
             }
             if grant {
                 super::scheduler_grant::verify_claim(
+                    self,
                     &input,
                     &workflow_id,
                     &request_id,

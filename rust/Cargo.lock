@@ -4182,6 +4182,7 @@ dependencies = [
  "futures-util",
  "prost",
  "prost-types",
+ "ring",
  "serde",
  "serde_json",
  "sqlx",

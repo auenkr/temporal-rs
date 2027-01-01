@@ -13,7 +13,7 @@ eval-watcher-timers = []
 eval-scheduler-start = []
 # Successful workflow closure to an exact scheduler root in scheduler_delivery only.
 eval-scheduler-delivery = ["eval-scheduler-start"]
-eval-scheduler-chain = ["eval-scheduler-delivery", "temporal-chasm/eval-scheduler-chain", "dep:sqlx"]
+eval-scheduler-chain = ["eval-scheduler-delivery", "temporal-chasm/eval-scheduler-chain", "dep:sqlx", "dep:ring"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -24,6 +24,7 @@ crc32fast = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 prost = { workspace = true }
 prost-types = { workspace = true }
+ring = { version = "0.17", optional = true }
 serde = { workspace = true }
 serde_json = "1"
 sqlx = { version = "0.8.6", optional = true, default-features = false, features = ["runtime-tokio", "postgres"] }

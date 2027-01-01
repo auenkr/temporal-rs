@@ -167,6 +167,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 			slot integer PRIMARY KEY CHECK (slot=1), decision bytea NOT NULL, reserved text NOT NULL,
 			phase text NOT NULL CHECK (phase IN ('issued','claimed','rearmed','resumed')),
 			issuer bigint NOT NULL, holder bigint, winner integer,
+			source_range bigint, source_version bigint, target_version bigint,
 			epoch bigint NOT NULL DEFAULT 0, deadline timestamptz);`)
 		if err != nil {
 			return nil, err
@@ -445,7 +446,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	if postgres {
 		query := `SELECT issuer,holder FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND issuer<>holder`
 		if committed {
-			query += ` AND epoch=2 AND winner>0`
+			query += ` AND epoch=2 AND winner>0 AND source_range>0 AND source_version>0 AND target_version>0`
 		}
 		row, err := executionRows(ctx, ns, id, target, query+";")
 		if err != nil || row != fmt.Sprintf("%d %d", issuer, recovery) {

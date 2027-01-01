@@ -188,11 +188,93 @@ pub(super) async fn publish(
     } else {
         issue(&mut tx, grant).await?;
     }
+    let recorded = sqlx::query(
+        "UPDATE eval_scheduler_grant SET source_range=$1, source_version=$2
+         WHERE slot=1 AND reserved=$3 AND decision=$4",
+    )
+    .bind(range)
+    .bind(version)
+    .bind(&grant.target_run)
+    .bind(grant.encode_to_vec())
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if recorded.rows_affected() != 1 {
+        return Err(Error::invalid_argument("changed scheduler decision"));
+    }
     tx.commit().await.map_err(unavailable)?;
     if committed_fixture() {
         eprintln!("scheduler publication fenced {rearm} {shard} {range} {version} {run}");
     }
     Ok(())
+}
+
+pub(super) async fn reconcile(
+    grant: &Grant,
+    source: &WorkflowKey,
+    source_id: i32,
+    source_range: i64,
+    target_id: i32,
+    target_range: i64,
+    target_version: i64,
+) -> Result<()> {
+    let invalid = || Error::invalid_argument("stale scheduler reconciliation");
+    let decision = grant.decision.as_ref().ok_or_else(invalid)?;
+    let start = decision.start_request.as_ref().ok_or_else(invalid)?;
+    let mut db = connect().await?;
+    let mut tx = db.begin().await.map_err(unavailable)?;
+    let version: i64 = sqlx::query_scalar(
+        "SELECT source_version FROM eval_scheduler_grant WHERE slot=1
+         AND decision=$1 AND reserved=$2 AND source_range=$3 AND phase='rearmed'
+         AND epoch=2 AND holder=$4 AND deadline>clock_timestamp()",
+    )
+    .bind(grant.encode_to_vec())
+    .bind(&grant.target_run)
+    .bind(source_range)
+    .bind(i64::from(std::process::id()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(invalid)?;
+    if !lock_source(&mut tx, source, source_id, source_range, version, &source.run_id).await? {
+        return Err(invalid());
+    }
+    let current = sqlx::query(
+        "SELECT 1 FROM shards s JOIN current_executions c ON c.shard_id=s.shard_id
+         JOIN executions e USING (namespace_id,workflow_id,run_id)
+         WHERE e.shard_id=s.shard_id AND s.shard_id=$1 AND s.range_id=$2
+           AND c.namespace_id=uuid_send($3::text::uuid) AND c.workflow_id=$4
+           AND c.run_id=uuid_send($5::text::uuid) AND c.create_request_id=$6
+           AND e.db_record_version=$7 FOR SHARE OF s,c,e",
+    )
+    .bind(target_id)
+    .bind(target_range)
+    .bind(&decision.namespace_id)
+    .bind(&start.workflow_id)
+    .bind(&grant.target_run)
+    .bind(&start.request_id)
+    .bind(target_version)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if current.is_none() {
+        return Err(invalid());
+    }
+    advance_locked(&mut tx, grant, "rearmed", "resumed").await?;
+    let result = sqlx::query(
+        "UPDATE eval_scheduler_grant SET target_version=$1 WHERE slot=1 AND phase='resumed'
+         AND source_version=$2 AND source_range=$3 AND target_version IS NULL",
+    )
+    .bind(target_version)
+    .bind(version)
+    .bind(source_range)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if result.rows_affected() != 1 {
+        return Err(invalid());
+    }
+    tx.commit().await.map_err(unavailable)
 }
 
 async fn issue(db: &mut PgConnection, grant: &Grant) -> Result<()> {
