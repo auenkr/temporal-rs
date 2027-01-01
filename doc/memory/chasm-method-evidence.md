@@ -33,6 +33,9 @@ The [Go-first trace](core-parity/chasm-handoff/go-cross.jsonl) and
 16 initial calls, 19 takeover calls and seven return calls. The separate
 [status ledger](core-parity/chasm-handoff/methods.tsv) covers the original
 22 methods on each owner. The inventory workflow checks both trace sets.
+[Inventory run 53156367247](https://github.com/auenkr/temporal-rs/actions/runs/53156367247)
+on `011cd1a5663d39ab622cec1380db51e5271b8dab` reproduced the 342-row ledger
+and 44 owner-method status sets and verified both ordered 42-call traces.
 
 | Case | Before handoff | Second owner and return |
 |---|---|---|
