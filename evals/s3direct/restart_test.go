@@ -199,12 +199,11 @@ func TestS3DirectRestart(t *testing.T) {
 		check(waitForReplicationAcks(ctx, "active", streamEpoch, time.Time{}))
 	}
 	var version int64
-	var namespaceID string
+	desc, err := service.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+	check(err)
+	namespaceID := desc.GetNamespaceInfo().GetId()
 	if global {
-		desc, err := service.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
-		check(err)
 		version = desc.FailoverVersion
-		namespaceID = desc.GetNamespaceInfo().GetId()
 		if !desc.IsGlobalNamespace || version != 1 || desc.GetReplicationConfig().GetActiveClusterName() != "active" {
 			t.Fatalf("unexpected global namespace %v", desc)
 		}
@@ -366,14 +365,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	mu.Lock()
 	parts := make([][]byte, 3)
-	var prefix string
-	for name, data := range objects {
-		for i := range parts {
-			if strings.HasSuffix(name, fmt.Sprintf("/history/%s/%s/%d/%d", id, run, version, i)) {
-				parts[i] = data
-				prefix = strings.TrimSuffix(name, fmt.Sprintf("%d/%d", version, i))
-			}
-		}
+	prefix := fmt.Sprintf("archive/%s/history/%s/%s/", namespaceID, id, run)
+	for i := range parts {
+		parts[i] = objects[fmt.Sprintf("%s%d/%d", prefix, version, i)]
 	}
 	retry := strings.Join(trace, " ")
 	mu.Unlock()
@@ -393,7 +387,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if h.GetFirstFailoverVersion() != partVersions[i] || h.GetLastFailoverVersion() != partVersions[i] {
 			t.Fatalf("wrong part %d failover versions %v", i, h)
 		}
-		if h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
+		if h.GetNamespaceId() != namespaceID || h.GetNamespace() != ns || h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
 			t.Fatalf("wrong part %d header %v", i, h)
 		}
 		start := len(actual.Events)
@@ -408,6 +402,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	if !proto.Equal(live, actual) {
 		t.Fatal("stored events differ from live history")
 	}
+	t.Logf("verified object close version %d and part versions %v before retention", version, partVersions)
 	sql("UPDATE gate SET blocked=false")
 	wait("live retention", func() bool {
 		_, _, err := read(true)

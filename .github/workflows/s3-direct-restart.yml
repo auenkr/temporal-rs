@@ -57,8 +57,6 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
       - working-directory: evals
-        env:
-          ONLY_FAILBACK: ${{ contains(github.event.head_commit.message, '[failback-only]') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -70,9 +68,7 @@ jobs:
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
           cp archival/restart.yaml "$DYNAMIC_CONFIG"
           printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
-          pairs='go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go go_rust_failback'
-          if [[ "$ONLY_FAILBACK" == true ]]; then pairs=go_rust_failback; fi
-          for pair in $pairs; do
+          for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go go_rust_failback; do
             writers=${pair%_global}
             writers=${writers%_failback}
             if [[ "$pair" == *_failback ]]; then
