@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -43,6 +46,10 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		ActivityId: "bootstrap", ActivityType: &common.ActivityType{Name: "binary"}, TaskQueue: req.TaskQueue,
 		Input: input, StartToCloseTimeout: durationpb.New(time.Minute),
 	}
+	retry := os.Getenv("RAW_ACTIVITY_RETRY") == "true"
+	if retry {
+		a.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1}
+	}
 	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}); err != nil {
 		return nil, err
 	}
@@ -50,7 +57,23 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	if err != nil || !proto.Equal(activity.GetWorkflowExecution(), run) || activity.ActivityId != a.ActivityId || activity.Attempt != 1 || !proto.Equal(activity.Input, input) {
 		return nil, fmt.Errorf("bootstrap activity poll: %v", err)
 	}
-	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: req.Identity, Result: result}); err != nil {
+	worker, attempt := req.Identity, int32(1)
+	var prior *failure.Failure
+	if retry {
+		prior = &failure.Failure{Message: "retry " + run.RunId, Source: "bootstrap-worker", FailureInfo: &failure.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TransientBootstrap", Details: payload(4)},
+		}}
+		if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Failure: prior}); err != nil {
+			return nil, fmt.Errorf("fail bootstrap attempt one: %w", err)
+		}
+		worker, attempt = "bootstrap-retry-worker", 2
+		second, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: worker})
+		if err != nil || !proto.Equal(second.GetWorkflowExecution(), run) || second.ActivityId != a.ActivityId || second.Attempt != attempt || len(second.TaskToken) == 0 || bytes.Equal(second.TaskToken, activity.TaskToken) || !proto.Equal(second.Input, input) {
+			return nil, fmt.Errorf("bootstrap retry pickup attempt=%d: %v", second.GetAttempt(), err)
+		}
+		activity = second
+	}
+	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: worker, Result: result}); err != nil {
 		return nil, err
 	}
 	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: output}
@@ -63,13 +86,23 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	}
 	var scheduled, picked, completed int64
 	for _, event := range want.Events {
+		if event.GetActivityTaskFailedEventAttributes() != nil {
+			return nil, fmt.Errorf("intermediate failure persisted as terminal activity event")
+		}
 		if attrs := event.GetActivityTaskScheduledEventAttributes(); attrs != nil {
+			if retry && (attrs.GetRetryPolicy().GetMaximumAttempts() != attempt || attrs.RetryPolicy.InitialInterval.AsDuration() != time.Second) {
+				return nil, fmt.Errorf("wrong activity retry policy %v", attrs.RetryPolicy)
+			}
 			if scheduled != 0 || attrs.ActivityId != a.ActivityId || !proto.Equal(attrs.Input, input) {
 				return nil, fmt.Errorf("invalid bootstrap activity schedule")
 			}
 			scheduled = event.EventId
 		}
 		if attrs := event.GetActivityTaskStartedEventAttributes(); attrs != nil {
+			if attrs.Attempt != attempt || attrs.Identity != worker || !proto.Equal(attrs.LastFailure, prior) {
+				return nil, fmt.Errorf("unexpected activity attempt=%d identity=%s last failure=%v", attrs.Attempt, attrs.Identity, attrs.LastFailure)
+			}
+			fmt.Printf("bootstrap activity attempt=%d worker=%s lastFailure=%s\n", attrs.Attempt, attrs.Identity, attrs.LastFailure.GetApplicationFailureInfo().GetType())
 			if scheduled == 0 || picked != 0 || attrs.ScheduledEventId != scheduled {
 				return nil, fmt.Errorf("invalid bootstrap activity start")
 			}

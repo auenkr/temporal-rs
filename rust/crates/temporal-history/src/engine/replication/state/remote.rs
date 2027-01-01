@@ -133,6 +133,7 @@ impl RootBatch {
     fn completed_activity(
         self,
         batch: &[Stored<HistoryEvent>],
+        previous: Option<&Stored<HistoryEvent>>,
         last: i64,
         completed: &mut i64,
     ) -> Result<Self> {
@@ -158,14 +159,33 @@ impl RootBatch {
                 if start.event_type() == EventType::ActivityTaskStarted =>
             {
                 let attrs = ActivityTaskStartedEventAttributes::of(start)?;
-                if attrs.scheduled_event_id != schedule || attrs.attempt != 1 {
+                if attrs.scheduled_event_id != schedule {
                     return Err(invalid());
+                }
+                // Retryable failures are folded into the successful start.
+                // Validate them against this activity's original policy.
+                match (attrs.attempt, attrs.last_failure.as_ref()) {
+                    (1, None) => {}
+                    (2, Some(failure)) => {
+                        let event = previous.filter(|e| e.event_id == schedule).ok_or_else(invalid)?;
+                        let policy = ActivityTaskScheduledEventAttributes::of(event)?
+                            .retry_policy
+                            .as_ref()
+                            .ok_or_else(invalid)?;
+                        if (policy.maximum_attempts != 0 && policy.maximum_attempts < attrs.attempt)
+                            || !application_failure(Some(failure))
+                            || !is_retryable(Some(failure), &policy.non_retryable_error_types)
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    _ => return Err(invalid()),
                 }
                 let next = Self::ActivityCompletion(schedule, start.event_id);
                 if rest.is_empty() {
                     Ok(next)
                 } else {
-                    next.completed_activity(rest, last, completed)
+                    next.completed_activity(rest, None, last, completed)
                 }
             }
             (Self::ActivityCompletion(schedule, started), [done, next])
@@ -1948,7 +1968,12 @@ impl WorkflowApi {
                     expected += 1;
                 }
                 phase = if completed_activities {
-                    phase.completed_activity(&batch, last.event_id, &mut completed_count)?
+                    phase.completed_activity(
+                        &batch,
+                        batches.last().and_then(|prior| prior.last()),
+                        last.event_id,
+                        &mut completed_count,
+                    )?
                 } else if update && phase == RootBatch::TaskCompletion {
                     RootBatch::closed_update(&batch, &batches, last.event_id, info)?
                 } else if update_successor
