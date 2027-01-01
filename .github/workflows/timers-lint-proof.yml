@@ -1,0 +1,257 @@
+name: Batch 16 Cassandra and Frontend recovery
+on:
+  push:
+    branches: [wip/focused-fa7070bd3]
+permissions:
+  contents: read
+jobs:
+  checks:
+    env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_INCREMENTAL: "0", CGO_ENABLED: "0"}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0172717ce4c1ad338dd45c739a0288d63419e658
+          submodules: true
+          persist-credentials: false
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      - working-directory: rust
+        run: |
+          cargo fmt -p temporal-matching-cassandra -p temporal-server --check
+          gofmt -d ../evals/cmd/evals/cassandra_*_test.go
+          test -z "$(gofmt -l ../evals/cmd/evals/cassandra_*_test.go)"
+      - if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-matching-cassandra --all-targets --features eval-queue-interrupt -- -D warnings
+      - if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-server --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-matching-cassandra --lib
+          cargo test --locked -p temporal-server --lib -- startup::
+
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [recovery, secured]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        ports: ["5432:5432"]
+        env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CGO_ENABLED: "0"
+      GO_SERVER: ${{ github.workspace }}/bin/server
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DYNAMIC_CONFIG: config/global-restore.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0172717ce4c1ad338dd45c739a0288d63419e658
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Start a disposable Cassandra
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          login=()
+          authenticator=AllowAllAuthenticator
+          if [[ $MODE == secured ]]; then authenticator=PasswordAuthenticator; login=(-u cassandra -p cassandra); fi
+          docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
+            -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M --entrypoint bash cassandra:4.1 -c \
+            "sed -i 's/^authenticator: .*/authenticator: $authenticator/' /etc/cassandra/cassandra.yaml && exec docker-entrypoint.sh cassandra -f"
+          for _ in {1..60}; do
+            if docker exec cassandra cqlsh "${login[@]}" -e 'describe cluster' >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          docker exec cassandra cqlsh "${login[@]}" -e 'describe cluster'
+          docker exec cassandra grep '^authenticator:' /etc/cassandra/cassandra.yaml
+          for keyspace in matching_test startup_cert; do
+            docker exec cassandra cqlsh "${login[@]}" -e "CREATE KEYSPACE $keyspace WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
+            docker exec -i cassandra cqlsh "${login[@]}" -k "$keyspace" < go/schema/cassandra/temporal/schema.cql
+            docker exec cassandra cqlsh "${login[@]}" -k "$keyspace" -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('$keyspace','1.13');"
+          done
+          if [[ $MODE == secured ]]; then
+            docker exec cassandra cqlsh "${login[@]}" -e "CREATE ROLE temporal WITH PASSWORD = 'startup-password' AND LOGIN = true;"
+          fi
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          shared-key: cassandra-startup-live
+          cache-on-failure: true
+      - name: Build ordinary servers
+        run: |
+          mkdir -p bin results/namespace-logs
+          (cd go && go build -o "$GO_SERVER" ./cmd/server && go build -o ../bin/sql ./cmd/tools/sql)
+          bin/sql --db visibility_startup create
+          bin/sql --db visibility_startup setup-schema -v 0.0
+          bin/sql --db visibility_startup update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+          cd rust
+          cargo build --locked -p temporal-server --bin temporal-server
+          cargo build --locked -p temporal-matching-cassandra --example recovery_handoff
+          (cd ../evals && go vet ./cmd/evals)
+      - name: Lose replies to committed store writes
+        if: ${{ !cancelled() && matrix.mode == 'recovery' }}
+        working-directory: evals
+        env:
+          RUST_RECOVERY: ${{ github.workspace }}/rust/target/debug/examples/recovery_handoff
+        run: go test -count=1 -timeout 6m -v -run '^TestCassandraStoreRecovery$' ./cmd/evals
+      - name: Exchange History, Matching and Frontend
+        if: ${{ !cancelled() }}
+        working-directory: evals
+        env:
+          CASSANDRA_STARTUP: ${{ matrix.mode }}
+        run: |
+          if [[ $CASSANDRA_STARTUP == secured ]]; then
+            export TLS_DIR=$(mktemp -d)
+            bash matching/testdata/cassandra/tls.sh &
+            tls=$!
+            trap 'kill "$tls" || true; rm -rf "$TLS_DIR"' EXIT
+            timeout 20 bash -c 'until test -f "$TLS_DIR/ready"; do sleep 0.2; done'
+          fi
+          go test -count=1 -timeout 18m -v -run '^TestCassandraStartup$' ./cmd/evals
+      - if: failure()
+        run: |
+          for log in results/namespace-logs/*.log; do echo "== $log"; grep -iE 'error|panic|warn' "$log" | tail -15 | cut -c1-700; done
+  live-business-ids:
+    strategy:
+      fail-fast: false
+      matrix:
+        writer: [postgres, mysql]
+        matching: [go, rust, control]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: ${{ matrix.writer == 'postgres' && 'postgres:17.5' || '' }}
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+      mysql:
+        image: ${{ matrix.writer == 'mysql' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["33306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal" --health-interval 3s --health-timeout 5s --health-retries 40
+    env:
+      EVALS_FRONTEND_MEMBERS: "true"
+      EVALS_MEMBER_PAGES: "true"
+      EVALS_SHUTDOWN_SESSION: "true"
+      EVALS_OPEN_SESSION: "true"
+      EVALS_SESSION_LOSS: "true"
+      EVALS_DRAIN_DEADLINES: "true"
+      EVALS_SHUTDOWN_CONTROL: ${{ matrix.matching == 'control' }}
+      EVALS_GAP_HISTORY: "true"
+      EVALS_FIXED_MATCHING: ${{ matrix.matching == 'control' && 'go' || matrix.matching }}
+      MIGRATION_FRONTEND: "true"
+      MIGRATION_MYSQL: ${{ matrix.writer == 'mysql' }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: ${{ matrix.writer == 'mysql' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.writer == 'mysql' && 'root' || 'temporal' }}
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_business_ids
+      VISIBILITY_DBNAME: temporal_visibility_business_ids
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CHASM_BUSINESS_IDS: 'true'
+      CHASM_RUST_HISTORY: "false"
+      CHASM_CONCURRENT_CANCEL: ${{ inputs.concurrent_cancel_ids == 'true' }}
+      CHASM_ORDERED_CANCEL: ${{ inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership' }}
+      CHASM_STARTUP: ${{ inputs.concurrent_cancel_ids == 'startup' }}
+      CHASM_MEMBERSHIP: ${{ inputs.concurrent_cancel_ids == 'membership' }}
+      CHASM_CONCURRENT_START: ${{ inputs.concurrent_start_ids }}
+      CHASM_EARLY: ${{ inputs.early_business_ids }}
+      CHASM_RACE: ${{ inputs.race_business_ids }}
+      CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
+      CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
+      CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      EVALS_MIXED_HELD_UPDATE: "true"
+      DYNAMIC_CONFIG: config/session-loss.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0172717ce4c1ad338dd45c739a0288d63419e658
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - if: inputs.concurrent_cancel_ids == 'startup'
+        run: python3 evals/scripts/frontend-membership.py startup
+      - if: inputs.concurrent_cancel_ids == 'membership'
+        run: python3 evals/scripts/frontend-membership.py instrument
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: evals
+        run: |
+          go run ./cmd/frontend-descriptors | python3 scripts/frontend-registration.py
+          gofmt -d cmd/evals/{frontend_drain_deadlines,frontend_drain_replacement,frontend_session_loss,frontend_shutdown_session,main}.go
+          test -z "$(gofmt -l cmd/evals/{frontend_drain_deadlines,frontend_drain_replacement,frontend_session_loss,frontend_shutdown_session,main}.go)"
+          go vet ./cmd/evals
+          go build -o ../bin/evals ./cmd/evals
+          bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          cargo build --locked -p temporal-server --bin temporal-server
+      - working-directory: evals
+        run: |
+          set -o pipefail
+          ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          test "$(grep -c '^Drain deadlines verified ' "$RUNNER_TEMP/business-ids.log")" = 1
+          test "$(grep -c '^Active drain verified ' "$RUNNER_TEMP/business-ids.log")" = 3
+      - if: always() && inputs.concurrent_cancel_ids == 'membership'
+        run: python3 evals/scripts/frontend-membership.py report
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: live-business-id-logs-${{ matrix.matching }}-${{ matrix.writer }}
+          path: results/namespace-logs
+
