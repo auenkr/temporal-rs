@@ -42,7 +42,8 @@ func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
 	transient := os.Getenv("ARCHIVE_MODE") == "transient"
 	verification := os.Getenv("ARCHIVE_MODE") == "verify"
-	handoff := os.Getenv("ARCHIVE_MODE") == "handoff"
+	preflight := os.Getenv("ARCHIVE_MODE") == "preflight"
+	handoff := os.Getenv("ARCHIVE_MODE") == "handoff" || preflight
 	conflict := os.Getenv("ARCHIVE_MODE") == "conflict" || handoff
 	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
@@ -102,6 +103,7 @@ func TestS3DirectRestart(t *testing.T) {
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	var trace, puts []string
+	var readFault string
 	const outageDuration = 30 * time.Second
 	var outageStart time.Time
 	var restorationLag time.Duration
@@ -221,6 +223,19 @@ func TestS3DirectRestart(t *testing.T) {
 		}
 		trace = append(trace, r.Method+index)
 		body, exists := objects[key]
+		if r.Method == "GET" && index == "1" && readFault != "" {
+			fault := readFault
+			mu.Unlock()
+			switch fault {
+			case "missing":
+				w.WriteHeader(http.StatusNotFound)
+			case "unavailable":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case "malformed":
+				fmt.Fprint(w, "{")
+			}
+			return
+		}
 		if r.Method == "PUT" {
 			puts = append(puts, index)
 			if exists {
@@ -522,13 +537,17 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		return parts, strings.Join(trace, " ")
 	}
-	verify := func(parts [][]byte, expected *historypb.History) []*historypb.History {
-		t.Helper()
+	compare := func(parts [][]byte, expected *historypb.History) ([]*historypb.History, error) {
 		var pages []*historypb.History
 		bounds := [...]int{0, 4, 6, 7}
+		if len(parts) > 3 || len(expected.GetEvents()) != 7 {
+			return nil, fmt.Errorf("unexpected part or event count")
+		}
 		for i, data := range parts {
 			blob := &archiverpb.HistoryBlob{}
-			check(codec.NewJSONPBEncoder().Decode(data, blob))
+			if err := codec.NewJSONPBEncoder().Decode(data, blob); err != nil {
+				return nil, fmt.Errorf("part %d decode: %w", i, err)
+			}
 			start, end := bounds[i], bounds[i+1]
 			want := &archiverpb.HistoryBlobHeader{
 				Namespace: ns, NamespaceId: namespaceID, WorkflowId: id, RunId: run,
@@ -536,17 +555,26 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 				FirstEventId: int64(start + 1), LastEventId: int64(end), EventCount: int64(end - start), IsLast: i == 2,
 			}
 			if !proto.Equal(blob.Header, want) {
-				t.Fatalf("part %d header %v, expected %v", i, blob.Header, want)
+				return nil, fmt.Errorf("part %d header %v, expected %v", i, blob.Header, want)
 			}
 			page := &historypb.History{}
 			for _, batch := range blob.Body {
+				if len(batch.GetEvents()) == 0 {
+					return nil, fmt.Errorf("part %d empty batch", i)
+				}
 				page.Events = append(page.Events, batch.Events...)
 			}
 			if !proto.Equal(page, &historypb.History{Events: expected.Events[start:end]}) {
-				t.Fatalf("part %d differs from expected events %d through %d", i, start+1, end)
+				return nil, fmt.Errorf("part %d differs from expected events %d through %d", i, start+1, end)
 			}
 			pages = append(pages, page)
 		}
+		return pages, nil
+	}
+	verify := func(parts [][]byte, expected *historypb.History) []*historypb.History {
+		t.Helper()
+		pages, err := compare(parts, expected)
+		check(err)
 		return pages
 	}
 	committed, boundary := snapshot(heldIndex + 1)
@@ -647,6 +675,91 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		firstPID = detector
 		t.Logf("Rust detector PID %d stopped gracefully, task %s row unchanged without retention", detector, task)
 	}
+	if preflight {
+		// Compare only this closed fixture's generation while History is stopped.
+		// The reader has no repair or service-start capability.
+		client := &http.Client{
+			Transport: store.Client().Transport,
+			Timeout:   5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		inspect := func(limit int) error {
+			if servers.PIDs()["history"] != 0 || second != cluster.Go {
+				return fmt.Errorf("expected quiescent Go handoff")
+			}
+			var fetched [][]byte
+			for i := 0; i < limit; i++ {
+				url := fmt.Sprintf("%s/fixture/%s%d/%d", store.URL, prefix, version, i)
+				resp, err := client.Get(url)
+				if err != nil {
+					return fmt.Errorf("part %d GET: %w", i, err)
+				}
+				data, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || err != nil {
+					return fmt.Errorf("part %d HTTP %d read error %v", i, resp.StatusCode, err)
+				}
+				fetched = append(fetched, data)
+			}
+			if len(fetched) != 3 {
+				return fmt.Errorf("incomplete comparison of %d parts", len(fetched))
+			}
+			_, err := compare(fetched, live)
+			return err
+		}
+		nodes := fmt.Sprintf(`SELECT row_to_json(h) FROM history_node h WHERE tree_id=uuid_send('%s'::uuid) ORDER BY branch_id,node_id,txn_id`, run)
+		primary := sql(nodes)
+		if primary == "" {
+			t.Fatal("missing trusted history nodes")
+		}
+		for index, test := range []struct {
+			fault string
+			limit int
+			want  string
+		}{
+			{"", 3, "part 2 differs"},
+			{"missing", 3, "part 1 HTTP 404"},
+			{"unavailable", 3, "part 1 HTTP 503"},
+			{"malformed", 3, "part 1 decode"},
+			{"", 2, "incomplete comparison"},
+		} {
+			// Repair only after proving the content refusal. Exercise all
+			// remaining read failures against otherwise correct storage.
+			if index == 1 {
+				restore()
+			}
+			mu.Lock()
+			readFault = test.fault
+			mu.Unlock()
+			err := inspect(test.limit)
+			mu.Lock()
+			readFault = ""
+			mu.Unlock()
+			if err == nil || !strings.HasPrefix(err.Error(), test.want) {
+				t.Fatalf("expected refusal %q, got %v", test.want, err)
+			}
+			stored, _ := snapshot(3)
+			last := committed[2]
+			if index == 0 {
+				last = damaged
+			}
+			if !bytes.Equal(stored[0], committed[0]) || !bytes.Equal(stored[1], committed[1]) || !bytes.Equal(stored[2], last) ||
+				servers.PIDs()["history"] != 0 || sql(rowQuery) != originalRow || sql(nodes) != primary || sql("SELECT is_called FROM attempts") != "f" {
+				t.Fatal("refused handoff changed storage, task, ownership or retention")
+			}
+			t.Logf("refused Go handoff: %v, primary and task intact", err)
+		}
+		// Never reuse a partial comparison when granting the handoff.
+		_, before := snapshot(3)
+		check(inspect(3))
+		_, boundary = snapshot(3)
+		if boundary != before+" GET0 GET1 GET2" || sql(nodes) != primary || sql(rowQuery) != originalRow || sql("SELECT is_called FROM attempts") != "f" {
+			t.Fatal("incomplete verification or changed primary before Go start")
+		}
+		t.Log("authorized Go handoff after fresh comparison of all three repaired parts and seven events")
+	}
 	mu.Lock()
 	measuring = outage
 	verifying = verification
@@ -729,7 +842,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Logf("%s replacement reached retention barrier with unchanged task %s", second, task)
 	}
 	parts, retry := snapshot(3)
-	goConflict := conflict && second == cluster.Go
+	goConflict := conflict && second == cluster.Go && !preflight
 	for i, original := range committed {
 		if goConflict && i == 2 {
 			original = damaged
