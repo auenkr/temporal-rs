@@ -770,7 +770,7 @@ func TestPlannedTransition(t *testing.T) {
 					}
 					record(stage, 0, blue, "blue", false)
 					require.True(t, pending(false))
-					require.Contains(t,rows(),run.GetRunID())
+					require.Contains(t, rows(), run.GetRunID())
 					if combined {
 						require.Equal(t, 1, attempts(companion))
 						verifyBackoff()
@@ -778,16 +778,26 @@ func TestPlannedTransition(t *testing.T) {
 					greenWorker = launch("green", false)
 					actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
 					if combined {
-                        // Let the first ack drain before the second delivery. A second ack
-                        // inside the cleanup interval need not start a new range deletion.
-                        stopGreen()
-                        verifyBackoff()
-                        for len(rows())!=0 {require.True(t,time.Now().Before(retryDue),"first retry row still present at companion deadline");time.Sleep(250*time.Millisecond)}
-                        for time.Now().Before(retryDue) {require.Equal(t,1,attempts(companion));time.Sleep(100*time.Millisecond)}
-                        until=retryDue.Add(15*time.Second)
-                        for len(rows())==0 {require.True(t,time.Now().Before(until),"companion retry missing");time.Sleep(250*time.Millisecond)}
-                        require.Contains(t,rows(),companion.GetRunID());require.Equal(t,1,attempts(companion))
-                        greenWorker=launch("green",false)
+						// Let the first ack drain before the second delivery. A second ack
+						// inside the cleanup interval need not start a new range deletion.
+						stopGreen()
+						verifyBackoff()
+						for len(rows()) != 0 {
+							require.True(t, time.Now().Before(retryDue), "first retry row still present at companion deadline")
+							time.Sleep(250 * time.Millisecond)
+						}
+						for time.Now().Before(retryDue) {
+							require.Equal(t, 1, attempts(companion))
+							time.Sleep(100 * time.Millisecond)
+						}
+						until = retryDue.Add(15 * time.Second)
+						for len(rows()) == 0 {
+							require.True(t, time.Now().Before(until), "companion retry missing")
+							time.Sleep(250 * time.Millisecond)
+						}
+						require.Contains(t, rows(), companion.GetRunID())
+						require.Equal(t, 1, attempts(companion))
+						greenWorker = launch("green", false)
 						finish(companion, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
 					}
 					until = time.Now().Add(30 * time.Second)
