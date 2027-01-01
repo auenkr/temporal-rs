@@ -961,3 +961,43 @@ work and preserved current ownership through duplicate replay before and after
 ID reuse. Stale streams failed readiness and fresh streams covered the final
 target. These isolated sequential-owner cases cover transient Unavailable,
 not permanent history loss or concurrent owners.
+
+## Graceful receiver replacement with middle history unavailable
+
+[Actions 53086765088](https://github.com/auenkr/temporal-rs/actions/runs/53086765088)
+passed all eight isolated jobs at `feeb66d5a`. Use `-three-outage-swap-go-`
+or `-three-outage-swap-rust-` for the replacement. The sender stays Rust.
+`completed` starts with a Go receiver and `rust-pair-completed` with Rust.
+The receiver receives SIGTERM, exits successfully and loses its stream before
+the next verified executable starts on the same database with a new PID.
+
+The table records the actual source shard 1 reader cursor before shutdown
+(equal to the stopped sample), while the replacement still encounters the
+outage, the replacement's blocked task ID, and the reconnect LOW watermark.
+A cursor equal to a task ID still leaves that task outstanding.
+
+| Receiver | Layout | Before / stopped | Replacement | Blocked | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- |
+| Go → Go | 2→4 | 3145856 | 3145859 | 3145859 | 3145876 |
+| Go → Go | 4→2 | 3145890 | 3145893 | 3145893 | 3145902 |
+| Go → Rust | 2→4 | 3145854 | 3145855 | 3145855 | 3145872 |
+| Go → Rust | 4→2 | 3145859 | 3145859 | 3145859 | 3145868 |
+| Rust → Go | 2→4 | 3145872 | 3145872 | 3145875 | 3145892 |
+| Rust → Go | 4→2 | 3145856 | 3145858 | 3145859 | 3145868 |
+| Rust → Rust | 2→4 | 3145856 | 3145856 | 3145857 | 3145886 |
+| Rust → Rust | 4→2 | 3145870 | 3145870 | 3145871 | 3145882 |
+
+Go initially stored the completed newest run as current and the exact oldest
+history as noncurrent. Both replacements retained them. Rust initially left
+all runs absent. Rust replacements stayed blocked on the newest task, while
+Go replacements installed the newest and oldest before blocking on the middle.
+The original newest IDs for Rust → Go were 3145873 and 3145857 respectively.
+
+Recovery was automatic. The relay observed the original blocked ID on a new
+source stream and a new failed middle read before restoration. It gated import
+order and availability without resubmitting tasks, changing ACKs or injecting
+captured snapshots. Only after normal catch-up did the fixture explicitly
+replay duplicate RPCs before and after ID reuse. All jobs matched the 11/5/5
+events and links, preserved current ownership, drained work, rejected stale
+readiness and reconnected. No production change was needed. The swap is
+sequential and graceful. Concurrent ownership and permanent loss are untested.
