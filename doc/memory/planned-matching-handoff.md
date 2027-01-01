@@ -27,3 +27,34 @@ These observations cover pinned Go History, unversioned multi-session workflow t
 ## Evidence
 
 [Actions 53187520563](https://github.com/auenkr/temporal-rs/actions/runs/53187520563) passed all six jobs on MySQL 8.4 and PostgreSQL 17.5. The [isolated driver](https://github.com/auenkr/temporal-rs/blob/1c60bddc4353cf2253f2bffa5b4346fbe11f33b8/.github/workflows/persistence.yml) checked out 9d02863cd3e1b73b2aee4b1478a928e84d5e2430 with Go 6f1263af4e13f70502187053004d4680d582e043. Each job completed eight planned runs after replacement. Every interrupted return swap showed 15 of 16 bindings still present with zero loaded sticky partitions and no heartbeat. Explicit replay and duplicate submission recovered all 16 runs. Both fresh controls retained their two bindings each through stale replay. All 168 runs across the matrix passed history and SQL completion checks. These observed counts are fixture results, not a timing threshold.
+
+## Evidence required before readiness or replay
+
+The operator must supply and maintain an exhaustive inventory for the quiesced cohort. Preserve the expected count and exact workflow/run pairs independently of the list being checked, the original shutdown including the final heartbeat, and a lifetime allocation record for both the instance key and sticky name. Keep the generation retired and prevent reassignment throughout the check and submission. The worker display identity and normal queue may stay the same. Assign a fresh instance key and fresh sticky name for every new generation.
+
+The eval owns the only producer. It snapshots the start receipts at preparation, checks them against its requested cohort size, and retains the original request and allocation counts in memory across Matching swaps. It uses the same fresh UUID for the instance key and sticky name. One allocation record therefore covers both. The completeness assertion comes from fixture isolation. An operator with separate names must establish exclusivity for each independently. A lost ledger or an unknown previous allocation is a stop condition.
+
+The public API cannot establish completeness, key allocation history or a fence against concurrent reuse. DescribeWorker only reports a current registration. Neither a missing heartbeat nor an empty partition rules out outstanding bindings. The SQL comparison verifies listed runs only. It cannot detect a run omitted from both the reference receipts and the candidate manifest. The partition RPC is internal. No public atomic check-and-submit operation protects this sequence.
+
+The eval rejects incomplete evidence before it evaluates readiness. Explicit replay rechecks the ledger and saved request, reads the expected SQL state and requires no registration for the retired key. A caller must still choose to submit. Duplicate and stale submissions against already released runs are deliberate test controls only. Reused keys are simulated by conflicting allocation evidence without ever starting a second worker under the retired key.
+
+## Refusal and same-name results
+
+[Actions 53189320354](https://github.com/auenkr/temporal-rs/actions/runs/53189320354) passed all six jobs: MySQL 8.4 and PostgreSQL 17.5, each with the Go-only control, Go → Rust → Go and Rust → Go → Rust Matching. The [driver](https://github.com/auenkr/temporal-rs/blob/bb013aef93f7e75131b3270dbbf5207488c9e339/.github/workflows/persistence.yml) at bb013aef93f7e75131b3270dbbf5207488c9e339 checked out a67343a024c15e388f9eb25f2cb6f817928996c6 and Go 6f1263af4e13f70502187053004d4680d582e043. It also passed gofmt on the four handoff files and go vet on the eval command.
+
+Every job refused these cases while 15 of 16 bindings remained, then logged `sends=0`:
+
+| Case | Refused as |
+| --- | --- |
+| Inventory not declared complete | incomplete inventory |
+| Run missing from the manifest | incomplete inventory |
+| Run listed under the wrong workflow ID | incomplete inventory |
+| Key with no allocation record | ambiguous generation |
+| Key allocated twice | ambiguous generation |
+| Saved shutdown with a changed sticky name | ambiguous generation |
+
+The first five are refused by both the readiness read and replay. The sixth checks replay only, because the manifest itself is valid and only the saved bytes differ. The zero comes from a counting callback in place of the RPC. Permitted replay uses the same guard with the real ShutdownWorker callback, and each job then recovered all 16 runs through it.
+
+After the lost reply, each job explicitly replayed the saved request through both Frontend selections. It then started a replacement with the same display identity and normal queue but a fresh key and sticky name, plus a control on a separate queue. Two stale replays of the retired request left both groups registered, loaded and bound until their own shutdowns. In the Go-only control both selections use the Go Frontend. Each job checked 28 runs, 168 in total.
+
+Remaining gaps: the guard lives in the eval and is not a server feature or operator tool. Allocation counts and the completeness flag are fixture inputs. Actual key reuse, concurrent owners, abrupt sticky retirement, Rust History, Cassandra, versioned queues, single-session workers and activity backlogs are not covered by this matrix. The tested lineage has not been integrated with main at fa7070bd3, where this note's companion frontend-registration-members.md and evals/cmd/evals/workflow_signal_mixed.go conflict. Rerun the matrix after resolving those conflicts.
