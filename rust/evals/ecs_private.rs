@@ -6,7 +6,9 @@ async fn private_poll() {
         let file = dispatch_lock();
         file.try_lock_shared().expect("stock cutover in progress");
         Some(file)
-    } else { None };
+    } else {
+        None
+    };
     use temporal_rpc::client::{Connection, Options, Target};
     use temporal_workflow::worker::{self, Frontend, WorkerConfig};
     let env = |key| std::env::var(key).unwrap();
@@ -33,7 +35,11 @@ async fn private_poll() {
 }
 
 fn dispatch_lock() -> File {
-    OpenOptions::new().read(true).write(true).open(std::env::var_os("CUTOVER_LOCK").unwrap()).unwrap()
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::env::var_os("CUTOVER_LOCK").unwrap())
+        .unwrap()
 }
 
 // The private driver stops scheduling and joins the old process first. Hold
@@ -51,9 +57,13 @@ async fn cutover_ready() {
     assert!(addr.ip().is_loopback());
     let check = async {
         let mut db = connect(addr).await?;
-        sqlx::query_scalar::<_, bool>("SELECT NOT pg_is_in_recovery() AND NOT EXISTS (SELECT 1 FROM eval_ecs_claims)").fetch_one(&mut db).await
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT pg_is_in_recovery() AND NOT EXISTS (SELECT 1 FROM eval_ecs_claims)",
+        )
+        .fetch_one(&mut db)
+        .await
     };
-    match tokio::time::timeout(Duration::from_secs(3),check).await {
+    match tokio::time::timeout(Duration::from_secs(3), check).await {
         Ok(Ok(true)) => {
             println!("cutover=ready");
             std::io::stdout().flush().unwrap();

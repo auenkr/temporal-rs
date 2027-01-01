@@ -35,7 +35,7 @@ type service struct {
 	mu                      sync.Mutex
 	t                       *testing.T
 	delay                   bool
-    confirmFirst bool
+	confirmFirst            bool
 	desired, pending, reads int
 	writes                  []int
 	independent             []int
