@@ -31,7 +31,7 @@ func EvalECS(ctx workflow.Context, service string, size int) error {
 }
 
 func TestPlannedCutover(t *testing.T) {
-	for _, mode := range []string{"clean", "unresolved", "supervisors"} {
+	for _, mode := range []string{"clean", "unresolved", "supervisors", "children", "ambiguous-child"} {
 		t.Run(mode, func(t *testing.T) { privateECS(t, "ecs", "ecs", false, mode) })
 	}
 }
@@ -75,7 +75,7 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 	lock := root + "/dispatch.lock"
 	if mode != "" {
 		require.NoError(t, os.WriteFile(lock, nil, 0600))
-		s.confirmFirst = mode == "clean" || mode == "supervisors"
+		s.confirmFirst = mode=="children" || mode == "clean" || mode == "supervisors"
 	}
 	server := httptest.NewServer(s)
 	defer server.Close()
@@ -141,7 +141,17 @@ func privateECS(t *testing.T, from, to string, single bool, mode string) {
 		}
 		require.Equal(t, 1, starts)
 	}
-	if mode == "clean" || mode == "supervisors" {
+	if mode=="children"||mode=="ambiguous-child"{
+ exe,err:=os.Executable();require.NoError(t,err)
+ env:=[]string{"GO_PROBE="+exe,"ENDPOINT="+strings.TrimPrefix(server.URL,"http://"),"FRONTEND="+ts.GetFrontendHostPort(),"PRIVATE_NS="+ts.GetDefaultNamespace()}
+ childLifecycle(t,ctx,addr,env,query,mode=="ambiguous-child",func(impl,id,target string,size int){
+ to=impl;run:=schedule(id,target,size);if mode=="ambiguous-child"{require.ErrorContains(t,run.Get(ctx,nil),"unknown outcome");return};check(run,1,false)
+ })
+ s.mu.Lock();defer s.mu.Unlock();require.Zero(t,s.reads)
+ if mode=="children"{require.Equal(t,[]int{7,4,3},s.writes);require.Equal(t,[]int{5,4,2,1},s.independent)}else{require.Equal(t,[]int{7},s.writes);require.Empty(t,s.independent)}
+ t.Logf("child lifecycle writes=%v independent=%v",s.writes,s.independent);return
+ }
+ if mode == "clean" || mode == "supervisors" {
 		old := start("ecs-replacement")
 		check(schedule("confirmed", "example", 7), 1, false)
 		require.Equal(t, "0", query("SELECT count(*) FROM eval_ecs_claims"))

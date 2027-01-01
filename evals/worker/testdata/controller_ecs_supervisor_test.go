@@ -23,12 +23,12 @@ type supervisor struct {
 	out *bufio.Scanner
 }
 
-func newSupervisor(t *testing.T, ctx context.Context, addr string) *supervisor {
+func newSupervisor(t *testing.T, ctx context.Context, addr string,env ...string) *supervisor {
 	cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::supervise_cutover", "--nocapture")
 	cmd.Dir = t.TempDir()
 	lock := cmd.Dir + "/dispatch.lock"
 	require.NoError(t, os.WriteFile(lock, nil, 0600))
-	cmd.Env = []string{"PG_CLAIMS=" + addr, "CUTOVER_LOCK=" + lock}
+	cmd.Env = append([]string{"PG_CLAIMS=" + addr, "CUTOVER_LOCK=" + lock},env...)
 	in, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	out, err := cmd.StdoutPipe()
@@ -72,7 +72,7 @@ func (s *supervisor) join() {
 	require.NoError(s.t, s.cmd.Wait())
 }
 func admissionTable(query func(string) string) {
-	query(`CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int); INSERT INTO eval_admission VALUES(true,0,NULL,NULL)`)
+	query(`CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
 }
 func supervisedHandoff(t *testing.T, ctx context.Context, addr string, query func(string) string, cluster func(string), work func(*supervisor, int)) {
 	admissionTable(query)
@@ -105,7 +105,7 @@ func supervisedHandoff(t *testing.T, ctx context.Context, addr string, query fun
 	// stranded admission after joining its owner and checking the exact epoch.
 	reset := func(epoch string, prior string) {
 		require.Equal(t, prior, query(state))
-		require.Equal(t, epoch, query(`UPDATE eval_admission SET owner=NULL,backend=NULL WHERE epoch=`+epoch+` AND owner IS NOT NULL AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch`))
+		require.Equal(t, epoch, query(`UPDATE eval_admission SET owner=NULL,backend=NULL WHERE epoch=`+epoch+` AND NOT child_pending AND owner IS NOT NULL AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch`))
 		t.Logf("explicit reset after join epoch=%s", epoch)
 	}
 	first := query(state)
