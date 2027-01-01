@@ -12,3 +12,8 @@ for source,destination in [('go','rust'),('rust','go')]:
     assert len(digest) == 64 and not (arm/('.'+source+'-cursor')).exists()
     assert json.loads((folder/'consumed.json').read_text()) == {'frontend':destination,'digest':digest}
     print(source, 'continuation consumed by', destination, 'with exact original history')
+
+expected_history = {'gggr': 'go', 'grgr': 'rust'}[arm.name]
+assert before['history']['impl'] == expected_history and before['matching']['impl'] == 'go'
+assert before['history']['path'] == before['worker' if expected_history == 'rust' else 'frontend']['path']
+print('stable History', expected_history, before['history']['pid'], 'both token directions verified')

@@ -58,3 +58,7 @@ func resumeOriginal(ctx context.Context,c client.Client,ns,dir string,fixture ma
 '''
 with (Path('producer/evals') / main).open('a') as target:
     target.write(helper)
+
+# The pinned producer otherwise permits only the original Worker comparison.
+if os.environ.get('HISTORY_ARM') == 'grgr':
+    edit(launcher, 'arm != "gggg" && arm != "gggr"', 'arm != "grgr"')
