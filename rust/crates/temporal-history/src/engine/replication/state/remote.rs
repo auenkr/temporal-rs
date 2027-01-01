@@ -4468,7 +4468,6 @@ mod tests {
                 TimerFiredEventAttributes {
                     timer_id: id.into(),
                     started_event_id: started,
-                    ..Default::default()
                 },
             );
             let schedule = event(10, WorkflowTaskScheduledEventAttributes::default());
