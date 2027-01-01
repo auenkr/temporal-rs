@@ -1,5 +1,6 @@
 //! Worker lifecycle and batching. History owns retry scheduling. In particular,
-//! never replay the successful items of a partially failed bulk here.
+//! never replay the successful items of a partially failed bulk here. A bulk that
+//! was not delivered at all is kept, though, and goes out with the next one.
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
@@ -15,8 +16,17 @@ use super::{Acknowledgement, BulkRequest, BulkResponse, PendingWrites};
 
 #[async_trait]
 pub trait BulkTransport: Send + Sync + 'static {
-    /// Return None for a failed call. Item failures belong in the response.
-    async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse>;
+    /// Item failures belong in the response.
+    async fn submit(&self, batch: &[BulkRequest]) -> Result<BulkResponse, BulkFailure>;
+}
+
+/// The failure of a whole call, after its retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkFailure {
+    /// The store may not have seen the bulk. It is sent again with the next one.
+    Undelivered,
+    /// The store will never take this bulk. Go sends it again too, and so blocks its worker.
+    Refused,
 }
 
 #[derive(Clone, Copy)]
@@ -214,9 +224,16 @@ async fn worker(
         }
         if !batch.is_empty() {
             let response = transport.submit(&batch).await;
-            pending.lock().await.complete(&batch, response.as_ref());
-            batch.clear();
-            bytes = 0;
+            pending
+                .lock()
+                .await
+                .complete(&batch, response.as_ref().ok());
+            // As in Go, an undelivered write still reaches the store that was selected for it,
+            // even if its task has finished in another writing mode by then.
+            if !matches!(response, Err(BulkFailure::Undelivered)) {
+                batch.clear();
+                bytes = 0;
+            }
         }
         if let Some(tx) = barrier {
             let _ = tx.send(());
@@ -224,5 +241,84 @@ async fn worker(
         if closing {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// Fails the first calls and records the documents of each.
+    struct Outage {
+        failures: Mutex<VecDeque<BulkFailure>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BulkTransport for Outage {
+        async fn submit(&self, batch: &[BulkRequest]) -> Result<BulkResponse, BulkFailure> {
+            let ids: Vec<_> = batch.iter().map(|r| r.id.as_str()).collect();
+            self.calls.lock().await.push(ids.join(","));
+            if let Some(failure) = self.failures.lock().await.pop_front() {
+                return Err(failure);
+            }
+            let items: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"delete": {"_id": id, "status": 200}}))
+                .collect();
+            Ok(serde_json::from_value(json!({"items": items})).unwrap())
+        }
+    }
+
+    async fn calls_after(failures: &[BulkFailure]) -> Vec<String> {
+        let outage = Arc::new(Outage {
+            failures: Mutex::new(failures.iter().copied().collect()),
+            calls: Mutex::default(),
+        });
+        let processor = BulkProcessor::new(
+            ProcessorConfig {
+                workers: NonZeroUsize::MIN,
+                actions: None,
+                bytes: None,
+                interval: Duration::ZERO,
+            },
+            outage.clone(),
+        );
+        processor.start().await;
+        for (i, id) in ["first", "second", "third"].into_iter().enumerate() {
+            let request = BulkRequest {
+                index: "index".into(),
+                id: id.into(),
+                version: 1,
+                acknowledgement_key: id.into(),
+                document: None,
+            };
+            let waiter = processor.add(request).await.unwrap();
+            processor.flush().await.unwrap();
+            let result = waiter.wait(Duration::from_secs(5).into()).await;
+            // The task hears of the failure at once, and retries on its own.
+            assert_eq!(result.is_err(), i < failures.len(), "{id}");
+        }
+        processor.stop().await.unwrap();
+        let calls = outage.calls.lock().await.clone();
+        calls
+    }
+
+    #[tokio::test]
+    async fn undelivered_writes_go_out_with_the_next_bulk() {
+        let calls = calls_after(&[BulkFailure::Undelivered; 2]).await;
+        assert_eq!(calls, ["first", "first,second", "first,second,third"]);
+        let calls = calls_after(&[BulkFailure::Undelivered]).await;
+        assert_eq!(calls, ["first", "first,second", "third"]);
+    }
+
+    #[tokio::test]
+    async fn refused_writes_do_not_block_the_worker() {
+        let calls = calls_after(&[BulkFailure::Refused]).await;
+        assert_eq!(calls, ["first", "second", "third"]);
     }
 }

@@ -20,7 +20,7 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_searchattribute::TypeMap;
 
-use super::{BulkRequest, BulkResponse, BulkTransport};
+use super::{BulkFailure, BulkRequest, BulkResponse, BulkTransport};
 
 impl BulkRequest {
     /// The v7 client uses an optional pointer for index versions and omits
@@ -119,7 +119,8 @@ impl HttpBulkTransport {
         self
     }
 
-    async fn call(&self, body: &[u8]) -> Option<BulkResponse> {
+    async fn call(&self, body: &[u8]) -> Result<BulkResponse, BulkFailure> {
+        use BulkFailure::{Refused, Undelivered};
         let mut attempt = 1;
         let mut previous = None;
         loop {
@@ -140,15 +141,20 @@ impl HttpBulkTransport {
             }
             match request.send().await {
                 Ok(response) => {
-                    if !response.status().is_success() {
-                        return None;
+                    let status = response.status();
+                    if !status.is_success() {
+                        return Err(match status {
+                            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Refused,
+                            _ => Undelivered,
+                        });
                     }
-                    return serde_json::from_slice(&response.bytes().await.ok()?).ok();
+                    let bytes = response.bytes().await.map_err(|_| Undelivered)?;
+                    return serde_json::from_slice(&bytes).map_err(|_| Undelivered);
                 }
-                Err(e) if e.is_timeout() || e.is_builder() => return None,
+                Err(e) if e.is_timeout() || e.is_builder() => return Err(Undelivered),
                 Err(_) => {
                     // Temporal's v7 HTTP client has a separate connection retrier.
-                    let delay = backoff(128, 513, attempt)?;
+                    let delay = backoff(128, 513, attempt).ok_or(Undelivered)?;
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
@@ -167,9 +173,9 @@ fn backoff(initial: u64, ceiling: u64, attempt: u32) -> Option<Duration> {
 
 #[async_trait]
 impl BulkTransport for HttpBulkTransport {
-    async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
+    async fn submit(&self, batch: &[BulkRequest]) -> Result<BulkResponse, BulkFailure> {
         if batch.is_empty() {
-            return None;
+            return Err(BulkFailure::Refused);
         }
         let mut body = batch
             .iter()
@@ -177,16 +183,20 @@ impl BulkTransport for HttpBulkTransport {
             .collect::<Vec<_>>();
         if self.gzip {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(&body).ok()?;
-            body = encoder.finish().ok()?;
+            // Writes to memory do not fail.
+            encoder
+                .write_all(&body)
+                .map_err(|_| BulkFailure::Refused)?;
+            body = encoder.finish().map_err(|_| BulkFailure::Refused)?;
         }
         let mut attempt = 1;
         loop {
-            if let Some(response) = self.call(&body).await {
+            let failure = match self.call(&body).await {
                 // Even errors:true is a completed bulk. History retries failed items.
-                return Some(response);
-            }
-            let delay = backoff(200, 10_000, attempt)?;
+                Ok(response) => return Ok(response),
+                Err(failure) => failure,
+            };
+            let delay = backoff(200, 10_000, attempt).ok_or(failure)?;
             tokio::time::sleep(delay).await;
             attempt += 1;
         }
