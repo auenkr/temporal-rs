@@ -400,3 +400,46 @@ exact receipt and single history event checks. Four initial polls returned
 empty together through the Go child replacing a Rust root and recovered on
 retry. No Rust runtime divergence was confirmed. All observed task rows used
 the default priority store. Fair-queue deletion remains untested here.
+
+### Fair PostgreSQL cleanup with three keys, January 1, 2027
+
+[Focused run 53063653036](https://github.com/auenkr/temporal-rs/actions/runs/53063653036)
+passed on `368826b03563edf7a61897a97b10c1281a53bc94` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_fair_cleanup`
+for one isolated cleanup trial per pairing. This selects the existing root
+replacement harness with poll metrics, a single write partition and fairness
+enabled in the disposable cluster. Checkpoint and deletion cadence and the
+five-second RPC limit are unchanged. Only private test queues are inspected.
+
+Cycle 24 initial and five refill workflows through equal-weight keys amber,
+blue and cyan. Compare the actual PostgreSQL `tasks_v2` pass and ID with
+each serialized `AllocatedTaskInfo`, verify each workflow's assigned key,
+reject priority rows and track the original payload through every snapshot.
+Pinned Go `service/matching/fair_level.go` compares pass first and task ID
+second. A missing completed row must lie below every retained level. Pending
+rows must remain intact, and a deleted prefix cannot reappear. Fair polling
+can interleave the refill with older work. Physical survival and delivery
+are checked separately. A retained row can already have been delivered.
+
+All four pairings showed 24 original rows plus all five refill rows at
+refill. After the next four receipts the deleted prefix ended at (7000, 21).
+Three original rows and all five refill rows remained, with (8000, 22) the
+lowest pending level. All eight rows still existed with one pending task.
+The final receipt after the second 16-second pause left both stores empty.
+The persisted `task_queues_v2` subqueue-zero `FairAckLevel` remained (0, 0)
+at refill and matched the greatest allocated level at stop and restart.
+
+| Surviving child | Root transition | Final (pass, task ID) | Histories verified |
+| --- | --- | --- | ---: |
+| Go | Go → Go | (8000, 200005) | 29 |
+| Rust | Go → Rust | (8000, 100005) | 29 |
+| Go | Rust → Go | (8000, 200005) | 29 |
+| Rust | Rust → Go | (8000, 200005) | 29 |
+
+Both Go-child handovers returned four empty first polls and recovered on
+retry. Every workflow matched its run, token, attempt and started event,
+with one schedule, start, task completion and workflow completion. All four
+restarted roots returned empty and reported zero backlog and drained readers.
+No Rust divergence was confirmed. This covers sequential graceful changes,
+one sample per pairing and equal weights. Unequal weights, store migration,
+other persistence engines and abrupt failure remain outside this result.

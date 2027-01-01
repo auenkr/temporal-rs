@@ -112,7 +112,10 @@ change is justified by the incomplete comparison.
   children needed first-wave retries, including both Go-only controls.
   A separate PostgreSQL refill test verified all 116 receipts, preservation
   of new tasks during range deletion, zero physical rows and durable final
-  acknowledgements after restart across all four pairings. Abrupt process loss and
+  acknowledgements after restart across all four pairings. The fair-store
+  comparison verified another 116 workflows across three keys, contiguous
+  deletion by pass and task ID, and durable fair acknowledgements.
+  Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
