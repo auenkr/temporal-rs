@@ -37,7 +37,7 @@ pub(super) async fn receipt(
         || info.namespace_id != target.namespace_id
         || info.workflow_id != target.workflow_id
         || info.base_execution_info.is_some()
-        || !(3..=65).contains(&state.next_event_id)
+        || !(3..=1025).contains(&state.next_event_id)
     {
         return Err(invalid());
     }
@@ -47,26 +47,52 @@ pub(super) async fn receipt(
     if histories.histories.len() != 1 || tip.event_id != state.next_event_id - 1 {
         return Err(invalid());
     }
-    let page = manager.read_history_branch(&ReadHistoryBranchRequest {
+    let mut read = ReadHistoryBranchRequest {
         shard_id,
         branch_token: branch.branch_token.to_vec(),
         min_event_id: 1,
         max_event_id: state.next_event_id,
-        page_size: 64,
+        page_size: 16,
         next_page_token: Vec::new(),
-    }).await?;
-    let events = page.history_events;
-    if !page.next_page_token.is_empty() || events.len() as i64 != tip.event_id {
-        return Err(invalid());
-    }
-    for (index, event) in events.iter().enumerate() {
-        if event.event_id != index as i64 + 1
-            || event.version != version_history::event_version(branch, event.event_id)?
-        {
+    };
+    let mut remaining = 8 * 1024 * 1024usize;
+    let mut pages = 0;
+    let mut next = 1;
+    let mut first = None;
+    let mut last = None;
+    loop {
+        if pages >= 65 {
             return Err(invalid());
         }
+        let page = manager.read_history_branch(&read).await?;
+        pages += 1;
+        remaining = remaining.checked_sub(page.size).ok_or_else(invalid)?;
+        let empty = page.history_events.is_empty();
+        for event in page.history_events {
+            if event.event_id != next || next > tip.event_id
+                || event.version != version_history::event_version(branch, next)?
+            {
+                return Err(invalid());
+            }
+            if next == 1 {
+                first = event.attributes;
+            } else if next == tip.event_id {
+                last = Some(event);
+            }
+            next += 1;
+        }
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        if empty || page.next_page_token == read.next_page_token {
+            return Err(invalid());
+        }
+        read.next_page_token = page.next_page_token;
     }
-    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = events[0].attributes.as_ref() else {
+    if next != state.next_event_id {
+        return Err(invalid());
+    }
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = first else {
         return Err(invalid());
     };
     let registration = temporal_chasm::nexus::generate_callback(reference.serialize(), action, true);
@@ -76,7 +102,7 @@ pub(super) async fn receipt(
     {
         return Err(invalid());
     }
-    let close = events.last().ok_or_else(invalid)?;
+    let close = last.ok_or_else(invalid)?;
     let Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) = close.attributes.as_ref() else {
         return Err(invalid());
     };
@@ -84,7 +110,7 @@ pub(super) async fn receipt(
         return Err(invalid());
     }
     let payload = completed.result.as_ref().and_then(|result| result.payloads.first());
-    eprintln!("scheduler history receipt {action} {} {shard_id} {}", target.run_id, close.event_id);
+    eprintln!("scheduler history receipt {action} {} {shard_id} {} {pages}", target.run_id, close.event_id);
     Ok(ChasmNexusCompletion {
         request_id: action.to_owned(),
         close_time: close.event_time,

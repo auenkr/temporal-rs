@@ -136,7 +136,7 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
       if [[ ${SCHEDULER_CLAIM_COMMITTED:-} == 1 ]]; then
         grep -rh '^scheduler history receipt ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-history-receipt.txt" |
-          awk '{ if (NF != 7 || $6 <= 0 || $7 <= 1) bad=1; receipts[$4,$5,$6,$7]++ }
+          awk -v expected="$SCHEDULER_RECEIPT_EVENTS" '{ if (NF != 8 || $6 <= 0 || $7 != expected || $8 < 2 || $8 > 65) bad=1; receipts[$4,$5,$6,$7]++ }
                END { exit (bad || NR < 7 || length(receipts) != 1) }'
         grep -rh '^scheduler lease ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-lease.txt" |
           awk '$3 == "race" && $4 != $5 { race++; runs[$6]++ }

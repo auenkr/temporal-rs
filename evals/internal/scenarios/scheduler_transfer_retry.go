@@ -412,7 +412,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	if err := checkTimerRegistration(ctx, env, ref, previous, &saved); err != nil {
 		return nil, err
 	}
-	for _, owner := range []string{original, cluster.Go} {
+	for index, owner := range []string{original, cluster.Go} {
 		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
 			if err := replayTimerRegistration(ctx, env, id, seed.State.SchedulerState.Schedule.Action.GetStartWorkflow(), previous, saved, owner == cluster.Rust); err != nil {
 				return err
@@ -421,6 +421,17 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				return err
 			}
 			fmt.Printf("scheduler durable replay owner=%s sourceShard=%s targetShard=%s target=%s\n", owner, shards[0], shards[1], target)
+			if index == 1 && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
+				events, err := strconv.Atoi(os.Getenv("SCHEDULER_RECEIPT_EVENTS"))
+				if err != nil || (events != 64 && events != 65) {
+					return fmt.Errorf("invalid receipt history length %d", events)
+				}
+				for signal := 0; signal < events-5; signal++ {
+					if err := env.Client.SignalWorkflow(ctx, previous.WorkflowId, target, "receipt-boundary", signal); err != nil {
+						return fmt.Errorf("receipt signal %d: %w", signal, err)
+					}
+				}
+			}
 			return singleSchedulerTarget(ctx, ns, id)
 		})
 		if err != nil {

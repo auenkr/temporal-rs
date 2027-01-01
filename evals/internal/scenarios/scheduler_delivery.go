@@ -659,6 +659,33 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return err
 			}
 			if phase == len(owners)-1 {
+				if os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
+					iter := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, start.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					var count, signals, completions int
+					for iter.HasNext() {
+						event, err := iter.Next()
+						if err != nil {
+							return err
+						}
+						count++
+						if event.EventId != int64(count) {
+							return fmt.Errorf("history gap at %d: %d", count, event.EventId)
+						}
+						if event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() == "receipt-boundary" {
+							signals++
+						}
+						if result := event.GetWorkflowExecutionCompletedEventAttributes(); result != nil {
+							completions++
+							if len(result.GetResult().GetPayloads()) != 1 || !proto.Equal(result.Result.Payloads[0], want) || !proto.Equal(event.EventTime, finished.Completed.CloseTime) {
+								return fmt.Errorf("receipt differs from terminal event %d", count)
+							}
+						}
+					}
+					if fmt.Sprint(count) != os.Getenv("SCHEDULER_RECEIPT_EVENTS") || signals != count-5 || completions != 1 {
+						return fmt.Errorf("unexpected receipt events=%d signals=%d completions=%d", count, signals, completions)
+					}
+					fmt.Printf("scheduler receipt original=%s events=%d signals=%d completions=%d\n", original, count, signals, completions)
+				}
 				if due {
 					if err := checkDue(finished); err != nil {
 						return err
