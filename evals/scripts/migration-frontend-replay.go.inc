@@ -312,13 +312,17 @@ func TestMigrationHistoryReplay(t *testing.T) {
 				require.Equal(t, target.BusinessID, start.GetWorkflowId())
 				require.Equal(t, target.RunID, start.GetOriginalExecutionRunId())
 				require.Equal(t, "MigrationSeed", start.GetWorkflowType().GetName())
-				end := events[len(events)-1].GetWorkflowExecutionTerminatedEventAttributes()
-				require.Equal(t, "migration fixture", end.GetReason())
+				if os.Getenv("MIGRATION_COMPLETED") == "true" {
+					require.NotNil(t, events[len(events)-1].GetWorkflowExecutionCompletedEventAttributes())
+				} else {
+					end := events[len(events)-1].GetWorkflowExecutionTerminatedEventAttributes()
+					require.Equal(t, "migration fixture", end.GetReason())
+				}
 				if os.Getenv("MIGRATION_HISTORY") == "true" {
 					data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&historypb.History{Events: events})
 					require.NoError(t, err)
 					path := filepath.Join(dir, "go-control-"+target.RunID+".pb")
-					if os.Getenv("MIGRATION_REVERSE") == "true" {
+					if os.Getenv("MIGRATION_REVERSE") == "true" || os.Getenv("MIGRATION_COMPLETED") == "true" {
 						original, err := os.ReadFile(filepath.Join(dir, "rust-writer-"+target.RunID+".pb"))
 						require.NoError(t, err)
 						require.Equal(t, original, data, "Rust writer history changed for %s", target.RunID)
@@ -346,4 +350,107 @@ type retryObservation struct {
 	Attempt        int32
 	Cursor         []byte
 	Result         *listWorkflowsResponse
+}
+
+func completedMigrationSeed(ctx workflow.Context, input []byte) ([]byte, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 15 * time.Second,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	var result []byte
+	if err := workflow.ExecuteActivity(ctx, "TransformSeed", append([]byte("activity:"), input...)).Get(ctx, &result); err != nil {
+		return nil, err
+	}
+	return append([]byte("completed:"), result...), nil
+}
+
+func TestCompletedMigrationSeeds(t *testing.T) {
+	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	require.Equal(t, "true", os.Getenv("MIGRATION_COMPLETED"))
+	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
+	require.Equal(t, "temporal_visibility_business_ids", os.Getenv("VISIBILITY_DBNAME"))
+	ns, writer, dir := os.Getenv("SEED_NAMESPACE"), os.Getenv("SEED_WRITER"), os.Getenv("LIST_CAPTURE_DIR")
+	require.Regexp(t, `^evals-migration-[0-9a-f-]{36}$`, ns)
+	require.Contains(t, []string{"go", "rust"}, writer)
+	require.NotEmpty(t, dir)
+	kind, ids := "ExcludedSeed", []int{6}
+	if writer == "rust" {
+		kind, ids = "MigrationSeed", []int{5, 1, 4, 2, 0, 3}
+	}
+	queue := ns + "-completed-" + writer
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	cli, err := client.DialContext(ctx, client.Options{HostPort: "127.0.0.1:7233", Namespace: ns, Identity: queue})
+	require.NoError(t, err)
+	defer cli.Close()
+	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true})
+	w.RegisterWorkflowWithOptions(completedMigrationSeed, workflow.RegisterOptions{Name: kind})
+	w.RegisterActivityWithOptions(func(input []byte) ([]byte, error) {
+		return append([]byte("result:"), input...), nil
+	}, activity.RegisterOptions{Name: "TransformSeed"})
+	require.NoError(t, w.Start())
+	defer w.Stop()
+	runs := map[string]string{}
+	input := []byte("seed\x00\xff" + ns)
+	for _, n := range ids {
+		id := fmt.Sprintf("migration-%d", n)
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 2 * time.Minute}, kind, input)
+		require.NoError(t, err)
+		var result []byte
+		require.NoError(t, run.Get(ctx, &result))
+		require.Equal(t, append([]byte("completed:result:activity:"), input...), result)
+		runs[id] = run.GetRunID()
+		it := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var h historypb.History
+		var types []enums.EventType
+		for it.HasNext() {
+			e, err := it.Next()
+			require.NoError(t, err)
+			h.Events = append(h.Events, e)
+			types = append(types, e.EventType)
+		}
+		e := h.Events
+		require.Len(t, e, 11)
+		start := e[0].GetWorkflowExecutionStartedEventAttributes()
+		require.Equal(t, id, start.GetWorkflowId())
+		require.Equal(t, run.GetRunID(), start.GetOriginalExecutionRunId())
+		require.Equal(t, kind, start.GetWorkflowType().GetName())
+		require.Equal(t, queue, start.GetTaskQueue().GetName())
+		scheduled := e[4].GetActivityTaskScheduledEventAttributes()
+		require.Equal(t, "TransformSeed", scheduled.GetActivityType().GetName())
+		require.Equal(t, queue, scheduled.GetTaskQueue().GetName())
+		started := e[5].GetActivityTaskStartedEventAttributes()
+		require.Equal(t, e[4].EventId, started.GetScheduledEventId())
+		require.EqualValues(t, 1, started.GetAttempt())
+		done := e[6].GetActivityTaskCompletedEventAttributes()
+		require.Equal(t, e[4].EventId, done.GetScheduledEventId())
+		require.Equal(t, e[5].EventId, done.GetStartedEventId())
+		completed := e[10].GetWorkflowExecutionCompletedEventAttributes()
+		// Compare the event sequence and encoded payloads, excluding per-run IDs and times.
+		semantic := []any{types, scheduled.GetActivityId(), start.GetInput(), scheduled.GetInput(), done.GetResult(), completed.GetResult()}
+		for i, prefix := range []string{"", "activity:", "result:activity:", "completed:result:activity:"} {
+			want, err := converter.GetDefaultDataConverter().ToPayloads(append([]byte(prefix), input...))
+			require.NoError(t, err)
+			require.True(t, proto.Equal(want, semantic[i+2].(proto.Message)), "payload %d", i)
+		}
+		data, err := json.Marshal(semantic)
+		require.NoError(t, err)
+		path := filepath.Join(dir, "go-completed-control.json")
+		if writer == "go" {
+			require.NoError(t, os.WriteFile(path, data, 0600))
+		} else {
+			control, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.JSONEq(t, string(control), string(data))
+			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&h)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "rust-writer-"+run.GetRunID()+".pb"), raw, 0600))
+		}
+		t.Logf("Migration completed writer verified writer=%s id=%s run=%s events=%d", writer, id, run.GetRunID(), len(e))
+	}
+	if writer == "rust" {
+		data, err := json.Marshal(runs)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "completed.json"), data, 0600))
+	}
 }
