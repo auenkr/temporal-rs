@@ -648,3 +648,39 @@ All 1,096 workflows had one validated receipt and exact history counts.
 Final acknowledgements survived restart, both task stores emptied, and
 all eight direct restart polls were empty with zero backlog. No production
 change was indicated.
+
+## Distinct weighted victims during bounded replenishment, 2027-01-01
+
+`matching_cold_stream` extends the real-workflow cold-key comparison. It
+keeps the private fair queue, default checkpoint and deletion intervals,
+four pollers, strict receipt checks and same-trial Go control. Trial one
+places `tie-000` first at weight 2. Trial two rotates the starting key to
+`tie-037` and places `tie-036` last among the 100 initial keys at weight 4.
+SQL barriers and task IDs verify those positions. The other 99 keys have
+weight 1. Pinned Go `fair_task_writer.go` computes the stride from weight,
+so the unique minima are 500 and 250. A promotion at pass 2000 must evict
+that minimum. Both checkpoints must omit the intended victim. After 20
+receipts the returning key uses the completed pass floor of 1000, following
+`counter/map.go` and `counter/hybrid.go`.
+
+One more real hot workflow is submitted after every four receipts from 24
+through 116 inclusive. Each of the 24 writes must be visible in SQL before
+the next wave, with an increasing ID and a 2000 pass increment. Both probes
+must arrive after the first addition and by receipt 116, before the final
+addition. The earlier hot backlog and Go-relative bounds still apply. This
+is bounded, wave-paced replenishment without an asynchronous producer or
+instrumented counter traffic. It tests continued arrivals during drain,
+not an indefinitely overloaded queue.
+
+[Actions 53084577107](https://github.com/auenkr/temporal-rs/actions/runs/53084577107)
+passed on `d8b504a93` against Go `6f1263af4e13f70502187053004d4680d582e043`.
+Go → Go, Go → Rust, Rust → Go and Rust → Rust each evicted `tie-000`
+in trial one and `tie-036` in trial two. All eight queues delivered the
+returning and fresh probes at positions 101 and 102 respectively, both at
+pass 1000 with 54 hot tasks outstanding. Twenty additions had persisted
+and four more followed. All 192 replenishments passed the SQL checks,
+ending at pass 116000 on every queue. Each queue drained 58 hot workflows
+among 161 total. All 1,288 real workflows passed exact receipt and history
+checks. Both SQL task tables emptied, the final acknowledgement survived
+restart and all eight restart polls were empty with zero backlog. No Rust
+fix was indicated. Each insertion order was tested once per pairing.

@@ -145,3 +145,13 @@ hot receipts outstanding. Exact delivery, SQL cleanup and restart checks passed.
 The [cold-key experiment](matching-poll-metrics.md#cold-and-returning-keys-under-a-hot-backlog-2027-01-01)
 covers finite backlog and one observed eviction victim. It leaves continuous
 arrivals and abrupt sticky retirement open.
+
+### Weighted eviction under replenishment, 2027-01-01
+
+[Actions 53084577107](https://github.com/auenkr/temporal-rs/actions/runs/53084577107)
+covered two distinct weighted victims across all four graceful transitions.
+Both probes matched Go at positions 101 and 102 before replenishment ended.
+All 1,288 workflows passed exact receipt, history, cleanup and restart checks.
+The [replenishment experiment](matching-poll-metrics.md#distinct-weighted-victims-during-bounded-replenishment-2027-01-01)
+adds one workflow per four receipts for 24 waves. Sustained overload and
+abrupt sticky retirement remain unverified.
