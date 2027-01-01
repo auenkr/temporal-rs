@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -380,16 +382,50 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	queue := ns + "-completed-" + writer
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
-	cli, err := client.DialContext(ctx, client.Options{HostPort: "127.0.0.1:7233", Namespace: ns, Identity: queue})
+	var mu sync.Mutex
+	deliveries := map[string]int{}
+	record := func(key string) {
+		mu.Lock()
+		defer mu.Unlock()
+		deliveries[key]++
+	}
+	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns, Identity: queue}
+	matching := os.Getenv("MIGRATION_MATCHING") == "true"
+	if matching {
+		observe := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
+			if err := invoke(ctx, method, req, reply, cc, options...); err != nil {
+				return err
+			}
+			switch task := reply.(type) {
+			case *wf.PollWorkflowTaskQueueResponse:
+				if len(task.TaskToken) > 0 {
+					record(fmt.Sprintf("workflow/%s/%d", task.GetWorkflowExecution().GetRunId(), task.StartedEventId))
+				}
+			case *wf.PollActivityTaskQueueResponse:
+				if len(task.TaskToken) > 0 {
+					record("activity/" + task.GetWorkflowExecution().GetRunId() + "/" + task.ActivityId)
+				}
+			}
+			return nil
+		}
+		opts.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithChainUnaryInterceptor(observe)}
+	}
+	cli, err := client.DialContext(ctx, opts)
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true})
 	w.RegisterWorkflowWithOptions(completedMigrationSeed, workflow.RegisterOptions{Name: kind})
-	w.RegisterActivityWithOptions(func(input []byte) ([]byte, error) {
+	w.RegisterActivityWithOptions(func(ctx context.Context, input []byte) ([]byte, error) {
+		if matching {
+			info := activity.GetInfo(ctx)
+			record("execute/" + info.WorkflowExecution.RunID + "/" + info.ActivityID)
+		}
 		return append([]byte("result:"), input...), nil
 	}, activity.RegisterOptions{Name: "TransformSeed"})
 	require.NoError(t, w.Start())
-	defer w.Stop()
+	stop := sync.OnceFunc(w.Stop)
+	defer stop()
+	wantDeliveries := map[string]int{}
 	runs := map[string]string{}
 	input := []byte("seed\x00\xff" + ns)
 	for _, n := range ids {
@@ -426,6 +462,13 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		require.Equal(t, e[4].EventId, done.GetScheduledEventId())
 		require.Equal(t, e[5].EventId, done.GetStartedEventId())
 		completed := e[10].GetWorkflowExecutionCompletedEventAttributes()
+		for _, index := range []int{2, 8} {
+			require.NotNil(t, e[index].GetWorkflowTaskStartedEventAttributes())
+			wantDeliveries[fmt.Sprintf("workflow/%s/%d", run.GetRunID(), e[index].EventId)] = 1
+		}
+		for _, key := range []string{"activity/", "execute/"} {
+			wantDeliveries[key+run.GetRunID()+"/"+scheduled.GetActivityId()] = 1
+		}
 		// Compare the event sequence and encoded payloads, excluding per-run IDs and times.
 		semantic := []any{types, scheduled.GetActivityId(), start.GetInput(), scheduled.GetInput(), done.GetResult(), completed.GetResult()}
 		for i, prefix := range []string{"", "activity:", "result:activity:", "completed:result:activity:"} {
@@ -447,6 +490,13 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "rust-writer-"+run.GetRunID()+".pb"), raw, 0600))
 		}
 		t.Logf("Migration completed writer verified writer=%s id=%s run=%s events=%d", writer, id, run.GetRunID(), len(e))
+	}
+	stop()
+	if matching {
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, wantDeliveries, deliveries)
+		t.Logf("Migration deliveries verified writer=%s workflow_tasks=%d activity_tasks=%d executions=%d", writer, 2*len(ids), len(ids), len(ids))
 	}
 	if writer == "rust" {
 		data, err := json.Marshal(runs)

@@ -49,6 +49,9 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			roles := []string{"frontend"}
 			if os.Getenv("MIGRATION_HISTORY") == "true" {
 				roles = []string{"history", "frontend"}
+				if os.Getenv("MIGRATION_MATCHING") == "true" {
+					roles = []string{"matching", "history", "frontend"}
+				}
 				if impl == cluster.Go {
 					slices.Reverse(roles)
 				}
@@ -58,6 +61,8 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 				swap := c.SwapNamespaceFrontend
 				if role == "history" {
 					swap = c.SwapHistory
+				} else if role == "matching" {
+					swap = c.SwapMatching
 				}
 				if err := swap(ctx, impl); err != nil {
 					return fmt.Errorf("migration %s to %s: %w", role, impl, err)
@@ -512,8 +517,18 @@ func completedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string,
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	matching := os.Getenv("MIGRATION_MATCHING") == "true"
+	roles := []string{"frontend", "history"}
+	if matching {
+		roles = append(roles, "matching")
+	}
 	for _, writer := range []string{cluster.Go, cluster.Rust} {
 		if writer == cluster.Rust {
+			if matching {
+				if err := c.SwapMatching(ctx, cluster.Rust); err != nil {
+					return err
+				}
+			}
 			if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
 				return err
 			}
@@ -530,13 +545,13 @@ func completedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string,
 		if err != nil {
 			return err
 		}
-		for _, role := range []string{"frontend", "history"} {
+		for _, role := range roles {
 			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pids[role]))
 			if err != nil || !os.SameFile(want, actual) {
 				return fmt.Errorf("unexpected %s %s pid %d", writer, role, pids[role])
 			}
 		}
-		fmt.Printf("Migration completed seed writer=%s frontend=%d history=%d\n", writer, pids["frontend"], pids["history"])
+		fmt.Printf("Migration completed seed writer=%s frontend=%d history=%d matching=%d\n", writer, pids["frontend"], pids["history"], pids["matching"])
 		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
 		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+writer)
 		out, err := cmd.CombinedOutput()
@@ -550,6 +565,11 @@ func completedMigrationSeeds(ctx context.Context, c *cluster.Cluster, ns string,
 	}
 	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
 		return err
+	}
+	if matching {
+		if err := c.SwapMatching(ctx, cluster.Go); err != nil {
+			return err
+		}
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "completed.json"))
 	if err != nil {
