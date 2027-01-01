@@ -455,3 +455,92 @@ the final history. The 11-event sequence, activity ID and four encoded
 payloads matched each backend's Go crash control. No Rust discrepancy
 surfaced. This tests isolated process loss on private queues with the SQL
 server running and no external activity side effects.
+
+## Controlled SQL restart between History owners
+
+At `62d4980a3`, dispatch `migration_mysql_restart_crash_loss_heartbeat_inflight`
+and `migration_postgres_restart_crash_loss_heartbeat_inflight` sequentially.
+After heartbeat confirmation, SDK worker loss and History reaping, the probe
+restarts the current job's SQL service by full container ID. It checks the
+image and published port, a changed start time and a successful membership
+read before launching replacement History. The database container and its
+storage are reused. Other migration selectors keep their original behavior.
+
+| Backend | Actions | History PIDs Go → Go → Rust → Go | Fixed Go Frontend / Matching / Worker |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53070851754](https://github.com/auenkr/temporal-rs/actions/runs/53070851754) | 6488 → 6918 → 7476 → 8020 | 6489 / 6477 / 6490 |
+| PostgreSQL 17.5 | [53071556979](https://github.com/auenkr/temporal-rs/actions/runs/53071556979) | 6768 → 7120 → 7710 → 8286 | 6769 / 6752 / 6770 |
+
+Each of six restarts preserved all three companion host IDs. Each role
+advanced its SQL cluster_membership heartbeat beyond the first post-restart
+read, confirming fresh writes from the surviving services. Attempt one had
+no completion. Attempt two received the original heartbeat progress after
+the heartbeat timeout and completed once. Each original five-event prefix
+survived unchanged. All final 11-event sequences and four binary payloads
+matched the backend's Go control. No Rust discrepancy surfaced. This covers
+controlled database restart with retained storage, excluding power loss,
+volume replacement and failover to another SQL host.
+
+## Live History reconnect after controlled SQL restart
+
+At `a6e3743cc`, dispatch `migration_mysql_live_loss_heartbeat_inflight` and
+`migration_postgres_live_loss_heartbeat_inflight` sequentially. Each job
+runs a Go control and then switches History once to Rust between cases.
+Each owner stays live from workflow creation through SDK worker loss,
+restart of the same SQL container, retry and completion of a fresh workflow.
+The driver checks the Linux History PID and process start ticks before loss,
+after recovery and after fresh work. Go Frontend, Matching and server Worker
+keep their PIDs and write fresh membership heartbeats under the same host IDs.
+
+| Backend | Actions | Go History PID / start ticks | Rust History PID / start ticks |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53072552919](https://github.com/auenkr/temporal-rs/actions/runs/53072552919) | 6330 / 75508 | 6978 / 79312 |
+| PostgreSQL 17.5 | [53073273221](https://github.com/auenkr/temporal-rs/actions/runs/53073273221) | 7328 / 25841 | 8055 / 29664 |
+
+All four cases retained the pending activity's identity, timestamps and
+binary heartbeat progress. After heartbeat expiry the SDK received that
+progress on attempt two and completed once. The five-event prefix survived
+unchanged. Both retry and fresh runs matched their respective Go controls
+for 11 event types, activity ID and four binary payloads. After a distinct
+new workflow completed, a new SDK process reread the recovered run's full
+History and verified protobuf equality with the saved completion snapshot.
+No Rust discrepancy surfaced. The restart retained database storage and
+used private queues. These checks establish continued reads and writes,
+without measuring transient connection errors or testing database failover.
+
+## Bounded starts through SQL downtime with live History
+
+At `9a2a01eb4`, focused [MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53074498233)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53075385225)
+passed against pinned Go `6f1263af4`. Use `migration_mysql_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_starts_live_loss_heartbeat_inflight` in Persistence.
+Each case keeps History alive and uses Go Frontend, Matching and Worker.
+Only the private runner SQL container stops and starts with its storage intact.
+
+Two starts followed confirmed container exit. A third raced the start command.
+All three were retried in order once SQL membership was readable. Each call
+had an 800 ms budget with gRPC retry disabled. The table gives client status
+and elapsed milliseconds in call order. U means Unavailable, D means
+DeadlineExceeded and OK means success.
+
+| SQL | History | Stopped | Restart window | Readable |
+| --- | --- | --- | --- | --- |
+| MySQL | Go | U 499, U 518 | U 475 | U 474, OK 349, U 467 |
+| MySQL | Rust | D 801, D 800 | D 800 | OK 333, OK 16, OK 23 |
+| PostgreSQL | Go | U 498, U 511 | U 516 | U 443, U 461, OK 9 |
+| PostgreSQL | Rust | D 800, D 800 | OK 221 | OK 769, OK 22, OK 5 |
+
+After pending activity recovery, all 24 reconciliation and replay RPCs
+succeeded in 2–7 ms. Each request retained its workflow and request IDs.
+Every successful response for each request agreed on the run. On unpolled
+queues, the start and task scheduling events had sequential IDs and the
+expected queue, start identity, type, binary input and original run. Explicit
+termination preserved both events and added only the expected termination.
+A second read matched the entire closed protobuf. SQL independently showed
+exactly one execution per workflow with that run ID and next_event_id 4.
+All four cases then completed a fresh workflow and reread the recovered one.
+
+The status difference is client-visible. One timed outage per case cannot
+establish a server error mapping defect, latency distribution or whether an
+ambiguous call committed before retry. The restart window includes container
+startup and races readiness. No durable mismatch justified a Rust change.
