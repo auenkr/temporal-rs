@@ -161,26 +161,52 @@ func (e *Env) forwardExpiry(ctx context.Context, ns, pair string, peer *cluster.
 	if err := live.verify(ctx); err != nil {
 		return err
 	}
+	// Expiry and live completion can advance the ACK separately. Go checks
+	// the deletion interval only on advancement. Give the last ACK its own
+	// interval and record what the first deletion actually covered.
+	describe := func() (string, error) {
+		return chainSQL(ctx, p.queue.Name, `SELECT task_id,pass FROM tasks_v2
+ WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY pass,task_id;`)
+	}
+	before, err := describe()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("forward expiry first cleanup expired=%v live=%v retained=%q\n", expired, last, before)
+	tail, terminal, err := enqueue("terminal", 90*time.Second)
+	if err != nil || !last.less(terminal) {
+		return fmt.Errorf("invalid terminal level %v after %v: %v", terminal, last, err)
+	}
+	if err := waitForGCInterval(ctx); err != nil {
+		return err
+	}
+	if err := p.expiryPoll(ctx, tail, 1, false); err != nil {
+		return err
+	}
+	if err := tail.verify(ctx); err != nil {
+		return err
+	}
 	empty := func() error {
 		rows, err := matchingTaskRows(ctx, p.queue.Name)
 		if err != nil || rows != "" {
-			return fmt.Errorf("forward expiry rows remaining=%d: %v", len(strings.Fields(rows)), err)
+			left, _ := describe()
+			return fmt.Errorf("forward expiry rows remaining=%d levels=%q: %v", len(strings.Fields(rows)), left, err)
 		}
 		return nil
 	}
 	if err := eventually(ctx, 8*time.Second, empty); err != nil {
 		return err
 	}
-	if err := replace(last); err != nil {
+	if err := replace(terminal); err != nil {
 		return err
 	}
 	if err := from.expiryPoll(ctx, short, 0, false); err != nil {
 		return err
 	}
-	if err := from.forwardAck(ctx, last); err != nil {
+	if err := from.forwardAck(ctx, terminal); err != nil {
 		return err
 	}
-	fmt.Printf("forward expiry child=%s->%s expired=%v live=%v restart=empty\n", order[1], order[0], expired, last)
+	fmt.Printf("forward expiry child=%s->%s expired=%v live=%v ack=%v restart=empty\n", order[1], order[0], expired, last, terminal)
 	return empty()
 }
 
