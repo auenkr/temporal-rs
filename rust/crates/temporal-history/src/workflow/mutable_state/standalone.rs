@@ -742,7 +742,7 @@ impl MutableState {
         self.enqueue_activity_visibility()
     }
 
-    pub(crate) fn update_paused_options(
+    pub(crate) fn update_standalone_options(
         &mut self,
         request: &wf::UpdateActivityExecutionOptionsRequest,
         merge: impl FnOnce(&mut ActivityOptions) -> Result<()>,
@@ -773,9 +773,9 @@ impl MutableState {
                 )
                 .into());
             }
-            if root.status() != Phase::Paused || request.restore_original {
+            if !matches!(root.status(), Phase::Paused | Phase::Started) || request.restore_original {
                 return Err(Error::NotPorted(
-                    "expected paused standalone options update",
+                    "expected paused or started standalone options update",
                 ));
             }
             merge(&mut options)?;
@@ -787,6 +787,15 @@ impl MutableState {
             root.task_queue.clone_from(&options.task_queue);
             root.priority.clone_from(&options.priority);
             root.heartbeat_timeout = options.heartbeat_timeout;
+            root.start_to_close_timeout = options.start_to_close_timeout;
+            if root.status() == Phase::Started {
+                // Preserve started_stamp for the worker token. Old timers use the
+                // previous stamp and cannot expire the edited attempt.
+                let started = time_value(attempt.started_time.as_ref());
+                let heartbeat = started.max(time_value(self.standalone_info(false)?.last_heartbeat_time.as_ref()));
+                self.schedule_standalone_timer(start_timer(), started, root.start_to_close_timeout, attempt.stamp)?;
+                self.schedule_standalone_timer(heartbeat_timer(), heartbeat, root.heartbeat_timeout, attempt.stamp)?;
+            }
             if !request.request_id.is_empty() {
                 root.last_update_options_request_id
                     .clone_from(&request.request_id);

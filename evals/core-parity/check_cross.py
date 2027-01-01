@@ -1,0 +1,32 @@
+"""Check direct CHASM calls around both sequential History replacements."""
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+root = Path(sys.argv[1])
+expected = {
+    "seed": dict(StartActivityExecution=3, DescribeActivityExecution=3,
+                 PauseActivityExecution=1, UpdateActivityExecutionOptions=2,
+                 CreateSchedule=2, PatchSchedule=1, DeleteSchedule=1, DescribeSchedule=2),
+    "takeover": dict(DescribeActivityExecution=5, PauseActivityExecution=1,
+                     UnpauseActivityExecution=1, UpdateActivityExecutionOptions=2,
+                     PatchSchedule=4, DescribeSchedule=6),
+    "return": dict(DescribeActivityExecution=3, PatchSchedule=1, DescribeSchedule=3),
+}
+for original, other in (("go", "rust"), ("rust", "go")):
+    calls = [json.loads(line) for line in (root / f"{original}-cross.jsonl").read_text().splitlines()]
+    assert list(dict.fromkeys(c["phase"] for c in calls)) == list(expected)
+    pids = set()
+    for phase, owner in zip(expected, (original, other, original)):
+        rows = [c for c in calls if c["phase"] == phase]
+        pid, = {c["pid"] for c in rows}
+        assert pid > 0 and pid not in pids
+        pids.add(pid)
+        for c in rows:
+            assert c["owner"] == owner and c["peer"] == "127.0.0.1:7234"
+        methods = Counter(c["method"].split("/")[-1] for c in rows)
+        assert methods == expected[phase], (owner, phase, methods)
+        errors = [(c["method"].split("/")[-1], c["code"], c["message"]) for c in rows if c["code"] != "OK"]
+        assert errors == [("DescribeSchedule", "FailedPrecondition", "schedule closed")], errors
+        print(original, phase, owner, pid, len(rows))

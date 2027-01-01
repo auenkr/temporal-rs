@@ -93,7 +93,7 @@ func CHASMMethods(owner string) Scenario {
 			}
 		}
 		fmt.Printf("recovered %d checks owner %s\n", len(p.recoveries), owner)
-		return errors.Join(failures...)
+		return errors.Join(errors.Join(failures...), p.crossOwners(ctx))
 	}}
 }
 
