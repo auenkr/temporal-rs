@@ -211,7 +211,8 @@ impl Journal {
         let next = Bytes::from(next);
         if restore {
             let progress = progress.ok_or_else(|| failure("missing checkpoint"))?;
-            self.save(context, query, &progress, &targets, &next).await?;
+            self.save(context, query, &progress, &targets, &next)
+                .await?;
         }
         Ok(Some(Page::new(number, targets, next)))
     }

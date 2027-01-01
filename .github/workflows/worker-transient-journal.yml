@@ -60,7 +60,7 @@ jobs:
           path: producer
           sparse-checkout: evals
           persist-credentials: false
-      - name: Configure the outage launcher and strict SDK assertions
+      - name: Configure journal outage phases and strict SDK assertions
         run: |
           python3 evals/worker/testdata/transient_journal.py
           mv evals "$RUNNER_TEMP/current-evals"
