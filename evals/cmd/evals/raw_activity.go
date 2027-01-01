@@ -133,8 +133,11 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	if interleaved {
 		ids = append(ids, "third")
 	}
+	output := payload(byte(2*len(ids) + 1))
+	results := make([]*common.Payloads, len(ids))
 	var commands []*command.Command
 	for i, id := range ids {
+		results[i] = payload(byte(len(ids) + i + 1))
 		a := &command.ScheduleActivityTaskCommandAttributes{
 			ActivityId: id, ActivityType: &common.ActivityType{Name: "binary"}, TaskQueue: req.TaskQueue,
 			Input: payload(byte(i + 1)), StartToCloseTimeout: durationpb.New(time.Minute),
@@ -160,7 +163,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 	}
 	for i := len(ids) - 1; i >= 0; i-- {
 		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
-			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: payload(byte(len(ids) + i + 1)),
+			Namespace: name, TaskToken: tokens[ids[i]], Identity: req.Identity, Result: results[i],
 		}); err != nil {
 			return nil, fmt.Errorf("complete %s: %w", ids[i], err)
 		}
@@ -182,7 +185,7 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			fmt.Printf("bootstrap intermediate started=%v\n", remaining)
 		}
 	}
-	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: payload(byte(2*len(ids)+1))}
+	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: output}
 	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}); err != nil {
 		return nil, err
 	}
@@ -232,14 +235,14 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 		}
 		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
 			i := len(ids) - 1 - len(completed)
-			if len(scheduled) != len(ids) || i < 0 || a.ScheduledEventId != scheduled[i] || a.StartedEventId == 0 || a.StartedEventId != starts[scheduled[i]] || !proto.Equal(a.Result, payload(byte(len(ids)+i+1))) {
+			if len(scheduled) != len(ids) || i < 0 || a.ScheduledEventId != scheduled[i] || a.StartedEventId == 0 || a.StartedEventId != starts[scheduled[i]] || !proto.Equal(a.Result, results[i]) {
 				return nil, fmt.Errorf("wrong parallel result %d", event.EventId)
 			}
 			completed = append(completed, a.ScheduledEventId)
 		}
 	}
 	last := want.Events[len(want.Events)-1].GetWorkflowExecutionCompletedEventAttributes()
-	if len(completed) != len(ids) || (interleaved && intermediate == 0) || last.GetWorkflowTaskCompletedEventId() != task || !proto.Equal(last.GetResult(), payload(byte(2*len(ids)+1))) {
+	if len(completed) != len(ids) || (interleaved && intermediate == 0) || last.GetWorkflowTaskCompletedEventId() != task || !proto.Equal(last.GetResult(), output) {
 		return nil, fmt.Errorf("incomplete parallel workflow")
 	}
 	fmt.Printf("bootstrap parallel schedules=%v starts=%v completionOrder=%v intermediate=%d workflowTask=%d/%d/%d\n", scheduled, starts, completed, intermediate, pending, started, task)

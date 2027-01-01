@@ -721,6 +721,7 @@ jobs:
               if [[ "$RAW_TIERED" == true ]]; then
                 printf "\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n" >> "$DYNAMIC_CONFIG"
               fi
+              gofmt -d cmd/evals/{raw_activity,raw_bootstrap}.go
               test -z "$(gofmt -l cmd/evals/{raw_terminal,raw_relay,raw_bootstrap,raw_activity,raw_readiness,raw_multi_ready,global_restore,replication_continue,replication_backfill,main}.go)"
               printf "\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\n" >> "$DYNAMIC_CONFIG"
             fi
