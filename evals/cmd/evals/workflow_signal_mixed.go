@@ -97,6 +97,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	if held && os.Getenv("EVALS_FRONTEND_MEMBERS") == "true" {
+		if err := pairedFrontendMembers(ctx, conn); err != nil {
+			return err
+		}
+		return verify()
+	}
 	if held && os.Getenv("EVALS_DESCRIBE_QUEUE") == "true" {
 		if os.Getenv("EVALS_GAP_HISTORY") == "true" {
 			matching := os.Getenv("EVALS_FIXED_MATCHING")

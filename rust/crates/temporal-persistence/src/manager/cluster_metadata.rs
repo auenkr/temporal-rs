@@ -51,6 +51,10 @@ impl ClusterMetadataManager {
         self.store.name()
     }
 
+    pub fn validate_member_cursor(&self, token: &[u8]) -> Result<()> {
+        self.store.validate_member_cursor(token)
+    }
+
     pub async fn get_cluster_members(
         &self,
         request: &GetClusterMembersRequest,
