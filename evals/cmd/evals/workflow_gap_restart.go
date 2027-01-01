@@ -115,7 +115,15 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 				return fmt.Errorf("stale queue after reacquisition")
 			}
 		case "fresh":
-			if current != lease || rows != 1 || ids[2] <= info.AckLevel {
+			// With a stable reader, acknowledged replay rows can remain until
+			// the next deletion batch. The final checkpoint requires zero rows.
+			pending := rows
+			if swapHistory != nil {
+				if err := db.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE substring(task_queue_id FROM 17)=$1::bytea AND task_id>$2`, append([]byte(child), byte(kind)), info.AckLevel).Scan(&pending); err != nil {
+					return err
+				}
+			}
+			if current != lease || pending != 1 || ids[2] <= info.AckLevel {
 				return fmt.Errorf("expected one fresh task beyond durable ack")
 			}
 		case "final":
@@ -458,7 +466,13 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 	if err := enqueue(2, owner, 1, rootPollers); err != nil {
 		return err
 	}
-	if err := durable("fresh", false); err != nil {
+	if swapHistory != nil {
+		if err := awaitRestoreFor(ctx, 90*time.Second, "Gap one unacknowledged fresh task", func(context.Context) error {
+			return durable("fresh", false)
+		}); err != nil {
+			return err
+		}
+	} else if err := durable("fresh", false); err != nil {
 		return err
 	}
 	fresh, err := poll(2, "root")
