@@ -69,45 +69,39 @@ for label in ("Services", "DefaultServices"):
     block = re.search(r"(?m)^\s*"+label+r" = \[\]string\{([^}]+)", source)[1]
     roles[label] = re.findall(r"primitives\.(\w+)Service", block)
 default = (server/"cli.rs").read_text()
+cli_roles = re.findall(r'"([a-z-]+)"', re.search(
+    r'default: &\[("[a-z-]+"(?:, "[a-z-]+")+)]',default)[1])
 role_rows = []
 for role in roles["Services"]:
     slug = "internal-frontend" if role == "InternalFrontend" else role.lower()
     family = "frontend" if role == "InternalFrontend" else slug
     rust = server/f"services/{family}.rs"
     entry = locate(server/"services/mod.rs", "ServiceName::"+role+r"\b")
-    role_rows.append((slug, role in roles["DefaultServices"], bool(re.search(
-        r'default: &\["frontend"[^\n]*"'+slug+r'"', default)) if slug != 'frontend' else 'default: &["frontend"' in default,
+    role_rows.append((slug, role in roles["DefaultServices"], slug in cli_roles,
         go/f"service/{family}/service.go", entry, rust if rust.exists() else "-",
         "feature + selector" if role == "Worker" else "entry" if entry != "-" else "review"))
 write("roles", "role go_default rust_cli_default go_service rust_selector rust_service admission", role_rows)
-assert len(role_rows) == 5 and all(Path(r[3]).exists() for r in role_rows)
+assert len(role_rows) == 5 and all(Path(r[3]).exists() and r[4]!="-" and r[5]!="-" for r in role_rows)
+assert set(cli_roles) == {r[0] for r in role_rows if r[1]}
 
 chasm = {"ActivityService":"standalone", "ConcurrencyService":"concurrency",
          "WorkerService":"worker_group", "NamespaceReplicationService":"namespace_mutation",
          "SchedulerService":"scheduler", "NexusOperationService":"nexus"}
 front = {"WorkflowService":"workflow_handler", "OperatorService":"operator", "AdminService":"admin_handler"}
 protos = sorted((go/"proto/internal").rglob("*.proto")) + sorted((go/"chasm/lib").rglob("*.proto")) + sorted((api/"temporal/api").rglob("*.proto"))
-evidence = {}
-ledger = memory/"history-rpc-inventory.md"
-for line in ledger.read_text().splitlines():
-    m = re.fullmatch(r"(\w+) (.+?) (\d{11}|—) (\d{11}|—)",line)
-    if m:
-        evidence["HistoryService",m[1]] = f"{ledger} {m[2]} {m[3]} {m[4]}"
-# Explicitly reviewed historical reports. No green run is inferred from source.
-limited = set("""DescribeDeployment GetCurrentDeployment GetDeploymentReachability
-SetCurrentDeployment ListDeployments FetchWorkerConfig UpdateWorkerConfig
-TriggerWorkflowRule ResendReplicationTasks""".split())
-evidence["HistoryService","IsActivityTaskValid"] = "history-activity-validity.md direct OK and errors 52120001500"
-for service, method, run in [
-    ("ActivityService","TerminateActivityExecution","52278145600"),
-    ("NexusOperationService","TerminateNexusOperation","52278145600"),
-    ("NexusOperationService","DeleteNexusOperation","52278145600"),
-    ("SchedulerService","UpdateSchedule","52278187811/52278192097"),
-    ("SchedulerService","ListScheduleMatchingTimes","52278187811/52278192097"),
-    ("WorkerService","RecordHeartbeat","52278145539"),
-    ("NamespaceReplicationService","TriggerNamespaceMutation","52278145379"),
-]:
-    evidence[service,method] = "history-seven-routes-212820d07.md paired fixture "+run
+# Freeze reviewed evidence by exact service and method. Never award a new
+# RPC an old service-wide result just because the descriptor count matches.
+baseline = memory / "core-parity"
+with (baseline / "rpc.tsv").open() as f:
+    evidence = {(r["service"],r["rpc"]):r["historical_evidence"]
+                for r in csv.DictReader(f, delimiter="\t")}
+for entry in evidence.values():
+    if entry != "-":
+        document, *labels = entry.split()
+        note = memory / Path(document).name
+        assert note.is_file(), entry
+        for run in re.findall(r"\b[0-9]{11}\b",entry):
+            assert run in note.read_text(), (entry,run)
 rpc_rows, regs, exclusions = [], [], []
 for proto in protos:
     text = proto.read_text()
@@ -162,11 +156,6 @@ for proto in protos:
         for method in sorted(declared | set(methods)):
             line,kind = offsets.get(norm(method), (0,"unresolved"))
             ev = evidence.get((svc,method),"-")
-            if svc in front:
-                ev = ("frontend-go-limited.md paired rejection 52006668307" if method in limited
-                      else "frontend-trace.md paired OK status 52010946047")
-            if svc == "MatchingService":
-                ev = "matching-trace.md paired status 51958033352"
             rpc_rows.append((svc,method,method in declared,method in methods,go_handlers.get(method,"-"),kind,
                              f"{handler}:{line}" if line else str(handler),ev))
         print(svc, len(declared), Counter(r[5] for r in rpc_rows if r[0]==svc),go_reg,rust_reg)
@@ -202,6 +191,7 @@ for path,i,line in hits(code(go/"service/worker","go"),r"\.Register(?:Workflow|A
 write("worker-go","family kind path line call rust_family rust_registration_review",slots)
 print("Worker calls",Counter(r[1] for r in slots))
 assert sum(r[1]=="workflow" for r in slots)==28
+assert sum(r[1]=="activity" for r in slots)==25
 paths = list(code(worker,"rs"))+list(code(server/"services/worker","rs"))+[server/"services/worker.rs"]
 write("worker-rust","path line candidate",hits(paths,r"\b(?:register\w*|bind\w*|with_workflow\w*)\s*\(|TEMPORAL_WORKER_|feature = "))
 write("worker-modules","path line module",hits([go/"service/worker/fx.go"],r"\.Module,"))
@@ -240,5 +230,12 @@ for svc in sorted({r[0] for r in rpc_rows}):
           "historical rows",sum(r[-1]!="-" for r in rows))
 assert all(r[4]!="-" for r in rpc_rows), "Missing Go handler location"
 assert sum("paired rejection" in r[-1] for r in rpc_rows)==9
+assert set(evidence)=={r[:2] for r in rpc_rows}, "Review added or removed RPC names"
 assert len(rpc_rows)==342, "Review RPC inventory change"
 assert all(r[5]!="unresolved" and r[2]==r[3] for r in rpc_rows), "Review dispatch or IDL drift"
+
+# The archived baseline remains bound to its own revision. Surface changes
+# in source locations separately from method additions and removals.
+for path in sorted(baseline.glob("*.tsv")):
+    current = out / path.name
+    print(path.name, "unchanged" if current.read_bytes()==path.read_bytes() else "changed, inspect artifact")

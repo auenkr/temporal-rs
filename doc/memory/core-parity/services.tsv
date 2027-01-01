@@ -1,0 +1,12 @@
+role	service	proto	go_registration	rust_registration	go_rpcs	rust_idl_rpcs
+frontend	AdminService	go/proto/internal/temporal/server/api/adminservice/v1/service.proto	go/service/frontend/service.go:566	rust/crates/temporal-server/src/services/frontend.rs:112	52	52
+history	HistoryService	go/proto/internal/temporal/server/api/historyservice/v1/service.proto	go/service/history/service.go:87	rust/crates/temporal-server/src/services/history.rs:440	79	79
+matching	MatchingService	go/proto/internal/temporal/server/api/matchingservice/v1/service.proto	go/service/matching/service.go:70	rust/crates/temporal-server/src/services/matching.rs:116	44	44
+history	ActivityService	go/chasm/lib/activity/proto/v1/service.proto	go/chasm/lib/activity/library.go:121	rust/crates/temporal-server/src/services/history.rs:424	10	10
+history	ConcurrencyService	go/chasm/lib/flowcontrol/proto/v1/concurrency.proto	go/chasm/lib/flowcontrol/library.go:53	rust/crates/temporal-server/src/services/history.rs:436	2	2
+history	NamespaceReplicationService	go/chasm/lib/namespacereplication/proto/v1/service.proto	go/chasm/lib/namespacereplication/library.go:40	rust/crates/temporal-server/src/services/history.rs:420	1	1
+history	NexusOperationService	go/chasm/lib/nexusoperation/proto/v1/service.proto	go/chasm/lib/nexusoperation/library.go:156	rust/crates/temporal-server/src/services/history.rs:428	6	6
+history	SchedulerService	go/chasm/lib/scheduler/proto/v1/service.proto	go/chasm/lib/scheduler/library.go:117	rust/crates/temporal-server/src/services/history.rs:432	9	9
+history	WorkerService	go/chasm/lib/worker/proto/v1/service.proto	go/chasm/lib/worker/library.go:59	rust/crates/temporal-server/src/services/history.rs:416	1	1
+frontend	OperatorService	rust/third_party/temporal-api/temporal/api/operatorservice/v1/service.proto	go/service/frontend/service.go:567	rust/crates/temporal-server/src/services/frontend.rs:109	15	15
+frontend	WorkflowService	rust/third_party/temporal-api/temporal/api/workflowservice/v1/service.proto	go/service/frontend/service.go:565	rust/crates/temporal-server/src/services/frontend.rs:106	123	123

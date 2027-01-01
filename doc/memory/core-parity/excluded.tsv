@@ -1,0 +1,3 @@
+proto	service	reason
+go/proto/internal/temporal/server/api/testservice/v1/service.proto	TestService	test only
+go/chasm/lib/tests/proto/v1/service.proto	TestService	test only
