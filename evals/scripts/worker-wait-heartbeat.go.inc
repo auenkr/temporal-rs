@@ -59,7 +59,14 @@ func TestWaitHeartbeatWorker(t *testing.T) {
 	for _, w := range workers {
 		w.Stop()
 	}
-	require.Equal(t, int32(8), h.calls.Load())
+	switch os.Getenv("WAIT_PHASE") {
+	case "receiver":
+		require.Equal(t, int32(1), h.calls.Load())
+	case "cancel":
+		require.GreaterOrEqual(t, h.calls.Load(), int32(2))
+	default:
+		require.Equal(t, int32(8), h.calls.Load())
+	}
 }
 
 // Only the status source is simulated. The SDK sends heartbeats to Frontend.
@@ -70,6 +77,20 @@ type gatedWait struct {
 
 func (h *gatedWait) GetReplicationStatus(ctx context.Context, req *hs.GetReplicationStatusRequest, opts ...grpc.CallOption) (*hs.GetReplicationStatusResponse, error) {
 	n := h.calls.Add(1) - 1
+	switch os.Getenv("WAIT_PHASE") {
+	case "cancel":
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return (&waitHistory{mode: "lag"}).GetReplicationStatus(ctx, req, opts...)
+	case "receiver":
+		return (&waitHistory{mode: "lag", calls: 1}).GetReplicationStatus(ctx, req, opts...)
+	case "sender", "timeout":
+		if n > 0 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
 	if n >= 8 {
 		panic("extra status read")
 	}

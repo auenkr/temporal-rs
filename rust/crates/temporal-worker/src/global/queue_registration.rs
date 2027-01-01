@@ -92,6 +92,10 @@ pub(super) fn validate(
             classic.activities.insert("GetMaxReplicationTaskIDs");
             sharded.activities.insert("ShardedGetMaxReplicationTaskIDs");
         }
+        if binding.waits.is_some() {
+            classic.activities.insert("WaitReplication");
+            sharded.activities.insert("ShardedWaitReplication");
+        }
         if binding.seed.is_some() {
             sharded.activities.insert(super::migration::SEED);
         }

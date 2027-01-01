@@ -56,6 +56,15 @@ impl Bindings {
                 self.activity(default, name, provider);
                 self.activity(&mut registry, name, provider);
             }
+            if let Some(provider) = &self.waits {
+                let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {
+                    "WaitReplication"
+                } else {
+                    "ShardedWaitReplication"
+                };
+                self.activity(default, name, provider);
+                self.activity(&mut registry, name, provider);
+            }
             if let Some(provider) = &self.metadata {
                 self.activity(default, metadata, provider);
                 self.activity(&mut registry, metadata, provider);
