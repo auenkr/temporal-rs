@@ -1001,3 +1001,40 @@ replay duplicate RPCs before and after ID reuse. All jobs matched the 11/5/5
 events and links, preserved current ownership, drained work, rejected stale
 readiness and reconnected. No production change was needed. The swap is
 sequential and graceful. Concurrent ownership and permanent loss are untested.
+
+## Fixed pinned Go sender during graceful receiver replacement
+
+[Actions 53088106960](https://github.com/auenkr/temporal-rs/actions/runs/53088106960)
+passed all eight jobs at `0760fb0ad` with Go submodule
+`6f1263af4e13f70502187053004d4680d582e043`. Choose the `-go-source-` suffix
+before the layout in the outage swap options. `completed` starts the receiver
+on Go, `rust-completed` on Rust. Both use `immediate-gap-go` and leave the
+sender in place. The harness checks the Go executable and unchanged sender PID
+before the retry chain, during the outage, after replacement and on reconnect.
+
+The first two numeric columns are persisted source reader observations.
+Shutdown left the prior cursor unchanged in every job. The blocked column
+identifies the task pending at the replacement before source restoration.
+
+| Receiver | Layout | Before / stopped | Replacement | Blocked | Reconnect LOW |
+| --- | --- | --- | --- | --- | --- |
+| Go → Go | 2→4 | 3145861 | 3145863 | 3145863 | 3145890 |
+| Go → Go | 4→2 | 3145857 | 3145859 | 3145859 | 3145878 |
+| Go → Rust | 2→4 | 3145839 | 3145839 | 3145839 | 3145856 |
+| Go → Rust | 4→2 | 3145839 | 3145839 | 3145839 | 3145862 |
+| Rust → Go | 2→4 | 3145861 | 3145861 | 3145863 | 3145884 |
+| Rust → Go | 4→2 | 3145861 | 3145862 | 3145863 | 3145872 |
+| Rust → Rust | 2→4 | 3145883 | 3145883 | 3145883 | 3145906 |
+| Rust → Rust | 4→2 | 3145903 | 3145903 | 3145903 | 3145924 |
+
+Both senders showed the same visibility and recovery behavior. Go receivers
+kept the newest current and the oldest noncurrent across both replacements.
+Rust initially left all three absent. Rust → Rust remained blocked on the
+newest, while Rust → Go received original task 3145861 in both layouts and
+installed the newest and oldest before stalling on the middle. Neither the
+wire LOW nor the persisted cursor passed the blocked task. The new stream
+redelivered the original ID automatically with the source still unavailable.
+The fixture gated availability and import order. Explicit duplicate RPCs ran
+only after catch-up, before and after ID reuse. Exact 11/5/5-event histories,
+links, pending-work drain, stale rejection and reconnect passed. This adds
+sequential coverage to Rust-sender run 53086765088 without a production fix.
