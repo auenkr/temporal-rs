@@ -351,3 +351,35 @@ All four jobs rejected the stopped relay's covering acknowledgement before
 reconnect. The live split proves high-priority lag while low progresses.
 Low-only lag and malformed scope layouts remain synthetic controls on
 cloned observations. No acknowledgements or persisted values were forged.
+
+## Live LOW snapshot lag with later HIGH history
+
+[Focused run 53059832702](https://github.com/auenkr/temporal-rs/actions/runs/53059832702)
+at `f86b45ef2` passed both unequal mappings for pinned Go and mixed
+sequential owners. Choose `low-2to4` or `low-4to2` under `unequal_readiness`
+to enable this tiered mode. These live observations supersede the previous
+limitation on LOW-only lag.
+
+First replicate the retry successor's termination and compare its exact
+history. On the promoted standby, call `GenerateLastHistoryReplicationTasks`
+for that closed run targeting active. The 1→1 relay holds the actual forced
+LOW `SyncWorkflowState` frame and subsequent LOW frames in order. Check
+priority, run, source task ID, force flags and destination. After observing
+the held task, start another workflow hashing to the same pair. Require a
+later HIGH history task and exact destination history before release.
+The other three mapped readers also have to cover their independent tasks.
+
+| Mapping | Owners | LOW task and held LOW position | Later HIGH task | Held HIGH position | Recovered minimum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2→4 | Go | 3145766 | 3145770 | 3145771 | 3145783 |
+| 2→4 | Mixed | 3145803 | 3145809 | 3145810 | 3145820 |
+| 4→2 | Go | 3145746 | 3145751 | 3145752 | 3145765 |
+| 4→2 | Mixed | 3145746 | 3145752 | 3145753 | 3145755 |
+
+Wire and persisted positions agreed during the hold. Equality with the LOW
+task still means pending. Every lane remained unready until release and
+durable coverage, rejected stale coverage after relay shutdown and recovered
+on fresh streams at the same minimum. This is a closed snapshot for an
+already replicated run, so it exercises delivery and checkpointing without
+proving missing-run bootstrap. The final mixed reverse sender was Rust and
+the receiver Go. Malformed reader controls still use private copies.
