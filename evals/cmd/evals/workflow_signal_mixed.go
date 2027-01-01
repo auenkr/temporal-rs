@@ -98,7 +98,7 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		return err
 	}
 	if held && os.Getenv("EVALS_DESCRIBE_QUEUE") == "true" {
-		return describeQueueModes(ctx, ns, api)
+		return describeQueueModes(ctx, ns, api, c)
 	}
 	if reload || (held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true") {
 		return resetConfigSwap(ctx, c, ns, history, pids, func(next string) error {

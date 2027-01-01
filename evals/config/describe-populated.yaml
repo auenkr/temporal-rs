@@ -1,0 +1,5 @@
+# Put the task and the poller on the root observed by legacy status.
+matching.numTaskqueueWritePartitions:
+  - value: 1
+matching.numTaskqueueReadPartitions:
+  - value: 1

@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
@@ -15,16 +18,41 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowServiceClient) error {
+func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowServiceClient, c *cluster.Cluster) error {
 	conn, err := grpc.NewClient("passthrough:///"+signalRustAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	rustAPI := wf.NewWorkflowServiceClient(conn)
+	oracle := make(map[int]*wf.DescribeTaskQueueResponse)
+	for _, owner := range []string{cluster.Go, cluster.Rust} {
+		if owner == cluster.Rust {
+			if err := c.SwapMatching(ctx, owner); err != nil {
+				return err
+			}
+			for _, api := range []wf.WorkflowServiceClient{goAPI, rustAPI} {
+				if err := waitForQueuePeer(ctx, ns, api); err != nil {
+					return err
+				}
+			}
+		}
+		if err := compareQueueModes(ctx, ns, goAPI, rustAPI, owner, oracle); err != nil {
+			return err
+		}
+		if os.Getenv("EVALS_POPULATED_QUEUE") == "true" {
+			if err := populatedQueue(ctx, ns, owner, goAPI, rustAPI); err != nil {
+				return fmt.Errorf("%s Matching: %w", owner, err)
+			}
+		}
+	}
+	return nil
+}
+
+func compareQueueModes(ctx context.Context, ns string, goAPI, rustAPI wf.WorkflowServiceClient, owner string, oracle map[int]*wf.DescribeTaskQueueResponse) error {
 	root := "describe-" + uuid.NewString()
 	partition := "/_sys/" + root + "/1"
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		name string
 		mode enums.DescribeTaskQueueMode
 		kind enums.TaskQueueType
@@ -32,8 +60,12 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 		{root, 0, 0}, {root, 0, enums.TASK_QUEUE_TYPE_ACTIVITY},
 		{partition, 0, 0}, {partition, 1, 0}, {partition, 99, 0}, {partition, -1, 0},
 		{root, 99, 0}, {root, -1, enums.TASK_QUEUE_TYPE_ACTIVITY},
+		{root, 1, 0}, {root, 1, 99}, {root, 0, 99}, {root, 99, 99},
 	} {
 		req := &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: tc.name}, ApiMode: tc.mode, TaskQueueType: tc.kind, IncludeTaskQueueStatus: true}
+		if tc.mode == 1 {
+			req.ReportStats, req.ReportPollers = true, true
+		}
 		want, goErr := goAPI.DescribeTaskQueue(ctx, proto.CloneOf(req))
 		got, rustErr := rustAPI.DescribeTaskQueue(ctx, proto.CloneOf(req))
 		if tc.name == partition && tc.mode != 0 {
@@ -41,10 +73,44 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 				status.Convert(goErr).Message() != "task queue name cannot start with reserved prefix /_sys/" || status.Convert(goErr).Message() != status.Convert(rustErr).Message() {
 				return fmt.Errorf("partition mode=%d Go=%v Rust=%v", tc.mode, goErr, rustErr)
 			}
-		} else if goErr != nil || rustErr != nil || want.GetTaskQueueStatus() == nil || !proto.Equal(want, got) {
+		} else if goErr != nil || rustErr != nil || !proto.Equal(want, got) {
 			return fmt.Errorf("mode=%d kind=%d Go=%v (%v) Rust=%v (%v)", tc.mode, tc.kind, want, goErr, got, rustErr)
 		}
-		fmt.Printf("Describe queue partition=%t mode=%d type=%d code=%s\n", tc.name == partition, tc.mode, tc.kind, status.Code(goErr))
+		if goErr == nil {
+			if tc.mode == 1 {
+				types := want.GetVersionsInfo()[""].GetTypesInfo()
+				if len(types) != 2 || types[1].GetStats() == nil || types[2].GetStats() == nil {
+					return fmt.Errorf("enhanced response missing workflow or activity stats: %v", want)
+				}
+			} else if want.GetTaskQueueStatus() == nil {
+				return fmt.Errorf("missing legacy status: %v", want)
+			}
+			if owner == cluster.Go {
+				oracle[i] = want
+			} else if !proto.Equal(oracle[i], got) {
+				return fmt.Errorf("mode=%d kind=%d Go Matching=%v Rust Matching=%v", tc.mode, tc.kind, oracle[i], got)
+			}
+		}
+		fmt.Printf("Describe queue matching=%s partition=%t mode=%d type=%d code=%s\n", owner, tc.name == partition, tc.mode, tc.kind, status.Code(goErr))
 	}
 	return nil
+}
+
+// Frontends may still have a failed connection to the previous Matching process.
+// Probe a separate queue so none of the measured requests need retries.
+func waitForQueuePeer(ctx context.Context, ns string, api wf.WorkflowServiceClient) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req := &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: "probe-" + uuid.NewString()}}
+	for {
+		_, err := api.DescribeTaskQueue(ctx, req)
+		if status.Code(err) != codes.Unavailable {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("Matching replacement unavailable: %w", err)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }

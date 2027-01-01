@@ -197,10 +197,8 @@ impl Engine {
 
     fn build(self: &Arc<Self>, partition: &Partition, namespace: &str) -> Result<Arc<Manager>> {
         let tq = partition.task_queue();
-        let kind = TaskQueueType::try_from(partition.task_type())
-            .map_err(|_| Error::invalid_argument("invalid task type"))?;
-        let args = (namespace, tq.name(), kind);
         let config = Arc::new(QueueConfig::new(&self.config, namespace, tq));
+        let args = (namespace, tq.name(), config.settings_task_type());
         let services = self.services.queues.clone();
         let metrics = self.queue_metrics(partition, &config);
         let rates = Arc::new(RateLimits::new(
@@ -343,9 +341,7 @@ impl Manager {
     /// Fairness decides which tables are used, so the partition is loaded again when it changes, and
     /// then drains the other tables.
     fn follow_settings(&self, config: &Arc<Collection>) {
-        let Ok(kind) = TaskQueueType::try_from(self.partition.task_type()) else {
-            return;
-        };
+        let kind = self.config.settings_task_type();
         let task_queue = self.partition.task_queue().name();
         let args = (self.config.namespace(), task_queue, kind);
         let weak = self.this.clone();
