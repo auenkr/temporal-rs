@@ -69,6 +69,7 @@ type gapRelay struct {
 	replayed          atomic.Bool
 	release           chan struct{}
 	rootRelease       chan struct{}
+	midRelease        chan struct{}
 	committed         chan struct{}
 	disconnect        chan struct{}
 	heldAck           atomic.Int64
@@ -510,7 +511,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var suppressedTip, snapshotTip int64
 	chain := os.Getenv("RAW_WORKFLOW_RETRY") == "true"
 	tailFirst := chain && os.Getenv("RAW_TAIL_FIRST") == "true"
-	var rootFrame *adminservice.StreamWorkflowReplicationMessagesResponse
+	three := tailFirst && os.Getenv("RAW_THREE_RUNS") == "true"
+	var rootFrame, midFrame *adminservice.StreamWorkflowReplicationMessagesResponse
+	var middleRun string
+	var rootID, middleTip int64
 	tips := map[string]int64{}
 	var rootRun, nextRun string
 	var tailTip int64
@@ -773,13 +777,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 								rootRun, nextRun = snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId, raw.RunId
 								tailTip = snapshot.WorkflowState.NextEventId - 1
 								r.reverseReport(rawReport{Kind: "tail-state", Page: data})
+							} else if three && rootFrame != nil {
+								if midFrame != nil || resp == rootFrame || task.SourceTaskId <= rootID || raw.RunId != middleRun || snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId != rootRun || snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId != nextRun {
+									return fmt.Errorf("unexpected middle LOW %s", raw.RunId)
+								}
+								midFrame, middleTip = resp, snapshot.WorkflowState.NextEventId-1
+								r.reverseReport(rawReport{Kind: "middle-state", Page: data})
+								r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
 							} else {
-								if raw.RunId != rootRun || snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId != nextRun || task.SourceTaskId <= r.firstID.Load() || len(heldFrames) == 0 {
+								middleRun = snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId
+								if raw.RunId != rootRun || (!three && middleRun != nextRun) || task.SourceTaskId <= r.firstID.Load() || len(heldFrames) == 0 {
 									return fmt.Errorf("unexpected delayed predecessor LOW %s", raw.RunId)
 								}
 								rootFrame = resp
 								snapshotTip = snapshot.WorkflowState.NextEventId - 1
 								r.reverseReport(rawReport{Kind: "snapshot", Page: data})
+								if three {
+									rootID = task.SourceTaskId
+									continue
+								}
 								r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
 							}
 							continue
@@ -1142,7 +1158,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if os.Getenv("RAW_ACTIVITY_ROOT") == "true" {
 					if chain {
 						suppressedTip = tips[rootRun]
-						if len(tips) != 2 || tailTip != tips[nextRun] || tailTip == 0 {
+						if (three && (len(tips) != 3 || middleTip == 0 || middleTip != tips[middleRun])) || (!three && len(tips) != 2) || tailTip != tips[nextRun] || tailTip == 0 {
 							return fmt.Errorf("wrong retry HIGH tips %v tail=%d", tips, tailTip)
 						}
 					}
@@ -1169,6 +1185,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				return ctx.Err()
 			}
 			for _, frame := range heldFrames {
+				if frame == midFrame {
+					select {
+					case <-r.midRelease:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
 				if frame == rootFrame {
 					select {
 					case <-r.rootRelease:

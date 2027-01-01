@@ -1196,11 +1196,19 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						return err
 					}
 					if bootstrap != nil && os.Getenv("RAW_TAIL_FIRST") == "true" {
-						if err := bootstrap.verifyFirst(ctx); err != nil {
+						if err := bootstrap.verifyFirst(ctx, false); err != nil {
 							return err
 						}
 						if _, err := standby.terminal.reverse.input.Write([]byte{2}); err != nil {
 							return err
+						}
+						if bootstrap.middle != nil {
+							if err := bootstrap.verifyFirst(ctx, true); err != nil {
+								return err
+							}
+							if _, err := standby.terminal.reverse.input.Write([]byte{3}); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -1319,6 +1327,22 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						}
 						if err != nil || generated.GetHistoryLength() != int64(length) {
 							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
+						}
+						if bootstrap != nil && bootstrap.middle != nil {
+							if err := awaitRestore(ctx, "oldest LOW frame", func(context.Context) error {
+								if standby.terminal.reverse.captured.Load() == nil {
+									return fmt.Errorf("waiting for root snapshot")
+								}
+								return nil
+							}); err != nil {
+								return err
+							}
+							generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
+								Namespace: name, Execution: bootstrap.middle.run, TargetClusters: []string{active.name},
+							})
+							if err != nil || generated.GetHistoryLength() != int64(len(bootstrap.middle.want.Events)) {
+								return fmt.Errorf("generate middle LOW: %v %v", generated, err)
+							}
 						}
 						if bootstrap != nil && bootstrap.next != nil && os.Getenv("RAW_TAIL_FIRST") != "true" {
 							generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{

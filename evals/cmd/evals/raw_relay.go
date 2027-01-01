@@ -68,8 +68,9 @@ func runRawRelay(args []string) error {
 	relay := &gapRelay{source: conn, terminal: p}
 	releaseEvent := make(chan struct{})
 	rootRelease := make(chan struct{})
+	midRelease := make(chan struct{})
 	if args[1] == "reverse" {
-		relay = &gapRelay{source: conn, release: releaseEvent, rootRelease: rootRelease, reverseReport: report}
+		relay = &gapRelay{source: conn, release: releaseEvent, rootRelease: rootRelease, midRelease: midRelease, reverseReport: report}
 	}
 	server := grpc.NewServer(grpc.UnknownServiceHandler(relay.forward))
 	go func() {
@@ -81,6 +82,11 @@ func runRawRelay(args []string) error {
 		if os.Getenv("RAW_TAIL_FIRST") == "true" && args[1] == "reverse" {
 			if _, err := io.ReadFull(os.Stdin, release[:]); err == nil && release[0] == 2 {
 				close(rootRelease)
+				if os.Getenv("RAW_THREE_RUNS") == "true" {
+					if _, err := io.ReadFull(os.Stdin, release[:]); err == nil && release[0] == 3 {
+						close(midRelease)
+					}
+				}
 			}
 		}
 	}()
@@ -133,6 +139,7 @@ type rawProcess struct {
 	bootstrap *rawBootstrap
 	captured  atomic.Pointer[[]byte]
 	tailState atomic.Pointer[[]byte]
+	midState  atomic.Pointer[[]byte]
 	other     [3]reverseLane
 	targets   [4]int64
 	prior     *reverseStream
@@ -231,6 +238,8 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
+			case "middle-state":
+				r.midState.CompareAndSwap(nil, &event.Page)
 			case "tail-state":
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":

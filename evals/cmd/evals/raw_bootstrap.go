@@ -25,6 +25,7 @@ type rawBootstrap struct {
 	want     *events.History
 	receiver *restoreCluster
 	next     *rawBootstrap
+	middle   *rawBootstrap
 }
 
 func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name string) (*rawBootstrap, error) {
@@ -44,7 +45,7 @@ func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name
 		if e[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 || e[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
 			return nil, fmt.Errorf("invalid completion task links")
 		}
-		return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver, nil}, nil
+		return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver, nil, nil}, nil
 	}
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "gap-bootstrap-")
@@ -62,18 +63,23 @@ func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name
 	if err != nil || len(want.GetEvents()) != 3 || want.Events[2].GetWorkflowExecutionTerminatedEventAttributes() == nil {
 		return nil, fmt.Errorf("invalid bootstrap source history: %v", err)
 	}
-	return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver, nil}, nil
+	return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver, nil, nil}, nil
 }
 
 func (b *rawBootstrap) rows(ctx context.Context) (string, error) {
 	id := uuid.MustParse(b.run.RunId)
 	return (&workerCluster{restoreCluster: b.receiver}).sql(ctx, fmt.Sprintf(`SELECT
- (SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex')),
- (SELECT count(*) FROM current_executions WHERE run_id=decode('%[1]x','hex')),
- (SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex') AND shard_id=1 AND next_event_id=%[2]d)`, id[:], len(b.want.Events)+1))
+	(SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex')),
+	(SELECT count(*) FROM current_executions WHERE run_id=decode('%[1]x','hex')),
+	(SELECT count(*) FROM executions WHERE run_id=decode('%[1]x','hex') AND shard_id=1 AND next_event_id=%[2]d)`, id[:], len(b.want.Events)+1))
 }
 
 func (b *rawBootstrap) absent(ctx context.Context) error {
+	if b.middle != nil {
+		if err := b.middle.absent(ctx); err != nil {
+			return err
+		}
+	}
 	if b.next != nil {
 		if err := b.next.absent(ctx); err != nil {
 			return err
@@ -87,7 +93,7 @@ func (b *rawBootstrap) absent(ctx context.Context) error {
 	return nil
 }
 
-func (b *rawBootstrap) verify(ctx context.Context, captured, successor *[]byte) error {
+func (b *rawBootstrap) verify(ctx context.Context, captured, successor, mid *[]byte) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
@@ -100,7 +106,7 @@ func (b *rawBootstrap) verify(ctx context.Context, captured, successor *[]byte) 
 		return fmt.Errorf("missing captured LOW bootstrap snapshot")
 	}
 	if b.next != nil {
-		return b.verifyChain(ctx, client, request, successor)
+		return b.verifyChain(ctx, client, request, successor, mid)
 	}
 	last := b.want.Events[len(b.want.Events)-1]
 	wantActivities := int64(1)
@@ -216,10 +222,27 @@ UNION ALL SELECT 'tree', xmin, ctid FROM history_tree WHERE tree_id=decode('%[2]
 UNION ALL SELECT 'node', xmin, ctid FROM history_node WHERE tree_id=decode('%[2]x','hex') ORDER BY 1,3`, b.run.WorkflowId, id[:]))
 }
 
-func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryServiceClient, root *hs.ReplicateWorkflowStateRequest, captured *[]byte) error {
+func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryServiceClient, root *hs.ReplicateWorkflowStateRequest, captured, mid *[]byte) error {
 	tail := new(hs.ReplicateWorkflowStateRequest)
-	if captured == nil || proto.Unmarshal(*captured, tail) != nil || tail.NamespaceId != b.ns || tail.GetWorkflowState().GetExecutionState().GetRunId() != b.next.run.RunId || root.WorkflowState.GetExecutionInfo().GetNewExecutionRunId() != b.next.run.RunId {
+	if captured == nil || proto.Unmarshal(*captured, tail) != nil || tail.NamespaceId != b.ns || tail.GetWorkflowState().GetExecutionState().GetRunId() != b.next.run.RunId {
 		return fmt.Errorf("missing linked LOW retry snapshots")
+	}
+	runs := []*rawBootstrap{b}
+	requests := []*hs.ReplicateWorkflowStateRequest{root}
+	middleEvents := 0
+	if b.middle != nil {
+		middle := new(hs.ReplicateWorkflowStateRequest)
+		if mid == nil || proto.Unmarshal(*mid, middle) != nil || middle.NamespaceId != b.ns || middle.GetWorkflowState().GetExecutionState().GetRunId() != b.middle.run.RunId {
+			return fmt.Errorf("missing middle LOW retry snapshot")
+		}
+		runs, requests = append(runs, b.middle), append(requests, middle)
+		middleEvents = len(b.middle.want.Events)
+	}
+	runs, requests = append(runs, b.next), append(requests, tail)
+	for i, request := range requests[:len(requests)-1] {
+		if request.WorkflowState.GetExecutionInfo().GetNewExecutionRunId() != runs[i+1].run.RunId {
+			return fmt.Errorf("wrong LOW forward link for attempt %d", i+1)
+		}
 	}
 	current := b.next.want
 	for replay := 0; replay <= 2; replay++ {
@@ -228,7 +251,7 @@ func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryService
 			req.WorkflowId = b.run.WorkflowId
 			req.WorkflowIdReusePolicy = api.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
 			newer, err := b.receiver.workflow.StartWorkflowExecution(ctx, req)
-			if err != nil || newer.RunId == b.run.RunId || newer.RunId == b.next.run.RunId {
+			if err != nil || newer.RunId == b.run.RunId || newer.RunId == b.next.run.RunId || (b.middle != nil && newer.RunId == b.middle.run.RunId) {
 				return fmt.Errorf("newer retry owner: %v", err)
 			}
 			current, err = fullLocalHistory(ctx, b.receiver.workflow, b.name, &common.WorkflowExecution{WorkflowId: b.run.WorkflowId, RunId: newer.RunId})
@@ -236,13 +259,13 @@ func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryService
 				return fmt.Errorf("newer retry owner history: %v", err)
 			}
 		}
-		for i, run := range []*rawBootstrap{b, b.next} {
+		for i, run := range runs {
 			if replay > 0 {
 				before, err := run.storage(ctx)
 				if err != nil || before == "" {
 					return fmt.Errorf("retry storage: %v", err)
 				}
-				if _, err := client.ReplicateWorkflowState(ctx, []*hs.ReplicateWorkflowStateRequest{root, tail}[i]); err != nil {
+				if _, err := client.ReplicateWorkflowState(ctx, requests[i]); err != nil {
 					return fmt.Errorf("retry duplicate run=%d: %w", i, err)
 				}
 				after, err := run.storage(ctx)
@@ -251,7 +274,7 @@ func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryService
 				}
 			}
 			expected := "1|0|1"
-			if i == 1 && replay < 2 {
+			if run == b.next && replay < 2 {
 				expected = "1|1|1"
 			}
 			rows, err := run.rows(ctx)
@@ -265,8 +288,12 @@ func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryService
 			resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: b.ns, Execution: run.run})
 			state := resp.GetDatabaseMutableState()
 			info := state.GetExecutionInfo()
-			status := []api.WorkflowExecutionStatus{api.WORKFLOW_EXECUTION_STATUS_FAILED, api.WORKFLOW_EXECUTION_STATUS_COMPLETED}[i]
-			if err != nil || state.GetExecutionState().GetStatus() != status || info.GetFirstExecutionRunId() != b.run.RunId || info.GetAttempt() != int32(i+1) || info.GetNewExecutionRunId() != []string{b.next.run.RunId, ""}[i] || len(state.GetActivityInfos()) != 0 || len(state.GetBufferedEvents()) != 0 || info.GetWorkflowTaskScheduledEventId() != 0 {
+			status := api.WORKFLOW_EXECUTION_STATUS_COMPLETED
+			next := ""
+			if run != b.next {
+				status, next = api.WORKFLOW_EXECUTION_STATUS_FAILED, runs[i+1].run.RunId
+			}
+			if err != nil || state.GetExecutionState().GetStatus() != status || info.GetFirstExecutionRunId() != b.run.RunId || info.GetAttempt() != int32(i+1) || info.GetNewExecutionRunId() != next || len(state.GetActivityInfos()) != 0 || len(state.GetBufferedEvents()) != 0 || info.GetWorkflowTaskScheduledEventId() != 0 {
 				return fmt.Errorf("retry state run=%d status=%v attempt=%d next=%s: %v", i, state.GetExecutionState().GetStatus(), info.GetAttempt(), info.GetNewExecutionRunId(), err)
 			}
 		}
@@ -274,12 +301,12 @@ func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryService
 		if err != nil || !proto.Equal(got, current) {
 			return fmt.Errorf("retry current history replay=%d: %v", replay, err)
 		}
-		fmt.Printf("bootstrap retry exact failed=%d completed=%d duplicates=%d newer=%t drained=true\n", len(b.want.Events), len(b.next.want.Events), replay, replay == 2)
+		fmt.Printf("bootstrap retry exact failed=%d middle=%d completed=%d duplicates=%d newer=%t drained=true\n", len(b.want.Events), middleEvents, len(b.next.want.Events), replay, replay == 2)
 	}
 	return nil
 }
 
-func (b *rawBootstrap) verifyFirst(ctx context.Context) error {
+func (b *rawBootstrap) verifyFirst(ctx context.Context, rootReady bool) error {
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	return awaitRestore(local, "successor before predecessor", func(call context.Context) error {
 		rows, err := b.next.rows(call)
@@ -290,7 +317,20 @@ func (b *rawBootstrap) verifyFirst(ctx context.Context) error {
 		if err != nil || !proto.Equal(got, b.next.want) {
 			return fmt.Errorf("successor-first current mismatch: %v", err)
 		}
+		if b.middle != nil {
+			if err := b.middle.absent(call); err != nil {
+				return err
+			}
+		}
 		rows, err = b.rows(call)
+		if rootReady {
+			root, readErr := fullLocalHistory(call, b.receiver.workflow, b.name, b.run)
+			if err != nil || rows != "1|0|1" || readErr != nil || !proto.Equal(root, b.want) {
+				return fmt.Errorf("waiting for noncurrent root rows=%s: %v %v", rows, err, readErr)
+			}
+			fmt.Printf("bootstrap oldest second current=%s middle=absent root=exact\n", b.next.run.RunId)
+			return nil
+		}
 		if err != nil || rows != "0|0|0" {
 			return fmt.Errorf("predecessor already present rows=%s: %v", rows, err)
 		}
