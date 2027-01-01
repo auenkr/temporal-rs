@@ -44,7 +44,7 @@ def norm(s):
 
 def code(root, ext):
     for p in sorted(root.rglob("*."+ext)):
-        if not re.search(r"(/tests?/|/mock/|/replay/|_test\.|_tests\.|_mock\.|/tests\.rs|/mock[^/]*\.)", str(p)):
+        if not re.search(r"(/tests?/|/mock/|/replay(?:tester)?/|_test\.|_tests\.|_mock\.|/tests\.rs|/mock[^/]*\.)", str(p)):
             yield p
 
 
@@ -118,6 +118,18 @@ for proto in protos:
         reg = proto.parents[2]/"library.go" if svc in chasm else go/f"service/{role}/service.go"
         go_reg = locate(reg, rf"Register{svc}Server\(|RegisterService\(.*{svc}_ServiceDesc")
         rust_reg = locate(server/f"services/{role}.rs", (svc+"Server" if svc!="HistoryService" else "Rpc")+r"::(?:new|from_arc)\(")
+        go_dir = reg.parent
+        if svc == "ConcurrencyService":
+            go_dir /= "concurrency"
+        prefix = svc.removesuffix("Service").lower()+"_" if svc in front else ""
+        go_handlers = {}
+        for file in sorted(go_dir.glob(prefix+"*handler*.go")):
+            if "_test" in file.name or "mock" in file.name:
+                continue
+            for i, line in enumerate(file.read_text().splitlines(), 1):
+                fn = re.match(r"func \(\w+ \*?\w+\) (\w+)\(",line)
+                if fn:
+                    go_handlers.setdefault(fn[1],f"{file}:{i}")
         code_text = handler.read_text()
         offsets = {}
         # Restrict matches to the service implementation or its invocation.
@@ -142,13 +154,14 @@ for proto in protos:
                         ev = f"{matching} paired status "+re.search(r"\d{11}",row)[0]
                     if "Exact sets were " in row and method in re.findall(r"\b[A-Z]\w+",row.split("Exact sets were ")[1].split(".")[0]):
                         ev = f"{matching} paired status 51935832304"
-            rpc_rows.append((svc,method,method in declared,method in methods,kind,
+            rpc_rows.append((svc,method,method in declared,method in methods,go_handlers.get(method,"-"),kind,
                              f"{handler}:{line}" if line else str(handler),ev))
-        print(svc, len(declared), Counter(r[4] for r in rpc_rows if r[0]==svc),go_reg,rust_reg)
+        print(svc, len(declared), Counter(r[5] for r in rpc_rows if r[0]==svc),go_reg,rust_reg)
 write("services","role service proto go_registration rust_registration go_rpcs rust_idl_rpcs",regs)
-write("rpc","service rpc go rust_idl dispatch rust_source historical_evidence",rpc_rows)
+write("rpc","service rpc go rust_idl go_handler dispatch rust_source historical_evidence",rpc_rows)
 write("excluded","proto service reason",exclusions)
 assert {r[1] for r in regs} == set(front)|set(chasm)|{"HistoryService","MatchingService"}
+assert all(r[3] != "-" and r[4] != "-" for r in regs)
 assert len(set(r[:2] for r in rpc_rows)) == len(rpc_rows)
 
 worker_dirs = {p.name for p in (go/"service/worker").iterdir() if p.is_dir()}
@@ -163,8 +176,17 @@ for path,i,line in hits(code(go/"service/worker","go"),r"\.Register(?:Workflow|A
     if family in families:
         rust = worker/(families[family]+".rs")
         assert rust.exists()
-        slots.append((family,"workflow" if ".RegisterWorkflow" in line else "activity",path,i,line,rust))
-write("worker-go","family kind path line call rust_family_only",slots)
+        binding = {
+            "batcher":"components.rs", "dummy":"components.rs", "scheduler":"components.rs",
+            "workerdeployment":"components.rs", "parentclosepolicy":"global/parent_registration.rs",
+            "deletenamespace":"delete_namespace/guarded.rs", "migration":"global/migration.rs",
+            "restorenamespace":"global.rs", "dlq":"global.rs", "scanner":"global.rs",
+        }[family]
+        if family == "scanner" and re.search("BuildId|scheduleinvariants|Executions",line):
+            binding = "global/scanners.rs"
+        assert (worker/binding).exists()
+        slots.append((family,"workflow" if ".RegisterWorkflow" in line else "activity",path,i,line,rust,worker/binding))
+write("worker-go","family kind path line call rust_family rust_registration_review",slots)
 print("Worker calls",Counter(r[1] for r in slots))
 assert sum(r[1]=="workflow" for r in slots)==28
 paths = list(code(worker,"rs"))+list(code(server/"services/worker","rs"))+[server/"services/worker.rs"]
@@ -187,3 +209,12 @@ for p in code(Path("evals"),"go"):
             refs.setdefault(m,[]).append(f"{p}:{i}")
 write("test-leads","service rpc name_hits first_three_unverified",[(r[0],r[1],len(refs.get(r[1],[])),", ".join(refs.get(r[1],[])[:3])) for r in rpc_rows])
 print("RPCs",len(rpc_rows),"historical references",sum(r[-1]!="-" for r in rpc_rows))
+
+# Stable, diffable review sets. Do not turn evidence labels into pass counts.
+for svc in sorted({r[0] for r in rpc_rows}):
+    rows = [r for r in rpc_rows if r[0]==svc]
+    print(svc,"missing Go locations",[r[1] for r in rows if r[4]=="-"],
+          "IDL differences",[r[1] for r in rows if r[2]!=r[3]],
+          "historical rows",sum(r[-1]!="-" for r in rows))
+assert len(rpc_rows)==342, "Review RPC inventory change"
+assert all(r[5]!="unresolved" and r[2]==r[3] for r in rpc_rows), "Review dispatch or IDL drift"
