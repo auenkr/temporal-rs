@@ -714,3 +714,44 @@ With 800/5000 ms budgets, MySQL Go took 503/530 ms and Rust 331/342 ms.
 PostgreSQL Go took 492/506 ms and Rust 349/316 ms. All eight returned
 Unavailable with live client contexts and four History calls each. No
 production changes or changes to pool defaults were needed.
+
+## Accepted TCP connection with a delayed SQL handshake
+
+At `3cca5b3ec` from `26822d995`, focused [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53087151457)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53088297456)
+passed. Use `migration_mysql_handshake_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_handshake_pool_starts_live_loss_heartbeat_inflight`.
+
+Only History's primary DB port points at an ephemeral IPv4 loopback
+listener. The fixture checks the Actions host, port and database names.
+SQL stays healthy. Before each start the controller holds four connections,
+observes a waiting branch, then retires all four with Go driver.ErrBadConn
+or SQLx PoolConnection::close. The listener accepts new TCP connections
+and waits for restoration before opening the upstream and relaying bytes.
+The test requires a witnessed accept with the RPC still pending. It then
+resumes immediately, holds until the 800 ms deadline, or cancels explicitly
+under a 5 s budget. Both ambiguous outcomes are retried after restoration
+using the same workflow and request IDs.
+
+| SQL | History | Resume OK ms | DeadlineExceeded ms | Retry OK ms | Canceled ms | Retry OK ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| MySQL 8.4 | Go | 27 | 800 | 20 | 16 | 17 |
+| MySQL 8.4 | Rust | 46 | 800 | 41 | 10 | 47 |
+| PostgreSQL 17.5 | Go | 26 | 800 | 19 | 10 | 19 |
+| PostgreSQL 17.5 | Rust | 38 | 800 | 50 | 10 | 53 |
+
+All 12 IDs produced one execution row each with next_event_id 4. Replays
+agreed on the run, the two-event prefix survived termination, and the
+three-event history matched on reread. All four cases recovered heartbeat
+progress, completed fresh work and checked out all four permits at once.
+Timings include synchronization. Each cell is a single observation. A TCP
+accept identifies History traffic, not a particular RPC. Background calls
+can share the pool. This does not test partial authentication, packet loss,
+or the eventual driver timeout on an indefinitely stalled connection.
+
+Separate [MySQL refusal](https://github.com/auenkr/temporal-rs/actions/runs/53089131707)
+and [PostgreSQL refusal](https://github.com/auenkr/temporal-rs/actions/runs/53090324467)
+runs passed on the same commit. All eight calls returned Unavailable with
+live contexts and four History invocations each. With 800/5000 ms budgets,
+MySQL took 506/493 ms for Go and 323/348 ms for Rust. PostgreSQL took
+483/517 ms for Go and 326/307 ms for Rust. No production change was needed.
