@@ -25,6 +25,10 @@ func swapLow() bool {
 	return mappedLow() && os.Getenv("CANCEL_SWAP") == "true"
 }
 
+func unackedHSM() bool {
+	return swapLow() && os.Getenv("CANCEL_UNACKED") == "true"
+}
+
 func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restoreCluster) (*pb.StateMachineNode, error) {
 	id := uuid.MustParse(fixture.inflight.execution.RunId)
 	db := &workerCluster{restoreCluster: cell}
@@ -45,6 +49,9 @@ func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restor
 }
 
 type cancelLow struct {
+	forwarded atomic.Int64
+	processed atomic.Int64
+	firstHSM  atomic.Pointer[replication.SyncHSMAttributes]
 	passive   *pb.StateMachineNode
 	tree      atomic.Pointer[pb.StateMachineNode]
 	blocked   atomic.Int64
@@ -137,6 +144,28 @@ func (low *cancelLow) generate(ctx context.Context, owner, passive *restoreClust
 	return nil
 }
 
+func (low *cancelLow) holdAck(state *replication.SyncReplicationState, previous *replication.ReplicationState) bool {
+	boundary := low.blocked.Load()
+	next := state.GetLowPriorityState().GetInclusiveLowWatermark()
+	if boundary == 0 || next <= boundary || low.restarted.Load() {
+		return false
+	}
+	if previous.GetInclusiveLowWatermark() != boundary || low.firstHSM.Load() == nil {
+		low.invalid.Store(true)
+		return true
+	}
+	if low.processed.CompareAndSwap(0, next) {
+		fmt.Printf("processed SyncHSM=%d receiver LOW=%d held at %d HIGH=%d\n", boundary, next, boundary, state.GetHighPriorityState().GetInclusiveLowWatermark())
+	}
+	state.LowPriorityState.InclusiveLowWatermark = boundary
+	state.LowPriorityState.InclusiveLowWatermarkTime = previous.InclusiveLowWatermarkTime
+	if state.InclusiveLowWatermark > boundary {
+		state.InclusiveLowWatermark = boundary
+		state.InclusiveLowWatermarkTime = previous.InclusiveLowWatermarkTime
+	}
+	return false
+}
+
 func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) bool {
 	if low.high.Load() == 0 {
 		return false
@@ -162,9 +191,18 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 				}
 				if !low.restarted.Load() {
 					low.blocked.Store(task.SourceTaskId)
+					if unackedHSM() {
+						if !low.firstHSM.CompareAndSwap(nil, task.GetSyncHsmAttributes()) {
+							low.invalid.Store(true)
+						}
+						return false
+					}
 					batch.ReplicationTasks = batch.ReplicationTasks[:index]
 					batch.ExclusiveHighWatermark = task.SourceTaskId
 					return index == 0
+				}
+				if unackedHSM() && !proto.Equal(low.firstHSM.Load(), task.GetSyncHsmAttributes()) {
+					low.invalid.Store(true)
 				}
 			}
 			if low.restarted.Load() && task.SourceTaskId == low.hsm.Load() {
@@ -221,9 +259,19 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		ready := split[2] <= id
 		if swapLow() {
 			ready = split[2] == low.hsm.Load() && low.blocked.Load() == split[2]
+			if unackedHSM() {
+				ready = ready && low.processed.Load() > split[2]
+			}
 		}
 		if err != nil || !low.held.Load() || low.invalid.Load() || split[1] <= low.hsm.Load() || !ready {
 			return fmt.Errorf("waiting for split %v task=%d held=%t invalid=%t: %v", split, id, low.held.Load(), low.invalid.Load(), err)
+		}
+		if unackedHSM() {
+			after, err := fixture.callbackTree(call, passive)
+			if err != nil || !proto.Equal(after, low.passive) {
+				return fmt.Errorf("passive callback changed before replacement: %v", err)
+			}
+			return fixture.checkCanceledHistory(call, passive)
 		}
 		h, err := fullLocalHistory(call, passive.workflow, fixture.name, fixture.inflight.execution)
 		if err != nil || len(h.GetEvents()) != 13 {
