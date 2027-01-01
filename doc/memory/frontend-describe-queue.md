@@ -88,3 +88,77 @@ five seconds. Require legacy status hint and approximate count, and enhanced
 unversioned per-type count, along with exact poller identity. This tests
 convergence only. Rates, ages, poller expiry, multiple partitions, populated
 queue takeover and simultaneous workers remain outside this fixture.
+
+## Two populated partitions
+
+[Run 53066622133](https://github.com/auenkr/temporal-rs/actions/runs/53066622133)
+passed `bddf28fe1` using driver `16e8f2924` on `wip/jan01-check-multipart-queue`.
+Use `EVALS_MULTIPART_QUEUE=true` with `EVALS_DESCRIBE_QUEUE=true` in the mixed
+fixture and `config/describe-multipart.yaml` for two read and write partitions.
+The fixture leaves cache timing and production defaults unchanged.
+
+Each Matching owner ran 24 workflows on a fresh private queue. Both public
+Frontends alternated polls. Each delivery had to be a first attempt for a
+pending workflow ID and run ID. Schedule one activity per workflow, hold all
+activity completions until the activity backlog drains, then release them and
+complete the resulting workflow tasks. At each checkpoint both Frontends have
+30 seconds together to converge, sampling every 500 ms. Request ReportStats
+on the root only. Add the root and /_sys/<name>/1 status hints and require
+both legacy root stats and enhanced unversioned stats to equal this sum and
+the independently tracked pending count. Compare local identities by partition
+across Frontends. Enhanced pollers must equal the union without duplicates
+and match the expected identities for the type.
+
+Observed root/child hints at full and half backlog follow. Each row ended
+at 0/0. Random load balancing can change the split. Require both partitions
+to hold work at full backlog and allow any nonnegative split at half drain.
+
+| Matching | Batch | Full | Half |
+| --- | --- | --- | --- |
+| Go | Initial workflow | 15/9 | 11/1 |
+| Go | Activity | 11/13 | 6/6 |
+| Go | Final workflow | 10/14 | 4/8 |
+| Rust | Initial workflow | 10/14 | 4/8 |
+| Rust | Activity | 12/12 | 7/5 |
+| Rust | Final workflow | 13/11 | 7/5 |
+
+All 18 paired snapshots agreed. The run also passed 24 empty-queue pairs
+and ten focused unit tests. No service divergence was observed. This covers
+one Matching host at a time and Go History. It does not measure expiry,
+exact rates or ages, simultaneous poll requests, or a takeover mid-drain.
+
+## Graceful replacement at half drain
+
+[Focused run 53067807776](https://github.com/auenkr/temporal-rs/actions/runs/53067807776)
+passed candidate `bb9634ef6` with driver `2352d4a09` on
+`wip/jan01-check-mid-drain`. Set `EVALS_MID_DRAIN=true` in the mixed
+DescribeTaskQueue fixture with `config/describe-multipart.yaml`. Three fresh
+private queues each hosted 24 runs. Go History and both Frontends remained
+live. Stop Matching gracefully before starting the next process on the same
+PostgreSQL store. SwapMatching checks the new PID and executable. Probe each
+Frontend on an unrelated queue before reading the measured queue.
+
+All nine handoffs retained the following root/child hints on both listeners.
+These are observations, not required random splits.
+
+| Batch | Go → Go | Go → Rust | Rust → Go |
+| --- | --- | --- | --- |
+| Initial workflow | 9/3 | 8/4 | 7/5 |
+| Activity | 7/5 | 7/5 | 5/7 |
+| Final workflow | 7/5 | 9/3 | 5/7 |
+
+Each batch yielded five paired snapshots with 30 seconds per snapshot for
+convergence. Legacy root stats and enhanced stats agreed with the sum of
+partition hints at 24, 12 before shutdown, 12 after restart, 10 after two
+new polls, and zero. Require the same partition split across the restart.
+Poller history cleared on replacement even in the Go control. After one poll
+through each Frontend only the two fresh identities appeared in the union
+and enhanced view. Both remained visible at full drain.
+
+The 45 paired snapshots and ten focused unit tests passed. The 216 public
+task deliveries covered each pending workflow/run pair once per phase with
+first attempts, advancing workflow start events and the expected activity
+ID. Activity tokens acquired before replacement also completed afterward.
+No service changes were needed. This checks observed delivery under graceful
+sequential ownership. It does not establish exactly-once execution under
+crashes, overlapping owners, or lost completion replies.

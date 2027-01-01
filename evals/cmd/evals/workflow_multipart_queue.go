@@ -1,0 +1,193 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	cmd "go.temporal.io/api/command/v1"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+const queueBatch = 24
+
+type queueSnapshot struct {
+	hints    [2]int64
+	legacy   int64
+	enhanced int64
+	local    [2]map[string]bool
+	pollers  map[string]bool
+}
+
+func readQueueSnapshot(ctx context.Context, api wf.WorkflowServiceClient, ns, name string, kind enums.TaskQueueType) (queueSnapshot, error) {
+	var s queueSnapshot
+	for i, partition := range []string{name, "/_sys/" + name + "/1"} {
+		res, err := api.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: partition}, TaskQueueType: kind, IncludeTaskQueueStatus: true, ReportStats: i == 0})
+		if err != nil || res.GetTaskQueueStatus() == nil || i == 0 && res.GetStats() == nil {
+			return s, fmt.Errorf("partition %d missing status or stats: %v %v", i, res, err)
+		}
+		if i == 0 {
+			s.legacy = res.Stats.ApproximateBacklogCount
+		}
+		s.hints[i] = res.TaskQueueStatus.BacklogCountHint
+		s.local[i] = map[string]bool{}
+		for _, p := range res.Pollers {
+			s.local[i][p.Identity] = true
+		}
+	}
+	res, err := api.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: name}, ApiMode: 1, ReportStats: true, ReportPollers: true})
+	info := res.GetVersionsInfo()[""].GetTypesInfo()[int32(kind)]
+	if err != nil || info.GetStats() == nil {
+		return s, fmt.Errorf("missing enhanced stats: %v %v", res, err)
+	}
+	s.enhanced = info.Stats.ApproximateBacklogCount
+	s.pollers = map[string]bool{}
+	for _, p := range info.Pollers {
+		if s.pollers[p.Identity] {
+			return s, fmt.Errorf("duplicate enhanced poller %q", p.Identity)
+		}
+		s.pollers[p.Identity] = true
+	}
+	return s, nil
+}
+
+func (s queueSnapshot) matches(n int64, identities map[string]bool) bool {
+	union := maps.Clone(s.local[0])
+	maps.Copy(union, s.local[1])
+	return s.hints[0] >= 0 && s.hints[1] >= 0 && (n != queueBatch || s.hints[0] > 0 && s.hints[1] > 0) &&
+		s.hints[0]+s.hints[1] == n && s.legacy == n && s.enhanced == n && maps.Equal(union, identities) && maps.Equal(s.pollers, identities)
+}
+
+func multipartQueue(ctx context.Context, ns, owner string, goAPI, rustAPI wf.WorkflowServiceClient, c *cluster.Cluster, replacements []string) error {
+	queue := smokeStartRequest(ns).TaskQueue
+	runs := map[string]string{}
+	started := map[string]int64{}
+	for range queueBatch {
+		r := smokeStartRequest(ns)
+		r.TaskQueue = queue
+		r.WorkflowExecutionTimeout = durationpb.New(6 * time.Minute)
+		res, err := goAPI.StartWorkflowExecution(ctx, r)
+		if err != nil {
+			return err
+		}
+		runs[r.WorkflowId] = res.RunId
+	}
+	apis := []wf.WorkflowServiceClient{goAPI, rustAPI}
+	for phase, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_WORKFLOW} {
+		pending := maps.Clone(runs)
+		identities := map[string]bool{}
+		if phase == 2 && replacements == nil {
+			identities["worker-1-0"], identities["worker-1-1"] = true, true
+		}
+		var tokens [][]byte
+		for i := 0; i <= queueBatch; i++ {
+			if i%(queueBatch/2) == 0 || replacements != nil && i == queueBatch/2+2 {
+				before, err := awaitMultipart(ctx, ns, owner, queue.Name, apis, kind, int64(len(pending)), identities)
+				if err != nil {
+					return fmt.Errorf("phase=%d: %w", phase, err)
+				}
+				if replacements != nil && i == queueBatch/2 {
+					next := replacements[phase]
+					if err := c.SwapMatching(ctx, next); err != nil {
+						return err
+					}
+					for _, peer := range apis {
+						if err := waitForQueuePeer(ctx, ns, peer); err != nil {
+							return err
+						}
+					}
+					clear(identities)
+					after, err := awaitMultipart(ctx, ns, next, queue.Name, apis, kind, int64(len(pending)), identities)
+					if err != nil || before != after {
+						return fmt.Errorf("phase=%d %s to %s hints=%v then %v: %v", phase, owner, next, before, after, err)
+					}
+					fmt.Printf("Mid-drain phase=%d %s to %s retained=%v\n", phase, owner, next, after)
+					owner = next
+				}
+			}
+			if i == queueBatch {
+				break
+			}
+			api := apis[i%2]
+			identity := fmt.Sprintf("worker-%d-%d", kind, i%2)
+			if replacements != nil && i >= queueBatch/2 {
+				identity += "-fresh"
+			}
+			identities[identity] = true
+			var ex *common.WorkflowExecution
+			var token []byte
+			if phase == 1 {
+				t, err := api.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: identity})
+				if err != nil || t.GetActivityId() != "probe" || t.GetAttempt() != 1 {
+					return fmt.Errorf("activity poll %d: %v %v", i, t.GetWorkflowExecution(), err)
+				}
+				ex, token = t.WorkflowExecution, t.TaskToken
+			} else {
+				t, err := api.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: identity})
+				if err != nil || t.GetAttempt() != 1 {
+					return fmt.Errorf("workflow poll %d: %v %v", i, t.GetWorkflowExecution(), err)
+				}
+				id := t.GetWorkflowExecution().GetWorkflowId()
+				if t.GetStartedEventId() <= started[id] {
+					return fmt.Errorf("workflow %s repeated start event %d", id, t.GetStartedEventId())
+				}
+				started[id] = t.GetStartedEventId()
+				ex, token = t.WorkflowExecution, t.TaskToken
+			}
+			if len(token) == 0 || ex.GetRunId() == "" || pending[ex.GetWorkflowId()] != ex.GetRunId() {
+				return fmt.Errorf("unexpected or repeated delivery %v", ex)
+			}
+			delete(pending, ex.WorkflowId)
+			if phase == 1 {
+				tokens = append(tokens, token)
+				continue
+			}
+			command := &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}
+			if phase == 0 {
+				a := &cmd.ScheduleActivityTaskCommandAttributes{ActivityId: "probe", ActivityType: &common.ActivityType{Name: "probe"}, TaskQueue: queue, StartToCloseTimeout: durationpb.New(3 * time.Minute)}
+				command = &cmd.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}
+			}
+			if _, err := api.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Commands: []*cmd.Command{command}}); err != nil {
+				return err
+			}
+		}
+		// Hold activity completions until the entire activity backlog has drained.
+		for _, token := range tokens {
+			if _, err := goAPI.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: token}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func awaitMultipart(ctx context.Context, ns, owner, name string, apis []wf.WorkflowServiceClient, kind enums.TaskQueueType, n int64, identities map[string]bool) ([2]int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		var views [2]queueSnapshot
+		for i, api := range apis {
+			s, err := readQueueSnapshot(ctx, api, ns, name, kind)
+			if err != nil {
+				return [2]int64{}, err
+			}
+			views[i] = s
+		}
+		a, b := views[0], views[1]
+		if a.matches(n, identities) && b.matches(n, identities) && a.hints == b.hints && maps.Equal(a.local[0], b.local[0]) && maps.Equal(a.local[1], b.local[1]) {
+			fmt.Printf("Multipart matching=%s type=%d expected=%d go=%+v rust=%+v\n", owner, kind, n, a, b)
+			return a.hints, nil
+		}
+		select {
+		case <-ctx.Done():
+			return a.hints, fmt.Errorf("type=%d expected=%d identities=%v go=%+v rust=%+v", kind, n, identities, a, b)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}

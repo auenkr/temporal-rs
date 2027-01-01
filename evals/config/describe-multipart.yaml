@@ -1,0 +1,5 @@
+# Exercise real load balancing and observe both partitions via legacy descriptions.
+matching.numTaskqueueWritePartitions:
+  - value: 2
+matching.numTaskqueueReadPartitions:
+  - value: 2

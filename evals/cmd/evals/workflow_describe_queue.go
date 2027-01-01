@@ -25,6 +25,20 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 	}
 	defer conn.Close()
 	rustAPI := wf.NewWorkflowServiceClient(conn)
+	if os.Getenv("EVALS_MID_DRAIN") == "true" {
+		owner := cluster.Go
+		for _, replacements := range [][]string{
+			{cluster.Go, cluster.Go, cluster.Go},
+			{cluster.Rust, cluster.Go, cluster.Rust},
+			{cluster.Go, cluster.Rust, cluster.Go},
+		} {
+			if err := multipartQueue(ctx, ns, owner, goAPI, rustAPI, c, replacements); err != nil {
+				return fmt.Errorf("initial owner=%s replacements=%v: %w", owner, replacements, err)
+			}
+			owner = replacements[len(replacements)-1]
+		}
+		return nil
+	}
 	oracle := make(map[int]*wf.DescribeTaskQueueResponse)
 	for _, owner := range []string{cluster.Go, cluster.Rust} {
 		if owner == cluster.Rust {
@@ -39,6 +53,11 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 		}
 		if err := compareQueueModes(ctx, ns, goAPI, rustAPI, owner, oracle); err != nil {
 			return err
+		}
+		if os.Getenv("EVALS_MULTIPART_QUEUE") == "true" {
+			if err := multipartQueue(ctx, ns, owner, goAPI, rustAPI, c, nil); err != nil {
+				return fmt.Errorf("%s Matching: %w", owner, err)
+			}
 		}
 		if os.Getenv("EVALS_POPULATED_QUEUE") == "true" {
 			if err := populatedQueue(ctx, ns, owner, goAPI, rustAPI); err != nil {
