@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,12 +27,26 @@ func (l cleanupLevel) less(other cleanupLevel) bool {
 }
 
 type fairCleanup struct {
-	keys   map[string]string
-	levels map[string]cleanupLevel
-	ack    cleanupLevel
-	first  cleanupLevel
-	last   cleanupLevel
-	cut    cleanupLevel
+	weighted bool
+	restored map[string]int64
+	keys     map[string]string
+	levels   map[string]cleanupLevel
+	ack      cleanupLevel
+	first    cleanupLevel
+	last     cleanupLevel
+	cut      cleanupLevel
+}
+
+func (f *fairCleanup) weight(key string) float32 {
+	if f.weighted {
+		switch key {
+		case "blue":
+			return 2
+		case "cyan":
+			return 4
+		}
+	}
+	return 1
 }
 
 func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
@@ -40,7 +55,7 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 		Namespace: b.env.Namespace, WorkflowId: id, RequestId: uuid.NewString(),
 		WorkflowType: &common.WorkflowType{Name: "completeWorkflow"}, TaskQueue: &tq.TaskQueue{Name: b.queue},
 		WorkflowExecutionTimeout: durationpb.New(5 * time.Minute), WorkflowTaskTimeout: durationpb.New(lostTaskTimeout),
-		Priority: &common.Priority{FairnessKey: key, FairnessWeight: 1},
+		Priority: &common.Priority{FairnessKey: key, FairnessWeight: b.fair.weight(key)},
 	})
 	if err != nil {
 		return err
@@ -53,6 +68,12 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 func (f *fairCleanup) checkAck(phase string, info *persistence.TaskQueueInfo) error {
 	var ack cleanupLevel
 	if len(info.Subqueues) > 0 {
+		if phase == "rejoined" {
+			f.restored = make(map[string]int64)
+			for _, entry := range info.Subqueues[0].GetTopKFairnessCounts() {
+				f.restored[entry.Key] = entry.Count
+			}
+		}
 		level := info.Subqueues[0].GetFairAckLevel()
 		ack = cleanupLevel{level.GetTaskPass(), level.GetTaskId()}
 	}
@@ -102,6 +123,9 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 		level := cleanupLevel{task.TaskPass, task.TaskId}
 		id := task.GetData().GetWorkflowId()
 		want := f.keys[id]
+		if f.weighted && task.GetData().GetPriority().GetFairnessWeight() != f.weight(want) {
+			return 0, 0, fmt.Errorf("fair weight mismatch for %s at %v", want, level)
+		}
 		if !last.less(level) || !f.cut.less(level) || seen[id] || want == "" || task.Data.GetPriority().GetFairnessKey() != want || task.Data.NamespaceId != b.ns {
 			return 0, 0, fmt.Errorf("unexpected fair row %v workflow=%s key=%q want=%q", level, dispatchKey(id), task.GetData().GetPriority().GetFairnessKey(), want)
 		}
@@ -148,6 +172,11 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 	if len(pending) == batchPollers+refillTasks && len(refillKeys) != 3 {
 		return 0, 0, fmt.Errorf("missing refill keys %v", refillKeys)
 	}
+	if f.weighted && (len(pending) == batchTasks || len(pending) == batchPollers+refillTasks) {
+		if err := b.checkWeightedPasses(pending); err != nil {
+			return 0, 0, err
+		}
+	}
 	if f.last.less(last) {
 		f.last = last
 	}
@@ -155,4 +184,58 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 	b.cleanup.lastID = f.last.id
 	fmt.Printf("fair SQL tasks_v2=%d original=%d refill=%d cut=%v first_pending=%v max=%v\n", len(seen), old, len(seen)-old, f.cut, first, f.last)
 	return old, first.id, nil
+}
+
+// Replay pinned Go fairTaskWriter.pickPasses and mapCounter.GetPass in
+// allocation order. Workflow submission order can differ from SQL task IDs.
+func (b *reconnectBatch) checkWeightedPasses(pending map[string]client.WorkflowRun) error {
+	f := b.fair
+	order := append([]client.WorkflowRun(nil), b.runs...)
+	sort.Slice(order, func(i, j int) bool { return f.levels[order[i].GetID()].id < f.levels[order[j].GetID()].id })
+	counts := make(map[string]int64)
+	var base, originalMax cleanupLevel
+	refill := len(order) > batchTasks
+	if refill {
+		// The replacement starts from the completed prefix, even if the
+		// periodic SQL checkpoint still shows the pre-handover ack.
+		var firstOriginal cleanupLevel
+		for _, run := range order[:batchTasks] {
+			level := f.levels[run.GetID()]
+			if pending[run.GetID()] != nil && (firstOriginal.id == 0 || level.less(firstOriginal)) {
+				firstOriginal = level
+			}
+		}
+		for _, run := range order[:batchTasks] {
+			level := f.levels[run.GetID()]
+			if originalMax.less(level) {
+				originalMax = level
+			}
+			if level.less(firstOriginal) && base.less(level) {
+				base = level
+			}
+		}
+		for key, count := range f.restored {
+			counts[key] = count
+		}
+		order = order[batchTasks:]
+	}
+	passes := make(map[string][]int64)
+	interleaved := false
+	for _, run := range order {
+		id := run.GetID()
+		level, key := f.levels[id], f.keys[id]
+		stride := int64(1000 / f.weight(key))
+		want := max(base.pass, counts[key]+stride)
+		if pending[id] == nil || level.pass != want || !base.less(level) {
+			return fmt.Errorf("weighted %s level=%v want pass=%d base=%v previous=%d", key, level, want, base, counts[key])
+		}
+		counts[key] = want
+		passes[key] = append(passes[key], level.pass)
+		interleaved = interleaved || level.less(originalMax)
+	}
+	if refill && !interleaved {
+		return fmt.Errorf("refill did not exercise pass ordering below %v", originalMax)
+	}
+	fmt.Printf("weighted refill=%t base=%v restored=%v passes=%v interleaved=%t\n", refill, base, f.restored, passes, interleaved)
+	return nil
 }

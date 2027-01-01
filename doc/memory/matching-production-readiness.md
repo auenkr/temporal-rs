@@ -114,7 +114,9 @@ change is justified by the incomplete comparison.
   of new tasks during range deletion, zero physical rows and durable final
   acknowledgements after restart across all four pairings. The fair-store
   comparison verified another 116 workflows across three keys, contiguous
-  deletion by pass and task ID, and durable fair acknowledgements.
+  deletion by pass and task ID, and durable fair acknowledgements. Unequal
+  weights 1, 2 and 4 also matched pinned Go for 116 workflows, including
+  refills that sorted ahead of older tasks with lower IDs.
   Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate

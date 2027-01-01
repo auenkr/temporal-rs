@@ -443,3 +443,41 @@ restarted roots returned empty and reported zero backlog and drained readers.
 No Rust divergence was confirmed. This covers sequential graceful changes,
 one sample per pairing and equal weights. Unequal weights, store migration,
 other persistence engines and abrupt failure remain outside this result.
+
+### Unequal fairness weights across graceful replacements, January 1, 2027
+
+[Focused run 53066972136](https://github.com/auenkr/temporal-rs/actions/runs/53066972136)
+passed on `0a292ad17372c1ca300887b4b589830f3e9bd464` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_weighted_cleanup`
+for one private PostgreSQL trial per pairing. It reuses the fair cleanup
+layout, checkpoint cadence, five-second poll limit and strict receipts.
+
+Following Go `fair_task_writer.go` pickPasses and `counter/map.go`
+getPassWithOverflow, replay each key's passes in allocation order. For these
+positive weights the increment is 1000 divided by weight. The next pass is
+the greater of the completed prefix's pass and the previous key count plus
+that increment. Check weights in the serialized tasks and passes in both
+SQL and protobuf. All four initial batches had eight rows per key.
+
+| Key | Weight | Initial passes | Refill passes |
+| --- | ---: | --- | --- |
+| amber | 1 | 1000 through 8000 by 1000 | 4000, 5000 |
+| blue | 2 | 500 through 4000 by 500 | 4000, 4500 |
+| cyan | 4 | 250 through 2000 by 250 | 4000 |
+
+After 20 receipts the completed prefix ended at (4000, 23). All five
+refills sorted below the maximum original level. The first deletion ended
+at (4000, 200001) for Rust child / Go departing root, and (4000, 100001)
+for Go/Go, Go/Rust and Rust/Rust. It removed one completed refill alongside
+20 original rows. Four original and four refill rows remained. Every pending
+row survived byte-for-byte. The final acknowledgement at graceful stop and
+restart was (8000, 22) in all four cases, demonstrating why a maximum task
+ID alone is insufficient. Both task tables emptied and the restarted roots
+reported drained readers and zero backlog.
+
+All 116 workflows, including 20 refills, had exact receipts and one schedule,
+start, task completion and workflow completion. Both Go-child pairings had
+four empty initial polls and recovered on retry. No Rust divergence was
+confirmed. No persisted top-key counters were present at rejoin, so nonempty
+counter restoration remains unverified. This checks pass allocation and
+cleanup for three weights, not long-term throughput shares or abrupt loss.
