@@ -170,6 +170,8 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
+	probes    [2]*rawBootstrap
+	probeIDs  sync.Map
 	senderPID int
 	sender    string
 	captured  atomic.Pointer[[]byte]
@@ -303,6 +305,10 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
+			case "probe-low":
+				if prior, loaded := r.probeIDs.LoadOrStore(event.Run, &event); loaded && prior.(*rawReport).ID != event.ID {
+					p.unsafe.Store(true)
+				}
 			case "reverse-task":
 				lane.run.CompareAndSwap(nil, &event.Run)
 				lane.task.CompareAndSwap(0, event.ID)

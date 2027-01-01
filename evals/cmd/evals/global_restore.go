@@ -1310,6 +1310,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 								return err
 							}
 							standby.terminal.reverse.bootstrap = bootstrap
+							if os.Getenv("RAW_OUTAGE_PROGRESS") == "true" {
+								if err := standby.terminal.reverse.seedOutageProbes(local, standby); err != nil {
+									return err
+								}
+							}
 							snapshotRun = bootstrap.run
 						}
 						if bootstrap != nil && bootstrap.next != nil && os.Getenv("RAW_TAIL_FIRST") == "true" {

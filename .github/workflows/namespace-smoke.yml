@@ -494,6 +494,7 @@ jobs:
           RAW_FIXED_GO: ${{ contains(inputs.fixture, '-go-source-') && contains(inputs.fixture, '-three-outage-swap-') }}
           RAW_SWAP_TO_RUST: ${{ contains(inputs.fixture, '-three-outage-swap-rust-') }}
           RAW_SWAP_BOTH: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-source-both-') }}
+          RAW_OUTAGE_PROGRESS: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-first-progress-') }}
           RAW_CROSS_SWAP: ${{ contains(inputs.fixture, '-three-outage-swap-') && contains(inputs.fixture, '-cross-') }}
           RAW_SENDER_FIRST: ${{ contains(inputs.fixture, '-source-both-sender-first-') }}
           RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}

@@ -709,6 +709,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 			}
 		}
+		if batch := resp.GetMessages(); batch != nil && reverseShard != 0 && os.Getenv("RAW_OUTAGE_PROGRESS") == "true" {
+			keep := batch.ReplicationTasks[:0]
+			for _, task := range batch.ReplicationTasks {
+				if strings.HasPrefix(task.GetHistoryTaskAttributes().GetWorkflowId(), "outage-progress-") {
+					// Only the later forced LOW snapshot may populate the receiver.
+					continue
+				}
+				raw := task.GetRawTaskInfo()
+				if strings.HasPrefix(raw.GetWorkflowId(), "outage-progress-") {
+					snapshot := task.GetSyncWorkflowStateTaskAttributes()
+					if batch.Priority != enums.TASK_PRIORITY_LOW || task.Priority != batch.Priority || raw.TaskId != task.SourceTaskId || !snapshot.GetIsForceReplication() || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId {
+						return fmt.Errorf("invalid unrelated LOW %d", task.SourceTaskId)
+					}
+					r.reverseReport(rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId})
+				}
+				keep = append(keep, task)
+			}
+			batch.ReplicationTasks = keep
+		}
 		if batch := resp.GetMessages(); batch != nil && holdLow && os.Getenv("RAW_BOOTSTRAP") == "true" && batch.Priority == enums.TASK_PRIORITY_HIGH {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {

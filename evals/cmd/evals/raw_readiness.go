@@ -155,6 +155,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 		}
 	}
 	if r.bootstrap != nil {
+		if r.probes[0] != nil {
+			if err := r.checkOutageProbes(ctx, standby, false, 0); err != nil {
+				return err
+			}
+		}
 		if err := r.bootstrap.verify(ctx, r.captured.Load(), r.tailState.Load(), r.midState.Load()); err != nil {
 			return err
 		}
@@ -183,6 +188,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 	stale, err = r.sample(ctx, standby, old)
 	if err != nil || stale.ready(target) || stale.fresh {
 		return fmt.Errorf("old stream accepted after reconnect: %+v %v", stale, err)
+	}
+	if r.probes[0] != nil {
+		if err := r.checkOutageProbes(ctx, standby, false, 0); err != nil {
+			return err
+		}
 	}
 	if err := r.checkSender(standby, "reconnect"); err != nil {
 		return err
@@ -240,6 +250,11 @@ func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster,
 			if err := r.swapSender(ctx, standby, early, target); err != nil {
 				return err
 			}
+		}
+	}
+	if r.probes[0] != nil {
+		if err := r.checkOutageProbes(ctx, standby, true, r.task.Load()); err != nil {
+			return err
 		}
 	}
 	if _, err := r.input.Write([]byte{4}); err != nil {
