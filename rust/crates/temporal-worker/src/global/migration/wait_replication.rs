@@ -118,14 +118,14 @@ impl Activities for Wait {
         }
         let params: Params = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
-        if let Some(remote) = &self.1 {
-            if params.namespace != ctx.info.namespace || remote != &params.remote_cluster {
-                return Err(Error::application(
-                    "migration wait scope mismatch",
-                    "InvalidArgument",
-                    true,
-                ));
-            }
+        if let Some(remote) = &self.1
+            && (params.namespace != ctx.info.namespace || remote != &params.remote_cluster)
+        {
+            return Err(Error::application(
+                "migration wait scope mismatch",
+                "InvalidArgument",
+                true,
+            ));
         }
         let result = poll_status(
             &ctx,
