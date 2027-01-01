@@ -186,7 +186,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6c44d7677ac84d5da2ce98ebe86baa82b6b5b100
+          ref: 6b9cebccbf3769d6a5669cefdbf623da259c225e
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
