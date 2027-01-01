@@ -204,7 +204,7 @@ jobs:
           test -z "$(gofmt -l cmd/evals/{frontend_member_pages,frontend_members,workflow_signal_mixed}.go)"
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
-          scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
