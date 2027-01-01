@@ -24,6 +24,15 @@ if change=='finish':
     active.remove(closed)
     base[closed]='Completed'
     require(data['refusal.json']=='unexpected target status','finish refusal')
+elif change=='replace':
+    added=data['added.json']
+    closed=f'{ns}-target-1/{ids["target-1"]}'
+    require(closed in active and added.startswith(ns+'-target-1/') and added not in expected,'distinct replacement run')
+    fresh=(active-{closed})|{added}
+    require(len(fresh)==len(active)==7 and {x.split('/')[0] for x in fresh}=={x.split('/')[0] for x in active},'same open workflow IDs')
+    require(data['fresh-adjusted.json']['entries']=={k:'Running' for k in fresh},'fresh open runs')
+    require(data['fresh-base.json']['query']==data['stopped-base.json']['query'] and data['fresh-base.json']['entries']==dict(base,**{closed:'Completed',added:'Running'}),'independent closure and reuse')
+    require(data['refusal.json']==['page membership mismatch','remaining run no longer running'],'fresh and stale refusals')
 else:
     added=data['added.json']
     require(added.startswith(ns+'-target-11/') and added not in expected and f'{ns}-target-11/{ids["target-11"]}' in requested,'new matching run')
@@ -40,8 +49,10 @@ for stage in ('outage','after-refusal/outage'):
         require(len(calls)==int(key in requested) and all(c['identity']=='batch-canceler' and c['cause']=='scoped cancellation' for c in calls),'unexpected dispatch')
         terminal=[e['eventType'] for e in events if e['eventType'].startswith('EVENT_TYPE_WORKFLOW_EXECUTION_') and e['eventType'] not in ('EVENT_TYPE_WORKFLOW_EXECUTION_STARTED','EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED','EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED')]
         want=base.get(key,'Running')
+        if change=='replace' and stage=='after-refusal/outage' and key==closed:
+            want='Completed'
         require(terminal==([] if want=='Running' else ['EVENT_TYPE_WORKFLOW_EXECUTION_'+want.upper()]),'unexpected closure')
-if change=='reuse':
+if change in ('reuse','replace'):
     events=sdk['read'](directory/'after-refusal')[added.split('/')[1]+'.json']['events']
     require(not any(e['eventType'].startswith('EVENT_TYPE_WORKFLOW_EXECUTION_') and e['eventType']!='EVENT_TYPE_WORKFLOW_EXECUTION_STARTED' for e in events),'new run affected')
 pages,intents,barrier,denied,trace=[json.loads(line) if line else None for line in (root/'journal.txt').read_text().splitlines()]

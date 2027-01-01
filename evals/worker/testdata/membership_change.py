@@ -6,7 +6,7 @@ from repeated_handoff import launcher, Path
 change = os.environ['MEMBERSHIP_CHANGE']
 if change == 'stable':
     raise SystemExit(0)
-assert change in ('finish','reuse')
+assert change in ('finish','reuse','replace')
 edit(launcher,'cmd.Env = append(cmd.Env, "CANARY_BATCH_SWAP=true")',
      'cmd.Env = append(cmd.Env, "CANARY_BATCH_SWAP=true", "MEMBERSHIP_CHANGE="+os.Getenv("MEMBERSHIP_CHANGE"))')
 edit(launcher,'if err:=guard.Run();err!=nil{return fmt.Errorf("handoff refused: %w",err)}', '''if err:=guard.Run();err!=nil {
@@ -26,7 +26,7 @@ edit(query,'stopped, err := readCheckpoint(ctx, c, ns, count)', '''var added cli
                 if err:=c.SignalWorkflow(ctx,target.GetID(),target.GetRunID(),"finish","independent");err!=nil{return err}
                 var result string
                 if err:=target.Get(ctx,&result);err!=nil || result!="independent" {return fmt.Errorf("unexpected finish %q: %v",result,err)}
-            }else{
+            }else if os.Getenv("MEMBERSHIP_CHANGE")=="reuse" {
                 target:=runs[10]
                 if _,err:=c.DescribeWorkflowExecution(ctx,target.GetID(),target.GetRunID());err!=nil{return err}
                 added,err=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:target.GetID(),TaskQueue:"sdk-canary",WorkflowExecutionTimeout:4*time.Minute},BatchTarget)
@@ -45,3 +45,17 @@ edit('cmd/sdk-canary/batch_cancel.go','if err := c.GetWorkflow(ctx, job, "").Get
     if err := c.GetWorkflow(ctx, job, "").Get(ctx, nil); err != nil {''')
 path=Path('producer/evals')/checker
 path.write_text(path.read_text().split('root = Path(sys.argv[1])')[0]+Path(__file__).with_name('membership_checks.py.inc').read_text())
+
+if change == 'replace':
+    # Retain real pre-change observations so the stale-read probe is independent
+    # of visibility indexing speed. Repeat the uncursored scan after ID reuse.
+    edit(query,'info,err:=c.WorkflowService().DescribeNamespace', '''target:=runs[0]
+            if err:=c.SignalWorkflow(ctx,target.GetID(),target.GetRunID(),"finish","independent");err!=nil{return err}
+            var result string
+            if err:=target.Get(ctx,&result);err!=nil || result!="independent" {return fmt.Errorf("unexpected finish %q: %v",result,err)}
+            added,err=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:target.GetID(),TaskQueue:"sdk-canary",WorkflowExecutionTimeout:4*time.Minute},BatchTarget)
+            if err!=nil{return err}
+            if added.GetRunID()==target.GetRunID(){return fmt.Errorf("run ID reused")}
+            if err:=write(dir,"added.json",added.GetID()+"/"+added.GetRunID());err!=nil{return err}
+            if err:=membershipSnapshot(ctx,c,ns,dir,query,"fresh");err!=nil{return err}
+            info,err:=c.WorkflowService().DescribeNamespace''')

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use std::{collections::BTreeSet, time::Duration};
 use temporal_proto::temporal::{
-    api::common::v1::WorkflowExecution,
+    api::{common::v1::WorkflowExecution, enums::v1::WorkflowExecutionStatus},
     server::api::historyservice::v1::{
         DescribeMutableStateRequest, history_service_client::HistoryServiceClient,
     },
@@ -340,10 +340,11 @@ async fn check(plan: Plan) -> Result<()> {
             .database_mutable_state
             .ok_or("missing state")?;
         let info = state.execution_info.ok_or("missing info")?;
+        let execution = state.execution_state.ok_or("missing run")?;
         require(
             info.namespace_id == plan.namespace_id
                 && info.workflow_id == *workflow
-                && state.execution_state.ok_or("missing run")?.run_id == *run,
+                && execution.run_id == *run,
             "wrong execution",
         )?;
         if workflow == &plan.job {
@@ -399,6 +400,12 @@ async fn check(plan: Plan) -> Result<()> {
                 )?;
             }
         } else {
+            // Visibility can still show the old run as open after ID reuse.
+            // Read its exact persisted status before admitting a continuation.
+            require(
+                execution.status == WorkflowExecutionStatus::Running as i32,
+                "remaining run no longer running",
+            )?;
             require(
                 !info.cancel_requested && info.cancel_request_id.is_empty(),
                 "dispatch beyond checkpoint",

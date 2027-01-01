@@ -51,6 +51,18 @@ def verify(value, refusal=None):
         print(result.stdout)
 
 change = os.getenv('MEMBERSHIP_CHANGE', 'stable')
+if change == 'replace':
+    fresh = read('fresh-adjusted')
+    assert fresh['query'] == active['query']
+    assert len(fresh['entries']) == len(active['entries']) == 7
+    assert all(status == 'Running' for status in fresh['entries'].values())
+    # Isolate the run-set comparison with all other observations unchanged.
+    verify(dict(plan, remaining=[x.split('/') for x in fresh['entries']]), 'page membership mismatch')
+    # The entire old snapshot is internally consistent. History must still
+    # refuse the old run, including when it has no cancellation request.
+    verify(plan, 'remaining run no longer running')
+    (root/'refusal.json').write_text(json.dumps(['page membership mismatch','remaining run no longer running']))
+    sys.exit(42)
 if change != 'stable':
     reason = {'finish':'unexpected target status', 'reuse':'unexpected matching run'}[change]
     verify(plan,reason)
