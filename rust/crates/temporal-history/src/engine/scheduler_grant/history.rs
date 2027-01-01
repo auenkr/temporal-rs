@@ -140,7 +140,11 @@ pub(super) async fn receipt(
                     {
                         return Err(invalid());
                     }
-                    retry = Some((start.attempt.checked_add(1).ok_or_else(invalid)?, start.retry_policy, link.failure.clone()));
+                    retry = Some((
+                        start.attempt.checked_add(1).ok_or_else(invalid)?,
+                        start.retry_policy.clone(),
+                        link.failure.clone(),
+                    ));
                     Some(&link.new_execution_run_id)
                 }
             _ => None,
