@@ -244,6 +244,29 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Competing database claims and expired confirmation
+
+Focused [run 53055639427](https://github.com/auenkr/temporal-rs/actions/runs/53055639427)
+on `8046b0134` passed `scheduler_claim_committed` with pinned Go and mixed
+History. Go compares the retry and replay outcome, not the lease protocol.
+Only the disposable Rust candidate races two PostgreSQL transactions. Both
+read the same issued decision before either conditional update. Backend
+6868 won and 6869 lost. The loser could not confirm even while the winning
+lease was live and both connections shared History PID 34483.
+
+After the target committed, History crashed without confirming. PostgreSQL
+clock time established expiry of the three-second lease. Go advanced the
+source from 11 to 12 without replacing transfer 3145734. Fresh Rust PID
+35228 rejected confirmation with the correct but expired credentials before
+rearming, then separately rejected the old epoch and old holder against the
+live replacement. Epoch 2 reached resumed. The lease and grant artifacts
+show one creation and three Rust replays of `c44dc466-c97f-4ff2-a8eb-d64ed0078cc7`.
+
+History owners never overlap. Session and process IDs are fixture identifiers,
+not authenticated credentials. This tests a single decision and one lease
+replacement, not arbitrary renewal, multi-host leadership or atomic target
+publication. Production registration remains disabled.
+
 ## Target committed before source confirmation
 
 Focused `scheduler_claim_committed` run [53052600768](https://github.com/auenkr/temporal-rs/actions/runs/53052600768)
