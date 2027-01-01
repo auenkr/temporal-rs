@@ -126,6 +126,7 @@ type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
 	captured  atomic.Pointer[[]byte]
+	tailState atomic.Pointer[[]byte]
 	other     [3]reverseLane
 	targets   [4]int64
 	prior     *reverseStream
@@ -224,6 +225,8 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
+			case "tail-state":
+				r.tailState.CompareAndSwap(nil, &event.Page)
 			case "snapshot":
 				r.captured.CompareAndSwap(nil, &event.Page)
 			case "reverse-task":

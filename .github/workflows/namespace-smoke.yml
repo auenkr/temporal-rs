@@ -487,6 +487,7 @@ jobs:
           RAW_ACTIVITY_BUFFERED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-interleaved-buffered-') }}
           RAW_ACTIVITY_INTERLEAVED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-interleaved-') }}
           RAW_ACTIVITY_PARALLEL: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-parallel-') }}
+          RAW_WORKFLOW_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-chain-') }}
           RAW_ACTIVITY_PROPAGATE: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-propagate-') }}
           RAW_ACTIVITY_EXHAUSTED: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-exhausted-') }}
           RAW_ACTIVITY_RETRY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-') && contains(inputs.fixture, '-completed-activity-retry-') }}
@@ -727,7 +728,7 @@ jobs:
               if [[ "$RAW_TIERED" == true ]]; then
                 printf "\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n" >> "$DYNAMIC_CONFIG"
               fi
-              gofmt -d cmd/evals/{raw_activity,raw_bootstrap}.go
+              gofmt -d cmd/evals/{raw_activity,raw_bootstrap,raw_relay,raw_readiness,global_restore,replication_backfill}.go
               test -z "$(gofmt -l cmd/evals/{raw_terminal,raw_relay,raw_bootstrap,raw_activity,raw_readiness,raw_multi_ready,global_restore,replication_continue,replication_backfill,main}.go)"
               printf "\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\n" >> "$DYNAMIC_CONFIG"
             fi

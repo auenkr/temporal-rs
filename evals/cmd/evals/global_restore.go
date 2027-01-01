@@ -1295,6 +1295,14 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						if err != nil || generated.GetHistoryLength() != int64(length) {
 							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
 						}
+						if bootstrap != nil && bootstrap.next != nil {
+							generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
+								Namespace: name, Execution: bootstrap.next.run, TargetClusters: []string{active.name},
+							})
+							if err != nil || generated.GetHistoryLength() != int64(len(bootstrap.next.want.Events)) {
+								return fmt.Errorf("generate retry successor LOW: %v %v", generated, err)
+							}
+						}
 					}
 					if err := standby.terminal.reverse.seedHealthy(ctx, standby, active, name, snapshotRun.RunId); err != nil {
 						return err

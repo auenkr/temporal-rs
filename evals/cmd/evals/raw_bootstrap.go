@@ -24,6 +24,7 @@ type rawBootstrap struct {
 	run      *common.WorkflowExecution
 	want     *events.History
 	receiver *restoreCluster
+	next     *rawBootstrap
 }
 
 func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name string) (*rawBootstrap, error) {
@@ -43,7 +44,7 @@ func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name
 		if e[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 || e[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 || e[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
 			return nil, fmt.Errorf("invalid completion task links")
 		}
-		return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver}, nil
+		return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver, nil}, nil
 	}
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "gap-bootstrap-")
@@ -61,7 +62,7 @@ func newRawBootstrap(ctx context.Context, source, receiver *restoreCluster, name
 	if err != nil || len(want.GetEvents()) != 3 || want.Events[2].GetWorkflowExecutionTerminatedEventAttributes() == nil {
 		return nil, fmt.Errorf("invalid bootstrap source history: %v", err)
 	}
-	return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver}, nil
+	return &rawBootstrap{name, desc.NamespaceInfo.Id, run, want, receiver, nil}, nil
 }
 
 func (b *rawBootstrap) rows(ctx context.Context) (string, error) {
@@ -73,6 +74,11 @@ func (b *rawBootstrap) rows(ctx context.Context) (string, error) {
 }
 
 func (b *rawBootstrap) absent(ctx context.Context) error {
+	if b.next != nil {
+		if err := b.next.absent(ctx); err != nil {
+			return err
+		}
+	}
 	rows, err := b.rows(ctx)
 	if err != nil || rows != "0|0|0" {
 		return fmt.Errorf("bootstrap receiver already populated %q: %v", rows, err)
@@ -81,7 +87,7 @@ func (b *rawBootstrap) absent(ctx context.Context) error {
 	return nil
 }
 
-func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
+func (b *rawBootstrap) verify(ctx context.Context, captured, successor *[]byte) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
@@ -92,6 +98,9 @@ func (b *rawBootstrap) verify(ctx context.Context, captured *[]byte) error {
 	request := new(hs.ReplicateWorkflowStateRequest)
 	if captured == nil || proto.Unmarshal(*captured, request) != nil || request.NamespaceId != b.ns || request.GetWorkflowState().GetExecutionState().GetRunId() != b.run.RunId {
 		return fmt.Errorf("missing captured LOW bootstrap snapshot")
+	}
+	if b.next != nil {
+		return b.verifyChain(ctx, client, request, successor)
 	}
 	last := b.want.Events[len(b.want.Events)-1]
 	wantActivities := int64(1)
@@ -205,4 +214,67 @@ func (b *rawBootstrap) storage(ctx context.Context) (string, error) {
 UNION ALL SELECT 'owner', xmin, ctid FROM current_executions WHERE workflow_id='%[1]s'
 UNION ALL SELECT 'tree', xmin, ctid FROM history_tree WHERE tree_id=decode('%[2]x','hex')
 UNION ALL SELECT 'node', xmin, ctid FROM history_node WHERE tree_id=decode('%[2]x','hex') ORDER BY 1,3`, b.run.WorkflowId, id[:]))
+}
+
+func (b *rawBootstrap) verifyChain(ctx context.Context, client hs.HistoryServiceClient, root *hs.ReplicateWorkflowStateRequest, captured *[]byte) error {
+	tail := new(hs.ReplicateWorkflowStateRequest)
+	if captured == nil || proto.Unmarshal(*captured, tail) != nil || tail.NamespaceId != b.ns || tail.GetWorkflowState().GetExecutionState().GetRunId() != b.next.run.RunId || root.WorkflowState.GetExecutionInfo().GetNewExecutionRunId() != b.next.run.RunId {
+		return fmt.Errorf("missing linked LOW retry snapshots")
+	}
+	current := b.next.want
+	for replay := 0; replay <= 2; replay++ {
+		if replay == 2 {
+			req := smokeStartRequest(b.name)
+			req.WorkflowId = b.run.WorkflowId
+			req.WorkflowIdReusePolicy = api.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+			newer, err := b.receiver.workflow.StartWorkflowExecution(ctx, req)
+			if err != nil || newer.RunId == b.run.RunId || newer.RunId == b.next.run.RunId {
+				return fmt.Errorf("newer retry owner: %v", err)
+			}
+			current, err = fullLocalHistory(ctx, b.receiver.workflow, b.name, &common.WorkflowExecution{WorkflowId: b.run.WorkflowId, RunId: newer.RunId})
+			if err != nil || len(current.GetEvents()) != 2 {
+				return fmt.Errorf("newer retry owner history: %v", err)
+			}
+		}
+		for i, run := range []*rawBootstrap{b, b.next} {
+			if replay > 0 {
+				before, err := run.storage(ctx)
+				if err != nil || before == "" {
+					return fmt.Errorf("retry storage: %v", err)
+				}
+				if _, err := client.ReplicateWorkflowState(ctx, []*hs.ReplicateWorkflowStateRequest{root, tail}[i]); err != nil {
+					return fmt.Errorf("retry duplicate run=%d: %w", i, err)
+				}
+				after, err := run.storage(ctx)
+				if err != nil || before != after {
+					return fmt.Errorf("retry duplicate rewrote run %d: %v", i, err)
+				}
+			}
+			expected := "1|0|1"
+			if i == 1 && replay < 2 {
+				expected = "1|1|1"
+			}
+			rows, err := run.rows(ctx)
+			if err != nil || rows != expected {
+				return fmt.Errorf("retry rows run=%d got=%s want=%s: %v", i, rows, expected, err)
+			}
+			got, err := fullLocalHistory(ctx, b.receiver.workflow, b.name, run.run)
+			if err != nil || !proto.Equal(got, run.want) {
+				return fmt.Errorf("retry history run=%d: %v", i, err)
+			}
+			resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: b.ns, Execution: run.run})
+			state := resp.GetDatabaseMutableState()
+			info := state.GetExecutionInfo()
+			status := []api.WorkflowExecutionStatus{api.WORKFLOW_EXECUTION_STATUS_FAILED, api.WORKFLOW_EXECUTION_STATUS_COMPLETED}[i]
+			if err != nil || state.GetExecutionState().GetStatus() != status || info.GetFirstExecutionRunId() != b.run.RunId || info.GetAttempt() != int32(i+1) || info.GetNewExecutionRunId() != []string{b.next.run.RunId, ""}[i] || len(state.GetActivityInfos()) != 0 || len(state.GetBufferedEvents()) != 0 || info.GetWorkflowTaskScheduledEventId() != 0 {
+				return fmt.Errorf("retry state run=%d status=%v attempt=%d next=%s: %v", i, state.GetExecutionState().GetStatus(), info.GetAttempt(), info.GetNewExecutionRunId(), err)
+			}
+		}
+		got, err := fullLocalHistory(ctx, b.receiver.workflow, b.name, &common.WorkflowExecution{WorkflowId: b.run.WorkflowId})
+		if err != nil || !proto.Equal(got, current) {
+			return fmt.Errorf("retry current history replay=%d: %v", replay, err)
+		}
+		fmt.Printf("bootstrap retry exact failed=%d completed=%d duplicates=%d newer=%t drained=true\n", len(b.want.Events), len(b.next.want.Events), replay, replay == 2)
+	}
+	return nil
 }
