@@ -1,10 +1,12 @@
 name: Planned Matching deployment transition
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
         type: choice
-        options: [outage, rollback, ramp, promotion]
+        options: [retry, outage, rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      TRANSITION_SCOPE: ${{ inputs.scope || 'outage' }}
+      TRANSITION_SCOPE: ${{ inputs.scope || 'retry' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -71,7 +73,12 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == outage ]]; then
+            if [[ "$TRANSITION_SCOPE" == retry ]]; then
+              test "$(wc -l < "$RESULTS/trace")" = 6
+              test "$(grep -c 'blue completed with green offline' "$RESULTS/live.log")" = 4
+              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 4
+              test "$(grep -c 'worker=private-green calls=2 failure=PlannedGreenFailure' "$RESULTS/trace")" = 2
+            elif [[ "$TRANSITION_SCOPE" == outage ]]; then
               test "$(wc -l < "$RESULTS/trace")" = 10
               test "$(grep -c 'blue completed while green workflow and activity pending' "$RESULTS/live.log")" = 6
               test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 6
