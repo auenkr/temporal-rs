@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -165,7 +165,7 @@ jobs:
           mkdir -p "$RESULTS"
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS $ACTIVITY_RETRY_STAMP partitions=$MATCHING_PARTITIONS" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
-          if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap ]]; then
+          if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap || ( "$CANCEL_STREAM" == runtime && "$RESTORE_RUST_PEERS" != matching_both ) ]]; then
             printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
           fi
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then

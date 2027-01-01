@@ -8,6 +8,7 @@ mod legacy_dlq;
 mod namespace_mutation;
 mod nexus;
 mod replication;
+pub(crate) use replication::checkpoint as replication_checkpoint;
 pub use replication::ActivityProgress;
 mod replication_poll;
 mod replication_sync;

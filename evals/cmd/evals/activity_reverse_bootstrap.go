@@ -2,10 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 type reverseBootstrap struct {
@@ -14,6 +21,53 @@ type reverseBootstrap struct {
 	deniedOnce    sync.Once
 	restarted     atomic.Bool
 	missing       atomic.Bool
+}
+
+func (c *restoreCluster) rejectMissingReader(ctx context.Context, binary string) error {
+	const read = "SELECT encode(data,'hex') FROM shards WHERE shard_id=1"
+	original, err := standbyHeartbeatSQL(ctx, read)
+	if err != nil {
+		return err
+	}
+	data, err := hex.DecodeString(original)
+	var shard pb.ShardInfo
+	if err != nil || proto.Unmarshal(data, &shard) != nil || shard.QueueStates[3].GetReaderStates()[1<<32|1] == nil {
+		return fmt.Errorf("missing initial reader to remove")
+	}
+	delete(shard.QueueStates[3].ReaderStates, 1<<32|1)
+	data, err = proto.Marshal(&shard)
+	if err != nil {
+		return err
+	}
+	missing := hex.EncodeToString(data)
+	swap := func(before, after string) error {
+		row, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("UPDATE shards SET data=decode('%s','hex') WHERE shard_id=1 AND data=decode('%s','hex') RETURNING shard_id", after, before))
+		if err != nil || row != "1" {
+			return fmt.Errorf("unexpected shard change: %q %v", row, err)
+		}
+		return nil
+	}
+	if err := swap(original, missing); err != nil {
+		return err
+	}
+	peer, err := c.launch(ctx, binary, "reader-loss", "history")
+	if err != nil {
+		return err
+	}
+	err = awaitRestoreFor(ctx, 45*time.Second, "Rust rejected missing required replication reader before acquisition", func(context.Context) error {
+		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", c.name+"-reader-loss.log"))
+		if err != nil || !strings.Contains(string(log), "missing required replication reader") {
+			return fmt.Errorf("waiting for History rejection: %v", err)
+		}
+		return nil
+	})
+	if stopErr := killUpdateReceiver(peer); stopErr != nil {
+		return stopErr
+	}
+	if err != nil {
+		return err
+	}
+	return swap(missing, original)
 }
 
 func (b *reverseBootstrap) admit(ctx context.Context) error {
@@ -64,11 +118,23 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 		return err
 	}
 	owner.peers[index] = nil
-	if next, err := reverseReaderNext(ctx); err != errMissingQueue && err != errMissingReader {
-		return fmt.Errorf("unexpected reader before first ACK: %d %v", next, err)
-	}
-	if err := b.admit(ctx); err != nil {
-		return err
+	runtime := owner.cancelStream.mode == "runtime"
+	if runtime && prior.Path == os.Getenv("RUST_SERVER") {
+		if next, err := reverseReaderNext(ctx); err != nil || next != 1 {
+			return fmt.Errorf("expected durable initial reader before first ACK: %d %v", next, err)
+		}
+		if err := owner.rejectMissingReader(ctx, prior.Path); err != nil {
+			return err
+		}
+	} else {
+		if next, err := reverseReaderNext(ctx); err != errMissingQueue && err != errMissingReader {
+			return fmt.Errorf("unexpected reader before first ACK: %d %v", next, err)
+		}
+		if !runtime {
+			if err := b.admit(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	fmt.Println("reverse bootstrap History killed before first ACK, admission still closed")
 	b.restarted.Store(true)
@@ -77,6 +143,9 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 		return err
 	}
 	owner.peers[index] = peer
+	if runtime {
+		return nil
+	}
 	return awaitRestore(ctx, "reverse bootstrap durable before workflow admission", func(call context.Context) error {
 		next, err := reverseReaderNext(call)
 		if err != nil || next <= 0 {

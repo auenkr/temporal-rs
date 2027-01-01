@@ -189,6 +189,9 @@ pub struct DeleteWorkflowExecution {
 #[async_trait]
 pub trait ShardContext: Shard {
     fn shard_id(&self) -> i32;
+    fn required_reader(&self) -> Option<i64> {
+        None
+    }
     /// Identifies this shard object in the database and the caches. Every one has another owner.
     fn owner(&self) -> &str;
     fn range_id(&self) -> i64;

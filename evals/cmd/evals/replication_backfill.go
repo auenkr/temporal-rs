@@ -299,7 +299,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		case <-trace.release:
 		}
 	}
-	if trace != nil && trace.bootstrap != nil {
+	if trace != nil && trace.mode == "bootstrap" {
 		if err := trace.bootstrap.admit(ctx); err != nil {
 			return status.Error(codes.Unavailable, err.Error())
 		}

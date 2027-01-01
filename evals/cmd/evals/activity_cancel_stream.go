@@ -71,13 +71,13 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 	if durable && (readerErr != nil || next <= 0 || next > task) {
 		return fmt.Errorf("unsafe restart checkpoint %d for task %d: %v", next, task, readerErr)
 	}
-	if t.bootstrap != nil {
+	if t.mode == "bootstrap" {
 		t.bootstrap.missing.Store(true)
 	}
 	if t.mode != "ready" {
 		close(t.release)
 	}
-	if t.bootstrap != nil {
+	if t.mode == "bootstrap" {
 		select {
 		case <-t.bootstrap.denied:
 		case <-ctx.Done():

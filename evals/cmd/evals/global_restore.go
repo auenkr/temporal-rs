@@ -69,6 +69,13 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log
+	if os.Getenv("CANCEL_STREAM") == "runtime" && c.name == "standby" && binary == os.Getenv("RUST_SERVER") && len(services) == 1 && services[0] == "history" {
+		mode := "existing"
+		if label == "history-rust" {
+			mode = "new"
+		}
+		cmd.Env = append(cmd.Env, "TEMPORAL_HISTORY_REQUIRED_READER="+mode+":1:1")
+	}
 	if c.name == "active" && strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") && len(services) == 1 && services[0] == "history" {
 		cmd.Env = append(cmd.Env, "TRANSFER_PHASE="+label)
 	}
@@ -599,9 +606,9 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
-	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" || mode == "bootstrap" {
+	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" || mode == "bootstrap" || mode == "runtime" {
 		standby.cancelStream = &cancelStreamTrace{mode: mode, release: make(chan struct{})}
-		if mode == "bootstrap" {
+		if mode == "bootstrap" || mode == "runtime" {
 			standby.cancelStream.bootstrap = &reverseBootstrap{first: make(chan struct{}), denied: make(chan struct{})}
 		}
 		observer := &gapRelay{source: standby.conn, cancelStream: standby.cancelStream}
