@@ -40,7 +40,9 @@ func TestPlannedTransition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
-	expiry := os.Getenv("TRANSITION_SCOPE") == "queued-expiry"
+	startExpiry:=os.Getenv("TRANSITION_SCOPE")=="queued-start-timeout"
+ const startLimit=20*time.Second
+ expiry := startExpiry || os.Getenv("TRANSITION_SCOPE") == "queued-expiry"
 	const closeLimit = 55 * time.Second
 	queued := expiry || os.Getenv("TRANSITION_SCOPE") == "queued-cancel"
 	if queued {
@@ -112,10 +114,10 @@ func TestPlannedTransition(t *testing.T) {
 			options := workflow.ActivityOptions{TaskQueue: q, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: activityDeadline}
 			if retry {
 				options.WaitForCancellation = paired && !expiry
-				if expiry && strings.HasPrefix(workflow.GetInfo(ctx).WorkflowExecution.ID, "retry-") {
-					options.ScheduleToCloseTimeout = closeLimit
-				}
 				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
+ if expiry && strings.HasPrefix(workflow.GetInfo(ctx).WorkflowExecution.ID,"retry-") {
+ if startExpiry {options.ScheduleToStartTimeout=startLimit;options.RetryPolicy.MaximumAttempts=4;options.RetryPolicy.BackoffCoefficient=1} else {options.ScheduleToCloseTimeout=closeLimit}
+ }
 			}
 			ctx = workflow.WithActivityOptions(ctx, options)
 			var actual string
@@ -386,7 +388,8 @@ func TestPlannedTransition(t *testing.T) {
 						return false
 					}
 					a := d.PendingActivities[0]
-					if a.GetState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || a.GetAttempt() != 2 || a.GetMaximumAttempts() != 2 || a.GetLastWorkerIdentity() != "private-green" || a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
+ maxAttempts:=int32(2);if startExpiry && run.GetRunID()==held[phase].GetRunID(){maxAttempts=4}
+					if a.GetState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || a.GetAttempt() != 2 || a.GetMaximumAttempts() != maxAttempts || a.GetLastWorkerIdentity() != "private-green" || a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
 						return false
 					}
 					if !backoff {
@@ -512,12 +515,16 @@ func TestPlannedTransition(t *testing.T) {
 						h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
 						require.NoError(t, e)
 						require.Empty(t, h.NextPageToken)
-						var deadline time.Time
+						var deadline,closeDeadline time.Time
+ timeoutType,label:=enums.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE,"schedule-to-close"
+ if startExpiry {timeoutType,label=enums.TIMEOUT_TYPE_SCHEDULE_TO_START,"schedule-to-start"}
 						var events []string
 						for _, ev := range h.History.Events {
 							if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
-								require.Equal(t, closeLimit, a.GetScheduleToCloseTimeout().AsDuration())
-								deadline = ev.GetEventTime().AsTime().Add(closeLimit)
+								closeDeadline=ev.GetEventTime().AsTime().Add(a.GetScheduleToCloseTimeout().AsDuration())
+ if startExpiry {
+ require.Equal(t,activityDeadline,a.GetScheduleToCloseTimeout().AsDuration());require.Equal(t,startLimit,a.GetScheduleToStartTimeout().AsDuration());require.EqualValues(t,4,a.GetRetryPolicy().GetMaximumAttempts());deadline=due.Add(startLimit)
+ } else {require.Equal(t,closeLimit,a.GetScheduleToCloseTimeout().AsDuration());deadline=closeDeadline}
 								events = append(events, "scheduled")
 							}
 							if a := ev.GetActivityTaskTimedOutEventAttributes(); a != nil {
@@ -525,11 +532,12 @@ func TestPlannedTransition(t *testing.T) {
 								require.Zero(t, a.GetStartedEventId())
 								require.Equal(t, enums.RETRY_STATE_TIMEOUT, a.GetRetryState())
 								f := a.GetFailure()
-								require.Equal(t, enums.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, f.GetTimeoutFailureInfo().GetTimeoutType())
+								require.Equal(t,timeoutType,f.GetTimeoutFailureInfo().GetTimeoutType())
+ if startExpiry {require.True(t,ev.GetEventTime().AsTime().Before(closeDeadline),"schedule-to-close must still have time remaining")}
 								require.Equal(t, cause, f.GetCause().GetApplicationFailureInfo().GetType())
 								require.Equal(t, "planned rollback", f.GetCause().GetMessage())
 								require.False(t, ev.GetEventTime().AsTime().Before(deadline.Add(-time.Millisecond)))
-								events = append(events, "schedule-to-close")
+								events = append(events,label)
 							}
 							require.Nil(t, ev.GetActivityTaskStartedEventAttributes())
 							require.Nil(t, ev.GetActivityTaskCompletedEventAttributes())
@@ -537,7 +545,7 @@ func TestPlannedTransition(t *testing.T) {
 							require.Nil(t, ev.GetActivityTaskCanceledEventAttributes())
 							require.Nil(t, ev.GetActivityTaskCancelRequestedEventAttributes())
 						}
-						require.Equal(t, []string{"scheduled", "schedule-to-close"}, events)
+						require.Equal(t, []string{"scheduled",label}, events)
 						_, err = fmt.Fprintf(trace, "phase=%d expired=%s events=%v retry=TIMEOUT cause=%s\n", phase, run.GetID(), events, cause)
 						require.NoError(t, err)
 						pending = func(backoff bool) bool {
@@ -579,7 +587,9 @@ func TestPlannedTransition(t *testing.T) {
 						_, err = fmt.Fprintf(trace, "phase=%d queued=2 unchangedAfterSwap=2 drained=2\n", phase)
 						require.NoError(t, err)
 					}
-					require.Never(t, func() bool { return attempts(subject) != 1 }, 3*time.Second, 100*time.Millisecond)
+					observe:=3*time.Second
+ if startExpiry {observe=delay+3*time.Second}
+ require.Never(t, func() bool { return attempts(subject) != 1 }, observe, 100*time.Millisecond)
 					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(subject)})
 					require.NoError(t, e)
 					require.Empty(t, d.PendingActivities)
