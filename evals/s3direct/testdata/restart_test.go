@@ -767,12 +767,32 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	rowQuery := strings.Replace(pending, "SELECT t.task_id", "SELECT row_to_json(t)::text", 1)
 	var originalRow string
 	var captured map[string]pendingArchive
-	runLive := func(label, want string) {
+	var copyMysql func()
+	var changeMysql func()
+	if inventory {
+		loader, copyRows := mysqlFixture(ctx, t)
+		copyMysql = copyRows
+		changeMysql = func() {
+			result, err := loader.ExecContext(ctx, "UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=UUID_TO_BIN(?)", run)
+			check(err)
+			count, err := result.RowsAffected()
+			check(err)
+			if count != 1 {
+				t.Fatal("expected one MySQL version change")
+			}
+		}
+	}
+	runBackend := func(label, want, backend string) {
 		t.Helper()
 		if servers.PIDs()["history"] != 0 {
 			t.Fatal("live preflight requires stopped History")
 		}
-		cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), strings.TrimPrefix(store.URL, "http://127.0.0.1:"), "--live", ns, namespaceID)
+		args := []string{strings.TrimPrefix(store.URL, "http://127.0.0.1:")}
+		if backend == "mysql" {
+			copyMysql()
+			args = append(args, "--mysql")
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), append(args, "--live", ns, namespaceID)...)
 		var output bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &output, &output
 		check(cmd.Start())
@@ -782,7 +802,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if label == "version-change" {
 			select {
 			case <-readingStore:
-				sql(fmt.Sprintf("UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=uuid_send('%s'::uuid)", run))
+				if backend == "mysql" {
+					changeMysql()
+				} else {
+					sql(fmt.Sprintf("UPDATE executions SET db_record_version=db_record_version+1 WHERE run_id=uuid_send('%s'::uuid)", run))
+				}
 				close(changedVersion)
 				err = <-done
 			case err = <-done:
@@ -799,7 +823,18 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		} else if cmd.ProcessState.ExitCode() != 1 || !strings.HasPrefix(result, "refused: "+want) {
 			t.Fatalf("live %q expected %q, got %v %s", label, want, err, result)
 		}
-		t.Logf("Rust live %q %s", label, result)
+		t.Logf("Rust %s live %q %s", backend, label, result)
+	}
+	runLive := func(label, want string) {
+		t.Helper()
+		runBackend(label, want, "postgres")
+		if label == "version-change" {
+			mu.Lock()
+			readingStore, changedVersion = make(chan struct{}), make(chan struct{})
+			readFault = label
+			mu.Unlock()
+		}
+		runBackend(label, want, "mysql")
 	}
 	trusted := map[string]*historypb.History{}
 	runPreflight := func(fault string, allow bool) {
@@ -844,6 +879,16 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 			t.Fatalf("expected explicit Rust refusal for %q, got %v %s", fault, err, result)
 		}
 		t.Logf("Rust preflight %q %s", fault, result)
+		if allow {
+			copyMysql()
+			cmd := exec.CommandContext(ctx, os.Getenv("ARCHIVE_PREFLIGHT"), strings.TrimPrefix(store.URL, "http://127.0.0.1:"), "--mysql")
+			cmd.Stdin = bytes.NewReader(input)
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != result {
+				t.Fatalf("MySQL trusted export failed: %v %s", err, out)
+			}
+			t.Logf("Rust MySQL trusted export %s", result)
+		}
 	}
 	var successor *commonpb.WorkflowExecution
 	if handoff {
