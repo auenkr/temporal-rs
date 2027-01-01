@@ -224,3 +224,57 @@ running` before replacement. Both had four saved and four visible successes,
 zero replacements and no further cancellation events. The new run and two
 exclusions stayed open. The stable controls passed 4/11 and 8/11 checkpoints,
 11/11 on attempt three, and SQL checks for 11 canceled and three completed.
+
+## Delayed indexing and independent admission control
+
+The `lag-*` cases use PostgreSQL's transaction-scoped `SHARE` table lock on
+`executions_visibility` in the private Actions visibility database. This
+fixture delays the real index writer while allowing normal visibility reads.
+It neither changes Temporal rows nor patches either server. The launcher
+reaps the source before acquiring the lock, waits for the database to confirm
+acquisition, then releases the SDK to start the change. Lock acquisition,
+idle transaction and subprocess limits are two, fifteen and eighteen seconds.
+The stable case takes the same lock at both stops without changing membership.
+
+For changed membership the SDK confirms the new execution is running via
+Describe before collecting the stopped observations. The launcher requires
+an actual blocked database session behind its lock before rollback. The SDK
+then polls for twelve indexed query rows and checks both full and open
+membership from the beginning. The reported commit marker is the SDK's
+post-Describe host timestamp. The release marker follows rollback and the
+catch-up marker is the first successful count poll. These measurements
+include client and scheduling overhead and describe the imposed test delay.
+
+`admission_fenced` is a trusted operator assertion, defaulting to false on
+missing input. Both receipts must carry it for a repeated cutover. The
+private stable supervisor owns the only admitting SDK client. The changing
+fixtures explicitly lack this guarantee. The guard checks admission after
+reading the selected runs and durable job, before committing any continuation.
+A real supervisor must exclude starts, restarts, retries, continue-as-new
+and other changes that can admit matching runs or replace selected ones,
+resolve in-flight changes, and maintain that control from the trusted plan
+through replacement startup. It must also retain exclusive Worker control.
+A JSON field cannot enforce those conditions. If the deployment cannot
+establish or retain them, leave the replacement stopped. Waiting for a fixed
+interval or repeating an identical scan cannot prove every write was indexed.
+
+[Focused run 53072004796 at 299301bad](https://github.com/auenkr/temporal-rs/actions/runs/53072004796)
+passed all six jobs. Both stable controls completed 11/11 on attempt three
+with two exclusions and SQL totals of 11 canceled and three completed.
+
+| Source and change | Blocked sessions | Describe to release (ms) | Release to count 12 (ms) |
+| --- | ---: | ---: | ---: |
+| Go same-ID replacement | 3 | 3704 | 23 |
+| Rust same-ID replacement | 3 | 3709 | 15 |
+| Go new matching ID | 2 | 3753 | 50 |
+| Rust new matching ID | 2 | 3672 | 35 |
+
+All changed cases still saw 11 full-query rows and seven remaining runs
+while blocked. Both same-ID replacements failed on the original run's
+persisted closure. In both new-ID cases the query included target 12 from
+the beginning, but it started only after the source was reaped. All eleven
+original run checks and the durable batch checkpoint passed. The independent
+admission requirement alone refused the handoff. After release the new ID
+appeared as an eighth open run. All four cases retained exactly four
+cancellations, zero replacements and both exclusions. No new run was
+canceled. These observations provide no atomic snapshot guarantee.
