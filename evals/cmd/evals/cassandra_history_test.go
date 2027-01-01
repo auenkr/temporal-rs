@@ -51,7 +51,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
         visibility:`+visibility), 0600))
 	c.env, err = serverEnvironment()
 	check(err)
-	c.env = append(c.env, "TEMPORAL_CASSANDRA_CERT=isolated", "VISIBILITY_DBNAME=visibility_active", "GOMAXPROCS=2")
+	c.env = append(c.env, "VISIBILITY_DBNAME=visibility_active", "GOMAXPROCS=2")
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	check(err)
 	c.workflow = wf.NewWorkflowServiceClient(c.conn)

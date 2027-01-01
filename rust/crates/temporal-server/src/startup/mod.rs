@@ -169,7 +169,7 @@ pub async fn run_until(
             tracing::info!("Stopping during schema verification");
             return Ok(());
         }
-        result = persistence::verify_versions(&config.persistence, names) => {
+        result = persistence::verify_versions(&config, names) => {
             result.map_err(creation_error)?
         }
     };
@@ -182,6 +182,8 @@ pub async fn run_until(
         }
         result = Process::prepare(config, access) => result.map_err(creation_error)?,
     };
+    // The database can have turned on what the configuration leaves off.
+    persistence::reject_unverified(&process.config, names).map_err(creation_error)?;
     let server = Server::new(process, names, services, database)
         .await
         .map_err(creation_error)?;

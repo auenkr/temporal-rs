@@ -34,7 +34,7 @@ impl CassandraShards {
             .session
             .query_unpaged(query, (id,))
             .await
-            .map_err(unavailable)?
+            .map_err(driver_error)?
             .into_rows_result()
             .map_err(unavailable)?;
         Ok(rows
@@ -66,7 +66,7 @@ impl ShardStore for CassandraShards {
             .session
             .query_unpaged(CREATE, (id, &blob.data, blob.encoding_type.as_str(), range))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if was_applied(result)? {
             return Ok(blob);
         }
@@ -92,7 +92,7 @@ impl ShardStore for CassandraShards {
                 ),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if !was_applied(result)? {
             return Err(PersistenceError::ShardOwnershipLost {
                 shard_id: r.shard_id,
@@ -111,7 +111,7 @@ impl ShardStore for CassandraShards {
             .session
             .query_unpaged(query, (r.range_id, r.shard_id, r.range_id))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if !was_applied(result)? {
             return Err(PersistenceError::ShardOwnershipLost {
                 shard_id: r.shard_id,

@@ -7,6 +7,11 @@ on:
         description: Compare Cassandra shards, executions and queues with pinned Go
         type: boolean
         default: false
+      history:
+        description: With shards, exchange live History on one node, on three, or with replicas lost in flight
+        type: choice
+        options: [none, single, ring, live]
+        default: none
   push:
     branches: [t3/m1-cassandra-cluster]
 
@@ -18,19 +23,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
-      HISTORY_RF3: ${{ inputs.shards && startsWith(github.ref_name, 't3/appointy-cassandra-history-rf3') }}
-      HISTORY_LIVE_RF3: ${{ inputs.shards && github.ref_name == 't3/appointy-cassandra-history-rf3-live' }}
+      HISTORY_RF3: ${{ inputs.shards && (inputs.history == 'ring' || inputs.history == 'live') }}
+      HISTORY_LIVE_RF3: ${{ inputs.shards && inputs.history == 'live' }}
       SEED: 172.29.48.11
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     services:
       postgres:
-        image: ${{ inputs.shards && startsWith(github.ref_name, 't3/appointy-cassandra-history-') && 'postgres:16' || '' }}
+        image: ${{ inputs.shards && inputs.history != 'none' && 'postgres:16' || '' }}
         ports: ["5432:5432"]
         env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
         options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
       cassandra:
-        image: ${{ (!inputs.shards || !startsWith(github.ref_name, 't3/appointy-cassandra-history-rf3')) && 'cassandra:4.1' || '' }}
+        image: ${{ (!inputs.shards || inputs.history == 'none' || inputs.history == 'single') && 'cassandra:4.1' || '' }}
         ports: ["9042:9042"]
         env:
           MAX_HEAP_SIZE: 1G
@@ -126,7 +131,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: cargo check --locked -p temporal-server --lib
       - name: Isolated History certification
-        if: inputs.shards && startsWith(github.ref_name, 't3/appointy-cassandra-history-')
+        if: inputs.shards && inputs.history != 'none'
         env:
           CASSANDRA: ${{ job.services.cassandra.id }}
           CASSANDRA_CERT: isolated
@@ -153,9 +158,9 @@ jobs:
           bin/sql --db visibility_active create
           bin/sql --db visibility_active setup-schema -v 0.0
           bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
-          (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features cassandra-certification)
+          (cd rust && cargo build --locked -p temporal-server --bin temporal-server)
           if [[ $HISTORY_LIVE_RF3 == true ]]; then
-            (cd rust && cargo test --locked -p temporal-matching-cassandra --lib execution_cas_timeout_is_distinct_from_unavailable)
+            (cd rust && cargo test --locked -p temporal-matching-cassandra --lib driver_errors_convert_like_go)
             # Let the coordinator answer before the ten-second shard timer.
             for n in 1 2 3; do
               docker exec "m1-db$n" nodetool settimeout cascontention 3000

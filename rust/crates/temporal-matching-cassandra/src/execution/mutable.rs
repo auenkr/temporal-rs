@@ -138,7 +138,7 @@ impl Executions {
         &self,
         k: Vec<CqlValue>,
     ) -> Result<GetCurrentExecutionResponse> {
-        let rows=self.0.query_unpaged(format!("SELECT current_run_id,execution_state,execution_state_encoding FROM executions WHERE {KEY}"),k).await.map_err(unavailable)?.into_rows_result().map_err(unavailable)?;
+        let rows=self.0.query_unpaged(format!("SELECT current_run_id,execution_state,execution_state_encoding FROM executions WHERE {KEY}"),k).await.map_err(driver_error)?.into_rows_result().map_err(unavailable)?;
         let (run, data, encoding) = rows
             .maybe_first_row::<(Uuid, Vec<u8>, String)>()
             .map_err(unavailable)?
@@ -161,7 +161,7 @@ impl Executions {
                 )?,
             )
             .await
-            .map_err(unavailable)?
+            .map_err(driver_error)?
             .into_rows_result()
             .map_err(unavailable)?;
         let row = rows
@@ -208,6 +208,9 @@ impl Writes {
         previous: Option<Uuid>,
         reuse: Option<i64>,
     ) -> Result<()> {
+        if let Some(CqlValue::Uuid(row)) = k.get(3) {
+            self.current_row = Some(*row);
+        }
         self.expected_current = previous;
         let mut values = vec![CqlValue::Uuid(run)];
         values.extend(blob(data));

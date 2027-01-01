@@ -58,31 +58,58 @@ fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
     }
 }
 
+/// Fails if Cassandra is configured in a way that was never compared with Go. Matching stands on its
+/// own evidence and has no more restrictions than the driver. For History and Frontend see
+/// `doc/memory/cassandra-startup.md`.
+pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Result<(), String> {
+    let MainStore::Cassandra(settings) = main_store(&config.persistence)? else {
+        return Ok(());
+    };
+    if names == [ServiceName::Matching] {
+        return Ok(());
+    }
+    let persistence = &config.persistence;
+    let visibility = persistence.visibility_store_config();
+    let consistency = settings.consistency.as_ref();
+    let consistency = consistency.and_then(|store| store.default.as_ref());
+    let is = |value: &str, default: &str| value.is_empty() || value.eq_ignore_ascii_case(default);
+    let global = config.cluster_metadata.as_ref();
+    let gap = if !matches!(names, [ServiceName::History] | [ServiceName::Frontend]) {
+        "services other than one of Matching, History or Frontend in a process"
+    } else if !visibility
+        .sql
+        .is_some_and(|sql| matches!(sql.plugin_name.as_str(), "postgres12" | "postgres12_pgx"))
+    {
+        "a visibility store other than PostgreSQL"
+    } else if !persistence.secondary_visibility_store.is_empty() {
+        "a secondary visibility store"
+    } else if global.is_some_and(|cluster| cluster.enable_global_namespace) {
+        "global namespaces"
+    } else if settings.disable_initial_host_lookup {
+        "disableInitialHostLookup"
+    } else if consistency.is_some_and(|c| {
+        !is(&c.consistency, "LOCAL_QUORUM") || !is(&c.serial_consistency, "LOCAL_SERIAL")
+    }) {
+        "a consistency other than LOCAL_QUORUM and LOCAL_SERIAL"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "not verified in the Rust server: Cassandra with {gap}"
+    ))
+}
+
 /// Fails if a database has an older schema than this server needs. Returns the main database, which is
 /// closed already unless it is SQLite.
 pub(super) async fn verify_versions(
-    config: &Persistence,
+    config: &Config,
     names: &[ServiceName],
 ) -> Result<Option<Arc<Db>>, String> {
+    reject_unverified(config, names)?;
+    let config = &config.persistence;
     let main = match main_store(config)? {
         MainStore::Sql(sql) => Some(verify_version(DbKind::Main, sql).await?),
         MainStore::Cassandra(settings) => {
-            let certification = cfg!(feature = "cassandra-certification")
-                && std::env::var("TEMPORAL_CASSANDRA_CERT").as_deref() == Ok("isolated")
-                && matches!(names, [ServiceName::History] | [ServiceName::Frontend])
-                && settings.hosts == "127.0.0.1"
-                && matches!(settings.port, 0 | 9042)
-                && settings.keyspace == "global_active"
-                && config.num_history_shards == 4
-                && config.secondary_visibility_store.is_empty()
-                && config.visibility_store_config().sql.as_ref().is_some_and(|sql| {
-                    sql.plugin_name == "postgres12"
-                        && sql.database_name == "visibility_active"
-                        && sql.connect_addr == "127.0.0.1:5432"
-                });
-            if names != [ServiceName::Matching] && !certification {
-                return Err("Cassandra is supported only in a Matching-only process".into());
-            }
             temporal_matching_cassandra::connect(settings)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -262,5 +289,120 @@ fn limits(name: ServiceName, dynamic_config: &Arc<Collection>, members: &Members
         operator_ratio: Arc::new(move || operator_ratio.get()),
         burst_ratio: Arc::new(move || burst_ratio.get()),
         dynamic: keys.dynamic.get(dynamic_config),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_config::{
+        CassandraConsistencySettings, CassandraStoreConsistency, ClusterMetadata,
+    };
+
+    fn config() -> Config {
+        let mut config = Config::default();
+        let store = &mut config.persistence;
+        store.default_store = "default".into();
+        store.visibility_store = "visibility".into();
+        store.num_history_shards = 512;
+        let cassandra = DataStore {
+            cassandra: Some(Cassandra {
+                hosts: "db-1,db-2".into(),
+                port: 9142,
+                keyspace: "temporal".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.data_stores.insert("default".into(), cassandra);
+        set_visibility(&mut config, "postgres12");
+        config
+    }
+
+    fn set_visibility(config: &mut Config, plugin: &str) {
+        let sql = Sql {
+            plugin_name: plugin.into(),
+            ..Default::default()
+        };
+        let store = DataStore {
+            sql: Some(sql),
+            ..Default::default()
+        };
+        let stores = &mut config.persistence.data_stores;
+        stores.insert("visibility".into(), store);
+    }
+
+    fn cassandra(config: &mut Config) -> &mut Cassandra {
+        let store = config.persistence.data_stores.get_mut("default");
+        store.unwrap().cassandra.as_mut().unwrap()
+    }
+
+    fn consistency(level: &str, serial: &str) -> Option<CassandraStoreConsistency> {
+        Some(CassandraStoreConsistency {
+            default: Some(CassandraConsistencySettings {
+                consistency: level.into(),
+                serial_consistency: serial.into(),
+            }),
+        })
+    }
+
+    #[test]
+    fn cassandra_starts_in_verified_configurations_only() {
+        use ServiceName::{Frontend, History, InternalFrontend, Matching, Worker};
+        let mut good = config();
+        for names in [[Matching], [History], [Frontend]] {
+            assert_eq!(reject_unverified(&good, &names), Ok(()));
+        }
+        cassandra(&mut good).consistency = consistency("local_quorum", "");
+        set_visibility(&mut good, "postgres12_pgx");
+        assert_eq!(reject_unverified(&good, &[History]), Ok(()));
+        for names in [
+            &[Worker][..],
+            &[InternalFrontend],
+            &[History, Matching],
+            &[Frontend, History, Matching, Worker],
+        ] {
+            let error = reject_unverified(&good, names).unwrap_err();
+            assert!(error.contains("services other than"), "{error}");
+        }
+
+        type Change = fn(&mut Config);
+        let changes: [(&str, Change); 8] = [
+            ("visibility store other", |c| set_visibility(c, "mysql8")),
+            ("visibility store other", |c| {
+                c.persistence.data_stores.remove("visibility");
+            }),
+            ("secondary", |c| {
+                c.persistence.secondary_visibility_store = "visibility".into();
+            }),
+            ("global namespaces", |c| {
+                c.cluster_metadata = Some(ClusterMetadata {
+                    enable_global_namespace: true,
+                    ..Default::default()
+                });
+            }),
+            ("disableInitialHostLookup", |c| {
+                cassandra(c).disable_initial_host_lookup = true;
+            }),
+            ("LOCAL_QUORUM", |c| {
+                cassandra(c).consistency = consistency("LOCAL_ONE", "");
+            }),
+            ("LOCAL_SERIAL", |c| {
+                cassandra(c).consistency = consistency("", "SERIAL");
+            }),
+            ("LOCAL_QUORUM", |c| {
+                cassandra(c).consistency = consistency("QUORUM", "LOCAL_SERIAL");
+            }),
+        ];
+        for (reason, change) in changes {
+            let mut config = config();
+            change(&mut config);
+            for names in [[History], [Frontend]] {
+                let error = reject_unverified(&config, &names).unwrap_err();
+                assert!(error.contains(reason), "{error}");
+            }
+            // Matching was verified apart from the other services.
+            assert_eq!(reject_unverified(&config, &[Matching]), Ok(()));
+        }
     }
 }

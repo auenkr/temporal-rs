@@ -119,7 +119,7 @@ impl Executions {
         self.0
             .query_unpaged(format!("DELETE FROM executions WHERE {clause}"), args)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
 }
