@@ -1337,3 +1337,53 @@ Rust still trails Go. Two trials per size cannot characterize tail latency.
 A saturated filter, slower reads or a longer prefix than the lookahead window
 can still defer healthy work. This does not establish unbounded fairness,
 other shard mappings, simultaneous owners or other replication task types.
+
+## Profiling the 64-blocked healthy tail
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53157160681)
+`affa403545ae479d15e7deb39319e70efcdc0338` ran two Rust bursts, two Rust
+wave cases, one Go burst and both Go wave cases. [Changed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53158111753)
+`c096915a58e118b284662e7a7889f87d025930a0` ran the second Go burst and
+both repetitions of each changed Rust case. All 12 passed with the same
+Go pin, sequential owners and 2→4 topology as above. Manual n64a selects
+the burst and n64wave selects four groups of six with four-second holds
+plus SQL and history checks between groups. Each sends 24 healthy tasks.
+
+For burst index 87, join the LOW profile lines on run ID. The following
+intervals in ms use the same runner's wall clock. Frame is generation request
+start to first relay observation. Read is first frame to end of the injected
+125 ms delay, including queueing and any replay. Observation is delay end to
+the first exact 25/25 sample, including source work, writes and polling.
+Healthy uses the existing timer starting after generation returns, so it
+differs slightly from the sum. Restored uses the stage 2 timer above.
+
+| Receiver | Frame | Read | Observation | Healthy | Restored |
+| --- | --- | --- | --- | --- | --- |
+| Go | 4 / 3 | 128 / 128 | 1090 / 1093 | 1218 / 1221 | 4709 / 4719 |
+| Rust before | 1736 / 19 | 1655 / 4688 | 521 / 589 | 3906 / 5290 | 5789 / 4775 |
+| Rust after | 8 / 9 | 1041 / 905 | 292 / 420 | 1335 / 1332 | 5646 / 5147 |
+
+The baseline closed after six and five healthy reads respectively. Reopen
+cost 1778 and 1729 ms, before the final frame in one case and after it in
+the other. Empty lane updates broke up queued groups during live traffic.
+With an existing blocked ACK, validate and consume those updates while
+building the same bounded group. No task-bearing frame is skipped. No new
+timer, retry, concurrency, buffer or checkpoint changes. The first changed
+burst showed delay completions clustered in groups of 1, 8, 8 and 7.
+Keep the reconnect cadence unchanged to avoid increasing retries elsewhere.
+Go still starts the final read much sooner. The roughly one-second sampling
+interval masks much of that difference. Partial recovery showed no clear gain.
+
+Every wave run observed 6/6, 12/12 and 18/18 before the next arrival and
+25/25 including the separate control before releasing the middle. Changed
+Rust opened streams 21–24 at 15:27:26.660, 30.665, 34.687 and 38.693 UTC
+in wavejoin. Healthy times after the last wave were 1183/1212 ms Go,
+1240/1247 ms Rust before and 1272/1275 ms Rust after. Restored times were
+5733/5819, 5035/5216 and 5472/5324 ms respectively. Changed wave cases
+reached eight failed reads at most per extra gate by partial recovery.
+All cases passed ACK bounds, the 100-read guard, exact chain order and
+histories, ID reuse, duplicate replay, drain and 87/87 before and after
+reconnect. These finite synthetic tests leave long outages, filter saturation,
+larger histories, other task mixes, real network variance and concurrent
+ownership changes unverified. Empty updates still require validation and
+actual intervening tasks still break groups.
