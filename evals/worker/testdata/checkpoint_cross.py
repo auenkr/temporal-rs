@@ -62,3 +62,25 @@ with (Path('producer/evals') / main).open('a') as target:
 # The pinned producer otherwise permits only the original Worker comparison.
 if os.environ.get('HISTORY_ARM') == 'grgr':
     edit(launcher, 'arm != "gggg" && arm != "gggr"', 'arm != "grgr"')
+
+if os.environ.get('SWAP_HISTORY') == 'true':
+    edit(launcher, 'if err:=check("after");err!=nil{return err}', '''
+        if err:=check("after");err!=nil{return err}
+        replaceHistory:=func(source string)error{
+            path:=filepath.Join(dir,"."+source+"-cursor")
+            token,err:=os.ReadFile(path);if err!=nil{return err}
+            if len(token)==0{return fmt.Errorf("missing interrupted cursor")}
+            prior:=c.PIDs()["history"]
+            next:=cluster.Rust
+            if impl["history"]==cluster.Rust{next=cluster.Go}
+            if err:=c.StopService("history");err!=nil{return err}
+            if _,err:=os.Stat(fmt.Sprintf("/proc/%d",prior));!os.IsNotExist(err){return fmt.Errorf("history PID %d not reaped",prior)}
+            fmt.Printf("%s token pending, prior History %d cleanly reaped before %s launch\\n",source,prior,next)
+            if err:=c.StartStoppedHistory(ctx,next);err!=nil{return err}
+            impl["history"]=next
+            if c.PIDs()["history"]==prior{return fmt.Errorf("reused History PID")}
+            return check(source+"-takeover")
+        }''')
+    for source, destination in [('go','Rust'), ('rust','Go')]:
+        swap = f'if err:=c.SwapQuotaFrontend(ctx,cluster.{destination});err!=nil{{return err}}'
+        edit(launcher, swap, 'if err:=replaceHistory("'+source+'");err!=nil{return err}\n'+swap)

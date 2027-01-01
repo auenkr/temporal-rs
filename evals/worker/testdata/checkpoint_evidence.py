@@ -10,7 +10,8 @@ reader = read('reader')
 assert reader == read('reconciled')
 assert before['frontend']['impl'] == 'go' and reader['frontend']['impl'] == 'rust'
 assert before['frontend']['pid'] != reader['frontend']['pid']
-for role in ('history', 'matching', 'worker'):
+swap_history = os.environ.get('SWAP_HISTORY') == 'true'
+for role in (('matching', 'worker') if swap_history else ('history', 'matching', 'worker')):
     assert reader[role] == before[role]
 # checkpoint_checks already validated deterministic request IDs, winners,
 # job run, confirmed flags, page chain and the full Worker dispatch trace.
