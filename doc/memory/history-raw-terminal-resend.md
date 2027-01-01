@@ -850,3 +850,40 @@ activities, buffered events or workflow tasks. Current-only reads returned
 the completed successor. Replaying each captured snapshot before and after
 workflow ID reuse preserved row versions, both histories and the newer owner.
 Every reconnect regained readiness. Longer chains remain unverified.
+
+## Successor-first delayed workflow retry
+
+[Focused Actions run 53082685458](https://github.com/auenkr/temporal-rs/actions/runs/53082685458)
+passed all eight isolated cases at `6e7a12900` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-retry-exhausted-propagate-chain-tail-first-{2to4,4to2}`.
+
+Generate the forced successor LOW snapshot first. Wait for the relay to
+capture its frame before requesting the predecessor. This preserves source
+task ID and watermark order and ensures the two snapshots cannot share a
+frame. After promotion release through the successor, keeping the predecessor
+frame blocked. Every receiver showed the completed successor as current with
+its exact five events and predecessor SQL counts `0|0|0`. Only then send the
+second release byte. Use the later predecessor task as the readiness target.
+This tests delivery order across runs, with no stream cursor manipulation.
+
+Rust previously required a local predecessor. When absent, fetch its bounded
+raw history from the source, validate the branch, contiguous IDs, version,
+exhausted activity chain, forward link, retry policy and exact continued
+failure before installing the successor. The source history must remain
+readable. A late predecessor uses BypassCurrent. The permitted existing owner
+is its named completed retry, with matching direct ancestry, version, policy
+and failure. Competing owners, gap traversal and reset ancestry are excluded.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145837 / 3145854 | 3145841 / 3145864 |
+| Rust → Go | 3145867 / 3145884 | 3145871 / 3145880 |
+| Go → Rust | 4194381 / 4194398 | 4194381 / 4194404 |
+| Rust → Rust | 3145833 / 3145860 | 3145851 / 3145860 |
+
+After the delayed predecessor arrived, the 11-event failed history and
+five-event completed history matched exactly. The successor remained current
+until ID reuse. Replaying both snapshots before and after reuse preserved
+row versions and current history. Pending work drained and reconnect passed
+in all cases. This covers two runs and separate ordered LOW frames. Concurrent
+installation and longer chains remain unverified.
