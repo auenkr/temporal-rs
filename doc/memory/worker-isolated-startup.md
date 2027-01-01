@@ -88,3 +88,41 @@ swaps. Reproduce with the manual batch swap workflow and
 This covers restart-based selection and registry additions in an isolated
 cluster. Live selector reload, namespace deletion, concurrent ownership,
 automatic takeover and unrestricted system polling remain outside scope.
+
+## Refresh inside an isolated Worker process
+
+Go at `6f1263af4e13f70502187053004d4680d582e043` subscribes to namespace
+state, membership, count and option changes in pernamespaceworker.go.
+A zero count removes local allocation. Inactive, deleted and soft-deleted
+namespaces are ineligible. Rust already subscribes to the count and options
+and wakes on registry changes. Use `worker.perNamespaceWorkerCount` with an
+exact namespace constraint to set zero and later one within the startup
+allowlist. Wait for the namespace drain acknowledgement before assuming
+polling has stopped. This acknowledgement is not process exit evidence.
+
+The isolated runtime now cross-checks the registry's name mapping at
+selection and launch, and pins the first eligible ID for each allowed name
+in memory. A missing mapping grants nothing. A different ID under the same
+name cannot inherit that process's permission. Changing the startup list
+or authorizing a replacement namespace ID requires a fresh explicit launch.
+This is a conservative restriction relative to Go's registry discovery.
+
+[Actions 53152413175](https://github.com/auenkr/temporal-rs/actions/runs/53152413175)
+passed on `abb1680b1009737f38ccd0dfb80713c6d3193329`. To repeat, select
+`standard_worker=true` in the manual batch swap workflow. Only the first
+disposable Rust Worker used a five-second dynamic config poll interval.
+
+* PID 27015 picked up A and B after startup. With A drained, B completed a
+  control while A's new job had zero workflow and activity starts. Returning
+  A to count one completed that job on PID 27015. C stayed pending through
+  both updates despite its positive count.
+* PID 27239 served B and C only after confirmed exit and relaunch. A's
+  removed-scope job remained pending until the next Go owner. The last
+  Rust owner served A and C. All four owners exited cleanly in sequence.
+  Ten exact-run histories each showed one expected signal and the two
+  15-target crash swaps resumed their original tokens without skips or
+  duplicates.
+* The 23 passing Rust tests include stale ID and rebinding checks. Actual
+  namespace deletion and recreation were not performed. The live test
+  queued work after drain and did not interrupt an admitted operation
+  during count reduction. Shared polling and automatic failover remain off.
