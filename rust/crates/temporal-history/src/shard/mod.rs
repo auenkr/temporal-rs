@@ -95,7 +95,10 @@ pub(crate) fn required_cursor(
     }
     let positions = crate::handler::replication_positions(state)
         .map_err(|_| Error::unavailable("invalid required replication scopes"))?;
-    if positions.iter().zip(limits).any(|(id, limit)| !(1..=limit).contains(id))
+    if positions
+        .iter()
+        .zip(limits)
+        .any(|(id, limit)| !(1..=limit).contains(id))
         || (!tiered && *state != crate::handler::replication_checkpoint(positions[0]))
     {
         return Err(Error::unavailable("invalid required replication reader"));

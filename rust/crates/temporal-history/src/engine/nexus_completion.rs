@@ -98,12 +98,20 @@ impl WorkflowApi {
             #[cfg(feature = "eval-scheduler-chain")]
             if let Some(target) = routed {
                 if state.execution_state().run_id != key.run_id
-                    || !state.scheduler_invoker_state()?.buffered_starts.iter().any(|start| {
-                        start.has_callback && start.request_id == completion.request_id
-                            && start.workflow_id == target.workflow_id && start.run_id == target.run_id
-                    })
+                    || !state
+                        .scheduler_invoker_state()?
+                        .buffered_starts
+                        .iter()
+                        .any(|start| {
+                            start.has_callback
+                                && start.request_id == completion.request_id
+                                && start.workflow_id == target.workflow_id
+                                && start.run_id == target.run_id
+                        })
                 {
-                    return Err(Error::invalid_argument("scheduler callback binding mismatch"));
+                    return Err(Error::invalid_argument(
+                        "scheduler callback binding mismatch",
+                    ));
                 }
             }
             *invoked = true;

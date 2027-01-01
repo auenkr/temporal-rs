@@ -294,7 +294,10 @@ impl Receiver {
                     // The engine checks the missing-run shape before importing it.
                     let delayed = ns.active_cluster_name() == local_name
                         && ns.immediately_follows_version(raw.version)
-                        && self.clusters.cluster_name_for_failover_version(true, raw.version) == remote;
+                        && self
+                            .clusters
+                            .cluster_name_for_failover_version(true, raw.version)
+                            == remote;
                     if !ns.is_global()
                         || !ns.is_on_cluster(local_name)
                         || !ns.is_on_cluster(remote)

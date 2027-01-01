@@ -9,14 +9,19 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmNexusCompletion, chasm_nexus_completion::Outcome as Stored,
 };
 
-fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequest) -> Result<WorkflowKey> {
+fn callback_target(
+    grant: &Grant,
+    request: &api::CompleteNexusOperationChasmRequest,
+) -> Result<WorkflowKey> {
     let invalid = || Error::invalid_argument("scheduler callback route mismatch");
     let decision = grant.decision.as_ref().ok_or_else(invalid)?;
     let start = decision.start_request.as_ref().ok_or_else(invalid)?;
     let token = request.completion.as_ref().ok_or_else(invalid)?;
     let route = ComponentRef::deserialize(&token.component_ref)?;
     let expected = temporal_chasm::nexus::generate_callback(
-        token.component_ref.clone(), &token.request_id, true,
+        token.component_ref.clone(),
+        &token.request_id,
+        true,
     );
     if route.key.namespace_id != decision.namespace_id
         || route.archetype_id != temporal_chasm::scheduler::archetype()
@@ -25,7 +30,11 @@ fn callback_target(grant: &Grant, request: &api::CompleteNexusOperationChasmRequ
     {
         return Err(invalid());
     }
-    Ok(WorkflowKey::new(&decision.namespace_id, &start.workflow_id, &grant.target_run))
+    Ok(WorkflowKey::new(
+        &decision.namespace_id,
+        &start.workflow_id,
+        &grant.target_run,
+    ))
 }
 
 pub(in crate::engine) async fn publish_callback(
@@ -35,7 +44,9 @@ pub(in crate::engine) async fn publish_callback(
     let mut db = connect().await?;
     let (grant, bytes, phase) = snapshot(&mut db).await?;
     if phase != "resumed" || callback_target(&grant, request)? != *task {
-        return Err(Error::invalid_argument("scheduler callback target mismatch"));
+        return Err(Error::invalid_argument(
+            "scheduler callback target mismatch",
+        ));
     }
     let result = sqlx::query(
         "UPDATE eval_scheduler_grant SET receipt=$1 WHERE slot=1 AND phase='resumed'
@@ -48,7 +59,9 @@ pub(in crate::engine) async fn publish_callback(
     .await
     .map_err(unavailable)?;
     if result.rows_affected() != 1 {
-        return Err(Error::invalid_argument("scheduler callback publication failed"));
+        return Err(Error::invalid_argument(
+            "scheduler callback publication failed",
+        ));
     }
     Ok(())
 }
@@ -69,9 +82,9 @@ pub(in crate::engine) async fn routed_target(
     .map_err(unavailable)?
     .ok_or_else(invalid)?;
     let grant = Grant::decode(bytes.as_slice()).map_err(|_| invalid())?;
-    let request = api::CompleteNexusOperationChasmRequest::decode(
-        receipt.as_deref().ok_or_else(invalid)?,
-    ).map_err(|_| invalid())?;
+    let request =
+        api::CompleteNexusOperationChasmRequest::decode(receipt.as_deref().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
     let target = callback_target(&grant, &request)?;
     let token = request.completion.ok_or_else(invalid)?;
     let expected = ChasmNexusCompletion {
@@ -83,7 +96,8 @@ pub(in crate::engine) async fn routed_target(
         }),
         ..Default::default()
     };
-    if target.run_id != reserved || token.component_ref.as_ref() != reference.serialize().as_slice()
+    if target.run_id != reserved
+        || token.component_ref.as_ref() != reference.serialize().as_slice()
         || completion != &expected
     {
         return Err(invalid());

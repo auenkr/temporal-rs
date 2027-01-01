@@ -323,12 +323,16 @@ impl WorkflowApi {
             let mut wrong = task.workflow_key.clone();
             wrong.run_id = uuid::Uuid::new_v4().to_string();
             match super::scheduler_grant::publish_callback(&wrong, request).await {
-                Err(Error::Service(error)) if error.message() == "scheduler callback target mismatch" => {}
+                Err(Error::Service(error))
+                    if error.message() == "scheduler callback target mismatch" => {}
                 Err(error) => return Err(error),
                 Ok(()) => return Err(Error::internal("wrong scheduler callback target accepted")),
             }
             super::scheduler_grant::publish_callback(&task.workflow_key, request).await?;
-            eprintln!("scheduler callback routed {} {}", invocation.request_id, task.workflow_key.run_id);
+            eprintln!(
+                "scheduler callback routed {} {}",
+                invocation.request_id, task.workflow_key.run_id
+            );
         }
         Ok(Some(invocation))
     }

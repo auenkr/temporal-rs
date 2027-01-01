@@ -1,7 +1,7 @@
 //! One irreversible dispatch decision per isolated History fixture.
 mod postgres;
-pub(super) use postgres::{publish_callback, routed_target};
 use super::*;
+pub(super) use postgres::{publish_callback, routed_target};
 use prost::Message;
 use std::fs::{self, File};
 use std::io::Write;

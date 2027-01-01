@@ -1758,7 +1758,9 @@ impl WorkflowApi {
                 .cluster_names()
                 .iter()
                 .any(|name| name == services.clusters.current_cluster_name())
-            || (!delayed_root && last.version != namespace.failover_version() && (!linked || successor))
+            || (!delayed_root
+                && last.version != namespace.failover_version()
+                && (!linked || successor))
             || services
                 .clusters
                 .cluster_name_for_failover_version(true, last.version)

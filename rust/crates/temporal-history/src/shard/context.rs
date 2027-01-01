@@ -478,7 +478,9 @@ impl ShardImpl {
             .enable_separate_replication_enable_flag
             .get();
         let clusters = self.services.clusters.all_cluster_info();
-        let required: Vec<_> = self.required_readers().into_iter()
+        let required: Vec<_> = self
+            .required_readers()
+            .into_iter()
             .flat_map(|policy| &policy.ids)
             .filter_map(|id| {
                 let queue = info.queue_states.get(&Category::REPLICATION.id)?;
@@ -531,10 +533,17 @@ impl ShardImpl {
         if self.state().loaded {
             return Ok(());
         }
-        let policy = self.reader_policy.as_ref().map_err(|msg| Error::invalid_argument(*msg))?.as_ref();
+        let policy = self
+            .reader_policy
+            .as_ref()
+            .map_err(|msg| Error::invalid_argument(*msg))?
+            .as_ref();
         let initial = policy.filter(|policy| policy.new).map(|policy| {
             let mut info = ShardInfo::default();
-            let queue = info.queue_states.entry(Category::REPLICATION.id).or_default();
+            let queue = info
+                .queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default();
             for &reader in &policy.ids {
                 let mut initial = crate::handler::replication_checkpoint(1);
                 if policy.tiered {
@@ -552,7 +561,9 @@ impl ShardImpl {
             tracing::error!(shard_id = self.id, %error, "Failed to load shard");
         })?;
         if let Some(policy) = policy {
-            let limit = info.range_id.checked_add(1)
+            let limit = info
+                .range_id
+                .checked_add(1)
                 .and_then(|range| range.checked_mul(1_i64 << self.services.config.range_size_bits))
                 .ok_or_else(|| Error::unavailable("invalid reader range"))?;
             for &reader in &policy.ids {

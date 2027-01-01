@@ -1,13 +1,13 @@
 //! History replication. A reader position always denotes the first
 //! task still needed, while GetReplicationStatus reports the last one applied.
 mod lanes;
-pub(crate) use lanes::positions;
 use super::*;
 use crate::queues::{Iterator as TaskIterator, Range, ShardTaskSource};
 use crate::shard::{replication_reader_id, to_persistence_task_key};
 use crate::tasks::{Category, Key, Task, TaskKind};
 use crate::time::{time_value, to_proto_timestamp};
 use lanes::Lane;
+pub(crate) use lanes::positions;
 use std::time::Duration;
 use stream_workflow_replication_messages_request::Attributes::SyncReplicationState;
 use stream_workflow_replication_messages_response::Attributes::Messages;
@@ -155,7 +155,8 @@ impl HistoryHandler {
         shard.engine().await.map_err(|e| self.status(e))?;
         let reader = replication_reader_id(i64::from(client.cluster_id), client.shard_id);
         let tiered = ENABLE_REPLICATION_TASK_TIERED_PROCESSING.get(&self.dynamic_config);
-        let required = shard.required_readers()
+        let required = shard
+            .required_readers()
             .filter(|policy| policy.cluster == i64::from(client.cluster_id));
         if let Some(policy) = required
             && (tiered.get() != policy.tiered
