@@ -544,13 +544,18 @@ async fn live_scanner(namespace: String) {
     let role = env::var("SCANNER_ROLE").unwrap();
     assert!(matches!(role.as_str(), "sender" | "receiver" | "fresh"));
     let inventory = recovery_inventory(role == "sender");
-    let branches:Arc<dyn history::Branches>=inventory.clone();
-    #[cfg(feature="batch-journal")]
-    let cleanup=if env::var("SCANNER_PHASE").as_deref()==Ok("cleanup"){
-        Some(Arc::new(cleanup::Inventory::new(&namespace,&role).await))
-    }else{None};
-    #[cfg(feature="batch-journal")]
-    let branches:Arc<dyn history::Branches>=match &cleanup{Some(db)=>db.clone(),None=>branches};
+    let branches: Arc<dyn history::Branches> = inventory.clone();
+    #[cfg(feature = "batch-journal")]
+    let cleanup = if env::var("SCANNER_PHASE").as_deref() == Ok("cleanup") {
+        Some(Arc::new(cleanup::Inventory::new(&namespace, &role).await))
+    } else {
+        None
+    };
+    #[cfg(feature = "batch-journal")]
+    let branches: Arc<dyn history::Branches> = match &cleanup {
+        Some(db) => db.clone(),
+        None => branches,
+    };
     let mut registry = Registry::new();
     history::register_activities(
         &mut registry,
@@ -582,14 +587,14 @@ async fn live_scanner(namespace: String) {
     .unwrap();
     stop.cancel();
     task.await.unwrap().unwrap();
-    #[cfg(feature="batch-journal")]
-    if let Some(db)=cleanup {
-        let mut seen=db.seen.lock().unwrap().clone();
+    #[cfg(feature = "batch-journal")]
+    if let Some(db) = cleanup {
+        let mut seen = db.seen.lock().unwrap().clone();
         seen.sort_unstable();
-        match role.as_str(){
-            "receiver"=>assert_eq!(seen,[100,101]),
-            "fresh"=>assert_eq!(seen,(0..100).chain([101]).collect::<Vec<_>>()),
-            _=>panic!("sender must be interrupted"),
+        match role.as_str() {
+            "receiver" => assert_eq!(seen, [100, 101]),
+            "fresh" => assert_eq!(seen, (0..100).chain([101]).collect::<Vec<_>>()),
+            _ => panic!("sender must be interrupted"),
         }
         return;
     }

@@ -60,10 +60,10 @@ func TestIsolatedScannerOwners(t *testing.T) {
 	driver.RegisterWorkflow(scanOwnerDriver)
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
-    if os.Getenv("SCANNER_CLEANUP")=="1" {
-        exerciseCleanup(t,ctx,cli,ns,driverQueue)
-        return
-    }
+	if os.Getenv("SCANNER_CLEANUP") == "1" {
+		exerciseCleanup(t, ctx, cli, ns, driverQueue)
+		return
+	}
 	for _, tc := range []struct {
 		from, to, phase string
 		start           int
