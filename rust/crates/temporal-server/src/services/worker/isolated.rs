@@ -1,7 +1,10 @@
 //! The standard binary only accepts the isolated per-namespace evaluation profile.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
-use temporal_namespace::Namespace;
+use temporal_namespace::{Lookup, Namespace, Registry};
 use temporal_worker::{
     components::Components,
     per_namespace::WorkerPlan,
@@ -73,20 +76,47 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let mut runtimes = BTreeMap::new();
     for name in names {
         let runtime = batch_components(shared, name.clone(), limiter.clone())?;
-        runtimes.insert(name, runtime);
+        runtimes.insert(name, (Binding::default(), runtime));
     }
     let hostname = format!("rust-worker-{}", std::process::id());
-    namespace_service(shared, hostname, Arc::new(Scoped(runtimes))).await
+    let scoped = Scoped {
+        registry: shared.namespaces.clone(),
+        runtimes,
+    };
+    namespace_service(shared, hostname, Arc::new(scoped)).await
+}
+
+// Allow delayed registration and reactivation of the same database identity.
+// A name reused by a different namespace requires a fresh operator launch.
+#[derive(Default)]
+struct Binding(OnceLock<String>);
+
+impl Binding {
+    fn admit(&self, id: &str, current: Option<&str>) -> bool {
+        !id.is_empty() && current == Some(id) && self.0.get_or_init(|| id.to_owned()) == id
+    }
 }
 
 // One membership listener and start budget, separate registrations and sticky caches.
-struct Scoped(BTreeMap<String, Components>);
+struct Scoped {
+    registry: Arc<Registry>,
+    runtimes: BTreeMap<String, (Binding, Components)>,
+}
+
+impl Scoped {
+    fn lookup(&self, namespace: &Namespace) -> Option<&Components> {
+        let (binding, runtime) = self.runtimes.get(namespace.name())?;
+        let current = self.registry.cached(Lookup::Name(namespace.name()))?;
+        binding
+            .admit(namespace.id(), Some(current.id()))
+            .then_some(runtime)
+    }
+}
 
 #[async_trait::async_trait]
 impl NamespaceRuntime for Scoped {
     fn components(&self, namespace: &Namespace) -> Vec<&'static str> {
-        self.0
-            .get(namespace.name())
+        self.lookup(namespace)
             .map(|runtime| runtime.components(namespace))
             .unwrap_or_default()
     }
@@ -99,17 +129,35 @@ impl NamespaceRuntime for Scoped {
         stop: CancellationToken,
     ) -> Result<(), RuntimeError> {
         let runtime = self
-            .0
-            .get(namespace.name())
+            .lookup(&namespace)
             .filter(|_| plan.namespace == namespace.name())
             .ok_or_else(|| RuntimeError::Fatal("isolated Worker scope mismatch".into()))?;
-        runtime.run(namespace, components, plan, stop).await
+        let result = runtime
+            .run(namespace.clone(), components, plan, stop.clone())
+            .await;
+        if result.is_ok() && stop.is_cancelled() {
+            tracing::info!("Drained isolated Worker for {}", namespace.name());
+        }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_does_not_transfer_a_name_to_another_namespace() {
+        let binding = Binding::default();
+        assert!(!binding.admit("old", None));
+        assert!(!binding.admit("old", Some("first")));
+        assert!(binding.admit("first", Some("first")));
+        assert!(!binding.admit("first", None));
+        assert!(binding.admit("first", Some("first")));
+        assert!(!binding.admit("first", Some("replacement")));
+        assert!(!binding.admit("replacement", Some("replacement")));
+        assert!(Binding::default().admit("replacement", Some("replacement")));
+    }
 
     #[test]
     fn reject_partial_or_ambiguous_lists() {
