@@ -582,3 +582,40 @@ two distinct schedules with first-attempt starts persisted alongside results
 before the next workflow task starts. Larger groups, retries within the pair
 and other interleavings remain unverified. Ownership and linkage gates are
 unchanged.
+
+## Parallel results separated by a workflow task
+
+[Focused run 53071408164](https://github.com/auenkr/temporal-rs/actions/runs/53071408164)
+passed all eight isolated cases at `498a72f4c` against Go `6f1263af4`.
+Select `low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-{2to4,4to2}`.
+The first run stopped at fixture formatting. The runner now prints the Go
+formatting diff for both bootstrap files before enforcing the existing check.
+
+All three activities were picked up before returning any result. Schedule 7
+started at 8 and completed at 9. A command-free workflow task completed at
+12. DescribeWorkflowExecution then reported exactly `first` and `second`
+started on attempt one. Schedule 6 started at 13 and completed at 14,
+scheduling workflow task 15. Schedule 5 started at 16 and completed at 17.
+Task 15 started at 18 and completed at 19. Event 20 closed the run.
+
+Track outstanding schedule IDs independently of the pending workflow task.
+Remove each schedule once and retain the task ID until it starts. A task
+that finishes without commands while activities remain clears the pending
+task so the next result schedules another. Reject duplicate activity names,
+unmatched results, inconsistent task links and outstanding work at close.
+The validator accepts variable group sizes for these batch shapes. The new
+matrix exercises three first-attempt activities with starts persisted beside
+results. Buffered results during a running task and parallel retries remain
+outside this evidence. Ownership and replication linkage checks are unchanged.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145836 / 3145867 | 3145862 / 3145885 |
+| Rust → Go | 3145865 / 3145892 | 3145832 / 3145851 |
+| Go → Rust | 4194380 / 4194411 | 4194379 / 4194392 |
+| Rust → Rust | 3145886 / 3145903 | 3145837 / 3145846 |
+
+Every receiver matched the exact history including distinct binary results,
+returned Completed with next ID 21 and had zero pending activity rows. Both
+duplicate deliveries left stored rows unchanged, including after workflow ID
+reuse by a newer run. Every reconnect reached readiness.
