@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -10,13 +11,12 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func (p *sdkPending) submitHeld(ctx context.Context, c client.Client, queue string) (client.WorkflowUpdateHandle, error) {
@@ -125,9 +125,13 @@ func sdkUpdateHistory(ctx context.Context, ns string, api wf.WorkflowServiceClie
 	}
 	for _, p := range pending {
 		r, err := clients[p.side].WorkflowService().PollWorkflowExecutionUpdate(ctx, &wf.PollWorkflowExecutionUpdateRequest{Namespace: ns, UpdateRef: &updatepb.UpdateRef{WorkflowExecution: p.run, UpdateId: p.ref.UpdateID}})
-		fmt.Printf("SDK update after admission swap multi=%t side=%d stage=%v code=%v\n", p.multi, p.side, r.GetStage(), status.Code(err))
-		if status.Code(err) != codes.NotFound || p.check(p.ref.RunID, 2, false) != nil {
+		fmt.Printf("SDK update after admission swap multi=%t side=%d stage=%v error=%T\n", p.multi, p.side, r.GetStage(), err)
+		var missing *serviceerror.NotFound
+		if !errors.As(err, &missing) || !strings.Contains(err.Error(), p.ref.UpdateID) {
 			return fmt.Errorf("unexpected retained admission %v: %v", r, err)
+		}
+		if err := p.check(p.ref.RunID, 2, false); err != nil {
+			return err
 		}
 	}
 	w := worker.New(clients[0], queue, worker.Options{DisableRegistrationAliasing: true})
