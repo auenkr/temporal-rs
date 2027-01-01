@@ -291,3 +291,40 @@ flush. Require the flushed watermark to cover both IDs and both stored
 counts to be zero. The exact range boundary and GC timing are observations.
 This exercise covers controlled workflow routing, Go History and graceful
 sequential owners, without crash recovery or an unbounded duplicate watch.
+
+## Fresh work after the gap receiver flushes
+
+[Focused run 53079754635](https://github.com/auenkr/temporal-rs/actions/runs/53079754635)
+passed `72bc8e46e` with driver `1c1304b86` on `wip/jan01-check-gap-fresh`.
+Use EVALS_GAP_RESTART as above. The Actions-only overlay now also directs
+Rust History writes on private `gap-restart-` queues to child 1. Separate
+Go and Rust History jobs each ran Go → Go → Go, Go → Rust → Go,
+Rust → Rust → Rust and Rust → Go → Rust. Every handoff followed a clean
+exit. The returning owner is a new process using the original implementation.
+
+All eight cases delivered ID 2 before ID 1 and kept the original token valid.
+After closing both workflows the receiver stopped and flushed lease 2. Read
+the metadata before restarting. Reopen the same queue, check both Frontends,
+probe for stale work, then submit a third distinct workflow to the same child.
+The probe uses a 17-second deadline to allow the reader to age past the
+ordinary deletion interval. The fresh task must be the only stored row,
+match its run and scheduled event 2, and exceed the persisted watermark.
+
+| Stage | Lease | Child ack | Stored count | Rows | Public backlog |
+| --- | --- | --- | --- | --- | --- |
+| First flush | 2 | 100000 | 0 | 0 | Offline |
+| Reopened | 3 | 100000 | 0 | 0 | 0 |
+| Fresh ID 200001 | 3 | 100000 | 0 | 1 | 1 |
+| Fresh drain | 3 | Unsampled | Unsampled | Unsampled | 0 |
+| Final flush | 3 | 200001 | 0 | 0 | Offline |
+
+Both listeners agreed on partition hints and legacy and enhanced aggregates.
+The persisted count lagged the fresh insertion on both implementations.
+Check the final ack covers the fresh ID and both metadata counts and row
+count are zero. Literal ID values are observations with the default range
+size. All 24 workflows returned attempt one with started event 3 and equal
+five-event histories through both Frontends. Recheck the original histories
+after completing the fresh work. No stale token or execution appeared in
+the bounded probes, including the eight-second poll after fresh completion.
+This covers controlled routing and graceful replacement only. No runtime
+or default configuration change was indicated.
