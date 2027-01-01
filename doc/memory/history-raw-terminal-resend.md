@@ -1121,3 +1121,45 @@ All cases recovered exact 11/5/5-event histories and links, preserved the
 current run through duplicate replay and ID reuse, drained work and rejected
 stale readiness before reconnect. No production change was needed. This covers
 sequential ownership and transient source unavailability only.
+
+## Unrelated LOW progress while middle history is unavailable
+
+Use `-first-progress-` choices for the two opposite-direction migrations and
+Go restart control, both orders and both layouts. Pre-create two independent
+three-event terminated histories and withhold their normal HIGH deliveries.
+After both sequential handoffs and before restoring the missing middle, use
+the source Admin API to enqueue each forced LOW once. Pair 1 shares both
+shards with the blocked workflow. Pair 2 shares neither. Check exact current
+history independently of fresh wire and durable reader coverage. Task IDs may
+coincide across readers and must be interpreted per pair.
+
+[Baseline 936d0af08](https://github.com/auenkr/temporal-rs/actions/runs/53093888956)
+completed all 12 scenarios. Two Rust receiver jobs subsequently failed artifact
+upload because their names exceeded 256 characters. The progress-only prefix
+was shortened. All eight final Go receivers showed both probes before restore.
+All four final Rust receivers received the same-pair task but left it absent
+through the roughly 8–9 second observation. Pair 2 was visible and covered in
+all 12. All recovered after restoration. This isolates a same-pair delay.
+
+[Focused Rust receiver rerun 501b20fbc](https://github.com/auenkr/temporal-rs/actions/runs/53095805521)
+passed all four with both probes required visible during the outage. On a
+transient Unavailable from delayed forced LOW import, Rust now allows up to
+two seconds to encounter one unrelated delayed snapshot in the same namespace.
+It skips further snapshots of the blocked workflow for source redelivery and
+publishes no new cursor before reconnect. Existing ownership, mapping, source
+and branch validation still apply. This is bounded progress for one independent
+workflow. It does not establish fairness for a backlog or for other task types.
+
+| Layout | First | First observed same-pair visibility (ms) | Held durable 1 | Held durable 2 | Reconnected durable 1 |
+| --- | --- | --- | --- | --- | --- |
+| 2→4 | sender | 2354 | 3145853 | 4194305 | 4194305 |
+| 2→4 | receiver | 97 | 3145903 | 4194305 | 4194309 |
+| 4→2 | sender | 123 | 3145853 | 4194305 | 4194309 |
+| 4→2 | receiver | 113 | 3145889 | 4194305 | 4194305 |
+
+Times are polling observations after enqueue, not service latencies. Both
+probe IDs were 4194304 on separate queues. Pair 1 stayed pinned at the missing
+middle while pair 2 advanced. The disconnected Rust stream had no fresh wire
+ACK at the final outage sample. After restoration both readers covered their
+own tasks and both histories matched before and after relay reconnect. The
+11/5/5 retry chain, duplicate replay across ID reuse and drain also passed.
