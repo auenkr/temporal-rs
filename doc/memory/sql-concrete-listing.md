@@ -714,3 +714,123 @@ With 800/5000 ms budgets, MySQL Go took 503/530 ms and Rust 331/342 ms.
 PostgreSQL Go took 492/506 ms and Rust 349/316 ms. All eight returned
 Unavailable with live client contexts and four History calls each. No
 production changes or changes to pool defaults were needed.
+
+## Accepted TCP connection with a delayed SQL handshake
+
+At `3cca5b3ec` from `26822d995`, focused [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53087151457)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53088297456)
+passed. Use `migration_mysql_handshake_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_handshake_pool_starts_live_loss_heartbeat_inflight`.
+
+Only History's primary DB port points at an ephemeral IPv4 loopback
+listener. The fixture checks the Actions host, port and database names.
+SQL stays healthy. Before each start the controller holds four connections,
+observes a waiting branch, then retires all four with Go driver.ErrBadConn
+or SQLx PoolConnection::close. The listener accepts new TCP connections
+and waits for restoration before opening the upstream and relaying bytes.
+The test requires a witnessed accept with the RPC still pending. It then
+resumes immediately, holds until the 800 ms deadline, or cancels explicitly
+under a 5 s budget. Both ambiguous outcomes are retried after restoration
+using the same workflow and request IDs.
+
+| SQL | History | Resume OK ms | DeadlineExceeded ms | Retry OK ms | Canceled ms | Retry OK ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| MySQL 8.4 | Go | 27 | 800 | 20 | 16 | 17 |
+| MySQL 8.4 | Rust | 46 | 800 | 41 | 10 | 47 |
+| PostgreSQL 17.5 | Go | 26 | 800 | 19 | 10 | 19 |
+| PostgreSQL 17.5 | Rust | 38 | 800 | 50 | 10 | 53 |
+
+All 12 IDs produced one execution row each with next_event_id 4. Replays
+agreed on the run, the two-event prefix survived termination, and the
+three-event history matched on reread. All four cases recovered heartbeat
+progress, completed fresh work and checked out all four permits at once.
+Timings include synchronization. Each cell is a single observation. A TCP
+accept identifies History traffic, not a particular RPC. Background calls
+can share the pool. This does not test partial authentication, packet loss,
+or the eventual driver timeout on an indefinitely stalled connection.
+
+Separate [MySQL refusal](https://github.com/auenkr/temporal-rs/actions/runs/53089131707)
+and [PostgreSQL refusal](https://github.com/auenkr/temporal-rs/actions/runs/53090324467)
+runs passed on the same commit. All eight calls returned Unavailable with
+live contexts and four History invocations each. With 800/5000 ms budgets,
+MySQL took 506/493 ms for Go and 323/348 ms for Rust. PostgreSQL took
+483/517 ms for Go and 326/307 ms for Rust. No production change was needed.
+
+## Transaction lock waits after connection acquisition
+
+From frozen `8a222862f`, focused [MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53091361841)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53092405322)
+passed at `30bb03c3a`. Use `migration_mysql_lock_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_lock_pool_starts_live_loss_heartbeat_inflight`.
+
+The disposable database gets six dedicated rows in `eval_branch_lock`,
+one per implementation and phase. An independent transaction takes a row
+with SELECT FOR UPDATE. History-only build hooks update that row after
+BEGIN in the new-branch transaction. The observer requires a matching
+MySQL performance_schema record wait blocked by the holder connection or
+a PostgreSQL UPDATE waiting on a lock with the holder in pg_blocking_pids.
+The driver stops directing new transactions to that row before releasing
+the holder with ROLLBACK. No Temporal table is altered. SQL remains live.
+
+| SQL | History | Released while pending, OK ms | DeadlineExceeded ms | Retry OK ms | Canceled ms | Retry OK ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| MySQL | Go | 52 | 800 | 4 | 35 | 4 |
+| MySQL | Rust | 48 | 800 | 9 | 35 | 9 |
+| PostgreSQL | Go | 46 | 800 | 4 | 35 | 4 |
+| PostgreSQL | Rust | 52 | 800 | 6 | 45 | 9 |
+
+All 12 waits were observed before release, expiry or cancellation. Each
+fixture row showed one committed update, including after client expiry and
+cancellation. The branch transaction can outlive the RPC. This counter
+alone cannot identify which attempt created the execution because branch
+append and execution creation can commit separately. Identical workflow and
+request IDs on retry and replay yielded consistent run IDs. SQL found one
+execution per workflow with next_event_id 4. Each history preserved its
+start and scheduling events through termination and matched on reread.
+
+All four heartbeat recoveries and fresh workflows succeeded. The final
+checks acquired all four pool connections together and independently
+relocked all fixture rows with FOR UPDATE NOWAIT. The fixture table was
+then dropped. Single observations include synchronization overhead and do
+not test deadlock victim selection or engine lock timeout policies. These
+runs exposed no Rust discrepancy. Production settings remain unchanged.
+
+## Native lock timeouts before the client deadline
+
+From `f85e65c8c`, the focused Persistence runs at `0ff510016` passed on
+[MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53093854319)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53094660979).
+Use `migration_mysql_native_lock_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_native_lock_pool_starts_live_loss_heartbeat_inflight`.
+Each runs pinned Go `6f1263af4e13f70502187053004d4680d582e043` History and
+then Rust History with the same Go companions. The inherited phase names
+resume, expire and cancel are three repetitions here. All use a six-second
+RPC budget with client retries disabled.
+
+The build overlay injects one blocked fixture UPDATE after opening each
+new-branch transaction. The controller witnessed each wait in the engine.
+MySQL sessions started at the global default, used a one-second InnoDB
+lock wait and restored DEFAULT on that connection before rollback.
+PostgreSQL used SET LOCAL lock_timeout of 750 ms. The drivers reported
+1205 and 55P03 respectively on all attempts. The hook explicitly rolled
+back before disarming the fault and returning the driver error. An
+independent NOWAIT read locked a sentinel written earlier in that same
+transaction and found zero touches while the original blocker remained.
+This checks full rollback even when MySQL only undoes the failed statement.
+It exercises the synthetic hook's rollback and the real error conversion
+and retry path. It does not prove every production statement rolls back.
+
+Go convertSQLError maps these non-context errors to Unavailable. Rust
+Db::convert produces Other and convert_sql_error maps it to Unavailable.
+The migration-frontend-probe artifact's sql-history-trace.log had 18 calls
+per database, one successful initial History invocation per request and two
+later stable-ID replays each. Recovery thus happened inside the initial
+History invocation. No retry escaped to the client. MySQL client times were
+1055–1057 ms for Go and 1068–1070 ms for Rust. PostgreSQL times were
+801–807 ms and 810–812 ms respectively. These are observations only.
+
+All twelve starts retained one run per workflow, matching histories and
+next_event_id 4 after termination. Each audit independently reacquired the
+blocked rows with NOWAIT at zero touches and held all four pool slots with
+default timeout settings. Heartbeat recovery and fresh workflows passed
+for both implementations on both engines. No production change indicated.

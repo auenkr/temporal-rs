@@ -705,6 +705,13 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 				if err := poolRound(ctx, impl, "audit", nil, nil, nil, nil); err != nil {
 					return err
 				}
+				if os.Getenv("MIGRATION_SQL_LOCK") == "true" {
+					cmd := exec.CommandContext(ctx, "python3", "scripts/migration-sql-restart.py", "audit-locks", impl)
+					cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+					if err := cmd.Run(); err != nil {
+						return err
+					}
+				}
 				fmt.Printf("SQL pool verified impl=%s capacity=4\n", impl)
 			}
 			fmt.Printf("Migration live History verified impl=%s pid=%d start_ticks=%s services=%v\n", impl, pids["history"], start, pids)
@@ -883,7 +890,11 @@ func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservati
 			}
 			return observations, nil
 		}
-		for i, round := range []string{"early", "late", "reuse"} {
+		rounds := []string{"early", "late", "reuse"}
+		if os.Getenv("MIGRATION_SQL_HANDSHAKE") == "true" || os.Getenv("MIGRATION_SQL_LOCK") == "true" {
+			rounds = handshakeRounds
+		}
+		for i, round := range rounds {
 			if err := poolRound(ctx, impl, round, client, &observations[i], nil, nil); err != nil {
 				return nil, err
 			}
@@ -1020,6 +1031,9 @@ func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServic
 			}
 		}
 	}
+	if o != nil && os.Getenv("MIGRATION_SQL_LOCK") == "true" {
+		return lockStart(ctx, impl, round, client, o, signal, wait)
+	}
 	if err := signal(".hold"); err != nil {
 		return err
 	}
@@ -1029,6 +1043,9 @@ func poolRound(ctx context.Context, impl, round string, client wf.WorkflowServic
 	}
 	if err := wait(".held"); err != nil {
 		return err
+	}
+	if o != nil && os.Getenv("MIGRATION_SQL_HANDSHAKE") == "true" {
+		return handshakeStart(ctx, impl, round, client, o, signal, wait)
 	}
 	if wave != nil {
 		if err := contendPool(ctx, impl, round, client, wave, sent, signal, wait); err != nil {
@@ -1140,4 +1157,69 @@ func contendPool(ctx context.Context, impl, round string, client wf.WorkflowServ
 		}
 	}
 	return nil
+}
+
+// An independent transaction locks one fixture row. The observer confirms
+// the server-side wait before the RPC is allowed to finish or be canceled.
+func lockStart(ctx context.Context, impl, round string, client wf.WorkflowServiceClient, o *sqlStartObservation, signal, wait func(string) error) error {
+	holder := exec.CommandContext(ctx, "python3", "scripts/migration-sql-restart.py", "lock", impl, round)
+	holder.Stdout, holder.Stderr = os.Stdout, os.Stderr
+	if err := holder.Start(); err != nil {
+		return err
+	}
+	defer func() {
+		if holder.ProcessState == nil {
+			_ = signal(".release")
+			_ = holder.Wait()
+		}
+	}()
+	if err := wait(".held"); err != nil {
+		return err
+	}
+	call, cancel := context.WithCancel(ctx)
+	defer cancel()
+	budget := 5 * time.Second
+	native := os.Getenv("MIGRATION_SQL_NATIVE") == "true"
+	if native {
+		budget = 6 * time.Second
+	} else if round == "expire" {
+		budget = 800 * time.Millisecond
+	}
+	result := make(chan error, 1)
+	go func() { result <- o.attempt(call, client, impl, "lock-"+round, budget) }()
+	if err := wait(".waiting"); err != nil {
+		return err
+	}
+	select {
+	case err := <-result:
+		return fmt.Errorf("%s returned before lock wait was observed: %v", round, err)
+	default:
+	}
+	if native {
+		if err := <-result; err != nil {
+			return fmt.Errorf("native lock start: %w", err)
+		}
+	} else if round == "cancel" {
+		cancel()
+		if err := <-result; status.Code(err) != codes.Canceled {
+			return fmt.Errorf("expected canceled RPC: %v", err)
+		}
+	} else if round == "expire" {
+		if err := <-result; status.Code(err) != codes.DeadlineExceeded {
+			return fmt.Errorf("expected expired RPC: %v", err)
+		}
+	}
+	if err := signal(".release"); err != nil {
+		return err
+	}
+	if err := holder.Wait(); err != nil {
+		return err
+	}
+	if native {
+		return nil
+	}
+	if round == "resume" {
+		return <-result
+	}
+	return o.attempt(ctx, client, impl, "lock-"+round+"-retry", 5*time.Second)
 }

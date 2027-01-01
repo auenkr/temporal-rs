@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -53,9 +54,18 @@ func namespaceSmoke() (err error) {
 	if os.Getenv("OPENAPI_QUOTA") == "true" {
 		logDir = filepath.Join(logDir, "openapi-quota")
 	}
+	var serviceEnv map[string][]string
+	if os.Getenv("MIGRATION_SQL_HANDSHAKE") == "true" {
+		listener, err := sqlHandshakeListener(ctx, logDir)
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		serviceEnv = map[string][]string{"history": {fmt.Sprintf("DB_PORT=%d", listener.Addr().(*net.TCPAddr).Port), "VISIBILITY_DB_PORT=" + os.Getenv("SQL_PORT")}}
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("NAMESPACE_FRONTEND")},
-		Impl:     impl, Env: env, LogDir: logDir,
+		Impl:     impl, Env: env, LogDir: logDir, ServiceEnv: serviceEnv,
 	})
 	if err != nil {
 		return err

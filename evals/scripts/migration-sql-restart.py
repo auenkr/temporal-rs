@@ -36,16 +36,20 @@ def inspect_service():
     return info["State"]["StartedAt"]
 
 
-def query_rows(query):
+def sql_client():
     if mysql:
         cmd = ["mysql", "--no-defaults", "-N", "-B", "-u", "root"]
         secret = "MYSQL_PWD"
     else:
-        cmd = ["psql", "-XAt", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-U", "temporal"]
+        cmd = ["psql", "-XAtq", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-U", "temporal"]
         secret = "PGPASSWORD"
     cmd += ["-h", "127.0.0.1", "-P" if mysql else "-p", port, env["DBNAME"]]
-    out = subprocess.check_output(cmd, text=True, input=query, timeout=4,
-                                  env={**env, secret: env["SQL_PASSWORD"]}, stderr=subprocess.PIPE)
+    return cmd, {**env, secret: env["SQL_PASSWORD"]}
+
+
+def query_rows(query):
+    cmd, client_env = sql_client()
+    out = subprocess.check_output(cmd, text=True, input=query, timeout=4, env=client_env, stderr=subprocess.PIPE)
     return [line.split("\t") for line in out.splitlines()]
 
 
@@ -59,6 +63,78 @@ def members():
 
 
 action = sys.argv[1]
+if action in ("lock", "audit-locks"):
+    if env.get("MIGRATION_SQL_LOCK") != "true" or env.get("MIGRATION_SQL_POOL") != "true":
+        raise RuntimeError("expected dedicated row lock fixture")
+    inspect_service()
+    impl = sys.argv[2]
+    offset = ("go", "rust").index(impl) * 3
+    if action == "audit-locks":
+        rows = query_rows(f"BEGIN;\nSELECT id,touches FROM eval_branch_lock WHERE id BETWEEN {offset+1} AND {offset+3} "
+                          "ORDER BY id FOR UPDATE NOWAIT;\nROLLBACK;\n")
+        if [r[0] for r in rows] != [str(offset+i) for i in (1, 2, 3)]:
+            raise RuntimeError(f"missing fixture rows: {rows}")
+        if env.get("MIGRATION_SQL_NATIVE") == "true" and any(r[1] != "0" for r in rows):
+            raise RuntimeError("blocked update persisted")
+        print(f"SQL locks reacquired impl={impl} rows={rows}")
+        if impl == "rust":
+            query_rows("DROP TABLE eval_branch_lock;\n")
+        sys.exit(0)
+    phase = sys.argv[3]
+    row = offset + ("resume", "expire", "cancel").index(phase) + 1
+    if row == 1:
+        query_rows("CREATE TABLE eval_branch_lock (id INT PRIMARY KEY, touches INT NOT NULL);\n"
+                   "INSERT INTO eval_branch_lock VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0);\n")
+    directory = Path(env["RESULTS"]) / "namespace-logs" / f"pool-{impl}"
+    marker = directory / "lock-row"
+    native = env.get("MIGRATION_SQL_NATIVE") == "true"
+    if native:
+        query_rows(f"INSERT INTO eval_branch_lock VALUES ({row+10},0);\n")
+    cmd, client_env = sql_client()
+    cmd.insert(2 if mysql else 1, "--unbuffered" if mysql else "-q")
+    session = "CONNECTION_ID()" if mysql else "pg_backend_pid()"
+    with subprocess.Popen(cmd, env=client_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+        try:
+            holder.stdin.write(f"BEGIN;\nSELECT {session} FROM eval_branch_lock WHERE id={row} FOR UPDATE;\n")
+            holder.stdin.flush()
+            pid = int(holder.stdout.readline())
+            if mysql:
+                blockers = ("SELECT COUNT(*) FROM performance_schema.data_lock_waits w "
+                            "JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID "
+                            "JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID "
+                            f"WHERE t.PROCESSLIST_ID={pid} AND l.OBJECT_NAME='eval_branch_lock' AND l.LOCK_TYPE='RECORD';\n")
+            else:
+                blockers = (f"SELECT COUNT(*) FROM pg_stat_activity WHERE {pid}=ANY(pg_blocking_pids(pid)) "
+                            "AND wait_event_type='Lock' AND query LIKE 'UPDATE eval_branch_lock%';\n")
+            marker.write_text(str(row))
+            (directory / f"{phase}.held").touch()
+            deadline = time.monotonic() + 7
+            while query_rows(blockers) != [["1"]]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("no matching SQL lock waiter")
+                time.sleep(0.01)
+            print(f"SQL lock observed impl={impl} phase={phase} row={row}", flush=True)
+            (directory / f"{phase}.waiting").touch()
+            if native:
+                code = "1205" if mysql else "55P03"
+                while not (directory / f"native-{code}-{row}").exists():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("missing native timeout and rollback")
+                    time.sleep(0.005)
+                if query_rows(f"BEGIN;\nSELECT touches FROM eval_branch_lock WHERE id={row+10} FOR UPDATE NOWAIT;\nROLLBACK;\n") != [["0"]]:
+                    raise RuntimeError("sentinel update survived rollback")
+                print(f"SQL native rollback impl={impl} phase={phase} row={row} code={code}", flush=True)
+            while not (directory / f"{phase}.release").exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("lock release not requested")
+                time.sleep(0.005)
+        finally:
+            marker.unlink(missing_ok=True)
+            holder.stdin.write("ROLLBACK;\n")
+            holder.stdin.close()
+            if holder.wait(timeout=3):
+                raise RuntimeError("fixture rollback failed")
+    sys.exit(0)
 if action in ("stop", "start", "starts") and env.get("MIGRATION_SQL_STARTS") != "true":
     raise RuntimeError("expected the bounded workflow start fixture")
 if action == "stop":
