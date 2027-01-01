@@ -39,6 +39,10 @@ type sdkPending struct {
 }
 
 func (p *sdkPending) history(ctx context.Context, api wf.WorkflowServiceClient, ns string, closed bool) error {
+	return p.historyResult(ctx, api, ns, closed, 1)
+}
+
+func (p *sdkPending) historyResult(ctx context.Context, api wf.WorkflowServiceClient, ns string, closed bool, want int) error {
 	h, err := fullLocalHistory(ctx, api, ns, p.run)
 	if err != nil {
 		return err
@@ -58,7 +62,7 @@ func (p *sdkPending) history(ctx context.Context, api wf.WorkflowServiceClient, 
 		if c := event.GetWorkflowExecutionUpdateCompletedEventAttributes(); c != nil {
 			completions++
 			var count int
-			if c.AcceptedEventId != p.accepted || c.GetMeta().GetUpdateId() != p.ref.UpdateID || converter.GetDefaultDataConverter().FromPayloads(c.GetOutcome().GetSuccess(), &count) != nil || count != 1 {
+			if c.AcceptedEventId != p.accepted || c.GetMeta().GetUpdateId() != p.ref.UpdateID || converter.GetDefaultDataConverter().FromPayloads(c.GetOutcome().GetSuccess(), &count) != nil || count != want {
 				return fmt.Errorf("unexpected completion %v", event)
 			}
 		}

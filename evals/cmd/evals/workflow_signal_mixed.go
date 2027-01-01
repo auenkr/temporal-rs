@@ -285,6 +285,15 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			return nil
 		}
 	}
+	if held && os.Getenv("EVALS_SDK_UPDATE_HISTORY") == "true" {
+		if replace == nil {
+			return fmt.Errorf("SDK History fixture requires sequential replacements")
+		}
+		if err := sdkUpdateHistory(ctx, ns, api, replace); err != nil {
+			return err
+		}
+		return verify()
+	}
 	scenario := "SignalWithStart"
 	if held {
 		scenario = "Update-with-Start"
