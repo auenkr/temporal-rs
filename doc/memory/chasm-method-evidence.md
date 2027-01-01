@@ -85,3 +85,8 @@ Inspect Rust History `src/engine/standalone.rs` for start restrictions,
 entry for PatchSchedule is behind `eval-scheduler-chain` in
 `src/handler/scheduler.rs`. The default-build response is the relevant
 result here. The fixture does not enable that feature.
+
+[Inventory run 53149595627](https://github.com/auenkr/temporal-rs/actions/runs/53149595627)
+on `3be71e348` verified the citations and reproduced the updated 342-row
+RPC table and the 44 owner-method status sets byte for byte from the
+checked-in evidence. Both workflows are manual after verification.
