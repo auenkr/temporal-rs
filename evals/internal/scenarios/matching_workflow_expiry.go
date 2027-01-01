@@ -15,7 +15,7 @@ import (
 	failure "go.temporal.io/api/failure/v1"
 	protocol "go.temporal.io/api/protocol/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
-	update "go.temporal.io/api/update/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	matching "go.temporal.io/server/api/matchingservice/v1"
@@ -117,8 +117,8 @@ func (e *Env) workflowExpiry(ctx context.Context, ns, pair string, peer *cluster
 	go func() {
 		req := &wf.UpdateWorkflowExecutionRequest{
 			Namespace: e.Namespace, WorkflowExecution: &common.WorkflowExecution{WorkflowId: b.target.GetID(), RunId: b.target.GetRunID()},
-			WaitPolicy: &update.WaitPolicy{LifecycleStage: enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
-			Request: &update.Request{Meta: &update.Meta{UpdateId: updateID}, Input: &update.Input{Name: "expiry"}},
+			WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+			Request: &updatepb.Request{Meta: &updatepb.Meta{UpdateId: updateID}, Input: &updatepb.Input{Name: "expiry"}},
 		}
 		// The History long poll can return before the deletion interval.
 		for {
@@ -290,11 +290,11 @@ func (b *expiryBacklog) forward(ctx context.Context, child matching.MatchingServ
 			return fmt.Errorf("expected update sequenced at event 7: %v", task.Messages)
 		}
 		msg := task.Messages[0]
-		var original update.Request
+		var original updatepb.Request
 		if err := msg.Body.UnmarshalTo(&original); err != nil || original.GetMeta().GetUpdateId() != updateID {
 			return fmt.Errorf("invalid redelivered update: %v", err)
 		}
-		body, err := anypb.New(&update.Rejection{
+		body, err := anypb.New(&updatepb.Rejection{
 			RejectedRequestMessageId: msg.Id, RejectedRequestSequencingEventId: msg.GetEventId(), RejectedRequest: &original,
 			Failure: &failure.Failure{Message: "expiry-observed", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{}}},
 		})
