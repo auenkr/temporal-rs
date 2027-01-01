@@ -47,8 +47,8 @@ struct RunningHistory(Arc<ShardController>);
 #[async_trait]
 impl Services for History {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
-        let matching = shared.matching().unwrap();
-        assert!(Arc::ptr_eq(&matching, &shared.matching().unwrap()));
+        let matching = shared.raw_matching().unwrap();
+        assert!(Arc::ptr_eq(&matching, &shared.raw_matching().unwrap()));
         let controller = shard_controller(shared, self.engines.clone())?;
         *self.controller.lock().unwrap() = Some(controller.clone());
         Ok(Box::new(RunningHistory(controller)))

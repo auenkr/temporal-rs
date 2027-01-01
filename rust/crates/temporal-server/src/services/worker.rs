@@ -282,7 +282,7 @@ async fn build_global(
     )?;
     let clients = shared.clients.clone();
     let dlq = temporal_worker::dlq::Dlq {
-        history: clients.history(),
+        history: shared.history(),
         admin: Arc::new(move |cluster| Ok(clients.admin(cluster)?)),
     };
     let clients = shared.clients.clone();
@@ -445,9 +445,9 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
         local_frontend: Frontend::new(shared.rpc.local_frontend()),
         frontend: shared.clients.frontend(),
         admin,
-        history: shared.clients.history(),
+        history: shared.history(),
         migration: Arc::new(temporal_worker::scheduler::HistoryMigrationTarget(
-            shared.clients.history(),
+            shared.history(),
         )),
         admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
         batch_page_size: page_size,
@@ -663,7 +663,7 @@ async fn with_history_inventory(
     );
     let branches = PersistentBranches {
         executions,
-        history: shared.clients.history(),
+        history: shared.history(),
     }
     .configured(
         shared.namespaces.clone(),

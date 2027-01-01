@@ -240,12 +240,53 @@ func TestCassandraStartup(t *testing.T) {
 			}
 			replace(1, impl, "history", name+"-"+stage)
 		})
+		startupPollWaits(t, ctx, &c, first+"-waits", func(between func()) {
+			old := c.peers[0]
+			c.peers[0] = nil
+			require.NoError(t, stopRestoreServer(old))
+			between()
+			replace(0, first, "matching", name+"-waited")
+		})
 		if reference == nil {
 			reference = events
 		} else {
 			require.Equal(t, reference, events, "owners left different histories")
 		}
 	}
+}
+
+// startupPollWaits polls once while no Matching runs. Frontend repeats it for
+// up to a minute, so it receives a task of the next Matching.
+func startupPollWaits(t *testing.T, ctx context.Context, c *restoreCluster, name string, restart func(between func())) {
+	t.Helper()
+	queue := &taskqueuepb.TaskQueue{Name: name}
+	type answer struct {
+		task *wf.PollActivityTaskQueueResponse
+		err  error
+	}
+	polled := make(chan answer, 1)
+	restart(func() {
+		go func() {
+			poll, cancel := context.WithTimeout(ctx, 50*time.Second)
+			defer cancel()
+			task, err := c.workflow.PollActivityTaskQueue(poll, &wf.PollActivityTaskQueueRequest{Namespace: "startup", TaskQueue: queue, Identity: "startup"})
+			polled <- answer{task, err}
+		}()
+		select {
+		case got := <-polled:
+			t.Fatalf("the poll did not wait for Matching: %v", got.err)
+		case <-time.After(3 * time.Second):
+		}
+	})
+	started, err := c.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{Namespace: "startup", ActivityId: name, RequestId: uuid.NewString(), Identity: "startup",
+		ActivityType: &commonpb.ActivityType{Name: "standalone"}, TaskQueue: queue, StartToCloseTimeout: durationpb.New(time.Minute)})
+	require.NoError(t, err)
+	got := <-polled
+	require.NoError(t, got.err)
+	require.Equal(t, started.RunId, got.task.GetActivityRunId())
+	_, err = c.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: "startup", TaskToken: got.task.TaskToken, Identity: "startup"})
+	require.NoError(t, err)
+	t.Log(name, "poll received a task of the next Matching")
 }
 
 // startupScenario runs on one History, a second one and the first one again.

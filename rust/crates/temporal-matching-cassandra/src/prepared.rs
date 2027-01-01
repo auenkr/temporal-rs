@@ -30,6 +30,8 @@ impl From<Arc<Session>> for Prepared {
     }
 }
 
+// The stores convert the driver's errors, which are as large as the driver makes them.
+#[allow(clippy::result_large_err)]
 impl Prepared {
     /// Keeps at most `capacity` statements, which must not be 0.
     pub fn new(session: Arc<Session>, capacity: usize) -> Self {

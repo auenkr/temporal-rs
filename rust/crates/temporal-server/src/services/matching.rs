@@ -3,8 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use temporal_client::Retryable;
-use temporal_common::{backoff::policies, error::ServiceError, tqid::Partition};
+use temporal_common::tqid::Partition;
 use temporal_dynamicconfig::keys;
 use temporal_matching::client::{DeploymentVisibility, Deployments};
 use temporal_matching::handler::Handler;
@@ -50,13 +49,8 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
     search_attributes: Translator,
     replication: Option<NamespaceReplicationQueue>,
 ) -> Result<(Server, Arc<Engine>), String> {
-    let matching = shared.matching().map_err(|e| e.to_string())?;
-    let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
-    let retrying = Arc::new(Retryable::new(
-        shared.clients.history(),
-        policies::history_client(move || extended.get()),
-        ServiceError::is_client_transient,
-    ));
+    let matching = shared.raw_matching().map_err(|e| e.to_string())?;
+    let retrying = shared.history();
     let history: Arc<dyn HistoryService> = retrying.clone();
     let deployments = Arc::new(Deployments {
         history: history.clone(),
@@ -228,7 +222,7 @@ impl Matching {
             .monitor
             .resolver(ServiceName::Matching)
             .map_err(|e| e.to_string())?;
-        let matching = self.shared.matching().map_err(|e| e.to_string())?;
+        let matching = self.shared.raw_matching().map_err(|e| e.to_string())?;
         let delay = keys::MATCHING_MEMBERSHIP_UNLOAD_DELAY.get(&self.shared.dynamic_config);
         let local = self.shared.host.address().to_owned();
         let engine = self.engine.clone();

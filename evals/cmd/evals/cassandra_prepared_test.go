@@ -93,8 +93,9 @@ func TestCassandraPrepared(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUST_PREPARED") == "" {
 		t.Skip("requires disposable Actions services")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	// After the cleanup that waits for the stores to exit.
+	t.Cleanup(cancel)
 	direct := cassandraTestSession(t, 9042)
 	ddl := func(cql string) {
 		t.Helper()
