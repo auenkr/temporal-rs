@@ -752,10 +752,10 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				prior = "rust"
 			}
 			base := filepath.Join(dir, ns+"-"+prior)
-			oldRun, err := os.ReadFile(base+".run")
+			oldRun, err := os.ReadFile(base + ".run")
 			require.NoError(t, err)
 			require.NotEqual(t, string(oldRun), run.GetRunID())
-			oldData, err := os.ReadFile(base+".history.pb")
+			oldData, err := os.ReadFile(base + ".history.pb")
 			require.NoError(t, err)
 			var original, reread historypb.History
 			require.NoError(t, proto.Unmarshal(oldData, &original))

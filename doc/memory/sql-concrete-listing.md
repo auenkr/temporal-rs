@@ -480,3 +480,30 @@ survived unchanged. All final 11-event sequences and four binary payloads
 matched the backend's Go control. No Rust discrepancy surfaced. This covers
 controlled database restart with retained storage, excluding power loss,
 volume replacement and failover to another SQL host.
+
+## Live History reconnect after controlled SQL restart
+
+At `a6e3743cc`, dispatch `migration_mysql_live_loss_heartbeat_inflight` and
+`migration_postgres_live_loss_heartbeat_inflight` sequentially. Each job
+runs a Go control and then switches History once to Rust between cases.
+Each owner stays live from workflow creation through SDK worker loss,
+restart of the same SQL container, retry and completion of a fresh workflow.
+The driver checks the Linux History PID and process start ticks before loss,
+after recovery and after fresh work. Go Frontend, Matching and server Worker
+keep their PIDs and write fresh membership heartbeats under the same host IDs.
+
+| Backend | Actions | Go History PID / start ticks | Rust History PID / start ticks |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53072552919](https://github.com/auenkr/temporal-rs/actions/runs/53072552919) | 6330 / 75508 | 6978 / 79312 |
+| PostgreSQL 17.5 | [53073273221](https://github.com/auenkr/temporal-rs/actions/runs/53073273221) | 7328 / 25841 | 8055 / 29664 |
+
+All four cases retained the pending activity's identity, timestamps and
+binary heartbeat progress. After heartbeat expiry the SDK received that
+progress on attempt two and completed once. The five-event prefix survived
+unchanged. Both retry and fresh runs matched their respective Go controls
+for 11 event types, activity ID and four binary payloads. After a distinct
+new workflow completed, a new SDK process reread the recovered run's full
+History and verified protobuf equality with the saved completion snapshot.
+No Rust discrepancy surfaced. The restart retained database storage and
+used private queues. These checks establish continued reads and writes,
+without measuring transient connection errors or testing database failover.
