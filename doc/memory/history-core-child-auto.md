@@ -63,6 +63,41 @@ fixture/workflow only. Dispatch history-direct-reapply with child_swap and
 child_versions; add child_auto to include the separate regression job.
 
 Scope: isolated synthetic Matching queue data, not deployment management.
-No proof of implicit parent inheritance, cross-namespace handoff, eviction
+That run did not prove implicit parent inheritance, cross-namespace handoff, eviction
 between initiation and transfer, or reactivation delivery. Nexus command
 dispatch and the other guarded transitions in the inventory remain separate.
+
+## Graceful replacement before the child start RPC
+
+[Actions 53150784288](https://github.com/auenkr/temporal-rs/actions/runs/53150784288)
+passed at 2ed8f6081cabc10e047b3663c7a6844ee9edd94a. Use history-direct-reapply
+with child_swap and child_pre. The Actions-only overlay returns a retryable
+error before sending the start RPC. Both process markers must match the
+pending child's persisted create request ID. At both boundaries the parent
+has committed initiation 5 and no child execution exists. The first owner
+exits before launch, and the replacement must acquire a higher shard range
+without changing the parent record. Releasing the gate repeats the successful
+start RPC with identical input. Both replies must identify the same child;
+the histories must contain one parent link and one child start/schedule pair.
+This tests duplicate RPC delivery, not duplicate queue insertion.
+
+Go→Rust and Rust→Go each passed three cross-queue cases: pinned parent and
+compatible queue (inherit version and override), explicit auto-upgrade on
+the child (suppress inheritance), and activity-only membership (inherit
+neither). Rust checks the durable initiation before applying implicit
+settings. Same-queue, cross-namespace exclusion, legacy build stamps and
+auto-upgrade parents with revision information are not separately exercised
+by these six cases.
+
+## Nexus workflow task failures
+
+[Actions 53151123136](https://github.com/auenkr/temporal-rs/actions/runs/53151123136)
+passed at 3f20ef848b2a515d1fb090ee9f92d3d89b39a3ad with nexus_rejections.
+Go→Go and Rust→Go each checked InvalidArgument and the error suffix,
+workflow-task failure cause, rescheduling and byte-equivalent protobuf
+contents via proto.Equal after replacement. Cases: missing schedule or
+cancel attributes, headers on the reserved system endpoint, and cancel
+of future scheduled event 99. No endpoint calls are needed. Only provably
+impossible IDs without buffered work enter the new cancellation failure
+path. Actual operation scheduling, pending or already terminal operation
+lookup, buffered completion races and cancellation delivery remain guarded.
