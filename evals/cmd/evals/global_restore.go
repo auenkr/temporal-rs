@@ -1262,7 +1262,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						return err
 					}
 					since := time.Time{}
-					if os.Getenv("RAW_BOOTSTRAP_RUST_PAIR") != "true" {
+					if os.Getenv("RAW_BOOTSTRAP_RUST_PAIR") != "true" && os.Getenv("RAW_FIXED_GO") != "true" {
 						if err := replacePromotedHistory(ctx, standby, "rust", "go", "bootstrap-sender"); err != nil {
 							return err
 						}
@@ -1299,6 +1299,12 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 							return err
 						}
 						if os.Getenv("RAW_BOOTSTRAP") == "true" {
+							if os.Getenv("RAW_FIXED_GO") == "true" {
+								standby.terminal.reverse.senderPID = standby.peers[0].Process.Pid
+								if err := standby.terminal.reverse.checkSender(standby, "before-chain"); err != nil {
+									return err
+								}
+							}
 							bootstrap, err = newRawBootstrap(local, standby, active, name)
 							if err != nil {
 								return err

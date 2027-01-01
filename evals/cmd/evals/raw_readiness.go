@@ -184,6 +184,9 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 	if err != nil || stale.ready(target) || stale.fresh {
 		return fmt.Errorf("old stream accepted after reconnect: %+v %v", stale, err)
 	}
+	if err := r.checkSender(standby, "reconnect"); err != nil {
+		return err
+	}
 	standby.reverse.firstID.Store(target)
 	return standby.reverse.checks[0]()
 }
@@ -254,7 +257,24 @@ func (r *rawProcess) releasePredecessors(ctx context.Context) error {
 	return nil
 }
 
+func (r *rawProcess) checkSender(standby *restoreCluster, stage string) error {
+	if os.Getenv("RAW_FIXED_GO") != "true" {
+		return nil
+	}
+	if r.senderPID <= 0 || standby.peers[0] == nil || standby.peers[0].Process.Pid != r.senderPID {
+		return fmt.Errorf("Go sender changed during %s", stage)
+	}
+	if _, err := verifiedExecutable(r.senderPID, "go"); err != nil {
+		return err
+	}
+	fmt.Printf("bootstrap fixed Go sender stage=%s pid=%d\n", stage, r.senderPID)
+	return nil
+}
+
 func (r *rawProcess) swapDuringOutage(ctx context.Context, standby *restoreCluster, early bool, target, before int64) error {
+	if err := r.checkSender(standby, "outage"); err != nil {
+		return err
+	}
 	b := r.bootstrap
 	from, to := "go", "go"
 	if early {
@@ -330,5 +350,5 @@ func (r *rawProcess) swapDuringOutage(ctx context.Context, standby *restoreClust
 		return fmt.Errorf("unsafe replacement persisted=%d target=%d low=%d: %v", after.persisted, target, r.maxLow.Load(), err)
 	}
 	fmt.Printf("bootstrap automatic replacement %s->%s blocked=%d persisted=%d maxLow=%d sourceStillUnavailable=true\n", from, to, target, after.persisted, r.maxLow.Load())
-	return nil
+	return r.checkSender(standby, "replacement")
 }

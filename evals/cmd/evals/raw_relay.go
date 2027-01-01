@@ -170,6 +170,7 @@ func (r *rawProcess) lane(shard int) *reverseLane {
 type rawProcess struct {
 	reverseLane
 	bootstrap *rawBootstrap
+	senderPID int
 	captured  atomic.Pointer[[]byte]
 	tailState atomic.Pointer[[]byte]
 	midState  atomic.Pointer[[]byte]
