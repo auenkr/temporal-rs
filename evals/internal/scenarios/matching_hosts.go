@@ -188,6 +188,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		return dispatchRawTasks(ctx, e, id, rawAlias, "Keyword01", hosts[primary], hosts[second], route)
 	}
 	if pollPair != "" {
+		if os.Getenv("MATCHING_WORKFLOW_EXPIRY") == "true" {
+			return e.workflowExpiry(ctx, id, pollPair, peer, hosts[second], hosts[primary], route, membership)
+		}
 		if os.Getenv("MATCHING_TASK_EXPIRY") == "true" {
 			return e.matchingTaskExpiry(ctx, id, pollPair, peer, hosts[second], route, membership)
 		}
