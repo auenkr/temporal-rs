@@ -718,3 +718,37 @@ attempts beyond two remain outside the validated path.
 | Rust → Go | 3145843 / 3145870 | 3145824 / 3145833 |
 | Go → Rust | 4194387 / 4194414 | 4194387 / 4194400 |
 | Rust → Rust | 3145845 / 3145862 | 3145840 / 3145859 |
+
+## Mixed buffer with a real heartbeat timeout on attempt two
+
+[Focused Actions run 53076856806](https://github.com/auenkr/temporal-rs/actions/runs/53076856806)
+passed eight isolated cases at `f0334633c` against Go `6f1263af4`. Select
+`low-bootstrap-{completed,rust-completed,rust-pair-completed}-activity-parallel-interleaved-buffered-mixed-retry-heartbeat-{2to4,4to2}`.
+
+Schedule 6 used three attempts and a four-second heartbeat timeout. With
+task 11 held and the first signal buffered, attempt one failed with the
+binary TransientMixed application failure. Attempt two sent one binary
+heartbeat and stopped responding. The server timer triggered the retry.
+PostgreSQL activity_info_maps showed the application failure on attempt two
+and the Server failure `activity Heartbeat timeout` on attempt three. Both
+reads retained exact heartbeat details and a heartbeat timestamp. Attempt
+three received the same bytes with its new token. The retry timeout itself
+has no embedded heartbeat details. The final start only records the latest
+failure, so checking the earlier database state is essential.
+
+The buffered start and event 14 recorded attempt three by mixed-heartbeat-worker
+with the Heartbeat timeout. Rust checks the schedule's heartbeat configuration,
+attempt limit and retry exclusions. No terminal activity failure or timeout
+appeared. The six-event flush preserved both signal IDs and linked results.
+Each receiver matched all 22 events, next ID 23, Completed and no pending
+work. Two duplicate deliveries preserved stored rows and the newer current
+run. Every reconnect reached readiness. Ownership guards remain unchanged.
+This covers the parallel activity path with a heartbeat timeout as the latest
+failure. Other timeout kinds and later attempts remain unverified.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145835 / 3145852 | 3145835 / 3145854 |
+| Rust → Go | 3145835 / 3145862 | 3145835 / 3145844 |
+| Go → Rust | 4194399 / 4194416 | 4194399 / 4194408 |
+| Rust → Rust | 3145871 / 3145888 | 3145851 / 3145870 |
