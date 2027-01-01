@@ -1,0 +1,19 @@
+# Watermark observations during sequential Worker replacement
+
+[Actions 53147250975](https://github.com/auenkr/temporal-rs/actions/runs/53147250975) passed at `e5c7ea958740b47c1103a121a059ae244bcaefee` over `5eb2cbae1cd1a07d11b91ba5df11847fd3db4ff0` with Go `6f1263af4e13f70502187053004d4680d582e043`. [Artifact 18405192353](https://github.com/auenkr/temporal-rs/actions/runs/53147250975/artifacts/18405192353) includes both live logs, server logs, direct probe results and the applied formatting patch. The original manual workflow was restored at `cd9cbff03`.
+
+The [prior registration check](worker-watermark-owners.md) used idle History. For changing input, the Actions-only fixture redirects the Worker watermark reader to a loopback GetReplicationStatus service. The Go SDK namespace overlay and Rust scoped read binding use one private namespace per database. Frontend and Matching stay Go. Each History implementation owns its real workflow records and retry timers. The fixture supplies synthetic per-shard status only. No History or replication runtime changes are needed.
+
+## Results
+
+Each owner read generations 10, 20 and 12 in order on both classic and sharded handlers, each on its default and dedicated routes. The fixture returned shards 4, 2, 3, 1 with values generation × 100 + shard ID. Exact result comparisons checked the increase and the stale observation for each shard. Both implementations returned the current response, including the drop from 2001 to 1201 on shard 1. Go migration/activities.go maps each response independently. Rust global/migration/watermarks.rs agrees. A caller requiring a monotonic threshold must keep its own earlier observation.
+
+With each History, Rust handed off to Go, then Go handed back to Rust. All four RPCs had to be blocked simultaneously and all four activities described as started on attempt one before SIGTERM. The old PID had to exit successfully and the blocked requests had to disappear before starting another owner. The test checked the replacement executable, new PID and unchanged peer PIDs. Each successor returned a fresh snapshot (generation 30 or 31) on attempt two with a recorded prior failure. Go History observed outgoing PIDs 29751 and 29915. Rust History observed 30325 and 30460.
+
+Across both databases 48 activities completed on attempt one and 16 interrupted activities recovered on attempt two. All 64 SDK driver histories replayed without additional status calls. The test checks scheduled, started and completed event links, input shape, queue, activity, identity and result. Replay covers the Go SDK driver. The activity handlers themselves execute on the server Workers.
+
+## Ignored tests and reproduction
+
+The ordinary Rust selection ignores two fixture-dependent tests. The handoff run explicitly invoked global::migration::watermarks::tests::live::read with the compiled test binary against each real loopback History before the scripted trials. All four routes matched direct reads of 1048575 for all four shards on both servers. The unrelated global::isolation::scanner_age::transient_handoff needs RETENTION_DIR with paired Go and Rust scanner heartbeat files for open and closed branches. It remains excluded from this migration scope.
+
+The launch commit records the exact build steps. In a disposable Actions checkout run evals/scripts/watermark-handoff-fixture.py before compiling the scoped Worker servers, retain the Go namespace overlay, export the temporal-worker test executable as RUST_PROBE and run the owner script with EVALS_WATERMARK_HANDOFF=1. The static baseline remains available without that flag and fixture. The instrumentation is confined to the disposable build. This does not establish behavior under live cross-cluster lag, simultaneous owners, crashes or interruption after a successful RPC but before completion persistence.
