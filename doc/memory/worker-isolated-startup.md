@@ -172,3 +172,46 @@ is a synthetic persistence intervention, not a Rust system deletion workflow.
 Go lacks this Rust pin. Its authorization is external. A name-only Rust
 restart still uses first-seen binding. Unscoped startup, shared polling and
 automatic failover remain disabled.
+
+## Public reclamation before same-name registration
+
+The current standard Worker comparison replaces the earlier synthetic
+metadata intervention and delayed cleanup. Use `worker-batch-swap.yml`
+with `standard_worker=true`. The historical name-reuse experiment above
+remains available at `2f1db22c5`.
+
+[Actions 53156644375](https://github.com/auenkr/temporal-rs/actions/runs/53156644375)
+on `108290023a7d72949f4626fd1e1e20d9bdfaad4b` established both public
+deletion cycles with a test-local replay registry.
+[Actions 53158331522](https://github.com/auenkr/temporal-rs/actions/runs/53158331522)
+on `4a21dfcc4ef534a80e47159fc0c7ce62ac994713` repeated both cycles with
+the reusable Rust verifier and negative controls. Both runs used pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` and sequential owners.
+
+* The first Rust batch had two credits and a 170-byte page token. Public
+  soft deletion by ID drained the isolated Worker. The launcher confirmed
+  exit before starting Go. Public DeleteNamespace used zero delay. The
+  parent only confirms a rename, so the test waits for the actual reclamation
+  child and checks NamespaceDeleted, 21 successes and zero errors. The second
+  generation followed the same public deletion sequence with two successes
+  and zero errors. Neither cycle writes metadata directly.
+* Before each registration, DescribeNamespace returned NamespaceNotFound
+  for the prior ID, original name and tombstone. Both child links were
+  followed by workflow and run ID. All three workflows completed. These
+  assertions establish workflow-level reclamation, not physical media erasure.
+* The three distinct IDs reused job and target names. Old exact runs were
+  absent, stale Rust pins could not start tasks, and explicitly admitted
+  Rust and Go owners each delivered one new signal on attempt one. No
+  checkpoint or credit transferred.
+* Rust `delete_namespace::replay_completed` registers all three workflow
+  handlers in a private registry without providers. It checks commands
+  and decoded terminal results. All six persisted histories replayed.
+  The six altered results and six histories missing their terminal event
+  were rejected. The 24 server tests, in-process refresh and both mixed
+  checkpoint swaps also passed.
+
+Go executed the live deletion operations. The Rust verifier does not poll
+the system queue or execute side effects. Full Rust live ownership still
+requires scoped page deletion, visibility verification and final metadata
+activity providers plus safe routing. Shared polling, automatic failover
+and startup defaults are unchanged.

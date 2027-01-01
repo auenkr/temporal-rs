@@ -1,8 +1,11 @@
 name: Live System Worker batch checkpoint takeover
 on:
-  push:
-    branches: [wip/jan01-reclaim-2f1db22c5]
-    paths: [.github/workflows/worker-batch-swap.yml]
+  workflow_dispatch:
+    inputs:
+      standard_worker:
+        description: Exercise the isolated Worker without the worker-batch feature
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -24,7 +27,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      STANDARD_WORKER_TEST: "1"
+      STANDARD_WORKER_TEST: ${{ inputs.standard_worker && '1' || '0' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: "5432"
       SQL_USER: temporal
