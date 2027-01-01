@@ -39,6 +39,7 @@ jobs:
           done
           docker exec cassandra cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
           docker exec -i cassandra cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
+          docker exec cassandra cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -83,6 +84,7 @@ jobs:
           done
           docker exec cassandra cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
           docker exec -i cassandra cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
+          docker exec cassandra cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -94,8 +96,12 @@ jobs:
         run: |
           git fetch --depth=1 origin "$BASELINE"
           git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE"
-          rmdir "$RUNNER_TEMP/baseline/go"
-          ln -s "$PWD/go" "$RUNNER_TEMP/baseline/go"
+          # The submodules did not change.
+          git diff --exit-code "$BASELINE" HEAD -- $(git config -f .gitmodules --get-regexp path | cut -d' ' -f2)
+          for module in $(git config -f .gitmodules --get-regexp path | cut -d' ' -f2); do
+            rmdir "$RUNNER_TEMP/baseline/$module"
+            ln -s "$PWD/$module" "$RUNNER_TEMP/baseline/$module"
+          done
           example=rust/crates/temporal-matching-cassandra/examples/latency_handoff.rs
           cp "$example" "$RUNNER_TEMP/baseline/$example"
           (cd "$RUNNER_TEMP/baseline/rust" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target/baseline" cargo build --release --locked -p temporal-matching-cassandra --example latency_handoff)
