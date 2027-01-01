@@ -1,0 +1,640 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	common "go.temporal.io/api/common/v1"
+	deployment "go.temporal.io/api/deployment/v1"
+	enums "go.temporal.io/api/enums/v1"
+	ws "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	m "go.temporal.io/server/api/matchingservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func TestPlannedTransition(t *testing.T) {
+	kind := os.Getenv("GLOBAL_KIND")
+	require.Contains(t, []string{"go", "rust"}, kind)
+	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + kind, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + kind} {
+		require.Equal(t, want, os.Getenv(k))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	defer cancel()
+	t.Setenv("DYNAMIC_CONFIG", "config/build-handoff.yaml")
+	env, err := serverEnvironment()
+	require.NoError(t, err)
+	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": "go", "frontend": "go", "worker": "go"}, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
+	require.NoError(t, err)
+	defer c.Kill()
+	ns := "evals-planned-" + uuid.NewString()
+	q := "private-" + uuid.NewString()
+	const fleet = "planned-fleet"
+	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+	require.NoError(t, err)
+	defer cli.Close()
+	svc := cli.WorkflowService()
+	_, err = svc.RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, e := cli.CountWorkflow(ctx, &ws.CountWorkflowExecutionsRequest{Namespace: ns})
+		return e == nil
+	}, 45*time.Second, 250*time.Millisecond)
+	desc, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+	require.NoError(t, err)
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	matching := m.NewMatchingServiceClient(conn)
+	// Force subsequent tasks through the normal queue, including after a swap.
+	worker.SetStickyWorkflowCacheSize(0)
+	cancelRetry := os.Getenv("TRANSITION_SCOPE") == "cancel-retry"
+	retry := cancelRetry || os.Getenv("TRANSITION_SCOPE") == "retry"
+	const delay = 35 * time.Second
+	const cause = "PlannedGreenFailure"
+	outage := retry || os.Getenv("TRANSITION_SCOPE") == "outage"
+	rollback := outage || os.Getenv("TRANSITION_SCOPE") == "rollback"
+	var mu sync.Mutex
+	calls := map[string]int{}
+	observed := map[string][]string{}
+	attempts := func(run client.WorkflowRun) int { mu.Lock(); defer mu.Unlock(); return calls[run.GetRunID()] }
+	activityDeadline := 25 * time.Second
+	if outage {
+		activityDeadline = 3 * time.Minute
+	}
+	launch := func(build string, workflowOnly bool) worker.Worker {
+		identity := "private-" + build
+		w := worker.New(cli, q, worker.Options{Identity: identity, LocalActivityWorkerOnly: workflowOnly || !rollback, DisableEagerActivities: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: fleet, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
+		if rollback && !workflowOnly {
+			w.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
+				mu.Lock()
+				info := activity.GetInfo(ctx)
+				id := info.WorkflowExecution.RunID
+				calls[id]++
+				if retry {
+					observed[id] = append(observed[id], fmt.Sprintf("%s/%d", identity, info.Attempt))
+				}
+				mu.Unlock()
+				if retry && build == "green" && info.Attempt == 1 {
+					return "", temporal.NewApplicationError("planned rollback", cause)
+				}
+				return identity, nil
+			}, activity.RegisterOptions{Name: "RouteActivity"})
+		}
+		complete := func(ctx workflow.Context) (string, error) {
+			if !rollback {
+				return identity, nil
+			}
+			options := workflow.ActivityOptions{TaskQueue: q, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: activityDeadline}
+			if retry {
+				options.WaitForCancellation = cancelRetry
+				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: delay, MaximumAttempts: 2}
+			}
+			ctx = workflow.WithActivityOptions(ctx, options)
+			var actual string
+			if err := workflow.ExecuteActivity(ctx, "RouteActivity").Get(ctx, &actual); err != nil {
+				if cancelRetry && ctx.Err() != nil && temporal.IsCanceledError(err) {
+					return "", temporal.NewCanceledError()
+				}
+				return "", err
+			}
+			return actual, nil
+		}
+		w.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+			var release bool
+			workflow.GetSignalChannel(ctx, "release").Receive(ctx, &release)
+			return complete(ctx)
+		}, workflow.RegisterOptions{Name: "ExistingPinned", VersioningBehavior: workflow.VersioningBehaviorPinned})
+		w.RegisterWorkflowWithOptions(complete, workflow.RegisterOptions{Name: "NewUnpinned", VersioningBehavior: workflow.VersioningBehaviorAutoUpgrade})
+		require.NoError(t, w.Start())
+		return w
+	}
+	var greenWorker worker.Worker
+	stopGreen := func() {
+		if greenWorker != nil {
+			greenWorker.Stop()
+			greenWorker = nil
+		}
+	}
+	defer stopGreen()
+	for _, build := range []string{"blue", "green"} {
+		w := launch(build, false)
+		if build == "green" {
+			greenWorker = w
+		} else {
+			defer w.Stop()
+		}
+		require.Eventually(t, func() bool {
+			r, e := svc.DescribeWorkerDeploymentVersion(ctx, &ws.DescribeWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: fleet, BuildId: build}})
+			if e != nil {
+				return false
+			}
+			if !rollback {
+				return len(r.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos()) > 0
+			}
+			data, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: desc.NamespaceInfo.Id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+			if err != nil {
+				return false
+			}
+			for _, typ := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+				if data.GetUserData().GetData().GetPerType()[int32(typ)].GetDeploymentData().GetDeploymentsData()[fleet].GetVersions()[build] == nil {
+					return false
+				}
+			}
+			return true
+		}, 75*time.Second, 400*time.Millisecond, "register %s", build)
+	}
+	current := func(build string) {
+		require.Eventually(t, func() bool {
+			r, e := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: desc.NamespaceInfo.Id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+			if e != nil {
+				return false
+			}
+			data := r.GetUserData().GetData().GetPerType()[int32(enums.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[fleet]
+			return data.GetRoutingConfig().GetCurrentDeploymentVersion().GetBuildId() == build && data.GetVersions()[build].GetStatus() == enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
+		}, 60*time.Second, 300*time.Millisecond, "Matching current %s", build)
+	}
+	promote := func(build string) {
+		before, e := svc.DescribeWorkerDeployment(ctx, &ws.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: fleet})
+		require.NoError(t, e)
+		_, e = svc.SetWorkerDeploymentCurrentVersion(ctx, &ws.SetWorkerDeploymentCurrentVersionRequest{Namespace: ns, DeploymentName: fleet, BuildId: build, Identity: "private-rollout", ConflictToken: before.ConflictToken})
+		require.NoError(t, e)
+		current(build)
+	}
+	start := func(name, id string) client.WorkflowRun {
+		run, e := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: q, WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE}, name)
+		require.NoError(t, e)
+		return run
+	}
+	execution := func(run client.WorkflowRun) *common.WorkflowExecution {
+		return &common.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+	}
+	check := func(run client.WorkflowRun, build string, behavior enums.VersioningBehavior, status enums.WorkflowExecutionStatus) {
+		require.Eventually(t, func() bool {
+			r, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
+			if e != nil {
+				return false
+			}
+			info := r.GetWorkflowExecutionInfo()
+			v := info.GetVersioningInfo()
+			return info.GetStatus() == status && v.GetBehavior() == behavior && v.GetDeploymentVersion().GetDeploymentName() == fleet && v.GetDeploymentVersion().GetBuildId() == build
+		}, 30*time.Second, 250*time.Millisecond, "run %s expected %s %v %v", run.GetRunID(), build, behavior, status)
+	}
+	finish := func(run client.WorkflowRun, build string, behavior enums.VersioningBehavior, minTasks int) string {
+		wait, stop := context.WithTimeout(ctx, 45*time.Second)
+		defer stop()
+		var result string
+		require.NoError(t, run.Get(wait, &result))
+		require.Equal(t, "private-"+build, result)
+		check(run, build, behavior, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED)
+		h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
+		require.NoError(t, e)
+		require.Empty(t, h.NextPageToken)
+		want := 1
+		if retry && build == "green" {
+			want = 2
+		}
+		count, started, completed := 0, 0, 0
+		scheduled, dispatched, activities := 0, 0, 0
+		for _, event := range h.History.Events {
+			if event.GetWorkflowTaskScheduledEventAttributes() != nil {
+				scheduled++
+			}
+			if event.GetWorkflowTaskStartedEventAttributes() != nil {
+				dispatched++
+			}
+			if retry {
+				require.Nil(t, event.GetActivityTaskFailedEventAttributes())
+				require.Nil(t, event.GetActivityTaskTimedOutEventAttributes())
+			}
+			if event.GetActivityTaskScheduledEventAttributes() != nil {
+				activities++
+			}
+			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+				started++
+				require.Equal(t, result, a.GetIdentity())
+				require.EqualValues(t, want, a.GetAttempt())
+				if want == 2 {
+					require.Equal(t, cause, a.GetLastFailure().GetApplicationFailureInfo().GetType())
+					require.Equal(t, "planned rollback", a.GetLastFailure().GetMessage())
+				}
+			}
+			if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+				completed++
+				require.Equal(t, result, a.GetIdentity())
+			}
+			if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
+				require.Equal(t, result, task.GetIdentity())
+				count++
+			}
+		}
+		if rollback {
+			require.Equal(t, 1, started)
+			require.Equal(t, 1, completed)
+			minTasks++
+			t.Logf("activity run=%s identity=%s", run.GetRunID(), result)
+		}
+		if outage {
+			require.Equal(t, want, attempts(run))
+			require.Equal(t, 1, activities)
+			require.Equal(t, minTasks, scheduled)
+			require.Equal(t, minTasks, dispatched)
+			require.Equal(t, minTasks, count)
+		}
+		require.GreaterOrEqual(t, count, minTasks)
+		t.Logf("run=%s build=%s completed_tasks=%d", run.GetRunID(), build, count)
+		return result
+	}
+	promote("blue")
+	trace, err := os.Create(os.Getenv("RESULTS") + "/trace")
+	require.NoError(t, err)
+	defer trace.Close()
+	if rollback || os.Getenv("TRANSITION_SCOPE") == "ramp" {
+		// Pinned Go calcRampThreshold uses the workflow ID, independent of run ID.
+		threshold := func(id string) float64 { return 100 * float64(farm.Fingerprint32([]byte(id))) / (1 << 32) }
+		selectID := func(prefix string, low, high float64) string {
+			for i := 0; i < 10000; i++ {
+				id := fmt.Sprintf("%s-%d", prefix, i)
+				v := threshold(id)
+				if low < v && v <= high {
+					return id
+				}
+			}
+			t.Fatal("no ID in requested interval")
+			return ""
+		}
+		verifyRoute := func(target string, pct float32) {
+			require.Eventually(t, func() bool {
+				d, e := svc.DescribeWorkerDeployment(ctx, &ws.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: fleet})
+				if e != nil {
+					return false
+				}
+				matches := func(cfg *deployment.RoutingConfig) bool {
+					return cfg.GetCurrentDeploymentVersion().GetBuildId() == "blue" && cfg.GetRampingDeploymentVersion().GetBuildId() == target && cfg.GetRampingVersionPercentage() == pct && (target != "" || (cfg.GetRampingDeploymentVersion() == nil && cfg.GetRampingVersion() == ""))
+				}
+				if !matches(d.GetWorkerDeploymentInfo().GetRoutingConfig()) {
+					return false
+				}
+				r, e := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: desc.NamespaceInfo.Id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+				if e != nil {
+					return false
+				}
+				types := []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW}
+				if rollback {
+					types = append(types, enums.TASK_QUEUE_TYPE_ACTIVITY)
+				}
+				for _, typ := range types {
+					data := r.GetUserData().GetData().GetPerType()[int32(typ)].GetDeploymentData().GetDeploymentsData()[fleet]
+					if !matches(data.GetRoutingConfig()) || data.GetVersions()["blue"].GetStatus() != enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || (data.GetVersions()["green"].GetStatus() == enums.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING) != (target == "green") {
+						return false
+					}
+				}
+				return true
+			}, 45*time.Second, 250*time.Millisecond, "ramp target=%q pct=%v", target, pct)
+		}
+		setRoute := func(target string, pct float32) {
+			before, e := svc.DescribeWorkerDeployment(ctx, &ws.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: fleet})
+			require.NoError(t, e)
+			_, e = svc.SetWorkerDeploymentRampingVersion(ctx, &ws.SetWorkerDeploymentRampingVersionRequest{Namespace: ns, DeploymentName: fleet, BuildId: target, Percentage: pct, Identity: "private-ramp", ConflictToken: before.ConflictToken})
+			require.NoError(t, e)
+			verifyRoute(target, pct)
+		}
+		ramp := func(pct float32) { setRoute("green", pct) }
+		seen := map[string]bool{}
+		record := func(stage int, pct float32, run client.WorkflowRun, build string, pinned bool) {
+			require.False(t, seen[run.GetRunID()])
+			seen[run.GetRunID()] = true
+			behavior, minTasks := enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE, 1
+			if pinned {
+				behavior, minTasks = enums.VERSIONING_BEHAVIOR_PINNED, 2
+				check(run, build, behavior, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
+			}
+			actual := finish(run, build, behavior, minTasks)
+			_, e := fmt.Fprintf(trace, "stage=%d ramp=%.1f pinned=%t id=%s threshold=%.8f worker=%s\n", stage, pct, pinned, run.GetID(), threshold(run.GetID()), actual)
+			require.NoError(t, e)
+		}
+		// One stable ID per equal-width bucket, reused only after completion.
+		probes := func(stage int, pct float32) {
+			for i := 0; i < 16; i++ {
+				low := float64(i) * 6.25
+				id := selectID("ramp", low, low+6.25)
+				build := "blue"
+				if threshold(id) <= float64(pct) {
+					build = "green"
+				}
+				record(stage, pct, start("NewUnpinned", id), build, false)
+			}
+		}
+		if retry {
+			ramp(75)
+			var held, controls [2]client.WorkflowRun
+			expected := map[string][]string{}
+			for i := range held {
+				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("retry-%d", i), 0, 75))
+				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+				expected[held[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
+				if cancelRetry {
+					controls[i] = start("ExistingPinned", selectID(fmt.Sprintf("control-%d", i), 0, 75))
+					check(controls[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+					expected[controls[i].GetRunID()] = []string{"private-green/1", "private-green/2"}
+					expected[held[i].GetRunID()] = []string{"private-green/1"}
+				}
+			}
+			owner := kind
+			for phase, target := range []string{"green", ""} {
+				setRoute(target, 0)
+				run := held[phase]
+				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
+				var due time.Time
+				pendingRun := func(run client.WorkflowRun, backoff bool, due *time.Time) bool {
+					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
+					if e != nil || len(d.PendingActivities) != 1 || attempts(run) != 1 {
+						return false
+					}
+					a := d.PendingActivities[0]
+					if a.GetState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || a.GetAttempt() != 2 || a.GetMaximumAttempts() != 2 || a.GetLastWorkerIdentity() != "private-green" || a.GetLastFailure().GetApplicationFailureInfo().GetType() != cause {
+						return false
+					}
+					if !backoff {
+						return a.GetNextAttemptScheduleTime() == nil && !time.Now().Before(*due)
+					}
+					if a.GetNextAttemptScheduleTime() == nil {
+						return false
+					}
+					next := a.GetNextAttemptScheduleTime().AsTime()
+					if due.IsZero() {
+						*due = next
+					}
+					return next.Equal(*due) && time.Now().Before(*due)
+				}
+				var controlDue time.Time
+				pending := func(backoff bool) bool { return pendingRun(run, backoff, &due) }
+				if cancelRetry {
+					control := controls[phase]
+					require.NoError(t, cli.SignalWorkflow(ctx, control.GetID(), control.GetRunID(), "release", true))
+					require.Eventually(t, func() bool { return pendingRun(control, true, &controlDue) }, 15*time.Second, 100*time.Millisecond)
+				}
+				require.Eventually(t, func() bool { return pending(true) }, 15*time.Second, 100*time.Millisecond, "scheduled retry")
+				stopGreen()
+				require.True(t, pending(true))
+				owner = map[string]string{"go": "rust", "rust": "go"}[owner]
+				require.NoError(t, c.SwapMatching(ctx, owner))
+				verifyRoute(target, 0)
+				require.True(t, pending(true), "swap must finish during backoff")
+				if cancelRetry {
+					require.NoError(t, cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()))
+					require.True(t, pending(true))
+					greenWorker = launch("green", true)
+					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_CANCELED)
+					stopGreen()
+					require.True(t, time.Now().Before(due))
+					h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
+					require.NoError(t, e)
+					require.Empty(t, h.NextPageToken)
+					var scheduled, requested int64
+					var events []string
+					for _, ev := range h.History.Events {
+						if a := ev.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+							require.Equal(t, "private-green", a.GetIdentity())
+						}
+						if ev.GetActivityTaskScheduledEventAttributes() != nil {
+							scheduled = ev.GetEventId()
+							events = append(events, "scheduled")
+						}
+						if ev.GetWorkflowExecutionCancelRequestedEventAttributes() != nil {
+							require.True(t, ev.GetEventTime().AsTime().Before(due))
+							events = append(events, "workflow-request")
+						}
+						if a := ev.GetActivityTaskCancelRequestedEventAttributes(); a != nil {
+							require.Equal(t, scheduled, a.GetScheduledEventId())
+							requested = ev.GetEventId()
+							events = append(events, "activity-request")
+						}
+						if a := ev.GetActivityTaskCanceledEventAttributes(); a != nil {
+							require.Equal(t, scheduled, a.GetScheduledEventId())
+							require.Equal(t, requested, a.GetLatestCancelRequestedEventId())
+							require.Zero(t, a.GetStartedEventId())
+							require.True(t, ev.GetEventTime().AsTime().Before(due))
+							events = append(events, "activity-canceled")
+						}
+						if ev.GetWorkflowExecutionCanceledEventAttributes() != nil {
+							events = append(events, "workflow-canceled")
+						}
+						require.Nil(t, ev.GetActivityTaskStartedEventAttributes())
+						require.Nil(t, ev.GetActivityTaskCompletedEventAttributes())
+						require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
+						require.Nil(t, ev.GetActivityTaskTimedOutEventAttributes())
+					}
+					require.Equal(t, []string{"scheduled", "workflow-request", "activity-request", "activity-canceled", "workflow-canceled"}, events)
+					_, err = fmt.Fprintf(trace, "phase=%d canceled=%s events=%v\n", phase, run.GetID(), events)
+					require.NoError(t, err)
+					pending = func(backoff bool) bool {
+						return attempts(run) == 1 && time.Now().Before(due) == backoff && pendingRun(controls[phase], backoff, &controlDue)
+					}
+				}
+				for i := 0; i < 2; i++ {
+					if i == 1 {
+						require.Eventually(t, func() bool { return pending(false) }, delay+5*time.Second, 250*time.Millisecond, "retry due with green offline")
+					}
+					stage := phase*2 + i + 1
+					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-retry-%d", stage), 0, 75))
+					expected[blue.GetRunID()] = []string{"private-blue/1"}
+					record(stage, 0, blue, "blue", false)
+					status := enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+					if cancelRetry {
+						status = enums.WORKFLOW_EXECUTION_STATUS_CANCELED
+					}
+					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, status)
+					require.True(t, pending(i == 0))
+					t.Logf("stage=%d owner=%s target=%q backoff=%t due=%s blue completed with green offline", stage, owner, target, i == 0, due)
+				}
+				greenWorker = launch("green", false)
+				if cancelRetry {
+					canceled := run
+					runControl := controls[phase]
+					actual := finish(runControl, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					require.Never(t, func() bool { return attempts(canceled) != 1 }, 3*time.Second, 100*time.Millisecond)
+					d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(canceled)})
+					require.NoError(t, e)
+					require.Empty(t, d.PendingActivities)
+					_, err = fmt.Fprintf(trace, "phase=%d canceledCalls=%d control=%s calls=%d\n", phase, attempts(canceled), actual, attempts(runControl))
+					require.NoError(t, err)
+					continue
+				}
+				actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+				_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d failure=%s\n", phase, run.GetID(), actual, attempts(run), cause)
+				require.NoError(t, err)
+			}
+			stopGreen()
+			mu.Lock()
+			defer mu.Unlock()
+			if cancelRetry {
+				require.Len(t, expected, 8)
+			} else {
+				require.Len(t, expected, 6)
+			}
+			require.Equal(t, expected, observed)
+			return
+		}
+		if outage {
+			ramp(75)
+			var held [4]client.WorkflowRun
+			for i := range held {
+				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("outage-%d", i), 0, 75))
+				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+			}
+			signal := func(run client.WorkflowRun) {
+				require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
+			}
+			pending := func(run client.WorkflowRun, activityTask bool) bool {
+				d, e := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution(run)})
+				if e != nil || attempts(run) != 0 {
+					return false
+				}
+				v := d.GetWorkflowExecutionInfo().GetVersioningInfo()
+				if v.GetBehavior() != enums.VERSIONING_BEHAVIOR_PINNED || v.GetDeploymentVersion().GetBuildId() != "green" {
+					return false
+				}
+				if activityTask {
+					return len(d.PendingActivities) == 1 && d.PendingActivities[0].GetState() == enums.PENDING_ACTIVITY_STATE_SCHEDULED && d.PendingActivities[0].GetAttempt() == 1
+				}
+				if d.GetPendingWorkflowTask() == nil || len(d.PendingActivities) != 0 {
+					return false
+				}
+				h, e := svc.GetWorkflowExecutionHistory(ctx, &ws.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution(run)})
+				if e != nil {
+					return false
+				}
+				events := h.GetHistory().GetEvents()
+				return len(events) > 0 && events[len(events)-1].GetWorkflowTaskScheduledEventAttributes() != nil
+			}
+			other := map[string]string{"go": "rust", "rust": "go"}[kind]
+			for phase, target := range []string{"green", ""} {
+				setRoute(target, 0)
+				act, wft := held[phase*2], held[phase*2+1]
+				stopGreen()
+				greenWorker = launch("green", true)
+				signal(act)
+				require.Eventually(t, func() bool { return pending(act, true) }, 20*time.Second, 100*time.Millisecond, "green activity waiting")
+				stopGreen()
+				signal(wft)
+				waiting := func() {
+					require.Eventually(t, func() bool { return pending(act, true) && pending(wft, false) }, 10*time.Second, 100*time.Millisecond, "both green tasks waiting")
+				}
+				owners := []string{kind, kind, other}
+				if phase == 1 {
+					owners = []string{other, other, kind}
+				}
+				for i, owner := range owners {
+					waiting()
+					if i > 0 {
+						require.NoError(t, c.SwapMatching(ctx, owner))
+						verifyRoute(target, 0)
+						waiting()
+					}
+					stage := phase*3 + i + 1
+					id := selectID(fmt.Sprintf("blue-outage-%d", stage), 0, 75)
+					record(stage, 0, start("NewUnpinned", id), "blue", false)
+					waiting()
+					t.Logf("stage=%d target=%q owner=%s blue completed while green workflow and activity pending", stage, target, owner)
+				}
+				greenWorker = launch("green", false)
+				for _, run := range []client.WorkflowRun{act, wft} {
+					actual := finish(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+					_, err = fmt.Fprintf(trace, "phase=%d recovered=%s worker=%s calls=%d\n", phase, run.GetID(), actual, attempts(run))
+					require.NoError(t, err)
+				}
+			}
+			for _, run := range held {
+				require.Equal(t, 1, attempts(run))
+			}
+			return
+		}
+		if rollback {
+			ramp(75)
+			var held [6]client.WorkflowRun
+			for i := range held {
+				held[i] = start("ExistingPinned", selectID(fmt.Sprintf("rollback-%d", i), 0, 75))
+				check(held[i], "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+			}
+			probes(0, 75)
+			other := map[string]string{"go": "rust", "rust": "go"}[kind]
+			for phase, target := range []string{"green", ""} {
+				setRoute(target, 0)
+				owners := []string{kind, kind, other}
+				if phase == 1 {
+					owners = []string{other, other, kind}
+				}
+				for i, owner := range owners {
+					if i > 0 {
+						require.NoError(t, c.SwapMatching(ctx, owner))
+						verifyRoute(target, 0)
+					}
+					stage := phase*3 + i + 1
+					t.Logf("rollback stage=%d owner=%s target=%q percentage=0", stage, owner, target)
+					record(stage, 0, held[stage-1], "green", true)
+					probes(stage, 0)
+				}
+			}
+			return
+		}
+		var blue, green [3]client.WorkflowRun
+		pin := func(build string, runs *[3]client.WorkflowRun, low, high float64) {
+			for i := range runs {
+				id := selectID(fmt.Sprintf("held-%s-%d", build, i), low, high)
+				runs[i] = start("ExistingPinned", id)
+				check(runs[i], build, enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+			}
+		}
+		pin("blue", &blue, 0, 37.5)
+		ramp(62.5)
+		pin("green", &green, 37.5, 62.5)
+		ramp(37.5)
+		for stage, owner := range []string{kind, kind, map[string]string{"go": "rust", "rust": "go"}[kind]} {
+			if stage > 0 {
+				require.NoError(t, c.SwapMatching(ctx, owner))
+				verifyRoute("green", 37.5)
+			}
+			record(stage, 37.5, blue[stage], "blue", true)
+			record(stage, 37.5, green[stage], "green", true)
+			probes(stage, 37.5)
+		}
+		ramp(75)
+		probes(3, 75)
+		return
+	}
+	var held [3]client.WorkflowRun
+	for i := range held {
+		held[i] = start("ExistingPinned", uuid.NewString())
+		check(held[i], "blue", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	}
+	promote("green")
+	for i, owner := range []string{kind, kind, map[string]string{"go": "rust", "rust": "go"}[kind]} {
+		if i > 0 {
+			require.NoError(t, c.SwapMatching(ctx, owner))
+			current("green")
+		}
+		run := held[i]
+		check(run, "blue", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
+		require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", true))
+		finish(run, "blue", enums.VERSIONING_BEHAVIOR_PINNED, 2)
+		finish(start("NewUnpinned", uuid.NewString()), "green", enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE, 1)
+		_, err = fmt.Fprintf(trace, "stage=%d pinned=blue new=green\n", i)
+		require.NoError(t, err)
+	}
+}
