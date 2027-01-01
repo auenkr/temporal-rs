@@ -580,3 +580,137 @@ internal wait or proving a Rust status conversion bug. Rust already maps
 initialized/acquiring shards to Unavailable in `shard/context.rs`. Avoid
 changing pool or RPC defaults on this evidence. All 12 stable-ID requests
 again had one SQL run each, exact histories and subsequent fresh progress.
+
+## Refused connections during History branch creation
+
+At `3086b0dd4`, [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53078077138)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53078730874)
+traced the pending Rust call through engine lookup, the IO permit, shard
+readiness and transaction acquisition. In `sql-rust-wait.log` use workflow ID
+through `stage=acquired`, then the detached task ID to follow `stage=pool`.
+Both short and long requests reached the pool within milliseconds. Neither
+got a connection during downtime. MySQL waited before `AppendHistoryNodes`
+and PostgreSQL before the guarded `CreateWorkflowExecution` transaction.
+The MySQL short write continued after client expiry until the detached
+write timeout. Shard acquisition had succeeded before the pool wait.
+
+Pinned Go `service/history/shard/context_impl.go` calls `errorByState` in
+`CreateWorkflowExecution`. `handleWriteErrorLocked` can transition to lost
+on an uncertain write, so acquiring shards promptly return Unavailable.
+Rust `shard/write.rs` and `shard/context.rs` have equivalent checks, but
+SQLx 0.8.6 `pool/inner.rs` retries ConnectionRefused inside acquisition.
+Until the pool returns, the write cannot report failure to shard handling.
+
+At `6379024d5` new branch transactions use an opt-in SQLx acquisition that
+returns a refused dial before BEGIN. The vendored crate's provenance and
+patch surface are in `rust/vendor/sqlx-core/TEMPORAL.md`. The shared
+new-branch append path also applies to other callers creating a branch.
+Normal pool acquisitions, SQLite, timeouts, other dial failures, transaction
+ordering and existing Temporal retry policies are unchanged.
+
+| Focused rerun | Go 800 ms / 5 s | Rust 800 ms / 5 s |
+| --- | --- | --- |
+| [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53079515256) | 508 / 448 ms | 334 / 353 ms |
+| [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53080202885) | 478 / 530 ms | 353 / 323 ms |
+
+All eight confirmed-down calls returned Unavailable with live contexts.
+Each had four Frontend-to-History attempts. Rust first reported connection
+refused, then shard status unknown three times. The trace selectors above
+now require retries and a server error before expiry. Across the two runs
+all 12 stable requests had one execution row each, exact three-event
+histories and consistent run IDs. All four heartbeat recoveries and fresh
+workflows passed. This covers explicit TCP refusal on stopped containers.
+It does not establish behavior for dropped packets or exhausted pools.
+
+## Pool exhaustion and release with live History
+
+From `6296d98cf`, focused runs at `d73520bae` passed on
+[MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53081856434)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53082949202).
+Use `migration_mysql_pool_starts_live_loss_heartbeat_inflight` or
+`migration_postgres_pool_starts_live_loss_heartbeat_inflight`. SQL stays up.
+Only the disposable History processes get the fixture directory. Build-time
+hooks cap the tested pool at four and hold four real connections concurrently.
+Go witnesses a new-branch transaction with all slots occupied and a pool-wide
+WaitCount increase. Rust observes Pending on the branch acquisition future.
+The Go counter can include background requests. Marker polling synchronizes
+release with observed contention or the RPC result. No production settings
+or dependency changes are required for this comparison.
+
+| SQL | History | Early release, 5 s budget | Held through 800 ms | Same-ID retry | Next contended start |
+| --- | --- | --- | --- | --- | --- |
+| MySQL | Go | OK 16 ms | DeadlineExceeded 801 ms | OK 7 ms | OK 13 ms |
+| MySQL | Rust | OK 16 ms | DeadlineExceeded 800 ms | OK 12 ms | OK 18 ms |
+| PostgreSQL | Go | OK 14 ms | DeadlineExceeded 800 ms | OK 9 ms | OK 14 ms |
+| PostgreSQL | Rust | OK 15 ms | DeadlineExceeded 800 ms | OK 9 ms | OK 17 ms |
+
+The late release follows the client result, then the identical request is
+retried immediately. Reconciliation after heartbeat recovery gives detached
+work time to finish. All 12 workflow IDs had one SQL execution row each,
+next_event_id 4, consistent successful run IDs, the expected two-event open
+history and one termination with an unchanged prefix and exact reread.
+All four cases completed a fresh workflow and checked out all four permits
+again simultaneously. No capacity loss or late duplicate was observed.
+These single trials do not measure fairness under sustained load or identify
+which attempt first committed an ambiguous start.
+
+### Smaller alternatives to the SQLx core patch
+
+Source review of pinned 0.8.6 found no equivalent public switch. In
+`src/pool/inner.rs` acquisition waits for a permit and validates idle
+connections before dialing. A refused dial is handled inside `connect`.
+The opt-in patch changes only that error branch. `try_acquire` and
+`try_begin` can return None while all slots are legitimately busy. Treating
+None as failure would reject the successful early and reuse cases. Falling
+back to ordinary acquisition retains the refusal backoff. A shorter outer
+timeout also conflates permit waits with refused dials. `before_acquire`
+checks idle connections and `after_connect` runs after a successful dial,
+so neither sees the failed dial. An extra direct connection or TCP probe
+bypasses pool accounting and can race the actual transaction. Keep the
+pinned vendor patch for now despite its source size and upgrade cost. An
+upstream per-acquisition refusal policy would allow its removal. This review
+used the preceding refusal runs as evidence. The pool fixtures exercise
+healthy SQL separately and leave that production path unchanged.
+
+## Mixed waiters under repeated pool saturation
+
+The follow-up `374cb25fc` from frozen `3dc5b0997` passed focused
+[MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53083916098)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53084589717)
+Actions. Use `migration_mysql_mixed_pool_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_mixed_pool_starts_live_loss_heartbeat_inflight`.
+
+Each History implementation runs six waves of twelve private starts. The
+fixture holds four real connections, observes twelve distinct outbound
+request IDs and a blocked branch transaction, waits for three 400 ms
+calls to expire, then explicitly cancels three more. All six remaining
+calls must complete within their 6 s client budgets while only one slot
+is released. The next wave reacquires all four slots. Timing percentiles
+are descriptive only. The report uses nearest ranks on integer milliseconds
+from client dispatch, including the deliberate hold and Frontend calls.
+
+| Database | History | Long OK, n=36, p50/p95/max | DeadlineExceeded, n=18 | Canceled, n=18 |
+| --- | --- | --- | --- | --- |
+| MySQL 8.4 | Go | 422/443/444 | 400/400/400 | 400/400/400 |
+| MySQL 8.4 | Rust | 447/488/503 | 400/400/400 | 400/400/400 |
+| PostgreSQL 17.5 | Go | 437/476/476 | 400/400/400 | 400/400/400 |
+| PostgreSQL 17.5 | Rust | 442/498/502 | 400/401/401 | 400/401/401 |
+
+All 144 long calls succeeded. Across the four cases, stable-ID retry and
+replay produced 288 distinct workflow IDs with one execution row each,
+matching run IDs, next_event_id 4, expected start and scheduling events,
+unchanged history prefixes and exact rereads after termination. Heartbeat
+recovery, fresh work and a final simultaneous checkout of four connections
+passed in every case. No persistent permit loss or duplicate was observed.
+A client send does not establish that every call reached the pool. Go's
+wait counter includes other traffic. Cancellation can leave a detached
+write running. These finite waves do not establish FIFO ordering, indefinite
+starvation freedom, or which attempt committed after an ambiguous outcome.
+
+Separate refusal reruns at the same commit passed on
+[MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53085231321)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53086046436).
+With 800/5000 ms budgets, MySQL Go took 503/530 ms and Rust 331/342 ms.
+PostgreSQL Go took 492/506 ms and Rust 349/316 ms. All eight returned
+Unavailable with live client contexts and four History calls each. No
+production changes or changes to pool defaults were needed.

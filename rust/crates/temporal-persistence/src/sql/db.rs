@@ -513,6 +513,29 @@ impl Db {
             .clone()
     }
 
+    /// A refused dial precedes BEGIN. Let Temporal retry and fence the shard
+    /// instead of holding the detached history write across SQL recovery.
+    pub(super) async fn begin_new_branch(&self, op: &str) -> Result<Tx<'_>> {
+        let failure = |e| convert_sql_error(op, "failed to start transaction", self.convert(e));
+        let inner = match self.pool() {
+            Pool::Postgres(p) => {
+                let conn = p.acquire_fail_on_refused().await.map_err(failure)?;
+                Transaction::<Postgres>::begin(conn, None)
+                    .await
+                    .map(TxInner::Postgres)
+            }
+            Pool::MySql(p) => {
+                let conn = p.acquire_fail_on_refused().await.map_err(failure)?;
+                Transaction::<MySql>::begin(conn, None)
+                    .await
+                    .map(TxInner::MySql)
+            }
+            Pool::Sqlite(_) => return self.begin(op).await,
+        }
+        .map_err(failure)?;
+        Ok(Tx { db: self, inner })
+    }
+
     pub async fn begin(&self, op: &str) -> Result<Tx<'_>> {
         let inner = match self.pool() {
             Pool::Postgres(p) => p.begin().await.map(TxInner::Postgres),

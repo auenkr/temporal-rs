@@ -267,7 +267,7 @@ impl SqlExecutionStore {
         }
 
         let tree_args = tree_values(request, tree_id, branch_id)?;
-        let mut tx = self.db.begin(OP).await?;
+        let mut tx = self.db.begin_new_branch(OP).await?;
         let result = insert_new_branch(&mut tx, node_args, tree_args).await;
         let checked = result.and_then(|_| check_owner.map_or(Ok(()), |check| check()));
         tx.finish(OP, checked).await

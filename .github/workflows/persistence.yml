@@ -106,7 +106,7 @@ on:
       reset_fences:
         description: Select a focused SQL persistence or live migration Frontend comparison
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight, migration_mysql_live_loss_heartbeat_inflight, migration_postgres_live_loss_heartbeat_inflight, migration_mysql_starts_live_loss_heartbeat_inflight, migration_postgres_starts_live_loss_heartbeat_inflight, migration_mysql_trace_starts_live_loss_heartbeat_inflight, migration_postgres_trace_starts_live_loss_heartbeat_inflight]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight, migration_mysql_live_loss_heartbeat_inflight, migration_postgres_live_loss_heartbeat_inflight, migration_mysql_starts_live_loss_heartbeat_inflight, migration_postgres_starts_live_loss_heartbeat_inflight, migration_mysql_trace_starts_live_loss_heartbeat_inflight, migration_postgres_trace_starts_live_loss_heartbeat_inflight, migration_mysql_pool_starts_live_loss_heartbeat_inflight, migration_postgres_pool_starts_live_loss_heartbeat_inflight, migration_mysql_mixed_pool_starts_live_loss_heartbeat_inflight, migration_postgres_mixed_pool_starts_live_loss_heartbeat_inflight]
         default: "false"
   workflow_call:
     inputs:
@@ -152,6 +152,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       SQL_HOST: 127.0.0.1
+      MIGRATION_SQL_MIXED: ${{ endsWith(inputs.reset_fences, '_mixed_pool_starts_live_loss_heartbeat_inflight') }}
+      MIGRATION_SQL_POOL: ${{ endsWith(inputs.reset_fences, '_pool_starts_live_loss_heartbeat_inflight') }}
       MIGRATION_SQL_TRACE: ${{ endsWith(inputs.reset_fences, '_trace_starts_live_loss_heartbeat_inflight') }}
       MIGRATION_SQL_STARTS: ${{ endsWith(inputs.reset_fences, '_starts_live_loss_heartbeat_inflight') }}
       MIGRATION_LIVE_SQL: ${{ endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
@@ -209,8 +211,13 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           flags=()
+          if [[ "$MIGRATION_SQL_POOL" == true ]]; then
+            python3 ../evals/scripts/migration-pool.py
+            flags+=("-overlay=$RUNNER_TEMP/sql-pool.json")
+          fi
           if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
             python3 ../evals/scripts/migration-sql-trace.py
+            (cd ../rust && python3 ../evals/scripts/migration-rust-wait.py)
             flags+=("-overlay=$RUNNER_TEMP/sql-trace.json")
           fi
           go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
@@ -248,15 +255,28 @@ jobs:
             cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
             if [[ "$MIGRATION_SQL_TRACE" == true ]]; then
               grep -hF "SQL History invoke" "$RESULTS"/namespace-logs/*frontend*.log > "$RESULTS/sql-history-trace.log"
+              grep -hF "SQL Rust us=" "$RESULTS"/namespace-logs/*history-rust.log > "$RESULTS/sql-rust-wait.log"
               test "$(grep -Fc "phase=down " "$RESULTS/migration-frontend.log")" -eq 4
+              python3 scripts/migration-sql-verify.py
             fi
             if [[ "$MIGRATION_INFLIGHT" == true ]]; then
               if [[ "$MIGRATION_LIVE_SQL" == true ]]; then
                 if [[ "$MIGRATION_SQL_STARTS" == true ]]; then
-                  test "$(grep -Fc 'SQL start durable' "$RUNNER_TEMP/business-ids.log")" -eq 6
+                  expected=6
+                  if [[ "$MIGRATION_SQL_MIXED" == true ]]; then
+                    expected=144
+                    python3 scripts/migration-pool-report.py
+                  fi
+                  test "$(grep -Fc 'SQL start durable' "$RUNNER_TEMP/business-ids.log")" -eq "$expected"
                   test "$(grep -Fc 'SQL start rows verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
                 fi
-                for marker in 'worker lost' 'SQL restarted' 'recovered heartbeat' 'heartbeat retry verified' 'companions reconnected' 'live History verified' 'fresh workflow verified'; do
+                markers=("worker lost" "recovered heartbeat" "heartbeat retry verified" "live History verified" "fresh workflow verified")
+                if [[ "$MIGRATION_SQL_POOL" == true ]]; then
+                  test "$(grep -Fc "SQL pool verified" "$RESULTS/migration-frontend.log")" -eq 2
+                else
+                  markers+=("SQL restarted" "companions reconnected")
+                fi
+                for marker in "${markers[@]}"; do
                   test "$(grep -Fc "Migration $marker" "$RUNNER_TEMP/business-ids.log")" -eq 2
                 done
                 test "$(grep -Fc 'Migration deliveries verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
@@ -356,6 +376,7 @@ jobs:
             evals/scripts/migration-frontend-replay.go.inc
             results/migration-frontend.log
             results/sql-history-trace.log
+            results/sql-rust-wait.log
             results/migration-capture/
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
