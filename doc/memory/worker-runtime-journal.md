@@ -91,3 +91,24 @@ The deployment operator must fence admission and competing pollers through
 replacement. The example checks an attestation and cannot enforce that fence.
 Stock Go cannot drain to a requested page boundary. Arbitrary crashes across
 implementations can still lose progress or leave ownership unprovable.
+
+## Integration verification on main base 8be8b927b
+
+[Focused Actions run 53073460978](https://github.com/auenkr/temporal-rs/actions/runs/53073460978)
+passed all 12 jobs at `55732d1e5add342bf4fc459b15145dc1268f9cc4` with the
+pinned Go revision above. The temporary branch trigger was removed after
+verification. All three retained workflows require manual dispatch.
+
+* Worker formatting and locked all-target Clippy with `-D warnings` passed.
+  The batcher library filter passed 19 tests with one ignored.
+* Disabled and clean recovery each reported 11/11 with two exclusions.
+  At two saved and three visible, both the foreign winner and missing intent
+  produced ten successes and one failure. An offline journal prevented dispatch.
+* Both starting implementations reached 11/11 after checkpoints four and
+  eight. With PostgreSQL visibility writes blocked, both new-ID cases were
+  refused for missing external admission fencing. Both same-ID replacements
+  were refused because the original run had closed. All four refusals kept
+  four cancellations, zero replacement Workers and two exclusions.
+
+The [strict mixed crash controls](worker-mixed-journal.md) were excluded
+from this run. Their known count mismatch remains a compatibility limit.

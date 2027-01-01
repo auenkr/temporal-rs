@@ -1,4 +1,4 @@
-# Appended to the pinned checker by worker_journal.py.
+# Appended to the pinned checker by runtime_journal.py.
 root = Path(sys.argv[1])
 arm = 'gggr'
 data = sdk['read'](root / arm)
