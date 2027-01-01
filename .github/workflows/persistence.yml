@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f5205bb309e8dad09d72e8b9251888c73b4d05ee
+          ref: fca6950ce1be32cc621e235b9e797dd23432869f
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -191,7 +191,7 @@ jobs:
       - working-directory: evals
         run: |
           go run ./cmd/frontend-descriptors | python3 scripts/frontend-registration.py
-          gofmt -d cmd/evals/{frontend_members,workflow_signal_mixed}.go
+          test -z "$(gofmt -l cmd/evals/{frontend_members,workflow_signal_mixed}.go)"
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -202,7 +202,7 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: |
-          rustfmt --edition 2024 --config skip_children=true --check crates/temporal-frontend/src/{admin_handler.rs,admin_handler/tests.rs} crates/temporal-persistence/src/{store.rs,manager/cluster_metadata.rs,sql/cluster_metadata.rs} || echo 'review formatting'
+          rustfmt --edition 2024 --config skip_children=true --check crates/temporal-frontend/src/{admin_handler.rs,admin_handler/tests.rs} crates/temporal-persistence/src/{store.rs,manager/cluster_metadata.rs,sql/cluster_metadata.rs}
           cargo test --locked -p temporal-frontend --lib lists_cluster_members
           cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
