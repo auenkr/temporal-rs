@@ -342,7 +342,7 @@ jobs:
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
       - name: Check bounded LOW tracking and report scoped formatting
-        if: contains(inputs.fixture, '-progress-m3-n64b-') && matrix.peers == 'immediate-gap-receiver'
+        if: contains(inputs.fixture, '-progress-m3-n64c-') && matrix.peers == 'immediate-gap-receiver'
         working-directory: rust
         run: |
           rustup component add rustfmt

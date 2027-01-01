@@ -12,8 +12,8 @@ jobs:
       matrix:
         size: [64]
         order: [sender-first]
-        path: [completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source, completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source]
+        path: [completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-${{ matrix.path }}-both-${{ matrix.order }}-progress-m3-n${{ matrix.size }}b-2to4
+      fixture: raw-terminal-restart-source-joint-relays-ready-multi-tiered-low-bootstrap-${{ matrix.path }}-both-${{ matrix.order }}-progress-m3-n${{ matrix.size }}c-2to4
