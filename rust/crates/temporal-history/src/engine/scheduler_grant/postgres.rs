@@ -109,7 +109,16 @@ async fn race(grant: &Grant) -> Result<()> {
         .fetch_one(&mut *loser)
         .await
         .map_err(unavailable)?;
-    if confirm(loser, &observed.1, &grant.target_run, 1, i64::from(std::process::id()), loser_id).await? {
+    if confirm(
+        loser,
+        &observed.1,
+        &grant.target_run,
+        1,
+        i64::from(std::process::id()),
+        loser_id,
+    )
+    .await?
+    {
         return Err(Error::internal("losing scheduler claimant confirmed"));
     }
     let winner: i32 = sqlx::query_scalar(
@@ -121,7 +130,10 @@ async fn race(grant: &Grant) -> Result<()> {
     if winner == loser_id {
         return Err(Error::internal("scheduler claimant identity mismatch"));
     }
-    eprintln!("scheduler lease race {winner} {loser_id} {}", grant.target_run);
+    eprintln!(
+        "scheduler lease race {winner} {loser_id} {}",
+        grant.target_run
+    );
     Ok(())
 }
 
@@ -157,10 +169,11 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
     }
     if committed_fixture() {
         let owner = i64::from(std::process::id());
-        let winner: i32 = sqlx::query_scalar("SELECT winner FROM eval_scheduler_grant WHERE slot=1")
-            .fetch_one(&mut db)
-            .await
-            .map_err(unavailable)?;
+        let winner: i32 =
+            sqlx::query_scalar("SELECT winner FROM eval_scheduler_grant WHERE slot=1")
+                .fetch_one(&mut db)
+                .await
+                .map_err(unavailable)?;
         if to == "resumed" {
             if !confirm(&mut db, &bytes, &grant.target_run, 2, owner, winner).await? {
                 return Err(Error::invalid_argument("inactive scheduler claim"));
@@ -195,7 +208,10 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
         {
             return Err(Error::internal("scheduler lease fencing failed"));
         }
-        eprintln!("scheduler lease fenced {issuer} {owner} {}", grant.target_run);
+        eprintln!(
+            "scheduler lease fenced {issuer} {owner} {}",
+            grant.target_run
+        );
         return Ok(());
     }
     let updated = sqlx::query(

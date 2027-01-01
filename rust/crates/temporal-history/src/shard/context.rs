@@ -518,7 +518,9 @@ impl ShardImpl {
             tracing::error!(shard_id = self.id, %error, "Failed to load shard");
         })?;
         if let Some((reader, _)) = policy {
-            let limit = info.range_id.checked_add(1)
+            let limit = info
+                .range_id
+                .checked_add(1)
                 .and_then(|range| range.checked_mul(1_i64 << self.services.config.range_size_bits))
                 .ok_or_else(|| Error::unavailable("invalid reader range"))?;
             super::required_cursor(&info, reader, limit)?;

@@ -81,7 +81,9 @@ pub(crate) fn required_cursor(
         .get(&Category::REPLICATION.id)
         .and_then(|queue| queue.reader_states.get(&reader))
         .ok_or_else(|| Error::unavailable("missing required replication reader"))?;
-    let next = state.scopes.first()
+    let next = state
+        .scopes
+        .first()
         .and_then(|scope| scope.range.as_ref())
         .and_then(|range| range.inclusive_min.as_ref())
         .map_or(0, |key| key.task_id);
