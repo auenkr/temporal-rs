@@ -175,7 +175,10 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
       if [[ ${SCHEDULER_CLAIM_COMMITTED:-} == 1 ]]; then
         grep -rh '^scheduler history receipt ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-history-receipt.txt" |
-          awk -v expected="$SCHEDULER_RECEIPT_EVENTS" -v outcome="${SCHEDULER_RECEIPT_OUTCOME:-}" 'BEGIN { if (outcome == "continue" || outcome ~ /^retry_/) expected += 10 }
+          awk -v expected="$SCHEDULER_RECEIPT_EVENTS" -v outcome="${SCHEDULER_RECEIPT_OUTCOME:-}" 'BEGIN {
+                 if (outcome ~ /^retry_failure-retry-can-retry/) expected += 15
+                 else if (outcome == "continue" || outcome ~ /^retry_/) expected += 10
+               }
                { if (NF != 8 || $6 <= 0 || $7 != expected || $8 < 2 || $8 > 65) bad=1; receipts[$4,$5,$6,$7]++ }
                END { exit (bad || NR < 7 || length(receipts) != 1) }'
         grep -rh '^scheduler lease ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-lease.txt" |

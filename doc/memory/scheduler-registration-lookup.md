@@ -244,6 +244,31 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Rust-authored Continue-As-New and renewed retry budgets
+
+Batch 11 base `52050a59d6000f02494306739e541dd0c78eb695`. The opt-in grant
+fixture now copies the validated standby scheduler callback into a workflow
+continuation. The successor gets a fresh registration request ID but keeps
+the original scheduler token. Closing the predecessor must not schedule
+that callback. This uses the existing chain feature, committed SQL fixture
+and target prefix; production registration and chain-wide limits are unchanged.
+
+* [scheduler_claim_rust_continue](https://github.com/auenkr/temporal-rs/actions/runs/53145499134)
+  at `5b61af8d408249d26eb89aaec1f02fa733e18d67`: Rust continuation then Go
+  retry produced 1 → 1 → 2; Go retry then Rust continuation produced 1 → 2 → 1.
+  Each matched its pinned Go control and delivered one success across 75 events.
+* [scheduler_claim_reset_exhaustion](https://github.com/auenkr/temporal-rs/actions/runs/53149727331)
+  at `8f9b897df6bc15a140fe9bf20d9f4e5b780254bc`: with maximum attempts two,
+  Go/Rust/Go and Rust/Go/Rust authored retry, continuation and retry. Both
+  matched Go's 1 → 2 → 1 → 2 across 80 events. Both retries respected one
+  second of backoff. The last failure preserved the application details,
+  reported maximum attempts reached and had no successor.
+
+All four candidates kept intermediate callbacks on standby with attempt zero,
+rejected missing and stale links and retained one original action through
+SQL lease transfer, sequential restarts and duplicate delivery. This does
+not establish timeout-retry receipt traversal or production registration.
+
 ## Retry and Continue-As-New in one scheduled chain
 
 Focused `scheduler_claim_retry_continue` [Actions run 53092615509](https://github.com/auenkr/temporal-rs/actions/runs/53092615509)

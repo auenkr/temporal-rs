@@ -124,13 +124,19 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	wantStatus := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	var wantFailure *failurepb.Failure
 	outcome, order, _ := strings.Cut(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "-")
+	rustContinuation := strings.HasSuffix(order, "-rustcan")
+	order = strings.TrimSuffix(order, "-rustcan")
 	retrying := outcome == "retry_success" || outcome == "retry_failure"
-	mixedContinuation := outcome == "retry_success" && (order == "retry-can" || order == "can-retry")
-	if order != "" && !mixedContinuation && (!retrying || (order != "go-rust" && order != "rust-go")) {
+	resetExhaustion := outcome == "retry_failure" && order == "retry-can-retry"
+	mixedContinuation := resetExhaustion || (outcome == "retry_success" && (order == "retry-can" || order == "can-retry"))
+	if (rustContinuation && !mixedContinuation) || (order != "" && !mixedContinuation && (!retrying || (order != "go-rust" && order != "rust-go"))) {
 		return fmt.Errorf("invalid scheduler retry order %q", order)
 	}
 	if retrying {
 		target.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumInterval: durationpb.New(time.Second), BackoffCoefficient: 1, MaximumAttempts: 3}
+		if resetExhaustion {
+			target.RetryPolicy.MaximumAttempts = 2
+		}
 	}
 	switch outcome {
 	case "failure", "retry_failure":
@@ -172,7 +178,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 			blocker := resetWorkflow{env: env, id: workflow, queue: target.TaskQueue.Name}
 			if retrying {
-				failure, err := failAttempt(blocker, runID, 3)
+				failure, err := failAttempt(blocker, runID, int(target.RetryPolicy.MaximumAttempts))
 				if err != nil {
 					return err
 				}
@@ -526,19 +532,23 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	attempt := int32(1)
 	if continued {
-		authors := [2]string{cluster.Go, cluster.Go}
-		if routed && retrying {
-			authors = [2]string{cluster.Rust, cluster.Rust}
-			switch order {
-			case "go-rust", "can-retry":
-				authors[0] = cluster.Go
-			case "rust-go", "retry-can":
-				authors[1] = cluster.Go
-			}
+		hops := 2
+		if resetExhaustion {
+			hops = 3
 		}
-		for index, author := range authors {
-			hop := index + 1
-			retryHop := retrying && !(order == "can-retry" && hop == 1 || order == "retry-can" && hop == 2)
+		for hop := 1; hop <= hops; hop++ {
+			continueHop := (order == "can-retry" && hop == 1) || ((order == "retry-can" || resetExhaustion) && hop == 2)
+			retryHop := retrying && !continueHop
+			author := cluster.Go
+			if routed && retrying {
+				useRust := (order != "go-rust" || hop != 1) && (order != "rust-go" || hop != 2)
+				if mixedContinuation {
+					useRust = continueHop == rustContinuation
+				}
+				if useRust {
+					author = cluster.Rust
+				}
+			}
 			err := run(author, func(_ schedulerpb.SchedulerServiceClient) error {
 				previous := terminalRun
 				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}

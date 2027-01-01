@@ -273,6 +273,13 @@ impl MutableState {
             && initiator != ContinueAsNewInitiator::CronSchedule
             && !has_initial_behavior;
         let start_request = FrontendStartRequest {
+            completion_callbacks: if previous.scheduler_grant_chain()
+                && initiator == ContinueAsNewInitiator::Workflow
+            {
+                previous.inherited_scheduler_callbacks()?
+            } else {
+                Vec::new()
+            },
             input: command.input,
             header: command.header,
             retry_policy: command.retry_policy,
@@ -356,7 +363,7 @@ impl MutableState {
         let failed_grant = previous.execution_state().status() == Status::Failed
             && previous.scheduler_grant_chain();
         let completion_callbacks = if is_retry && (timed_out || failed_grant) {
-            previous.retry_scheduler_callbacks()?
+            previous.inherited_scheduler_callbacks()?
         } else {
             Vec::new()
         };
