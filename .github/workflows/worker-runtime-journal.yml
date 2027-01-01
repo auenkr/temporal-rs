@@ -1,8 +1,5 @@
 name: Runtime Worker journal
 on:
-  push:
-    branches: [t3/appointy-batch-progress-reporting]
-    paths: [.github/workflows/worker-runtime-journal.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [disabled]
+        scenario: [disabled, clean, race, missing, offline]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -98,7 +95,7 @@ jobs:
             cargo test --locked -p temporal-worker --lib batcher::
           fi
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
-      - name: Restart the journal-enabled Rust Worker against stock Go peers
+      - name: Exercise the runtime Worker against stock Go peers
         shell: bash
         run: |
           hostname > "$RESULTS/hostname.txt"
@@ -116,12 +113,12 @@ jobs:
             fi
             if [[ "$JOURNAL_CASE" != disabled ]]; then
               psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d canary_gggr \
-              -f rust/crates/temporal-worker/src/batcher/activity/recovery.sql -f "$journal/runtime_gate.sql"
+                -f rust/crates/temporal-worker/src/batcher/activity/recovery.sql -f "$journal/runtime_gate.sql"
             fi
             (cd evals && ../bin/canary-cluster "$arm") || failed=1
             if [[ "$JOURNAL_CASE" != disabled ]]; then
-            psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d canary_gggr -f "$journal/journal_export.sql" > results/journal.txt
-            cat results/journal.txt
+              psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d canary_gggr -f "$journal/journal_export.sql" > results/journal.txt
+              cat results/journal.txt
             fi
             DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
               bin/check-canary-sql "$RESULTS/$arm" | tee "$RESULTS/sql-$arm.txt" || failed=1
