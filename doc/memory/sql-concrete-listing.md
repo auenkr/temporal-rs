@@ -429,3 +429,29 @@ encoded payloads matched the corresponding Go control. No Rust discrepancy
 surfaced. The test covers worker loss with graceful sequential service
 replacement and private queues. It does not exercise service crashes or
 external activity side effects.
+
+## Isolated History crash after confirmed heartbeat and worker loss
+
+At `372dfd324`, dispatch `migration_mysql_crash_loss_heartbeat_inflight` and
+`migration_postgres_crash_loss_heartbeat_inflight` sequentially. These opt-in
+jobs include the crash in the pinned Go → Go control. After the SDK worker
+confirms the heartbeat and exits with code 74, CrashService kills History
+and waits for cmd.Wait. The driver checks that the old PID is absent from
+both /proc and the cluster registry before RecoverHistory starts a new
+owner and verifies the executable. All other server PIDs must stay fixed.
+
+| Backend | Actions | History PIDs Go → Go → Rust → Go | Fixed Go Frontend / Matching / Worker |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53068964328](https://github.com/auenkr/temporal-rs/actions/runs/53068964328) | 6555 → 6669 → 6912 → 7143 | 6556 / 6544 / 6557 |
+| PostgreSQL 17.5 | [53069691860](https://github.com/auenkr/temporal-rs/actions/runs/53069691860) | 6904 → 7061 → 7446 → 7850 | 6905 / 6887 / 6906 |
+
+All six runs recovered the pending attempt before expiry with identical
+activity ID, start time, heartbeat time and binary progress. The saved
+`.pending.pb` is an assertion input only. After the heartbeat timeout the
+fresh SDK worker read progress through GetHeartbeatDetails on attempt two.
+One invocation per attempt, zero first-attempt completions and one retry
+completion were observed. The original five events were protobuf-equal in
+the final history. The 11-event sequence, activity ID and four encoded
+payloads matched each backend's Go crash control. No Rust discrepancy
+surfaced. This tests isolated process loss on private queues with the SQL
+server running and no external activity side effects.
