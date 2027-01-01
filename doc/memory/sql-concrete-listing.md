@@ -507,3 +507,40 @@ History and verified protobuf equality with the saved completion snapshot.
 No Rust discrepancy surfaced. The restart retained database storage and
 used private queues. These checks establish continued reads and writes,
 without measuring transient connection errors or testing database failover.
+
+## Bounded starts through SQL downtime with live History
+
+At `9a2a01eb4`, focused [MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53074498233)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53075385225)
+passed against pinned Go `6f1263af4`. Use `migration_mysql_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_starts_live_loss_heartbeat_inflight` in Persistence.
+Each case keeps History alive and uses Go Frontend, Matching and Worker.
+Only the private runner SQL container stops and starts with its storage intact.
+
+Two starts followed confirmed container exit. A third raced the start command.
+All three were retried in order once SQL membership was readable. Each call
+had an 800 ms budget with gRPC retry disabled. The table gives client status
+and elapsed milliseconds in call order. U means Unavailable, D means
+DeadlineExceeded and OK means success.
+
+| SQL | History | Stopped | Restart window | Readable |
+| --- | --- | --- | --- | --- |
+| MySQL | Go | U 499, U 518 | U 475 | U 474, OK 349, U 467 |
+| MySQL | Rust | D 801, D 800 | D 800 | OK 333, OK 16, OK 23 |
+| PostgreSQL | Go | U 498, U 511 | U 516 | U 443, U 461, OK 9 |
+| PostgreSQL | Rust | D 800, D 800 | OK 221 | OK 769, OK 22, OK 5 |
+
+After pending activity recovery, all 24 reconciliation and replay RPCs
+succeeded in 2–7 ms. Each request retained its workflow and request IDs.
+Every successful response for each request agreed on the run. On unpolled
+queues, the start and task scheduling events had sequential IDs and the
+expected queue, start identity, type, binary input and original run. Explicit
+termination preserved both events and added only the expected termination.
+A second read matched the entire closed protobuf. SQL independently showed
+exactly one execution per workflow with that run ID and next_event_id 4.
+All four cases then completed a fresh workflow and reread the recovered one.
+
+The status difference is client-visible. One timed outage per case cannot
+establish a server error mapping defect, latency distribution or whether an
+ambiguous call committed before retry. The restart window includes container
+startup and races readiness. No durable mismatch justified a Rust change.
