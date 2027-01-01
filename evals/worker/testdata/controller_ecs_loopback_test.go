@@ -4,12 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
- "encoding/binary"
- "net"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -277,7 +277,9 @@ func TestPostgresECSClaims(t *testing.T) {
 	s := &service{t: t, delay: true, desired: 7}
 	server := httptest.NewServer(s)
 	defer server.Close()
- probe := func(service,id string,attempt,size int,expected string)*exec.Cmd{return ecsProcess(t,server,"127.0.0.1:55432",service,id,attempt,size,expected)}
+	probe := func(service, id string, attempt, size int, expected string) *exec.Cmd {
+		return ecsProcess(t, server, "127.0.0.1:55432", service, id, attempt, size, expected)
+	}
 	// All processes wait on stdin before competing for the same target.
 	const count = 8
 	var cmds [count]*exec.Cmd
@@ -360,69 +362,156 @@ func TestPostgresECSClaims(t *testing.T) {
 	t.Logf("postgres processes=%d winner=%s blocked=7 primary=%v independent=%v reads=%d claim retained through restart", count, winner, s.writes, s.independent, s.reads)
 }
 
-	func ecsProcess(t *testing.T,server *httptest.Server,addr string,service, id string, attempt, size int, expected string) *exec.Cmd {
-		cmd := exec.CommandContext(t.Context(), os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::deliver", "--nocapture")
-		cmd.Dir = t.TempDir()
-		cmd.Env = []string{"PG_CLAIMS="+addr, "ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "SERVICE=" + service, "ACTIVITY=" + id, fmt.Sprintf("ATTEMPT=%d", attempt), fmt.Sprintf("SIZE=%d", size), "EXPECTED=" + expected}
-		return cmd
-	}
+func ecsProcess(t *testing.T, server *httptest.Server, addr string, service, id string, attempt, size int, expected string) *exec.Cmd {
+	cmd := exec.CommandContext(t.Context(), os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::deliver", "--nocapture")
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"PG_CLAIMS=" + addr, "ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "SERVICE=" + service, "ACTIVITY=" + id, fmt.Sprintf("ATTEMPT=%d", attempt), fmt.Sprintf("SIZE=%d", size), "EXPECTED=" + expected}
+	return cmd
+}
 
 // Bridge only the disposable cluster's private socket to the adapter's
 // loopback TCP connection. For one insert, withhold CommandComplete and
 // wait for idle ReadyForQuery before closing the client connection.
-func claimBridge(t *testing.T,root string,node int,lose bool)(string,<-chan bool,func()){
- listener,err:=net.Listen("tcp4","127.0.0.1:0");require.NoError(t,err)
- lost:=make(chan bool,1)
- socket:=filepath.Join(root,fmt.Sprintf("s%d",node),".s.PGSQL.5432")
- var workers sync.WaitGroup
- workers.Add(1)
- go func(){defer workers.Done();for {
- client,err:=listener.Accept();if err!=nil{return}
- workers.Add(1);go func(){defer workers.Done();defer client.Close()
- db,err:=net.DialTimeout("unix",socket,time.Second);if err!=nil{return};defer db.Close()
- deadline:=time.Now().Add(6*time.Second);client.SetDeadline(deadline);db.SetDeadline(deadline)
- go func(){io.Copy(db,client);db.Close()}()
- if !lose{io.Copy(client,db);return}
- withheld:=false
- for {
- var header [5]byte;if _,err:=io.ReadFull(db,header[:]);err!=nil{return}
- length:=binary.BigEndian.Uint32(header[1:]);if length<4||length>1<<20{return}
- body:=make([]byte,length-4);if _,err:=io.ReadFull(db,body);err!=nil{return}
- if header[0]=='C' && string(body)=="INSERT 0 1\x00"{withheld=true}
- if withheld{if header[0]=='Z' && string(body)=="I"{lost<-true;return};continue}
- if _,err:=client.Write(header[:]);err!=nil{return};if _,err:=client.Write(body);err!=nil{return}
- }
- }()
- }}()
- return listener.Addr().String(),lost,func(){listener.Close();workers.Wait()}
+func claimBridge(t *testing.T, root string, node int, lose bool) (string, <-chan bool, func()) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	lost := make(chan bool, 1)
+	socket := filepath.Join(root, fmt.Sprintf("s%d", node), ".s.PGSQL.5432")
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				defer client.Close()
+				db, err := net.DialTimeout("unix", socket, time.Second)
+				if err != nil {
+					return
+				}
+				defer db.Close()
+				deadline := time.Now().Add(6 * time.Second)
+				client.SetDeadline(deadline)
+				db.SetDeadline(deadline)
+				go func() { io.Copy(db, client); db.Close() }()
+				if !lose {
+					io.Copy(client, db)
+					return
+				}
+				withheld := false
+				for {
+					var header [5]byte
+					if _, err := io.ReadFull(db, header[:]); err != nil {
+						return
+					}
+					length := binary.BigEndian.Uint32(header[1:])
+					if length < 4 || length > 1<<20 {
+						return
+					}
+					body := make([]byte, length-4)
+					if _, err := io.ReadFull(db, body); err != nil {
+						return
+					}
+					if header[0] == 'C' && string(body) == "INSERT 0 1\x00" {
+						withheld = true
+					}
+					if withheld {
+						if header[0] == 'Z' && string(body) == "I" {
+							lost <- true
+							return
+						}
+						continue
+					}
+					if _, err := client.Write(header[:]); err != nil {
+						return
+					}
+					if _, err := client.Write(body); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String(), lost, func() { listener.Close(); workers.Wait() }
 }
 
-func TestECSClaimPromotion(t *testing.T){
- for _,fault:=range []string{"claim","http"}{t.Run(fault,func(t *testing.T){
- root:=t.TempDir();t.Setenv("RESIZE_PG_ROOT",root)
- cluster:=func(action string){cmd:=exec.CommandContext(t.Context(),"bash",os.Getenv("CLAIM_SCRIPT"),action);out,err:=cmd.CombinedOutput();t.Logf("%s %s",action,out);require.NoError(t,err)}
- defer cluster("cleanup");cluster("init")
- query:=func(node int,sql string)string{cmd:=exec.CommandContext(t.Context(),"psql","-XAtq","-v","ON_ERROR_STOP=1","-h",filepath.Join(root,fmt.Sprintf("s%d",node)),"-U","postgres","-d","postgres","-c",sql);out,err:=cmd.CombinedOutput();require.NoError(t,err,"%s",out);return strings.TrimSpace(string(out))}
- query(0,`CREATE TABLE eval_ecs_claims(target text PRIMARY KEY, owner text NOT NULL, operation text NOT NULL)`)
- s:=&service{t:t,delay:true,desired:7};server:=httptest.NewServer(s);defer server.Close()
- deliver:=func(addr,target,id string,attempt,size int,expected string){cmd:=ecsProcess(t,server,addr,target,id,attempt,size,expected);out,err:=cmd.CombinedOutput();require.NoError(t,err,"%s",out);require.Contains(t,string(out),"delivery pid=");t.Logf("pid=%d target=%s id=%s attempt=%d result=%s",cmd.Process.Pid,target,id,attempt,expected)}
- first,lost,closeFirst:=claimBridge(t,root,0,fault=="claim");defer closeFirst()
- var want []int
- if fault=="claim"{deliver(first,"example","original",1,7,"claim storage unavailable");select{case <-lost:t.Log("withheld INSERT completion through idle ReadyForQuery");case <-time.After(time.Second):t.Fatal("claim response not withheld")}}else{deliver(first,"example","original",1,7,"unknown outcome");want=[]int{7}}
- const state=`SELECT target,owner,operation FROM eval_ecs_claims ORDER BY target`
- before:=query(0,state);require.Contains(t,before,`["fixture","ecs","run","original",7]`);require.Equal(t,before,query(1,state))
- cluster("stop-claims")
- deliver(first,"example","original",2,7,"claim storage unavailable")
- deliver(first,"independent","down",1,5,"claim storage unavailable")
- writes,_,reads:=s.snapshot();require.Equal(t,want,writes);require.Zero(t,reads)
- cluster("promote-claims");require.Equal(t,before,query(1,state))
- next,_,closeNext:=claimBridge(t,root,1,false);defer closeNext()
- deliver(next,"example","original",3,7,"dispatch blocked")
- deliver(next,"independent","a",1,4,"ok")
- s.drain();deliver(next,"example","new",1,4,"dispatch blocked")
- deliver(next,"independent","b",1,2,"ok")
- require.Equal(t,before,query(1,state));require.Equal(t,before,query(2,state))
- s.mu.Lock();defer s.mu.Unlock();require.Equal(t,want,s.writes);require.Equal(t,[]int{4,2},s.independent);require.Zero(t,s.reads)
- t.Logf("lost=%s primary=%v independent=%v reads=%d owner unchanged",fault,s.writes,s.independent,s.reads)
- })}
+func TestECSClaimPromotion(t *testing.T) {
+	for _, fault := range []string{"claim", "http"} {
+		t.Run(fault, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("RESIZE_PG_ROOT", root)
+			cluster := func(action string) {
+				cmd := exec.CommandContext(t.Context(), "bash", os.Getenv("CLAIM_SCRIPT"), action)
+				out, err := cmd.CombinedOutput()
+				t.Logf("%s %s", action, out)
+				require.NoError(t, err)
+			}
+			defer cluster("cleanup")
+			cluster("init")
+			query := func(node int, sql string) string {
+				cmd := exec.CommandContext(t.Context(), "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", filepath.Join(root, fmt.Sprintf("s%d", node)), "-U", "postgres", "-d", "postgres", "-c", sql)
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", out)
+				return strings.TrimSpace(string(out))
+			}
+			query(0, `CREATE TABLE eval_ecs_claims(target text PRIMARY KEY, owner text NOT NULL, operation text NOT NULL)`)
+			s := &service{t: t, delay: true, desired: 7}
+			server := httptest.NewServer(s)
+			defer server.Close()
+			deliver := func(addr, target, id string, attempt, size int, expected string) {
+				cmd := ecsProcess(t, server, addr, target, id, attempt, size, expected)
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", out)
+				require.Contains(t, string(out), "delivery pid=")
+				t.Logf("pid=%d target=%s id=%s attempt=%d result=%s", cmd.Process.Pid, target, id, attempt, expected)
+			}
+			first, lost, closeFirst := claimBridge(t, root, 0, fault == "claim")
+			defer closeFirst()
+			var want []int
+			if fault == "claim" {
+				deliver(first, "example", "original", 1, 7, "claim storage unavailable")
+				select {
+				case <-lost:
+					t.Log("withheld INSERT completion through idle ReadyForQuery")
+				case <-time.After(time.Second):
+					t.Fatal("claim response not withheld")
+				}
+			} else {
+				deliver(first, "example", "original", 1, 7, "unknown outcome")
+				want = []int{7}
+			}
+			const state = `SELECT target,owner,operation FROM eval_ecs_claims ORDER BY target`
+			before := query(0, state)
+			require.Contains(t, before, `["fixture","ecs","run","original",7]`)
+			require.Equal(t, before, query(1, state))
+			cluster("stop-claims")
+			deliver(first, "example", "original", 2, 7, "claim storage unavailable")
+			deliver(first, "independent", "down", 1, 5, "claim storage unavailable")
+			writes, _, reads := s.snapshot()
+			require.Equal(t, want, writes)
+			require.Zero(t, reads)
+			cluster("promote-claims")
+			require.Equal(t, before, query(1, state))
+			next, _, closeNext := claimBridge(t, root, 1, false)
+			defer closeNext()
+			deliver(next, "example", "original", 3, 7, "dispatch blocked")
+			deliver(next, "independent", "a", 1, 4, "ok")
+			s.drain()
+			deliver(next, "example", "new", 1, 4, "dispatch blocked")
+			deliver(next, "independent", "b", 1, 2, "ok")
+			require.Equal(t, before, query(1, state))
+			require.Equal(t, before, query(2, state))
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Equal(t, want, s.writes)
+			require.Equal(t, []int{4, 2}, s.independent)
+			require.Zero(t, s.reads)
+			t.Logf("lost=%s primary=%v independent=%v reads=%d owner unchanged", fault, s.writes, s.independent, s.reads)
+		})
+	}
 }
