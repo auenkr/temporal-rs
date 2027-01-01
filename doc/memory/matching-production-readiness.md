@@ -184,3 +184,24 @@ closed the paused-arrivals gap above for the bounded private queue. See
 [Matching live arrivals](matching-live-arrivals.md) for the signed expiry
 fix, 176 additional arrivals and 2,232 verified workflow histories.
 Polling during the handover and abrupt sticky retirement remain open.
+
+### Activity expiry and response telemetry
+
+[Run 53157530182](https://github.com/auenkr/temporal-rs/actions/runs/53157530182)
+covered direct and queued activity timeouts, retry timing, durable ACKs
+and cleanup across all four sequential owner transitions. The
+[expiry comparison](matching-task-expiry.md) also checked sync-match
+histograms and missing query and Nexus result counters. Workflow task
+expiry and forwarded expiry remain separate coverage gaps.
+
+### Normal workflow and forwarded activity expiry in the fair store
+
+[Stock History 53161294660](https://github.com/auenkr/temporal-rs/actions/runs/53161294660)
+verified a speculative workflow task timing out and rescheduling on a
+normal queue, followed by delivery through a forwarded poll.
+[Child routing 53165473369](https://github.com/auenkr/temporal-rs/actions/runs/53165473369)
+verified forwarded activity expiry, live deliveries and fair ACK recovery.
+Both passed all four graceful transitions. The [fixture notes](matching-workflow-expiry.md)
+separate the client routing overlay from stock History and record one
+earlier Go cleanup observation that did not recur. Neither test covers
+abrupt sticky retirement.

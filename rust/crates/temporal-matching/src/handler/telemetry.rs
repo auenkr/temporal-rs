@@ -18,6 +18,32 @@ impl Handler {
             .map_or_else(String::new, |ns| ns.name().to_owned())
     }
 
+    pub(super) fn missed_response(
+        &self,
+        id: &str,
+        queue: Option<&TaskQueue>,
+        kind: TaskQueueType,
+        operation: &str,
+    ) {
+        let partition = Partition::from_proto_unchecked(
+            queue.unwrap_or(&TaskQueue::default()),
+            id,
+            kind as i32,
+        );
+        let namespace = self.namespace_name(id);
+        let config = QueueConfig::new(&self.config, &namespace, partition.task_queue());
+        let mut scope = partition_tags(&partition, &config);
+        scope.push(tags::operation(operation));
+        let counter = if kind == TaskQueueType::Nexus {
+            defs::RESPOND_NEXUS_TASK_FAILED_PER_TASK_QUEUE_COUNTER
+        } else {
+            defs::RESPOND_QUERY_TASK_FAILED_PER_TASK_QUEUE_COUNTER
+        };
+        counter
+            .with(&self.engine.services.queues.metrics)
+            .record_with(1, &scope);
+    }
+
     pub(super) fn forwarded(
         &self,
         id: &str,
