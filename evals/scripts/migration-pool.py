@@ -8,6 +8,7 @@ if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('MIGRATION_SQL_POOL') != '
 root = Path(os.environ['RUNNER_TEMP'])
 sql = Path('common/persistence/sql')
 overlays = {}
+locks = os.getenv("MIGRATION_SQL_LOCK") == "true"
 
 
 def replace(path, before, after, suffix=''):
@@ -15,6 +16,8 @@ def replace(path, before, after, suffix=''):
     if text.count(before) != 1:
         raise RuntimeError(f'unexpected pool instrumentation site {path}')
     text = text.replace(before, after) + suffix
+    if locks:
+        text = text.replace('"early", "late", "reuse", "audit"', '"audit"')
     if os.getenv("MIGRATION_SQL_HANDSHAKE") == "true":
         text = text.replace('"early", "late", "reuse"', '"resume", "expire", "cancel"')
     if os.getenv("MIGRATION_SQL_MIXED") == "true":
@@ -32,9 +35,24 @@ site = 'return m.txExecute(ctx, "AppendHistoryNodes",'
 replace(sql / 'history_store.go', site, 'ctx = context.WithValue(ctx, sqlplugin.PoolProbe{}, true)\n' + site)
 for plugin in ('mysql', 'postgresql'):
     site = ('x' if plugin == 'mysql' else '') + 'tx, err := db.BeginTxx(ctx, nil)'
-    replace(sql / 'sqlplugin' / plugin / 'db.go', site, 'sqlplugin.ProbeBranch(ctx, db)\n' + site)
+    hook = ""
+    if locks:
+        tx = "xtx" if plugin == "mysql" else "tx"
+        hook = f"\nif err == nil {{ err = sqlplugin.LockBranch(ctx, {tx}) }}"
+    replace(sql / "sqlplugin" / plugin / "db.go", site, "sqlplugin.ProbeBranch(ctx, db)\n" + site + hook)
 replace(sql / 'sqlplugin/db_handle.go', 'import (', 'import (\n "os"\n "fmt"', r'''
 type PoolProbe struct{}
+func LockBranch(ctx context.Context, tx *sqlx.Tx) error {
+    dir := os.Getenv("EVAL_HISTORY_POOL")
+    if dir == "" || ctx.Value(PoolProbe{}) == nil { return nil }
+    data, err := os.ReadFile(dir+"/lock-row")
+    if os.IsNotExist(err) { return nil }
+    if err == nil && len(data) == 1 && data[0] >= '1' && data[0] <= '6' {
+        _, err = tx.ExecContext(ctx, "UPDATE eval_branch_lock SET touches=touches+1 WHERE id="+string(data))
+    } else if err == nil { err = fmt.Errorf("unexpected lock fixture row") }
+    if err != nil { _ = tx.Rollback() }
+    return err
+}
 var poolOnce sync.Once
 func ProbeBranch(ctx context.Context, db *sqlx.DB) {
     dir := os.Getenv("EVAL_HISTORY_POOL")
@@ -149,3 +167,20 @@ for driver in ('Postgres', 'MySql'):
                     result
                 }).await.map_err(failure)?;
 ''')
+if locks:
+    site = 'Ok(Tx { db: self, inner })\n    }\n\n    pub async fn begin(&self, op:'
+    replace(rust / 'db.rs', site, r'''
+        let mut tx = Tx { db: self, inner };
+        if let Ok(dir) = std::env::var("EVAL_HISTORY_POOL") {
+            let path = format!("{dir}/lock-row");
+            if std::path::Path::new(&path).exists() {
+                let id = std::fs::read_to_string(path).unwrap().parse::<u8>().unwrap();
+                assert!((1..=6).contains(&id));
+                let query = format!("UPDATE eval_branch_lock SET touches=touches+1 WHERE id={id}");
+                tx.exec(&query, vec![]).await.map_err(|e| convert_sql_error(op, "fixture lock", e))?;
+            }
+        }
+        Ok(tx)
+    }
+
+    pub async fn begin(&self, op:''')
