@@ -956,3 +956,47 @@ still uses the current end when `reader_position` is absent, like pinned Go.
 The fixture cannot protect callers bypassing the relay or recover a genuinely
 lost checkpoint; without independent proof of a safe cursor, keep admission
 closed. The marker is not a general multi-writer fencing mechanism.
+
+## Opt-in Rust required reader (supersedes fixture-only prevention)
+
+Rust History now recognizes `TEMPORAL_HISTORY_REQUIRED_READER` for one
+same-numbered source/target shard and one remote initial failover version.
+Unset retains stock behavior. `new:1:1` means remote cluster ID 1, shard 1,
+**only for a newly provisioned shard**. `shard/context.rs` supplies cursor 1
+in the atomic create-if-absent payload, before taking a range or starting
+the engine. It never adds a missing reader to an existing row. Subsequent
+launches use `existing:1:1` (no seed). Never use `new` to recover a lost
+shard row. Invalid or absent required state blocks acquisition. The pinned
+reader survives metadata trimming and bounds replication cleanup. This
+mode targets canonical single-lane, equal-shard streams, not tiered or
+unequal-shard migration. Configure the matching peer explicitly.
+
+`handler/replication.rs` checks the durable owner, range and canonical
+cursor on each required stream open, including warm reconnect. An older
+persisted cursor can coexist with a newer live ACK under normal throttling;
+missing or ahead-of-memory evidence is not permission to start at the end.
+This adds a shard read on protected opens, not continuous monitoring of
+out-of-band writes. A crash after delivery but before ACK persistence can
+still cause replay; this is not a general exactly-once guarantee.
+
+* [53058992515](https://github.com/auenkr/temporal-rs/actions/runs/53058992515)
+  (`842334f4c`, `probe=rollback`, `cancellation_stream=runtime`) passed all
+  three sequential History pairs with Rust Matching stable. No fixture
+  subscription table or admission check. The relay withheld the first
+  reverse ACK; after SIGKILL the Rust sender already had cursor 1. Removing
+  the reader in the actual shard blob prevented cold acquisition; the eval
+  reaped the rejected process and restored the exact original row by CAS.
+* [53060062268](https://github.com/auenkr/temporal-rs/actions/runs/53060062268)
+  (`21c374fd5`, `runtime-rust`) also removed the durable reader on warm
+  reconnect with task 3145735 pending after immediate worker cancellation.
+  Rust refused the stream; no delivery or ACK past the task, passive count
+  10. After CAS restoration the task crossed once, ACK 3145736, passive
+  count 13 across another reconnect. Durable next was still 1 at both ACK
+  samples; the final assertion waited for durable advancement past the task.
+
+Only Go → Rust exercised the protected reverse sender, with normal shard
+update intervals. Go → Go and Rust → Go are pinned Go sender controls using
+zero shard update intervals and ordinary initial ACK readiness; they lack
+the pre-ACK seed and missing-reader fence. Stock Go failures above remain
+reproducible separately. SQL fault injection and restoration are disposable
+eval operations only, not runtime repair or production activation.
