@@ -128,6 +128,8 @@ def services(config, log, *names, gate=None):
     env = dict(os.environ, VISIBILITY_GATE=str(gate)) if gate else None
     if gate and gate.name.startswith('partial_active_delete_'):
         env['BEFORE_DELETE'] = '1'
+    if gate and gate.name.startswith('partial_active_delete_lost_'):
+        env['LOSE_ADD'] = '1'
     proc = subprocess.Popen([tmp / binary, '--config-file', config, '--allow-no-auth',
                              'start', *args], env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
@@ -153,6 +155,8 @@ def merge_env(db, phase):
         env['ACTIVE_JOB'] = '1'
     if db.startswith('partial_active_delete_'):
         env['BEFORE_DELETE'] = '1'
+    if db.startswith('partial_active_delete_lost_'):
+        env['LOSE_ADD'] = '1'
     return env
 
 
@@ -234,7 +238,10 @@ def run(language, index, phase, expected, handoff=None):
         else:
             order = json.loads((results / f'{db}.json').read_text())
             assert set(order) == set(failures)
-            assert fixture_items() == [(order[int(phase == 'remaining')], 201, None)]
+            expected_items = [(order[int(phase == 'remaining')], 201, None)]
+            if db.startswith('partial_active_delete_lost_') and phase == 'remaining':
+                expected_items.append((order[0], 200, None))
+            assert sorted(fixture_items()) == sorted(expected_items), fixture_items()
         return phase, pending, dlq
     if phase.endswith('settled'):
         assert not items
@@ -310,21 +317,27 @@ def active_companions(db, index):
             assert proc.poll() is None
 
 
-def audit_inserts(db, repaired):
+def audit_inserts(db, repaired, prior):
     # Trigger rows commit in the same transaction as each inserted visibility task.
     for doc in seed:
         run_id = doc.split('~')[1]
         rows = sql(db, f"""SELECT task_id FROM visibility_audit
             WHERE position(convert_to('{run_id}', 'UTF8') IN data)>0 ORDER BY task_id""").splitlines()
-        assert rows == ([str(repaired[doc]['_version'])] if doc in repaired else []), (doc, rows)
+        expected = [str(prior[doc])] if doc in prior else []
+        if doc in repaired:
+            expected.append(str(repaired[doc]['_version']))
+        assert rows == expected, (doc, rows, expected)
     print(db, 'committed repairs', {doc: hit['_version'] for doc, hit in repaired.items()})
 
 
-def partial_merge(first, second, active=False, before_delete=False):
+def partial_merge(first, second, active=False, before_delete=False, lose_add=False):
     prefix = 'partial_active' if active else 'partial'
     if before_delete:
         assert active
         prefix += '_delete'
+    if lose_add:
+        assert before_delete
+        prefix += '_lost'
     db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('partial_seed', db)
@@ -345,6 +358,7 @@ def partial_merge(first, second, active=False, before_delete=False):
     assert peer['_version'] == seed[neighbor]
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
+    prior = {}
     with active_companions(db, index) if active else nullcontext():
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
             expected_depth = 2 if before_delete and phase == 'redrive' else depth
@@ -355,21 +369,39 @@ def partial_merge(first, second, active=False, before_delete=False):
             assert hit['_version'] > failures[doc]
             assert hit['_source']['VisibilityTaskKey'] == f"1~{hit['_version']}"
             assert hit['_source']['WorkflowId'] == doc.split('~')[0]
+            if lose_add and phase == 'remaining':
+                replay = order[0]
+                original = repaired[replay]
+                updated = es(f'/{index}/_doc/{replay}')
+                assert updated['_version'] > original['_version']
+                assert updated['_seq_no'] > original['_seq_no']
+                assert updated['_source']['VisibilityTaskKey'] == f"1~{updated['_version']}"
+                for key in ('WorkflowId', 'RunId', 'NamespaceId', 'ExecutionStatus'):
+                    assert updated['_source'][key] == original['_source'][key]
+                prior[replay] = original['_version']
+                repaired[replay] = updated
             repaired[doc] = hit
             if before_delete:
-                audit_inserts(db, repaired)
+                audit_inserts(db, repaired, prior)
             assert es(f'/{index}/_doc/{neighbor}') == peer
             if depth:
                 assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
-    trace.append(run(first, index, 'settled', (0, 0), db))
+        # Keep bootstrap members reachable through the final ownership check.
+        trace.append(run(first, index, 'settled', (0, 0), db))
     if before_delete:
-        audit_inserts(db, repaired)
+        audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()
         adds = [line for line in log if line.startswith('visibility AddTasks')]
         deletes = [line for line in log if line.startswith('visibility delete activity')]
-        assert sum(line.endswith('success=true') for line in adds) == 2, adds
+        assert sum(line.endswith('success=true') for line in adds) == 2 + int(lose_add), adds
         assert 'visibility delete activity id=0 attempt=1' in deletes
-        assert 'visibility delete activity id=0 attempt=2' in deletes
+        if lose_add:
+            assert len(deletes) == 2, deletes
+            assert log.count('visibility discarded committed AddTasks response') == 1
+            assert any(line.startswith('visibility replay activity attempt=') for line in log)
+            assert len(prior) == 1
+        else:
+            assert 'visibility delete activity id=0 attempt=2' in deletes
         assert 'visibility delete activity id=1 attempt=1' in deletes
         print(db, 'AddTasks calls', adds, 'delete attempts', deletes)
     for doc, hit in {neighbor: peer, **repaired}.items():
@@ -410,5 +442,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go')]:
             assert partial_merge(first, second, active=True, before_delete=True) == baseline
         print('Pre-delete AdminService handoff parity', baseline)
+        baseline = partial_merge('go', 'go', active=True, before_delete=True, lose_add=True)
+        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+            assert partial_merge(first, second, active=True, before_delete=True, lose_add=True) == baseline
+        print('Lost AddTasks response handoff parity', baseline)
     finally:
         recorder.shutdown()
