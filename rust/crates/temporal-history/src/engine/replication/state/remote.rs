@@ -1599,6 +1599,250 @@ async fn newer_snapshot_owner(
     Ok(true)
 }
 
+// Delayed standalone cancellations can span several task cycles. Track
+// links across source batches, including page boundaries, without changing
+// the batches handed to mutable-state replay.
+#[derive(Default)]
+struct CancelReplay {
+    requested: bool,
+    timers: i64,
+    activities: i64,
+    pending: usize,
+    results: std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
+}
+
+impl CancelReplay {
+    // The transient start of a retry-enabled activity is not in history.
+    // Accept it only with first-attempt worker and heartbeat evidence. The
+    // rebuilt row must also match the full snapshot before persistence.
+    fn pending_activity(
+        row: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
+        schedule: &HistoryEvent,
+        batch_id: i64,
+        closing: bool,
+        info: &WorkflowExecutionInfo,
+    ) -> Result<()> {
+        let invalid = || Error::invalid_argument("invalid pending cancellation activity");
+        if row.scheduled_event_id != schedule.event_id
+            || row.scheduled_event_batch_id != batch_id
+            || row.version != schedule.version
+            || row.attempt != 1
+            || row.cancel_requested
+            || row.last_update_versioned_transition.is_some()
+            || row.retry_last_failure.is_some()
+            || row.last_attempt_complete_time.is_some()
+            || row.stamp != 0
+        {
+            return Err(invalid());
+        }
+        if row.started_event_id == 0 {
+            if (closing && row.timer_task_status != 0)
+                || row.timer_task_status & !6 != 0
+                || row.started_time.is_some()
+                || row.started_clock.is_some()
+                || !row.request_id.is_empty()
+                || row.last_heartbeat_update_time.is_some()
+                || row.last_heartbeat_details.is_some()
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        let scheduled = row.scheduled_time.ok_or_else(invalid)?;
+        let started = row.started_time.ok_or_else(invalid)?;
+        let heartbeat = row.last_heartbeat_update_time.ok_or_else(invalid)?;
+        let close = info.close_time.ok_or_else(invalid)?;
+        if closing
+            || row.started_event_id != crate::constants::TRANSIENT_EVENT_ID
+            || !row.has_retry_policy
+            || row.start_version != schedule.version
+            || row.first_scheduled_time != Some(scheduled)
+            || schedule.event_time != Some(scheduled)
+            || row.timer_task_status & !7 != 0
+            || row.started_identity.is_empty()
+            || row.retry_last_worker_identity != row.started_identity
+            || !uuid::Uuid::parse_str(&row.request_id).is_ok_and(|id| !id.is_nil())
+            || row.last_heartbeat_details.is_none()
+            || ![scheduled, started, heartbeat, close]
+                .is_sorted_by_key(|time| (time.seconds, time.nanos))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        phase: RootBatch,
+        batch: &[Stored<HistoryEvent>],
+        previous: Option<&Stored<HistoryEvent>>,
+        snapshot: &WorkflowMutableState,
+    ) -> Result<RootBatch> {
+        use RootBatch::*;
+        let invalid = || Error::invalid_argument("invalid cancellation history");
+        let status = WorkflowExecutionStatus::Canceled;
+        let last = snapshot.next_event_id - 1;
+        match (phase, batch) {
+            (TaskStart | InputReceived(_), [request])
+                if request.event_type() == EventType::WorkflowExecutionCancelRequested =>
+            {
+                RootBatch::cancel_request(request)?;
+                if self.requested {
+                    return Err(invalid());
+                }
+                self.requested = true;
+                Ok(InputReceived(match phase {
+                    InputReceived(id) => id,
+                    _ => request.event_id - 1,
+                }))
+            }
+            (TaskCompletion | InputCompletion(_), [done, commands @ .., end])
+                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            {
+                phase.check_completion(done)?;
+                let closing = end.event_type() == EventType::WorkflowExecutionCanceled;
+                let work = if closing { commands } else { &batch[1..] };
+                if !closing
+                    && work.first().is_some_and(|e| {
+                        e.event_type() == EventType::WorkflowExecutionCancelRequested
+                    })
+                {
+                    // A cancellation buffered behind a running workflow task.
+                    let [request, schedule] = work else {
+                        return Err(invalid());
+                    };
+                    if self.requested
+                        || request.event_type() != EventType::WorkflowExecutionCancelRequested
+                        || schedule.event_type() != EventType::WorkflowTaskScheduled
+                    {
+                        return Err(invalid());
+                    }
+                    RootBatch::cancel_request(request)?;
+                    WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                    self.requested = true;
+                    return Ok(TaskStart);
+                }
+                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
+                let mut names = std::collections::HashSet::new();
+                for event in work {
+                    match event.event_type() {
+                        EventType::WorkflowTaskScheduled
+                            if !closing
+                                && event.event_id == end.event_id
+                                && self.results.is_empty() =>
+                        {
+                            WorkflowTaskScheduledEventAttributes::of(event)?;
+                            return Ok(TaskStart);
+                        }
+                        EventType::TimerStarted => {
+                            let timer = TimerStartedEventAttributes::of(event)?;
+                            if timer.workflow_task_completed_event_id != done.event_id
+                                || timer.timer_id.is_empty()
+                                || event.event_time.is_none()
+                                || crate::time::from_proto_duration(
+                                    timer.start_to_fire_timeout.as_ref(),
+                                ) <= crate::time::Duration::ZERO
+                            {
+                                return Err(invalid());
+                            }
+                            self.timers += 1;
+                            if !closing
+                                && work.len() == 1
+                                && !snapshot.timer_infos.contains_key(&timer.timer_id)
+                            {
+                                return Ok(TimerFire);
+                            }
+                            if snapshot.timer_infos.get(&timer.timer_id).is_none_or(|row| {
+                                row.started_event_id != event.event_id
+                                    || row.version != event.version
+                            }) {
+                                return Err(invalid());
+                            }
+                            self.pending += 1;
+                        }
+                        EventType::ActivityTaskScheduled => {
+                            RootBatch::check_activity_schedule(event, done.event_id)?;
+                            self.activities += 1;
+                            let attrs = ActivityTaskScheduledEventAttributes::of(event)?;
+                            if !names.insert(&attrs.activity_id) {
+                                return Err(invalid());
+                            }
+                            if let Some(row) = snapshot.activity_infos.get(&event.event_id) {
+                                Self::pending_activity(row, event, done.event_id, closing, info)?;
+                                self.pending += 1;
+                            } else if closing {
+                                return Err(invalid());
+                            } else if work.len() == 1 {
+                                return Ok(ActivityStart(event.event_id));
+                            } else {
+                                let heartbeat = attrs.heartbeat_timeout.as_ref().is_some_and(|d| {
+                                    d.seconds > 0 || (d.seconds == 0 && d.nanos > 0)
+                                });
+                                self.results.insert(
+                                    event.event_id,
+                                    (attrs.retry_policy.clone(), heartbeat),
+                                );
+                            }
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+                if !closing && !self.results.is_empty() {
+                    return Ok(Parallel(None));
+                }
+                let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
+                if !closing
+                    || !self.results.is_empty()
+                    || end.event_id != last
+                    || close.workflow_task_completed_event_id != done.event_id
+                    || self.requested != info.cancel_requested
+                    || self.activities != info.activity_count
+                    || self.timers != info.user_timer_count
+                    || self.pending != snapshot.activity_infos.len() + snapshot.timer_infos.len()
+                {
+                    return Err(invalid());
+                }
+                Ok(if self.pending == 0 {
+                    Closed
+                } else {
+                    PendingClosed
+                })
+            }
+            (TimerFire, [fire, schedule])
+                if fire.event_type() == EventType::TimerFired
+                    && schedule.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let prior = previous.ok_or_else(invalid)?;
+                let timer = TimerStartedEventAttributes::of(prior)?;
+                let fired = TimerFiredEventAttributes::of(fire)?;
+                if fired.started_event_id != prior.event_id || fired.timer_id != timer.timer_id {
+                    return Err(invalid());
+                }
+                WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                Ok(TaskStart)
+            }
+            (ActivityStart(_) | ActivityCompletion(_, _) | Parallel(_), [first, ..])
+                if !matches!(phase, Parallel(_))
+                    || first.event_type() == EventType::ActivityTaskStarted =>
+            {
+                let mut completed = 0;
+                phase.completed_activity(batch, previous, last, &mut completed, &mut self.results)
+            }
+            (Start, [_, _]) | (TaskStart | InputReceived(_), [_])
+                if batch.last().is_some_and(|e| {
+                    matches!(
+                        e.event_type(),
+                        EventType::WorkflowTaskScheduled | EventType::WorkflowTaskStarted
+                    )
+                }) =>
+            {
+                phase.validate(batch, status, last, "")
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
 impl WorkflowApi {
     pub(super) async fn backfill_snapshot(
         &self,
@@ -1807,6 +2051,26 @@ impl WorkflowApi {
             None
         };
         let mixed_work = timers && activity;
+        let shard = self.shard()?;
+        let services = shard.services();
+        let namespace = services.namespaces.by_id(&info.namespace_id).await?;
+        let delayed_cancel = forced
+            && status == WorkflowExecutionStatus::Canceled
+            && !fork
+            && !chain
+            && !child
+            && !pending_child
+            && !scheduled
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && outgoing.is_none()
+            && info.signal_count == 0
+            && snapshot.signal_requested_ids.is_empty()
+            && info.child_execution_count == 0
+            && info.update_count == 0
+            && info.update_infos.is_empty()
+            && namespace.active_cluster_name() == services.clusters.current_cluster_name()
+            && namespace.immediately_follows_version(last.version);
         if mixed_work && (chain || scheduled || info.has_retry_policy) {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
@@ -1900,7 +2164,7 @@ impl WorkflowApi {
                     && ((linked && status == WorkflowExecutionStatus::Failed && attempts_left)
                         || (!linked && successor && status == WorkflowExecutionStatus::Completed))
             };
-        if timers {
+        if timers && !delayed_cancel {
             let linked_timer = work_chain || work_retry || work_cron;
             if fork
                 || (chain && !linked_timer)
@@ -1939,7 +2203,7 @@ impl WorkflowApi {
         let recurring_task = (work_retry || work_cron) && !timed_out;
         let second_task = cancel_activity || work_chain || recurring_task;
         let require_started = second_task || work_timeout;
-        if activity {
+        if activity && !delayed_cancel {
             if fork
                 || (chain && !work_chain && !work_retry && !work_cron)
                 || (work_timeout && !work_retry && !work_cron)
@@ -2071,13 +2335,14 @@ impl WorkflowApi {
             && last.event_id > info.signal_count
             && last.event_id - info.signal_count >= 5
             && (last.event_id - info.signal_count) % 3 == 2;
-        let cancellation = status == WorkflowExecutionStatus::Canceled
-            && !fork
-            && !linked
-            && (!scheduled || cron_cancel)
-            && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
-            && matches!(last.event_id, 5 | 6 | 9)
-            && info.cancel_requested == (last.event_id != 5);
+        let cancellation = delayed_cancel
+            || (status == WorkflowExecutionStatus::Canceled
+                && !fork
+                && !linked
+                && (!scheduled || cron_cancel)
+                && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
+                && matches!(last.event_id, 5 | 6 | 9)
+                && info.cancel_requested == (last.event_id != 5));
         let update = !info.update_infos.is_empty() || info.update_count != 0;
         let continued_update =
             update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
@@ -2182,9 +2447,6 @@ impl WorkflowApi {
                 if !fork && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             _ => return Err(Error::NotPorted("unsupported remote snapshot close")),
         }
-        let shard = self.shard()?;
-        let services = shard.services();
-        let namespace = services.namespaces.by_id(&info.namespace_id).await?;
         let branch = temporal_persistence::manager::history_branch::parse_history_branch(
             &history.branch_token,
         )?;
@@ -2218,6 +2480,24 @@ impl WorkflowApi {
             && last.event_id == 5
             && last.version == namespace.failover_version();
         let linked_child = continued_child || retrying_child || recurring_child;
+        // A plain terminal workflow task can also fail or cancel its run.
+        // Keep linked runs and outstanding work on their own ancestry paths.
+        let plain_terminal = delayed_cancel
+            || (!successor
+                && !linked
+                && !scheduled
+                && !info.has_retry_policy
+                && info.attempt == 1
+                && !pending_work
+                && !update
+                && outgoing.is_none()
+                && info.signal_count == 0
+                && info.activity_count == 0
+                && info.user_timer_count == 0
+                && info.child_execution_count == 0
+                && status == WorkflowExecutionStatus::Failed
+                && !info.cancel_requested
+                && last.event_id == 5);
         // A LOW snapshot may be the first delivery of a closed root after
         // promotion. Never use this exception to replace a current owner.
         let delayed_root = forced
@@ -2226,6 +2506,7 @@ impl WorkflowApi {
             && !child
             && (!successor || retry_end || retry_middle)
             && (completed_activities
+                || plain_terminal
                 || retry_end
                 || retry_middle
                 || matches!(
@@ -2369,6 +2650,7 @@ impl WorkflowApi {
         };
         let mut batches: Vec<Vec<Stored<HistoryEvent>>> = Vec::new();
         let mut completed_count = 0;
+        let mut cancel_replay = CancelReplay::default();
         let mut outstanding = std::collections::BTreeMap::new();
         let mut expected = 1;
         let mut phase = if child && !successor && !recurring_child {
@@ -2398,7 +2680,14 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if completed_activities
+                phase = if delayed_cancel {
+                    cancel_replay.advance(
+                        phase,
+                        &batch,
+                        batches.last().and_then(|prior| prior.last()),
+                        &snapshot,
+                    )?
+                } else if completed_activities
                     && propagated
                     && phase == RootBatch::TaskCompletion
                     && batch
@@ -2766,6 +3055,27 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        if delayed_root && plain_terminal {
+            if start.attempt != 1
+                || start.retry_policy.is_some()
+                || !start.cron_schedule.is_empty()
+                || start.parent_workflow_execution.is_some()
+                || start.initiator() != ContinueAsNewInitiator::Unspecified
+                || start.continued_failure.is_some()
+            {
+                return Err(Error::invalid_argument("invalid delayed terminal ancestry"));
+            }
+            if status == WorkflowExecutionStatus::Failed {
+                let event = batches
+                    .last()
+                    .and_then(|batch| batch.last())
+                    .expect("validated close");
+                let close = WorkflowExecutionFailedEventAttributes::of(event)?;
+                if close.failure.is_none() || !close.new_execution_run_id.is_empty() {
+                    return Err(Error::invalid_argument("invalid delayed terminal failure"));
+                }
+            }
+        }
         if delayed_root
             && (retry_head || retry_end || retry_middle)
             && (!matching_retry_policy(info, start)
@@ -3447,7 +3757,7 @@ impl WorkflowApi {
                 &execution.create_request_id,
                 batches,
                 NewRun::default(),
-                (pending_work || outgoing.is_some()).then_some(&snapshot),
+                (pending_work || outgoing.is_some() || delayed_cancel).then_some(&snapshot),
             )?;
             if signaled {
                 for id in &snapshot.signal_requested_ids {
@@ -4081,6 +4391,122 @@ mod tests {
         info.root_run_id = info.parent_run_id.clone();
         nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
         assert!(!valid_child_parent(&info, &nested));
+    }
+
+    #[test]
+    fn delayed_cancel_requires_transient_start_evidence() {
+        use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
+
+        let stamp = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let schedule = HistoryEvent {
+            event_id: 13,
+            event_time: stamp(1),
+            version: 2,
+            ..Default::default()
+        };
+        let info = WorkflowExecutionInfo {
+            close_time: stamp(4),
+            ..Default::default()
+        };
+        let mut row = ActivityInfo {
+            scheduled_event_id: 13,
+            scheduled_event_batch_id: 12,
+            scheduled_time: stamp(1),
+            first_scheduled_time: stamp(1),
+            version: 2,
+            attempt: 1,
+            has_retry_policy: true,
+            started_event_id: crate::constants::TRANSIENT_EVENT_ID,
+            start_version: 2,
+            started_time: stamp(2),
+            started_identity: "worker".into(),
+            retry_last_worker_identity: "worker".into(),
+            request_id: "ef000000-0000-4000-8000-000000000001".into(),
+            last_heartbeat_update_time: stamp(3),
+            last_heartbeat_details: Some(Default::default()),
+            ..Default::default()
+        };
+        let valid = |row: &ActivityInfo, closing| {
+            CancelReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
+        };
+        assert!(valid(&row, false));
+        assert!(!valid(&row, true));
+        row.last_heartbeat_update_time = stamp(5);
+        assert!(!valid(&row, false));
+        row.last_heartbeat_update_time = stamp(3);
+        row.started_event_id = 14;
+        assert!(!valid(&row, false));
+        row.started_event_id = crate::constants::TRANSIENT_EVENT_ID;
+        row.last_heartbeat_details = None;
+        assert!(!valid(&row, false));
+    }
+
+    #[test]
+    fn delayed_cancel_checks_timer_links_and_work_counts() {
+        let timer = event(
+            8,
+            TimerStartedEventAttributes {
+                timer_id: "fire".into(),
+                ..Default::default()
+            },
+        );
+        let check = |id: &str, started, count| {
+            let mut replay = CancelReplay {
+                timers: 1,
+                ..Default::default()
+            };
+            let snapshot = WorkflowMutableState {
+                execution_info: Some(WorkflowExecutionInfo {
+                    user_timer_count: count,
+                    ..Default::default()
+                }),
+                next_event_id: 14,
+                ..Default::default()
+            };
+            let fire = event(
+                9,
+                TimerFiredEventAttributes {
+                    timer_id: id.into(),
+                    started_event_id: started,
+                    ..Default::default()
+                },
+            );
+            let schedule = event(10, WorkflowTaskScheduledEventAttributes::default());
+            let phase = replay.advance(
+                RootBatch::TimerFire,
+                &[fire, schedule],
+                Some(&timer),
+                &snapshot,
+            )?;
+            let start = event(
+                11,
+                WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: 10,
+                    ..Default::default()
+                },
+            );
+            let phase = replay.advance(phase, &[start], None, &snapshot)?;
+            let done = event(
+                12,
+                WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 10,
+                    started_event_id: 11,
+                    ..Default::default()
+                },
+            );
+            let close = event(
+                13,
+                WorkflowExecutionCanceledEventAttributes {
+                    workflow_task_completed_event_id: 12,
+                    ..Default::default()
+                },
+            );
+            replay.advance(phase, &[done, close], None, &snapshot)
+        };
+        assert_eq!(check("fire", 8, 1).unwrap(), RootBatch::Closed);
+        assert!(check("other", 8, 1).is_err());
+        assert!(check("fire", 7, 1).is_err());
+        assert!(check("fire", 8, 2).is_err());
     }
 
     #[test]

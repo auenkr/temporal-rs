@@ -268,6 +268,11 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 		count = max(3, lowBlockCount()) + 24
 	}
 	r.probes = make([]*rawBootstrap, count)
+	if os.Getenv("RAW_CANCEL_WORK") == "true" {
+		if err := observeCancelWork(ctx, b.receiver); err != nil {
+			return err
+		}
+	}
 	for i := range r.probes {
 		req := smokeStartRequest(b.name)
 		for {
@@ -281,6 +286,14 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 			return err
 		}
 		run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		if kind := terminalProbe(i); kind != "" {
+			want, err := closeTerminalProbe(ctx, source, req, run, kind)
+			if err != nil {
+				return err
+			}
+			r.probes[i] = &rawBootstrap{name: b.name, ns: b.ns, run: run, want: want, receiver: b.receiver}
+			continue
+		}
 		if _, err := source.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{
 			Namespace: b.name, WorkflowExecution: run, Reason: "independent LOW " + run.RunId,
 		}); err != nil {
@@ -300,10 +313,28 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 	if held {
 		for i, probe := range r.probes {
 			if os.Getenv("RAW_LOW_WAVES") == "true" && i > 64 && (i-64)%6 == 0 {
+				until := time.Now().Add(4 * time.Second)
+				if i == 70 {
+					for time.Now().Before(until) && local.Err() == nil {
+						visible := false
+						for _, p := range r.probes[64:i] {
+							got, err := fullLocalHistory(local, p.receiver.workflow, p.name, &commonpb.WorkflowExecution{WorkflowId: p.run.WorkflowId})
+							if err == nil && proto.Equal(got, p.want) {
+								fmt.Printf("LOW timing firstHealthyMs=%d\n", time.Now().UnixMilli()-r.firstWave)
+								visible = true
+								break
+							}
+						}
+						if visible {
+							break
+						}
+						time.Sleep(150 * time.Millisecond)
+					}
+				}
 				select {
 				case <-local.Done():
 					return local.Err()
-				case <-time.After(4 * time.Second):
+				case <-time.After(time.Until(until)):
 				}
 				samples, _, err := r.sampleAll(local, source, false)
 				if err != nil {
@@ -325,6 +356,9 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 				return err
 			}
 			if lowBlockCount() == 64 && i >= 64 {
+				if i == 64 {
+					r.firstWave = time.Now().UnixMilli()
+				}
 				fmt.Printf("LOW profile generate index=%d run=%s ms=%d\n", i, probe.run.RunId, time.Now().UnixMilli())
 			}
 			generated, err := adminservice.NewAdminServiceClient(source.conn).GenerateLastHistoryReplicationTasks(local, &adminservice.GenerateLastHistoryReplicationTasksRequest{
@@ -493,6 +527,28 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 		if _, err := r.input.Write([]byte{release}); err != nil {
 			return err
 		}
+		r.released[stage] = time.Now().UnixMilli()
 	}
+	return nil
+}
+
+// All same-pair probes must have returned a nonempty terminal source page.
+// Report the last such read in each cohort separately from local visibility.
+func (r *rawProcess) reportCatchup() error {
+	var last [3]int64
+	for i, p := range r.probes {
+		if i == 1 {
+			continue
+		}
+		read, ok := r.probeRead.Load(p.run.RunId)
+		if !ok {
+			return fmt.Errorf("missing final source page for probe %d", i)
+		}
+		group := lowProbeGate(i) + 1
+		last[group] = max(last[group], read.(int64))
+	}
+	now := time.Now().UnixMilli()
+	fmt.Printf("LOW timing healthyReadMs=%d groupOneReadMs=%d groupTwoReadMs=%d finalReleaseToCoverMs=%d middleReleaseToCoverMs=%d\n",
+		last[0]-r.firstWave, last[1]-r.released[1], last[2]-r.released[2], now-r.released[2], now-r.released[0])
 	return nil
 }

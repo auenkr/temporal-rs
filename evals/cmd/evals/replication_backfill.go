@@ -246,6 +246,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if gate := lowProbeGate(i); gate >= 0 && i < len(r.probeHits) && !r.probeOpen[gate].Load() {
 					hits := r.probeHits[i].Add(1)
 					r.reverseReport(rawReport{Kind: "probe-unavailable", Run: req.Execution.RunId, ID: hits})
+					if os.Getenv("RAW_LOW_DEADLINE") == "true" && i%2 == 0 {
+						return status.Error(codes.DeadlineExceeded, "independent LOW read deadline")
+					}
 					return status.Error(codes.Unavailable, "independent LOW source unavailable")
 				}
 			}
@@ -306,6 +309,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if r.reverseReport != nil && os.Getenv("RAW_LOW_WAVES") == "true" && err == nil && len(page.GetNextPageToken()) == 0 && len(page.GetHistoryBatches()) > 0 && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "outage-progress-") {
+			r.reverseReport(rawReport{Kind: "probe-read", Run: req.Execution.RunId, ID: time.Now().UnixMilli()})
+		}
 		if middle && err == nil && len(page.GetHistoryBatches()) > 0 && r.middleOutage.CompareAndSwap(outage, nil) {
 			r.reverseReport(rawReport{Kind: "middle-restored", Run: outage.runID, ID: int64(outage.hits.Load())})
 		}
@@ -873,6 +879,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if batch := resp.GetMessages(); batch != nil && reverseShard != 0 && os.Getenv("RAW_OUTAGE_PROGRESS") == "true" {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
+				if os.Getenv("RAW_CANCEL_WORK") == "true" && strings.HasPrefix(task.GetSyncActivityTaskAttributes().GetWorkflowId(), "outage-progress-") {
+					continue
+				}
 				if strings.HasPrefix(task.GetHistoryTaskAttributes().GetWorkflowId(), "outage-progress-") {
 					// Only the later forced LOW snapshot may populate the receiver.
 					continue
@@ -883,7 +892,18 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if batch.Priority != enums.TASK_PRIORITY_LOW || task.Priority != batch.Priority || raw.TaskId != task.SourceTaskId || !snapshot.GetIsForceReplication() || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId {
 						return fmt.Errorf("invalid unrelated LOW %d", task.SourceTaskId)
 					}
-					r.reverseReport(rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId})
+					report := rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId}
+					if os.Getenv("RAW_TERMINAL_SHAPES") == "true" && snapshot.WorkflowState.NextEventId > 4 {
+						data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
+							NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
+							IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
+						})
+						if err != nil {
+							return err
+						}
+						report.Page = data
+					}
+					r.reverseReport(report)
 				}
 				keep = append(keep, task)
 			}

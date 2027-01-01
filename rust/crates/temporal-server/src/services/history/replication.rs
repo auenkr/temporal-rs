@@ -514,8 +514,14 @@ impl Receiver {
                     };
                     for (id, task_id, result) in results {
                         if let Err(error) = result {
+                            // A deadline can leave the outcome unknown. Keep
+                            // the workflow blocked until replay, just as for
+                            // an unavailable peer. Only unrelated IDs proceed.
                             if delayed
-                                && matches!(&error, Error::Service(status) if status.code() == tonic::Code::Unavailable)
+                                && matches!(&error, Error::Service(status) if matches!(
+                                    status.code(),
+                                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                                ))
                             {
                                 blocked_workflows.insert(id);
                                 if blocked.is_none() {

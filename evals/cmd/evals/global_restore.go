@@ -336,6 +336,9 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
+	if os.Getenv("HISTORY_HANDOVER") == "true" {
+		isolateHistory = true
+	}
 	if offset == 0 && (os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" || os.Getenv("RAW_SOURCE_RESTART") == "true") {
 		isolateHistory = true
 	}
@@ -786,6 +789,9 @@ func globalRestore() (err error) {
 			return err
 		}
 		return multiPeerCleanup(ctx, active, standby, replica, name, relay.cleanup)
+	}
+	if os.Getenv("HISTORY_HANDOVER") == "true" {
+		return historyHandover(ctx, active, standby, name)
 	}
 	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
 		return namespacePeer(ctx, active, standby, replica)
