@@ -96,7 +96,7 @@ func childLifecycle(t *testing.T, ctx context.Context, addr string, env []string
 	reaped = true
 	t.Logf("confirmed child shutdown pid=%d epoch=%s", pid, parts[1])
 	peer.expect("acquire", "denied")
-	require.Equal(t, parts[1], query(`UPDATE eval_admission SET child_pending=false WHERE child_pending AND owner='`+parts[0]+`' AND epoch=`+parts[1]+` RETURNING epoch`))
+	require.Equal(t, parts[1], query(`UPDATE eval_admission SET child_pending=false,child_pid=NULL WHERE child_pending AND owner='`+parts[0]+`' AND epoch=`+parts[1]+` RETURNING epoch`))
 	peer.expect("acquire", "denied")
 	if ambiguous {
 		require.Empty(t, recoverOwner())

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+ "syscall"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -25,7 +26,8 @@ type supervisor struct {
 
 func newSupervisor(t *testing.T, ctx context.Context, addr string, env ...string) *supervisor {
 	cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::supervise_cutover", "--nocapture")
-	cmd.Dir = t.TempDir()
+	cmd.SysProcAttr=&syscall.SysProcAttr{Setpgid:true}
+ cmd.Dir = t.TempDir()
 	lock := cmd.Dir + "/dispatch.lock"
 	require.NoError(t, os.WriteFile(lock, nil, 0600))
 	cmd.Env = append([]string{"PG_CLAIMS=" + addr, "CUTOVER_LOCK=" + lock}, env...)
@@ -72,7 +74,7 @@ func (s *supervisor) join() {
 	require.NoError(s.t, s.cmd.Wait())
 }
 func admissionTable(query func(string) string) {
-	query(`CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
+	query(`CREATE TABLE eval_admission(singleton boolean PRIMARY KEY CHECK(singleton),epoch bigint NOT NULL,owner text,backend int,child_pending boolean NOT NULL DEFAULT false,child_pid bigint CHECK(child_pid IS NULL OR child_pending)); INSERT INTO eval_admission(singleton,epoch) VALUES(true,0)`)
 }
 func supervisedHandoff(t *testing.T, ctx context.Context, addr string, query func(string) string, cluster func(string), work func(*supervisor, int)) {
 	admissionTable(query)
