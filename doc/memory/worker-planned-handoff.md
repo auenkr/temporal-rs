@@ -1,4 +1,4 @@
-# Planned cancellation handoff at the first completed page
+# Planned cancellation handoff across two completed pages
 
 The opt-in `temporal-worker` example `planned_handoff` is a supervisor
 check for a dedicated, fenced cancellation job. The server never invokes it.
@@ -30,18 +30,18 @@ submissions by that process but cannot revoke an RPC already sent to another
 service. This experiment cannot guarantee safety after arbitrary crashes,
 with competing pollers, changing queries or delayed external writers.
 
-The check accepts only attempt one at page one. It compares the durable
+The initial check accepts attempt one at page one. It compares the durable
 History heartbeat and owner against both observations, validates the exact
 partition of selected runs and checks persisted deterministic cancellation
 request IDs for the completed set and absence of requests for the rest.
 Rust sources also require the journal page boundary and confirmed intents.
-For a Go source, an empty journal is required. The operator transaction
+For an initial Go source, an empty journal is required. The operator transaction
 stores only the actual next SDK page and its tokens for Rust attempt two.
 No intent or count is synthesized. The Worker still rejects missing first
 pages under its normal journal rules. On timeout or uncertain commit keep
 pollers stopped and reconcile the journal before any further action.
 
-## Focused Actions evidence
+## Initial single-cutover evidence
 
 [Run 53065297608 at ce5807366](https://github.com/auenkr/temporal-rs/actions/runs/53065297608)
 used stock Go 6f1263af4e13f70502187053004d4680d582e043 and the real Rust
@@ -67,3 +67,44 @@ passed the scheduled SDK checks but contacted the stopped History service
 before the timeout probe reached the database. The check now acquires the
 journal lock first. The table locks cover the journal schema's three tables
 and can delay unrelated writers. Use a dedicated database for this check.
+
+## Repeated handoffs in one batch
+
+[Run 53066401990 at deaa71c08](https://github.com/auenkr/temporal-rs/actions/runs/53066401990)
+passed both repeated sequences with the same pinned Go server. The manual
+workflow now uses `repeated_handoff.py`. Each direction has a private
+namespace, a single batch run and three sequential Worker processes. At each
+cut the launcher verifies the source child was killed and reaped, the SDK
+reads all thirteen target and exclusion histories, and the supervisor checks
+the durable activity and cancellation IDs before starting the next process.
+
+* [Rust → Go → Rust](https://github.com/auenkr/temporal-rs/actions/runs/53066401990/job/164323345707)
+  recorded two Rust intents before Go processed the next two. The returning
+  Rust Worker consumed the verified continuation at page index two. The
+  final journal covered exactly the nine Rust-owned targets.
+* [Go → Rust → Go](https://github.com/auenkr/temporal-rs/actions/runs/53066401990/job/164323345994)
+  sealed the continuation after two Go cancellations. Rust replayed the
+  sealed selection and confirmed exactly two additional targets. The last
+  Go process consumed the second heartbeat and completed seven targets.
+
+Both public running snapshots matched the outage ledgers at 2/11 and 4/11
+with zero failures. Both third attempts reported 11/11. The SDK verified
+one cancellation per selected run and neither exclusion was canceled.
+Each SQL check verified 14 executions, current rows, histories and visibility
+rows with 11 canceled and three completed after cleanup.
+
+The second plan embeds the trusted first plan as `previous`. Its outgoing
+cursor must match the next durable incoming cursor. Its listed continuation
+must account for the exact additional completed runs. The guard checks the
+journal cursor chain, including prefetched pages. It reuses matching saved
+pages and inserts a missing next selection only on a verified Go handoff.
+Both jobs refused the first cursor substituted into all second observations,
+duplicate membership, missing process evidence and inconsistent progress.
+The Rust-source check at each applicable cut also refused unconfirmed
+intents. Both later plans hit the four-second timeout under lock contention.
+
+Scope is two consecutive cuts with one full page per attempt, under the
+same external fencing assumptions above. A third cut, skipped checkpoints,
+concurrent pollers and arbitrary crash recovery remain outside this check.
+The supervisor retains the first plan in its trusted workspace. It must keep
+the source fenced if any guard or process deadline fails.
