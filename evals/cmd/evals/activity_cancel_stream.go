@@ -12,6 +12,7 @@ import (
 )
 
 type cancelStreamTrace struct {
+	low       cancelLow
 	mode      string
 	hold      atomic.Bool
 	release   chan struct{}
@@ -62,7 +63,7 @@ func (t *cancelStreamTrace) deliver(stream int32, run string, task int64) {
 	fmt.Printf("cancel delivery stream=%d run=%s task=%d\n", stream, run, task)
 }
 
-func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFixture, passive *restoreCluster) error {
+func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFixture, passive, owner *restoreCluster) error {
 	run := f.inflight.execution
 	task, err := f.reverseHistoryTask(ctx, run, 11, 14)
 	if err != nil {
@@ -76,6 +77,11 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 	}
 	if t.mode == "bootstrap" {
 		t.bootstrap.missing.Store(true)
+	}
+	if mappedLow() {
+		if err := t.low.prepare(ctx, task); err != nil {
+			return err
+		}
 	}
 	if t.mode == "runtime" && os.Getenv("RESTORE_RUST_PEERS") == "matching_both" {
 		if err := withoutReverseReader(ctx, false, func() error {
@@ -114,6 +120,11 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		t.bootstrap.missing.Store(false)
 	}
 	var previous int32
+	if mappedLow() {
+		if err := t.low.restart(ctx, owner, passive, f); err != nil {
+			return err
+		}
+	}
 	for round := 1; round <= 2; round++ {
 		err := awaitRestoreFor(ctx, 45*time.Second, "reverse cancellation checkpoint", func(call context.Context) error {
 			t.mu.Lock()

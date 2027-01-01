@@ -59,6 +59,12 @@ func checkMappedSeeds(ctx context.Context) error {
 			return fmt.Errorf("invalid mapped shard %d", source)
 		}
 		readers := shard.QueueStates[3].GetReaderStates()
+		if mappedLow() {
+			ids, err := tieredPositions(readers[1<<32|int64(target)].GetScopes())
+			if err != nil || ids != [3]int64{1, 1, 1} {
+				return fmt.Errorf("mapped tiered seed %d:%d %v: %v", source, target, ids, err)
+			}
+		}
 		next, err := durableNext(readers[1<<32|int64(target)])
 		if err != nil || next != 1 || len(readers) != 4/cancelShardCount("standby") {
 			return fmt.Errorf("mapped seed %d:%d count=%d next=%d: %v", source, target, len(readers), next, err)
@@ -80,7 +86,7 @@ func withoutReverseReader(ctx context.Context, cold bool, probe func() error) er
 		return fmt.Errorf("missing initial reader to remove")
 	}
 	reader := int64(1<<32 | 1)
-	if os.Getenv("CANCEL_MAPPING") == "mapped-2-4" {
+	if os.Getenv("CANCEL_MAPPING") == "mapped-2-4" && !mappedLow() {
 		reader = 1<<32 | 3
 	}
 	if shard.QueueStates[3].ReaderStates[reader] == nil {
@@ -94,7 +100,7 @@ func withoutReverseReader(ctx context.Context, cold bool, probe func() error) er
 			return fmt.Errorf("unexpected tiered seed %v: %v", positions, err)
 		}
 		fmt.Printf("tiered fault=%s cold=%t before=%v\n", fault, cold, positions)
-		if cold {
+		if cold && !mappedLow() {
 			lane := 1
 			if fault == "tiered-inconsistent" {
 				lane = 2
@@ -241,7 +247,7 @@ func (b *reverseBootstrap) initialize(ctx context.Context, owner *restoreCluster
 		return err
 	}
 	owner.peers[index] = peer
-	if fault := os.Getenv("CANCEL_TIERED"); fault != "" {
+	if fault := os.Getenv("CANCEL_TIERED"); fault != "" && !mappedLow() {
 		want := [3]int64{1, 2, 1}
 		if fault == "tiered-inconsistent" {
 			want = [3]int64{1, 1, 2}

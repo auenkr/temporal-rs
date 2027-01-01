@@ -263,7 +263,7 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 		return err
 	}
 	if trace := owner.cancelStream; trace != nil {
-		if err := trace.recoverTerminal(ctx, f, passive); err != nil {
+		if err := trace.recoverTerminal(ctx, f, passive, owner); err != nil {
 			return err
 		}
 	}

@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust, mapped, mapped-2-4, mapped-4-2, tiered, tiered-missing, tiered-inconsistent, tiered-mapped, tiered-2-4, tiered-4-2]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -112,6 +112,7 @@ jobs:
         recovery: >-
           ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'mapped' && '["mapped-2-4","mapped-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered' && '["tiered-missing","tiered-inconsistent"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream == 'tiered-mapped' && '["tiered-2-4","tiered-4-2"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]'
             || inputs.probe == 'rollback' && inputs.cancellation_stream == 'prevention' && '["immediate","durable"]'
             || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
@@ -140,8 +141,8 @@ jobs:
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
       CANCEL_STREAM: ${{ (matrix.recovery == 'runtime-rust' || startsWith(matrix.recovery, 'mapped-') || startsWith(matrix.recovery, 'tiered-')) && 'runtime' || matrix.recovery }}
-      CANCEL_TIERED: ${{ startsWith(matrix.recovery, 'tiered-') && matrix.recovery || '' }}
-      CANCEL_MAPPING: ${{ startsWith(matrix.recovery, 'mapped-') && matrix.recovery || '' }}
+      CANCEL_TIERED: ${{ (matrix.recovery == 'tiered-2-4' || matrix.recovery == 'tiered-4-2') && 'tiered-missing' || startsWith(matrix.recovery, 'tiered-') && matrix.recovery || '' }}
+      CANCEL_MAPPING: ${{ matrix.recovery == 'tiered-2-4' && 'mapped-2-4' || matrix.recovery == 'tiered-4-2' && 'mapped-4-2' || startsWith(matrix.recovery, 'mapped-') && matrix.recovery || '' }}
       RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && (inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}

@@ -366,7 +366,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if up.Send(req) != nil {
 					return
 				}
-				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				high := state.GetHighPriorityState().GetInclusiveLowWatermark()
+				if mappedLow() {
+					high = 0
+				}
+				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), high)
 				continue
 			}
 			if r.loss != nil && firstShard {
@@ -511,6 +515,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if trace != nil {
 			batch := resp.GetMessages()
 			fmt.Printf("cancel sender stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.GetExclusiveHighWatermark(), batch.GetPriority(), len(batch.GetReplicationTasks()))
+			if trace.low.withhold(batch) {
+				continue
+			}
 			if err := down.SendMsg(resp); err != nil {
 				return err
 			}
