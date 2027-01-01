@@ -559,7 +559,7 @@ impl WorkflowApi {
                     .await?;
             }
         }
-        let request = &*request;
+        let request = input.start_request.as_ref().expect("validated above");
         let workflow_id = request.workflow_id.clone();
         let request_id = request.request_id.clone();
         let on_conflict = request.on_conflict_options;
