@@ -17,9 +17,12 @@ jobs:
   cluster:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     services:
       postgres:
-        image: postgres:16
+        image: ${{ inputs.shards && github.ref_name == 't3/appointy-cassandra-history-cert' && 'postgres:16' || '' }}
         ports: ["5432:5432"]
         env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
         options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
@@ -135,6 +138,7 @@ jobs:
           bin/sql --db visibility_active setup-schema -v 0.0
           bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
           (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features cassandra-certification)
+          test -z "$(gofmt -l evals/cmd/evals/cassandra_history_test.go)"
           cd evals
           go test -count=1 -v -run '^TestCassandraHistoryCertification$' ./cmd/evals
       - if: failure()

@@ -30,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })
     .await?;
-    let factory = CassandraFactory::with_cluster(session, "alpha");
+    let factory = CassandraFactory::with_cluster(session.clone(), "alpha");
     let q = factory.new_queue_v2()?;
     let store = factory.new_execution_store()?;
     let east = GetReplicationTasksFromDlqRequest {
@@ -49,6 +49,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..east.clone()
     };
     match std::env::args().nth(1).unwrap().as_str() {
+        "contend" => {
+            let mut writers = tokio::task::JoinSet::new();
+            let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+            for value in 0u8..8 {
+                let start = start.clone();
+                let writer = q.clone();
+                writers.spawn(async move {
+                    start.wait().await;
+                    for retries in 0..16 {
+                        match writer.enqueue_message(3, "race", &blob(value)).await {
+                            Ok(id) => return (id, value, retries),
+                            Err(E::ConditionFailed(_)) => continue,
+                            Err(err) => panic!("{err}"),
+                        }
+                    }
+                    panic!("exhausted conditional retries")
+                });
+            }
+            let mut expected = Vec::new();
+            while let Some(result) = writers.join_next().await {
+                expected.push(result?);
+            }
+            expected.sort_unstable();
+            let mut ordered = Vec::new();
+            for (index, (id, value, _)) in expected.iter().enumerate() {
+                assert_eq!(*id, index as i64);
+                ordered.push(*value);
+            }
+            fs::write(dir.join("order"), ordered)?;
+            println!("committed writers {expected:?}");
+        }
+        "recover" => {
+            // A competing Go delete advanced version 0 to 1 after the
+            // interrupted writer's tombstone. Its stale CAS must lose.
+            let stale = session
+                .query_unpaged(
+                    "UPDATE queues SET metadata_payload=?,metadata_encoding='Proto3',version=1 WHERE queue_type=3 AND queue_name='race' IF version=0",
+                    (temporal_persistence::queue_v2_util::encode_queue(5),),
+                )
+                .await?
+                .into_rows_result()?
+                .first_row::<scylla::value::Row>()?;
+            assert_eq!(
+                stale.columns[0],
+                Some(scylla::value::CqlValue::Boolean(false))
+            );
+            assert_eq!(q.range_delete_messages(3, "race", 4).await?, Some(3));
+            assert_eq!(q.range_delete_messages(3, "race", 4).await?, Some(0));
+            assert_eq!(q.enqueue_message(3, "race", &blob(8)).await?, 8);
+        }
         "handoff" => {
             assert!(matches!(
                 q.create_queue(1, "one").await,

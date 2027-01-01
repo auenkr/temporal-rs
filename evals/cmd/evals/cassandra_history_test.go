@@ -12,6 +12,7 @@ import (
 	cmd "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enum "go.temporal.io/api/enums/v1"
+	hist "go.temporal.io/api/history/v1"
 	queue "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -89,7 +90,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 		}
 		return task.TaskToken
 	}
-	history := func(count int) proto.Message {
+	history := func(count int) *hist.History {
 		t.Helper()
 		var result *wf.GetWorkflowExecutionHistoryResponse
 		check(awaitRestore(ctx, "history readable", func(ctx context.Context) error {
@@ -108,6 +109,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	}
 	token := poll()
 	before := history(3)
+	t.Log("Rust History and Matching issued first task")
 	check(stopRestoreServer(c.peers[1]))
 	c.peers[1] = nil
 	c.peers[1] = launch(goBin, "history-go", "history")
@@ -130,12 +132,34 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	if !proto.Equal(before, history(7)) {
 		t.Fatal("Go to Rust history changed")
 	}
+	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
+	check(err)
+	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "finish", RequestId: "cert-finish"})
+	check(err)
+	token = poll()
+	t.Log("returned Rust History dispatched through Go Matching")
 	payload := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("done")}}}
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert", Commands: []*cmd.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{Result: payload}}}}})
 	check(err)
-	closed := history(9)
+	closed := history(13)
+	want := []enum.EventType{enum.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED}
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			want = append(want, enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+		}
+		want = append(want, enum.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enum.EVENT_TYPE_WORKFLOW_TASK_STARTED, enum.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
+	}
+	want = append(want, enum.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+	for i, event := range closed.Events {
+		if event.EventType != want[i] {
+			t.Fatal(event, want[i])
+		}
+	}
+	if !proto.Equal(payload, closed.Events[12].GetWorkflowExecutionCompletedEventAttributes().GetResult()) {
+		t.Fatal("wrong completion payload")
+	}
 	check(c.swap(ctx, goBin, "frontend-return"))
-	if !proto.Equal(closed, history(9)) {
+	if !proto.Equal(closed, history(13)) {
 		t.Fatal("closed history changed")
 	}
 }

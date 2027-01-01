@@ -42,7 +42,7 @@ func TestCassandraQueues(t *testing.T) {
 	run := func(phase string) {
 		out, err := exec.CommandContext(ctx, os.Getenv("RUST_QUEUES"), phase, dir).CombinedOutput()
 		require.NoError(t, err, string(out))
-		t.Logf("verified %s", phase)
+		t.Logf("verified %s %s", phase, out)
 	}
 	for _, name := range []string{"one", "two", "three"} {
 		_, err = q.CreateQueue(ctx, &p.InternalCreateQueueRequest{QueueType: 1, QueueName: name})
@@ -121,4 +121,37 @@ func TestCassandraQueues(t *testing.T) {
 	require.EqualValues(t, 5, final.Messages[0].MetaData.ID)
 	_, err = q.CreateQueue(ctx, &p.InternalCreateQueueRequest{QueueType: 2, QueueName: "one"})
 	require.ErrorIs(t, err, p.ErrQueueAlreadyExists)
+
+	_, err = q.CreateQueue(ctx, &p.InternalCreateQueueRequest{QueueType: 3, QueueName: "race"})
+	require.NoError(t, err)
+	run("contend")
+	order := token("order")
+	require.ElementsMatch(t, []byte{0, 1, 2, 3, 4, 5, 6, 7}, order)
+	verify := func(first int, values []byte) {
+		rows, err := q.ReadMessages(ctx, &p.InternalReadMessagesRequest{QueueType: 3, QueueName: "race", PageSize: 20})
+		require.NoError(t, err)
+		require.Len(t, rows.Messages, len(values))
+		for i, value := range values {
+			require.EqualValues(t, first+i, rows.Messages[i].MetaData.ID)
+			require.Equal(t, []byte{8, value}, rows.Messages[i].Data.Data)
+		}
+	}
+	verify(0, order)
+	// Reproduce the durable cut between the physical delete and metadata CAS.
+	cluster := gocql.NewCluster("127.0.0.1")
+	cluster.Keyspace = "matching_test"
+	raw, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer raw.Close()
+	require.NoError(t, raw.Query("DELETE FROM queue_messages WHERE queue_type=3 AND queue_name='race' AND queue_partition=0 AND message_id>=0 AND message_id<=4").WithContext(ctx).Exec())
+	verify(5, order[5:])
+	deleted, err = q.RangeDeleteMessages(ctx, &p.InternalRangeDeleteMessagesRequest{QueueType: 3, QueueName: "race", InclusiveMaxMessageMetadata: p.MessageMetadata{ID: 1}})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, deleted.MessagesDeleted)
+	run("recover")
+	verify(5, append(order[5:], 8))
+	enqueueRace, err := q.EnqueueMessage(ctx, &p.InternalEnqueueMessageRequest{QueueType: 3, QueueName: "race", Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{8, 9}}})
+	require.NoError(t, err)
+	require.EqualValues(t, 9, enqueueRace.Metadata.ID)
+	verify(5, append(order[5:], 8, 9))
 }
