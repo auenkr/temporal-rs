@@ -177,7 +177,7 @@ impl Journal {
                 || saved.namespace_id != self.namespace_id
                 || saved.job != self.job
                 || saved.page != number
-                || &saved.incoming != token
+                || saved.incoming != token
                 || saved.selector != query)
         {
             return Err(failure("mismatched page save checkpoint"));
