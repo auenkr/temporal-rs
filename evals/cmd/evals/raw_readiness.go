@@ -186,3 +186,46 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 	standby.reverse.firstID.Store(target)
 	return standby.reverse.checks[0]()
 }
+
+// Rust reads missing ancestors before installing the tail. Go first needs the
+// middle history when applying its own LOW frame. Keep the outage active until
+// the receiver actually requests that run, then check the blocked LOW cursor.
+func (r *rawProcess) restoreMiddle(ctx context.Context, standby *restoreCluster, early bool) error {
+	b := r.bootstrap
+	if err := awaitRestore(ctx, "middle history outage", func(context.Context) error {
+		if r.failed.Load() == nil {
+			return fmt.Errorf("waiting for failed middle read")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	failure := r.failed.Load()
+	if failure.Run != b.middle.run.RunId || (early && failure.ID != 0) {
+		return fmt.Errorf("unexpected middle read run=%s end=%d", failure.Run, failure.ID)
+	}
+	target := r.task.Load()
+	if early {
+		target = r.tailID.Load()
+		if err := b.absent(ctx); err != nil {
+			return err
+		}
+	} else if err := b.verifyFirst(ctx, true); err != nil {
+		return err
+	}
+	s, err := r.sample(ctx, standby, r.live.Load())
+	if err != nil || !s.fresh || target <= 0 || s.ack > target || s.persisted > target {
+		return fmt.Errorf("middle outage advanced blocked LOW target=%d sample=%+v: %v", target, s, err)
+	}
+	if _, err := r.input.Write([]byte{4}); err != nil {
+		return err
+	}
+	return awaitRestore(ctx, "middle history recovery", func(context.Context) error {
+		recovered := r.recovered.Load()
+		if recovered == nil || recovered.Run != failure.Run || recovered.ID < 1 {
+			return fmt.Errorf("waiting for successful middle retry")
+		}
+		fmt.Printf("bootstrap middle outage early=%t end=%d failures=%d target=%d ack=%d persisted=%d restored=true\n", early, failure.ID, recovered.ID, target, s.ack, s.persisted)
+		return nil
+	})
+}

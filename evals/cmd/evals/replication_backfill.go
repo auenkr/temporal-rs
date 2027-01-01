@@ -58,6 +58,7 @@ type gapRelay struct {
 	dlqReads          atomic.Int32
 	stateReads        atomic.Int32
 	middleOutage      atomic.Pointer[middleOutage]
+	middleRestored    atomic.Bool
 	updateQueue       *updateQueueProbe
 	alterStart        atomic.Pointer[snapshotStartOverride]
 	snapshotBarrier   atomic.Pointer[snapshotBarrier]
@@ -223,6 +224,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if r.rejectSnapshot.Swap(false) {
 			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
 		}
+		outage := r.middleOutage.Load()
+		middle := r.reverseReport != nil && outage != nil && req.GetExecution().GetRunId() == outage.runID
+		if middle && !r.middleRestored.Load() {
+			if outage.hits.Add(1) == 1 {
+				r.reverseReport(rawReport{Kind: "middle-unavailable", Run: outage.runID, ID: req.EndEventId})
+			}
+			return status.Error(codes.Unavailable, "synthetic middle history outage")
+		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			req.MaximumPageSize = 1
 			if outage := r.middleOutage.Load(); outage != nil && req.Execution.RunId == outage.runID && req.EndEventId == 0 {
@@ -241,6 +250,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if middle && err == nil && len(page.GetHistoryBatches()) > 0 && r.middleOutage.CompareAndSwap(outage, nil) {
+			r.reverseReport(rawReport{Kind: "middle-restored", Run: outage.runID, ID: int64(outage.hits.Load())})
+		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			if gate := r.snapshotBarrier.Load(); gate != nil && req.Execution.RunId == gate.runID && len(req.NextPageToken) == 0 && err == nil && r.snapshotBarrier.CompareAndSwap(gate, nil) {
 				close(gate.ready)
@@ -776,12 +788,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 							if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
 								rootRun, nextRun = snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId, raw.RunId
 								tailTip = snapshot.WorkflowState.NextEventId - 1
-								r.reverseReport(rawReport{Kind: "tail-state", Page: data})
+								r.reverseReport(rawReport{Kind: "tail-state", Page: data, ID: task.SourceTaskId})
 							} else if three && rootFrame != nil {
 								if midFrame != nil || resp == rootFrame || task.SourceTaskId <= rootID || raw.RunId != middleRun || snapshot.WorkflowState.ExecutionInfo.FirstExecutionRunId != rootRun || snapshot.WorkflowState.ExecutionInfo.NewExecutionRunId != nextRun {
 									return fmt.Errorf("unexpected middle LOW %s", raw.RunId)
 								}
 								midFrame, middleTip = resp, snapshot.WorkflowState.NextEventId-1
+								if os.Getenv("RAW_MIDDLE_OUTAGE") == "true" {
+									r.middleOutage.Store(&middleOutage{runID: middleRun})
+								}
 								r.reverseReport(rawReport{Kind: "middle-state", Page: data})
 								r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: rootRun})
 							} else {

@@ -1196,6 +1196,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						return err
 					}
 					if bootstrap != nil && os.Getenv("RAW_TAIL_FIRST") == "true" {
+						outage := os.Getenv("RAW_MIDDLE_OUTAGE") == "true"
+						early := os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true"
+						if outage && early {
+							if err := standby.terminal.reverse.restoreMiddle(ctx, standby, true); err != nil {
+								return err
+							}
+						}
 						if err := bootstrap.verifyFirst(ctx, false); err != nil {
 							return err
 						}
@@ -1208,6 +1215,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 							}
 							if _, err := standby.terminal.reverse.input.Write([]byte{3}); err != nil {
 								return err
+							}
+							if outage && !early {
+								if err := standby.terminal.reverse.restoreMiddle(ctx, standby, false); err != nil {
+									return err
+								}
 							}
 						}
 					}
