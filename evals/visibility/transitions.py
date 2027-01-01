@@ -20,12 +20,13 @@ MODE = 'system.secondaryVisibilityWritingMode'
 route = None
 
 
-def prepare(db):
+def prepare(db, **fields):
     clone('partial_seed', db)
     sql(db, 'TRUNCATE cluster_membership')
     indexes = ['temporal_visibility_v1_eval_' + db + suffix for suffix in ('_a', '_b')]
     for i, index in enumerate(indexes):
-        es('/' + index, {'mappings': mapping(True)}, port=19200 + 2*i)
+        properties = {**mapping(True)['properties'], **fields}
+        es('/' + index, {'mappings': {'properties': properties}}, port=19200 + 2*i)
     return indexes, base.dual_config(db, indexes)
 
 
@@ -84,7 +85,8 @@ def versions(indexes, doc):
 def inflight_case(first, second):
     """A write keeps the stores that it started with. A retry reads the mode again."""
     db = f'inflight_{first}_{second}'
-    indexes, config = prepare(db)
+    indexes, config = prepare(db, EvalRoute={'type': 'keyword'})
+    base.register(db, config, dict.fromkeys(indexes, 'EvalRoute=Keyword'))
     settings = Settings(**{MODE: 'off'})
     moving, untouched = sorted(failures)
     trace = []

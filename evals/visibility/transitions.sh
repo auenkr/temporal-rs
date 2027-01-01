@@ -21,4 +21,4 @@ done
   shard::tests::queues::elasticsearch_history::seed_pending_visibility -- --exact --nocapture | tee ../results/partial-seed.log)
 (cd rust && HANDOFF_DB=partial_seed RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::prepare_partial_namespace -- --exact --nocapture 2>&1 | tee ../results/partial-namespace.log)
-python3 -u evals/visibility/transitions.py "$1" | tee "results/transitions-$1.log"
+python3 -u evals/visibility/transitions.py "$1" 2>&1 | tee "results/transitions-$1.log"

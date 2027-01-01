@@ -570,6 +570,24 @@ def field_types(index, port):
     return {name: field.get('type') for name, field in es(f'/{index}/_mapping', port=port)[index]['mappings']['properties'].items()}
 
 
+def register(db, config, attributes):
+    """Store custom search attributes of each index before any History owner starts."""
+    # The first server on a database stores the metadata row of its cluster.
+    query = "SELECT encode(data,'hex') FROM cluster_metadata_info WHERE cluster_name='active'"
+    with (results / f'{db}-bootstrap.log').open('w') as log:
+        with services(config, log, 'matching') as proc:
+            deadline = time.monotonic() + 45
+            while not (row := sql(db, query)):
+                assert time.monotonic() < deadline and proc.poll() is None, log.name
+                time.sleep(.2)
+            time.sleep(5)
+    row = sql(db, query)
+    sql(db, 'TRUNCATE cluster_membership')
+    for index, types in attributes.items():
+        row = helper('attributes', row, index, types)
+    sql(db, f"UPDATE cluster_metadata_info SET data=decode('{row}','hex') WHERE cluster_name='active'")
+
+
 def live_case(first, second):
     """Change the writing mode under running owners while the two indexes disagree on custom attributes.
 
@@ -584,20 +602,7 @@ def live_case(first, second):
         **base, 'EvalRoute': {'type': 'keyword'}, 'EvalCount': {'type': 'long'}}}})
     es('/' + indexes[1], {'mappings': {'properties': {**base, 'EvalCount': {'type': 'keyword'}}}}, port=19202)
     config = dual_config(db, indexes)
-    # The first server on a database stores the metadata row of its cluster.
-    query = "SELECT encode(data,'hex') FROM cluster_metadata_info WHERE cluster_name='active'"
-    with (results / f'{db}-bootstrap.log').open('w') as log:
-        with services(config, log, 'matching') as proc:
-            deadline = time.monotonic() + 45
-            while not (row := sql(db, query)):
-                assert time.monotonic() < deadline and proc.poll() is None, log.name
-                time.sleep(.2)
-            time.sleep(5)
-    row = sql(db, query)
-    sql(db, 'TRUNCATE cluster_membership')
-    row = helper('attributes', row, indexes[0], 'EvalRoute=Keyword,EvalCount=Int')
-    row = helper('attributes', row, indexes[1], 'EvalCount=Keyword')
-    sql(db, f"UPDATE cluster_metadata_info SET data=decode('{row}','hex') WHERE cluster_name='active'")
+    register(db, config, {indexes[0]: 'EvalRoute=Keyword,EvalCount=Int', indexes[1]: 'EvalCount=Keyword'})
     for i, index in enumerate(indexes):
         assert 'Keyword01' not in field_types(index, 19200 + 2*i)
     dynamic = tmp / 'single-dynamic.yaml'
