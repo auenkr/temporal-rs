@@ -1,5 +1,6 @@
 """Compare isolated History owners using the same pending rows and one ES store each."""
 from contextlib import ExitStack, contextmanager, nullcontext
+import base64
 import gzip
 import http.client
 import http.server
@@ -18,6 +19,7 @@ results = Path(os.environ['NODE_RESULTS'])
 tmp = Path(os.environ['RUNNER_TEMP'])
 items = []
 routes = {}
+mirror = False
 
 
 class Recorder(http.server.BaseHTTPRequestHandler):
@@ -47,7 +49,19 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 return
         omit = {'connection', 'transfer-encoding', 'content-length', 'host'}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in omit}
-        conn = http.client.HTTPConnection('127.0.0.1', 19200, timeout=15)
+        if mirror and operation == '_bulk':
+            other = http.client.HTTPConnection('127.0.0.1', 19202, timeout=15)
+            try:
+                other.request(self.command, self.path, body, headers)
+                copy = other.getresponse()
+                data = copy.read()
+                if copy.getheader('Content-Encoding') == 'gzip':
+                    data = gzip.decompress(data)
+                assert copy.status == 200 and not json.loads(data)['errors'], data
+            finally:
+                other.close()
+        backend = 19202 if route and port % 2 and operation in ('_search', '_count') else 19200
+        conn = http.client.HTTPConnection('127.0.0.1', backend, timeout=15)
         try:
             conn.request(self.command, self.path, body, headers)
             res = conn.getresponse()
@@ -74,17 +88,25 @@ class Recorder(http.server.BaseHTTPRequestHandler):
 
 def endpoints(template, first):
     # The single URL must be ignored when the list is present.
-    return template.replace('        url:\n', f'''        tls:
+    template = template.replace('        url:\n', f'''        tls:
           enabled: true
           enableHostVerification: true
+          serverName: "visibility.test"
+          certFile: "{tmp / 'client.pem'}"
+          keyFile: "{tmp / 'client.key'}"
           caFile: "{tmp / 'ca.pem'}"
         urls:
           - scheme: "https"
             host: "127.0.0.1:{first}"
           - scheme: "https"
-            host: "127.0.0.1:{first+1}"
+            host: "127.0.0.2:{first+1}"
         url:
 ''').replace('127.0.0.1:19201', '127.0.0.1:19299')
+    if '_live_remove_' in template:
+        for kind, file in [('cert', 'client.pem'), ('key', 'client.key'), ('ca', 'ca.pem')]:
+            encoded = base64.b64encode((tmp / file).read_bytes()).decode()
+            template = template.replace(f'{kind}File: "{tmp / file}"', f'{kind}Data: "{encoded}"')
+    return template
 
 
 class TLSRoute(http.server.ThreadingHTTPServer):
@@ -92,7 +114,9 @@ class TLSRoute(http.server.ThreadingHTTPServer):
         sock, addr = super().get_request()
         route = routes[self.server_port]
         try:
-            return route['context'].wrap_socket(sock, server_side=True), addr
+            secure = route['context'].wrap_socket(sock, server_side=True)
+            assert secure.getpeercert(binary_form=True) == route['client']
+            return secure, addr
         except ssl.SSLError as error:
             route['rejected'].append(str(error))
             sock.close()
@@ -101,21 +125,32 @@ class TLSRoute(http.server.ThreadingHTTPServer):
 
 def identity(name):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_verify_locations(cafile=tmp / 'ca.pem')
     context.load_cert_chain(tmp / f'{name}.pem', tmp / f'{name}.key')
     return context
 
 
 @contextmanager
-def frontend_routes():
+def frontend_routes(index=None):
+    global mirror
     with ExitStack() as stack:
         for first in (19210, 19212, 19214):
-            route = dict(target=None, down=None, events=[], context=identity('trusted'), rejected=[])
+            client = ssl.PEM_cert_to_DER_cert((tmp / 'client.pem').read_text())
+            route = dict(client=client, target=None, down=None, events=[], context=identity('trusted'), rejected=[])
             for port in (first, first+1):
                 routes[port] = route
-                server = stack.enter_context(TLSRoute(('127.0.0.1', port), Recorder))
+                host = '127.0.0.2' if port % 2 else '127.0.0.1'
+                server = stack.enter_context(TLSRoute((host, port), Recorder))
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 stack.callback(server.shutdown)
-        yield
+        if index:
+            es('/' + index, {'mappings': mapping(True)}, port=19202)
+            mirror = True
+        try:
+            yield
+        finally:
+            mirror = False
 
 
 def verify_failover(language, first, operation):
@@ -139,8 +174,8 @@ def clone(source, name):
     sql(name, f"UPDATE schema_version SET db_name='{name}'")
 
 
-def es(path, body=None, missing=False):
-    conn = http.client.HTTPConnection('127.0.0.1', 19200, timeout=15)
+def es(path, body=None, missing=False, port=19200):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
     try:
         conn.request('GET' if body is None else 'PUT', path, None if body is None else json.dumps(body),
                      {'Content-Type': 'application/json'})
@@ -426,6 +461,58 @@ def active_companions(db, index):
             assert proc.poll() is None
 
 
+def matching_handoff(first, second):
+    db = f'matching_visibility_{first}_{second}'
+    clone('partial_seed', db)
+    sql(db, 'TRUNCATE cluster_membership')
+    index = 'temporal_visibility_v1_eval_' + db
+    es('/' + index, {})
+    config = go_config(db, index, 'matching')
+    template = endpoints(config.read_text(), 19210)
+    if first == second == 'go':
+        invalid = tmp / 'missing-key.yaml'
+        invalid.write_text(template.replace(f'          keyFile: "{tmp / "client.key"}"\n', ''))
+        assert 'keyFile:' not in invalid.read_text()
+        for binary, message in [(tmp / 'visibility-go-server', 'cert or key is missing'),
+                                ('rust/target/debug/temporal-server', 'certificate and key must be configured together')]:
+            result = subprocess.run([binary, '--config-file', invalid, '--allow-no-auth', 'start',
+                                     '--service', 'matching'], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=45)
+            assert result.returncode != 0 and message in result.stdout, result.stdout[-2000:]
+            print('Matching rejected incomplete identity', binary)
+    config.write_text(template)
+    # No poller competes for this private queue. Check both durable payloads
+    # after the replacement has acquired a higher queue range.
+    previous = 0
+    for n, owner in enumerate((first, second)):
+        with (results / f'{db}-{n}-{owner}.log').open('w') as log:
+            with services(config, log, 'matching', rust=owner == 'rust'):
+                subprocess.run([tmp / 'visibility-redrive', 'matching', *list(failures)[n].split('~')],
+                               check=True, timeout=50)
+                queue = "position(convert_to('visibility-matching-probe','UTF8') IN task_queue_id)>0"
+                current = int(sql(db, f"""SELECT max(range_id) FROM (
+                  SELECT range_id,task_queue_id FROM task_queues UNION ALL
+                  SELECT range_id,task_queue_id FROM task_queues_v2) q WHERE {queue}"""))
+                assert current > previous, (owner, current, previous)
+                previous = current
+                rows = sql(db, f"""SELECT encode(data,'hex') FROM (
+                      SELECT data,task_queue_id FROM tasks UNION ALL
+                      SELECT data,task_queue_id FROM tasks_v2) t WHERE {queue}""").splitlines()
+                assert len(rows) == n+1, rows
+                for doc in list(failures)[:n+1]:
+                    assert any(doc.split('~')[1].encode().hex() in row for row in rows)
+                if n == 1:
+                    history = tmp / 'probe-history.yaml'
+                    history.write_text(template.replace('7936', '7938').replace('127.0.0.1:8000', '127.0.0.1:8002'))
+                    with services(history, log, 'history') as proc:
+                        deadline = time.monotonic() + 45
+                        while state(db)[1]:
+                            assert time.monotonic() < deadline and proc.poll() is None
+                            time.sleep(.2)
+                        subprocess.run([tmp / 'visibility-redrive', 'poll', *failures], check=True, timeout=50)
+        print(db, owner, 'Matching stopped cleanly, range', current, 'tasks', len(rows))
+
+
 def audit_inserts(db, repaired, prior):
     # Trigger rows commit in the same transaction as each inserted visibility task.
     for doc in seed:
@@ -494,7 +581,7 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    with (frontend_routes() if remove else nullcontext()), active_companions(db, index), ExitStack() as readers:
+    with (frontend_routes(index) if remove else nullcontext()), active_companions(db, index), ExitStack() as readers:
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
             if remove and phase == 'remaining':
                 readers.enter_context(rust_frontend(db, index))
@@ -560,12 +647,13 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
             if remove:
                 control = verify_failover('go', 19210, operation)
                 assert verify_failover('rust', 19212, operation) == control
-                for port in (19210, 19212):
-                    routes[port].update(context=identity('untrusted'), down=None, target=None, events=[], rejected=[])
-                subprocess.run([tmp / 'visibility-redrive', 'untrusted'], check=True, timeout=60)
-                for port in (19210, 19212):
-                    assert routes[port]['rejected'] and not routes[port]['events'], routes[port]
-                    print('TLS rejected', port, routes[port]['rejected'])
+                for invalid in ('wrongname', 'untrusted'):
+                    for port in (19210, 19212):
+                        routes[port].update(context=identity(invalid), down=None, target=None, events=[], rejected=[])
+                    subprocess.run([tmp / 'visibility-redrive', 'untrusted'], check=True, timeout=60)
+                    for port in (19210, 19212):
+                        assert routes[port]['rejected'] and not routes[port]['events'], routes[port]
+                        print('TLS rejected', invalid, port, routes[port]['rejected'])
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()
@@ -596,6 +684,9 @@ good, bad = sql('visibility_eval', "SELECT workflow_id || '~' || trim(run_id) FR
 with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder:
     threading.Thread(target=recorder.serve_forever, daemon=True).start()
     try:
+        with frontend_routes():
+            for first, second in [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+                matching_handoff(first, second)
         go = compare('go')
         rust = compare('rust')
         assert go == rust

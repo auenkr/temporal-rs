@@ -135,40 +135,79 @@ async fn elasticsearch_manager(
             endpoint.set_path(&url.path);
             Ok(endpoint)
         };
-    let endpoint = parse(first)?;
-    let others = rest
-        .iter()
-        .map(parse)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let transport=|settings:&temporal_config::elasticsearch::Url| -> std::result::Result<(reqwest::Client,reqwest::Url),String> {
+    let mut url=parse(settings)?;
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(tls) = es.tls.as_ref().filter(|tls| tls.enabled) {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        if std::iter::once(&endpoint).chain(&others).any(|url| {
-            url.scheme() != "https"
-                || (!tls.server_name.is_empty() && url.host_str() != Some(tls.server_name.as_str()))
-        }) {
-            return Err("Elasticsearch TLS requires HTTPS and a matching endpoint hostname".into());
+        // reqwest uses the URL host for SNI and verification. For a DNS
+        // override on literal IP endpoints pin that name to the original IP
+        // and preserve each explicit port. Never resolve the override via DNS.
+        if url.scheme()!="https" {return Err("Elasticsearch TLS requires HTTPS".into());}
+        let name=tls.server_name.as_str();
+        if !name.is_empty() && url.host_str()!=Some(name) {
+            let ip = url
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| "Elasticsearch serverName override requires IP endpoints")?;
+            if name.parse::<std::net::IpAddr>().is_ok()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(
+                    "Elasticsearch serverName requires a DNS name".into(),
+                );
+            }
+            url.set_host(Some(name))
+                .map_err(|_| "invalid Elasticsearch serverName")?;
+            if !url
+                .domain()
+                .is_some_and(|domain| domain.eq_ignore_ascii_case(name))
+            {
+                return Err("invalid Elasticsearch serverName".into());
+            }
+            builder = builder.no_proxy().resolve(
+                &tls.server_name.to_ascii_lowercase(),
+                std::net::SocketAddr::new(ip, 443),
+            );
         }
-        if !tls.cert_file.is_empty()
-            || !tls.key_file.is_empty()
-            || !tls.cert_data.is_empty()
-            || !tls.key_data.is_empty()
-        {
-            return Err("Elasticsearch client certificates are unsupported".into());
-        }
-        let pem = match (tls.ca_file.is_empty(), tls.ca_data.is_empty()) {
-            (true, true) => None,
-            (false, false) => return Err("configure only one Elasticsearch CA source".into()),
-            (false, true) => Some(
-                std::fs::read(&tls.ca_file)
-                    .map_err(|e| format!("reading Elasticsearch CA: {e}"))?,
-            ),
-            (true, false) => Some(
-                STANDARD
-                    .decode(&tls.ca_data)
-                    .map_err(|_| "invalid Elasticsearch CA base64")?,
-            ),
+        let material = |kind: &str,
+                        file: &str,
+                        data: &str|
+         -> std::result::Result<Option<Vec<u8>>, String> {
+            match (file.is_empty(), data.is_empty()) {
+                (true, true) => Ok(None),
+                (false, false) => Err(format!("configure only one Elasticsearch {kind} source")),
+                (false, true) => std::fs::read(file)
+                    .map(Some)
+                    .map_err(|e| format!("reading Elasticsearch {kind}: {e}")),
+                (true, false) => STANDARD
+                    .decode(data)
+                    .map(Some)
+                    .map_err(|_| format!("invalid Elasticsearch {kind} base64")),
+            }
         };
+        let cert = material("certificate", &tls.cert_file, &tls.cert_data)?;
+        let key = material("key", &tls.key_file, &tls.key_data)?;
+        match (cert, key) {
+            (None, None) => {}
+            (Some(mut pem), Some(key)) => {
+                pem.push(b'\n');
+                pem.extend(key);
+                let identity = reqwest::Identity::from_pem(&pem)
+                    .map_err(|_| "invalid Elasticsearch client identity")?;
+                builder = builder.identity(identity);
+            }
+            _ => {
+                return Err(
+                    "Elasticsearch client certificate and key must be configured together".into(),
+                );
+            }
+        }
+        let pem = material("CA", &tls.ca_file, &tls.ca_data)?;
         // Keep certificate and hostname checks enabled even when omitted in YAML.
         if let Some(pem) = pem {
             let roots = reqwest::Certificate::from_pem_bundle(&pem)
@@ -180,7 +219,14 @@ async fn elasticsearch_manager(
         }
     }
     let client = builder.build().map_err(|e| e.to_string())?;
-    let http = HttpBulkTransport::with_endpoints(client, endpoint, others, !es.disable_gzip)
+    Ok((client,url))
+    };
+    let endpoint = transport(first)?;
+    let others = rest
+        .iter()
+        .map(transport)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let http = HttpBulkTransport::with_clients(endpoint, others, !es.disable_gzip)
         .basic_auth(es.username.clone(), es.password.clone());
     let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
     let processor = BulkProcessor::new(
