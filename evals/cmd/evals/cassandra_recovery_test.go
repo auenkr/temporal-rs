@@ -106,7 +106,7 @@ func TestCassandraStoreRecovery(t *testing.T) {
 		exec := &pb.WorkflowExecutionState{RunId: run, State: state, Status: status}
 		stateBlob, err := ser.WorkflowExecutionStateToBlob(exec)
 		require.NoError(t, err)
-		return p.InternalWorkflowSnapshot{NamespaceID: ns, WorkflowID: id, RunID: run, ExecutionInfo: info, ExecutionInfoBlob: infoBlob, ExecutionState: exec, ExecutionStateBlob: stateBlob, DBRecordVersion: 1, NextEventID: 1, LastWriteVersion: 5}
+		return p.InternalWorkflowSnapshot{NamespaceID: ns, WorkflowID: id, RunID: run, ExecutionInfo: info, ExecutionInfoBlob: infoBlob, ExecutionState: exec, ExecutionStateBlob: stateBlob, DBRecordVersion: 1, NextEventID: 1, LastWriteVersion: 5, Checksum: &commonpb.DataBlob{}}
 	}
 	store := cassandra.NewExecutionStore(direct, ser, logger)
 	lossyStore := cassandra.NewExecutionStore(lossy, ser, logger)
@@ -149,7 +149,7 @@ func TestCassandraStoreRecovery(t *testing.T) {
 	require.ErrorAs(t, err, new(*serviceerror.NotFound))
 	done := snapshot("rust", enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
 	require.NoError(t, store.UpdateWorkflowExecution(ctx, &p.InternalUpdateWorkflowExecutionRequest{ShardID: 62, RangeID: 7, ArchetypeID: archetype, Mode: p.UpdateWorkflowModeUpdateCurrent,
-		UpdateWorkflowMutation: p.InternalWorkflowMutation{NamespaceID: ns, WorkflowID: "rust", RunID: run, ExecutionInfo: done.ExecutionInfo, ExecutionInfoBlob: done.ExecutionInfoBlob, ExecutionState: done.ExecutionState, ExecutionStateBlob: done.ExecutionStateBlob, DBRecordVersion: 2, NextEventID: 1, LastWriteVersion: 5}}))
+		UpdateWorkflowMutation: p.InternalWorkflowMutation{NamespaceID: ns, WorkflowID: "rust", RunID: run, ExecutionInfo: done.ExecutionInfo, ExecutionInfoBlob: done.ExecutionInfoBlob, ExecutionState: done.ExecutionState, ExecutionStateBlob: done.ExecutionStateBlob, DBRecordVersion: 2, NextEventID: 1, LastWriteVersion: 5, Checksum: done.Checksum}}))
 
 	rust("take-over", 9042)
 	got, err = current("go", archetype)
