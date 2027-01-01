@@ -478,13 +478,20 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		}
 		owner.peers[index] = nil
 		current, ids, err := reverseLanes(ctx)
-		if err != nil || current != generation || ids[held] != middle[held] || ids[advanced] < middle[advanced] || low.replaySeq.Load() != 2 {
+		validLow := ids[held] == middle[held]
+		if bufferedLow() {
+			fresh := low.migration.Load()
+			validLow = ids[held] >= middle[held] && ids[held] <= fresh.hsm.Load().SourceTaskId
+			fresh.shutdown.Store(ids[held])
+			fmt.Printf("graceful checkpoint before=%v after=%v replay original HSM=%t fresh History=%t fresh HSM=true\n", middle, ids, ids[2] <= low.hsm.Load(), fresh.replayHistory())
+		}
+		if err != nil || current != generation || !validLow || ids[advanced] < middle[advanced] || low.replaySeq.Load() != 2 {
 			return fmt.Errorf("checkpoint changed at return %d:%v -> %d:%v: %v", generation, middle, current, ids, err)
 		}
 		epoch, split = current, ids
 		if remaining == "high" {
 			low.resumed.Store(false)
-		} else if !partialLow() {
+		} else if !partialLow() || ids[2] <= low.hsm.Load() {
 			low.hsmCount.Store(0)
 		}
 		low.returned.Store(true)
@@ -505,6 +512,9 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 					want := int32(2)
 					if low.returned.Load() {
 						want++
+						if bufferedLow() && split[2] <= low.hsm.Load() {
+							want++
+						}
 					}
 					resumed = resumed && low.replaySeq.Load() == want
 				}

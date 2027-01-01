@@ -69,6 +69,13 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log
+	if label == "low-resume" && bufferedLow() {
+		path, err := filepath.Abs(os.Getenv("BUFFERED_CONFIG"))
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = append(cmd.Env, "DYNAMIC_CONFIG_FILE_PATH="+path)
+	}
 	if os.Getenv("CANCEL_STREAM") == "runtime" && c.name == "standby" && binary == os.Getenv("RUST_SERVER") && len(services) == 1 && services[0] == "history" {
 		mode := "existing"
 		if label == "history-rust" {

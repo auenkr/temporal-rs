@@ -22,7 +22,13 @@ func partialLow() bool {
 	return swapLow() && os.Getenv("CANCEL_PARTIAL") == "true"
 }
 
+func bufferedLow() bool {
+	return partialLow() && os.Getenv("CANCEL_BUFFERED") == "true"
+}
+
 type freshMigration struct {
+	sentHigh  atomic.Int64
+	shutdown  atomic.Int64
 	history   atomic.Pointer[replication.ReplicationTask]
 	hsm       atomic.Pointer[replication.ReplicationTask]
 	processed atomic.Int64
@@ -34,7 +40,7 @@ func (fresh *freshMigration) observe(low *cancelLow, batch *replication.Workflow
 		return false
 	}
 	returned := low.returned.Load()
-	if returned && partialLow() {
+	if returned && partialLow() && !fresh.replayHistory() {
 		prior := fresh.hsm.Load()
 		if prior == nil || task.SourceTaskId != prior.SourceTaskId || !proto.Equal(task.GetSyncHsmAttributes(), prior.GetSyncHsmAttributes()) || !fresh.replays.CompareAndSwap(0, 1) {
 			return false
@@ -59,7 +65,17 @@ func (fresh *freshMigration) observe(low *cancelLow, batch *replication.Workflow
 		return fresh.hsm.CompareAndSwap(nil, task)
 	}
 	prior := fresh.hsm.Load()
-	return prior != nil && task.SourceTaskId == prior.SourceTaskId && fresh.replays.CompareAndSwap(1, 2)
+	if prior == nil || task.SourceTaskId != prior.SourceTaskId || !fresh.replays.CompareAndSwap(1, 2) {
+		return false
+	}
+	if bufferedLow() {
+		fmt.Printf("sender replay #%d fresh LOW SyncHSM task=%d\n", low.replaySeq.Add(1), task.SourceTaskId)
+	}
+	return true
+}
+
+func (fresh *freshMigration) replayHistory() bool {
+	return bufferedLow() && fresh.shutdown.Load() <= fresh.history.Load().GetSourceTaskId()
 }
 
 func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFixture, owner, passive *restoreCluster, held, advanced int, generation int64, middle *[3]int64) error {
@@ -75,7 +91,12 @@ func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFix
 		if partialLow() {
 			boundary = source.hsm.Load()
 		}
-		if err != nil || current != generation || ids[held] != boundary || ids[advanced] <= source.hsm.Load() ||
+		ready := ids[held] == boundary && ids[advanced] > source.hsm.Load()
+		if bufferedLow() {
+			ready = fresh.sentHigh.Load() > boundary && low.forwarded.Load() == boundary &&
+				ids[held] >= middle[held] && ids[held] <= boundary && ids[advanced] >= middle[advanced]
+		}
+		if err != nil || current != generation || !ready ||
 			fresh.processed.Load() <= source.hsm.Load() || fresh.history.Load().GetSourceTaskId() != source.task.Load() ||
 			fresh.hsm.Load().GetSourceTaskId() != source.hsm.Load() || low.invalid.Load() {
 			return fmt.Errorf("fresh LOW history=%d HSM=%d receiver=%d positions=%v invalid=%t: %v", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), ids, low.invalid.Load(), err)
@@ -87,7 +108,7 @@ func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFix
 		if err := fixture.checkCanceledHistory(call, passive); err != nil {
 			return err
 		}
-		fmt.Printf("fresh LOW history=%d HSM=%d receiver=%d checkpoint %v -> %v\n", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), *middle, ids)
+		fmt.Printf("fresh LOW history=%d HSM=%d receiver=%d checkpoint %v -> %v sent HIGH=%d LOW=%d\n", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), *middle, ids, fresh.sentHigh.Load(), low.forwarded.Load())
 		*middle = ids
 		return nil
 	})
