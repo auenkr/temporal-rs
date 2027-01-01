@@ -1,6 +1,9 @@
 //! Optional PostgreSQL journal for workflow cancellation by visibility query.
 //! Provision recovery.sql separately. All attempts must use the same database.
 use super::*;
+use crate::batcher::{read_bytes, write_bytes};
+use prost::Message;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use temporal_proto::temporal::{
     api::{
@@ -9,6 +12,48 @@ use temporal_proto::temporal::{
     },
     server::api::historyservice::v1::DescribeMutableStateRequest,
 };
+
+const CHECKPOINT_LIMIT: usize = 1024 * 1024;
+
+// The frontend measures the serialized Details field, including metadata and
+// the repeated Payload framing. The JSON body alone understates that size.
+fn check_size(details: &Payloads) -> Result<(), Error> {
+    let size = details.encoded_len();
+    if size > CHECKPOINT_LIMIT {
+        return Err(Error::application(
+            format!(
+                "batch page save checkpoint is {size} bytes, limit is {CHECKPOINT_LIMIT} bytes"
+            ),
+            "BatchJournalError",
+            true,
+        ));
+    }
+    Ok(())
+}
+
+// Only a failed, pre-dispatch save supplies this additional heartbeat field.
+// A normal heartbeat (including stock Go) cannot authorize a missing page.
+#[derive(Default, Deserialize, Serialize)]
+struct SaveCheckpoint {
+    #[serde(flatten)]
+    progress: Progress,
+    #[serde(rename = "PendingSelection")]
+    pending: Option<PendingSelection>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingSelection {
+    run: String,
+    namespace_id: String,
+    job: String,
+    selector: String,
+    page: i64,
+    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
+    incoming: Bytes,
+    members: String,
+    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
+    outgoing: Bytes,
+}
 
 #[derive(Clone)]
 pub(super) struct Journal {
@@ -135,11 +180,40 @@ impl Journal {
                 unavailable(error)
             }
         })?;
-        let Some((json, next)) = row else {
-            if self.attempt > 1 && last_progress(context).map_or(0, |p| p.current_page) == number {
+        let progress = last_progress(context);
+        let first = progress.as_ref().map_or(0, |p| p.current_page);
+        let resumed = self.attempt > 1 && first == number;
+        let pending = if resumed {
+            let details = value::first(context.info.heartbeat_details.as_ref());
+            value::from_json::<SaveCheckpoint>(details)
+                .map_err(|_| failure("invalid page save checkpoint"))?
+                .pending
+        } else {
+            None
+        };
+        if let Some(saved) = &pending
+            && (saved.run != self.run
+                || saved.namespace_id != self.namespace_id
+                || saved.job != self.job
+                || saved.page != number
+                || saved.incoming != token
+                || saved.selector != query)
+        {
+            return Err(failure("mismatched page save checkpoint"));
+        }
+        let restore = row.is_none() && pending.is_some();
+        let (json, next) = match (row, pending) {
+            (Some((json, next)), pending) => {
+                if pending.is_some_and(|p| p.members != json || p.outgoing != next) {
+                    return Err(failure("mismatched committed selection"));
+                }
+                (json, next)
+            }
+            (None, Some(saved)) => (saved.members, saved.outgoing.to_vec()),
+            (None, None) if resumed => {
                 return Err(failure("missing or mismatched first-dispatch page"));
             }
-            return Ok(None);
+            (None, None) => return Ok(None),
         };
         let rows: Vec<(String, String)> =
             serde_json::from_str(&json).map_err(|_| failure("invalid batch journal members"))?;
@@ -153,14 +227,20 @@ impl Journal {
                 run_id,
             }));
         }
-        Ok(Some(Page::new(number, targets, next.into())))
+        let next = Bytes::from(next);
+        if restore {
+            let progress = progress.ok_or_else(|| failure("missing checkpoint"))?;
+            self.save(context, query, &progress, &targets, &next)
+                .await?;
+        }
+        Ok(Some(Page::new(number, targets, next)))
     }
 
     pub(super) async fn save(
         &self,
+        context: &ActivityContext,
         query: &str,
-        number: i64,
-        token: Bytes,
+        progress: &Progress,
         targets: &[Target],
         next: &Bytes,
     ) -> Result<(), Error> {
@@ -175,23 +255,48 @@ impl Journal {
             return Err(failure("incomplete visibility target"));
         }
         let json = serde_json::to_string(&members).map_err(|_| failure("invalid page"))?;
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO batch_journal.selection
              (job_run,page,namespace_id,job_id,selector,incoming,members,outgoing,attempt)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(&self.run)
-        .bind(number)
+        .bind(progress.current_page)
         .bind(&self.namespace_id)
         .bind(&self.job)
         .bind(query)
-        .bind(token.as_ref())
-        .bind(json)
+        .bind(progress.page_token.as_ref())
+        .bind(&json)
         .bind(next.as_ref())
         .bind(self.attempt)
         .execute(&self.pool)
-        .await
-        .map_err(unavailable)?;
+        .await;
+        if let Err(error) = result {
+            if !transient(&error) {
+                return Err(unavailable(error));
+            }
+            let checkpoint = value::json(&SaveCheckpoint {
+                progress: progress.clone(),
+                pending: Some(PendingSelection {
+                    run: self.run.clone(),
+                    namespace_id: self.namespace_id.clone(),
+                    job: self.job.clone(),
+                    selector: query.to_owned(),
+                    page: progress.current_page,
+                    incoming: progress.page_token.clone(),
+                    members: json,
+                    outgoing: next.clone(),
+                }),
+            });
+            let details = value::single(checkpoint);
+            check_size(&details)?;
+            context.heartbeat(Some(details));
+            return Err(Error::application(
+                "batch journal page save interrupted",
+                "BatchJournalUnavailable",
+                false,
+            ));
+        }
         Ok(())
     }
 
@@ -304,5 +409,65 @@ impl Journal {
             return Err(conflict());
         }
         Ok(())
+    }
+}
+
+#[test]
+fn page_checkpoint_wire_boundary() {
+    // Size a real 1,000-member selection, including escaped JSON and cursors.
+    let make = |extra: usize| {
+        let members: Vec<_> = (0..1000)
+            .map(|i| {
+                let width = 900 + extra / 1000 + usize::from(i < extra % 1000);
+                (format!("{i}-{}", "x".repeat(width)), format!("{i:036}"))
+            })
+            .collect();
+        let progress = Progress {
+            current_page: 2,
+            page_token: Bytes::from_static(b"incoming"),
+            success_count: 2000,
+            total_estimate: 4000,
+            ..Default::default()
+        };
+        let pending = PendingSelection {
+            run: "batch-run".into(),
+            namespace_id: "namespace".into(),
+            job: "job".into(),
+            selector: "WorkflowType = 'test'".into(),
+            page: progress.current_page,
+            incoming: progress.page_token.clone(),
+            members: serde_json::to_string(&members).unwrap(),
+            outgoing: Bytes::from_static(b"outgoing"),
+        };
+        value::single(value::json(&SaveCheckpoint {
+            progress,
+            pending: Some(pending),
+        }))
+    };
+    let base = make(0).encode_to_vec().len();
+    for size in [1_048_575, 1_048_576, 1_048_577] {
+        let details = make(size - base);
+        let wire = details.encode_to_vec();
+        let json = details.payloads[0].data.len();
+        let actual = wire.len();
+        println!("checkpoint JSON={json} serialized={actual} members=1000");
+        assert_eq!(wire.len(), size);
+        assert!(json < CHECKPOINT_LIMIT);
+        let decoded = Payloads::decode(wire.as_slice()).unwrap();
+        if size > CHECKPOINT_LIMIT {
+            let error = check_size(&decoded).unwrap_err();
+            assert!(error.application_info().unwrap().non_retryable);
+            assert_eq!(
+                error.failure().message,
+                "batch page save checkpoint is 1048577 bytes, limit is 1048576 bytes"
+            );
+        } else {
+            check_size(&decoded).unwrap();
+            let saved = value::from_json::<SaveCheckpoint>(value::first(Some(&decoded))).unwrap();
+            let members = saved.pending.unwrap().members;
+            let rows: Vec<(String, String)> = serde_json::from_str(&members).unwrap();
+            assert_eq!(rows.len(), 1000);
+            assert_eq!(saved.progress.success_count, 2000);
+        }
     }
 }

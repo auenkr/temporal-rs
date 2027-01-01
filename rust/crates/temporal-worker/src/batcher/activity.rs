@@ -273,6 +273,7 @@ impl Batcher {
         selection: &Selection,
         number: i64,
         token: Bytes,
+        _progress: &Progress,
     ) -> Result<Page, Error> {
         let query = selection.query.clone();
         #[cfg(feature = "batch-journal")]
@@ -281,8 +282,6 @@ impl Batcher {
         {
             return Ok(page);
         }
-        #[cfg(feature = "batch-journal")]
-        let cursor = token.clone();
         let list = async {
             if selection.all_namespaces {
                 return self.list_everywhere(query, token).await;
@@ -302,7 +301,7 @@ impl Batcher {
         #[cfg(feature = "batch-journal")]
         if let Some(journal) = &selection.journal {
             journal
-                .save(&selection.query, number, cursor, &targets, &next_token)
+                .save(context, &selection.query, _progress, &targets, &next_token)
                 .await?;
         }
         Ok(Page::new(number, targets, next_token))
@@ -349,18 +348,27 @@ impl Batcher {
 
         let (number, token) = (progress.current_page, progress.page_token.clone());
         let mut pages = Pages::new(if targets.is_empty() {
-            self.fetch(context, &selection, number, token).await?
+            self.fetch(context, &selection, number, token, &progress)
+                .await?
         } else {
             Page::new(number, targets, token)
         });
         loop {
             let id = pages.last_id();
+            #[cfg(not(feature = "batch-journal"))]
+            let can_fetch = true;
+            #[cfg(feature = "batch-journal")]
+            let can_fetch = selection.journal.is_none() || pages.are_done();
             let page = pages.last();
             let all_submitted = page.targets.len() == 0;
             if page.has_next() {
-                if all_submitted {
+                // Journal saves checkpoint a complete prefix. Do not race an
+                // uncertain save with dispatches from the preceding page.
+                if all_submitted && can_fetch {
                     let (number, token) = (page.number + 1, page.next_token.clone());
-                    let next = self.fetch(context, &selection, number, token).await?;
+                    let next = self
+                        .fetch(context, &selection, number, token, &progress)
+                        .await?;
                     pages.push(next);
                     continue;
                 }
