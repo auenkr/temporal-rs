@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f5c24952edaf46006f2cd4f922b7be39c9c90900
+          ref: 7161baf4734dd5ea3fd9b26883ddc49a3e7fbc56
           persist-credentials: false
           submodules: true
       - run: rustup toolchain install --no-self-update
@@ -38,7 +38,7 @@ jobs:
         with:
           workspaces: rust
           save-if: false
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --keep-going --all-targets --locked -- -D warnings
       - name: Check independent Worker feature combinations
         run: |
           cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f5c24952edaf46006f2cd4f922b7be39c9c90900
+          ref: 7161baf4734dd5ea3fd9b26883ddc49a3e7fbc56
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
