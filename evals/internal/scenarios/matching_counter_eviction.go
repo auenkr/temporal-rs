@@ -17,6 +17,8 @@ type counterEviction struct {
 	load     bool
 	cold     bool
 	victim   string
+	overload bool
+	lastHot  int64
 	departed map[string]int64
 	retained string
 	evicted  string
