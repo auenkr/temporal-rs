@@ -155,3 +155,47 @@ Two saved pages after rollback and three after lost acknowledgement both
 reconciled to four confirmed effects, seven open targets and two untouched
 controls. No additional page listing or Worker dispatch occurred. No Rust
 parity change was warranted. The focused trigger was removed after the run.
+
+## Ambiguous evidence and workflow ID reuse
+
+The opt-in `ambiguous_evidence` input selects both Frontends for the two
+oversized cases and takes precedence over `compare_frontends`. All other
+scenarios retain their defaults. This is a synthetic read-only audit, not
+an admission or recovery controller. Keep the external fence throughout.
+
+After the original failure snapshot, fixture setup cancels one previously
+open target through a competing client and starts a fresh run under the
+workflow ID of one of the four confirmed cancellations. Both mutations
+finish before the independent reader processes start. The competitor is
+external to the failed job and makes no claim about concurrent dispatch.
+Each reader allows only SDK system information, batch Describe and History
+reads with explicit run IDs. An SDK interceptor returns UNAVAILABLE for the
+original run while its replacement remains readable. It then restores access
+and reads the exact original run. No service-side History outage is required.
+
+The report covers the eleven original targets. The two controls and the new
+run are excluded. Treat an unavailable original as unknown even with a
+confirmed journal row. Never substitute a new run or count an unavailable
+run as remaining. A matching cancellation source without its corresponding
+confirmed winning intent is also insufficient. In this fixture the external
+request has a distinct identity and cause and no Worker intent. Remaining
+means a verified open original with no cancellation or intent. It grants no
+authority to retry. The checker rejects invalid journal provenance before
+classification and compares both readers' histories and reports. Preserve
+both `go-status/reconciliation.json` and `rust-status/reconciliation.json`
+under `gggr` along with the original run inventory and journal evidence.
+
+[Focused run 53085159291](https://github.com/auenkr/temporal-rs/actions/runs/53085159291)
+passed rollback and lost acknowledgement at `829f9ffe5b2586df713def9d8855d4e7c19818c4`.
+Both Frontends agreed on all fifteen histories after restoration. Each cut
+produced the following counts on both readers, with four Worker dispatches
+over the full scenario and no additional dispatch during reconciliation.
+
+| Original run evidence | Confirmed | Unknown | Remaining | External |
+| --- | ---: | ---: | ---: | ---: |
+| History unavailable | 3 | 1 | 6 | 1 |
+| History restored | 4 | 0 | 6 | 1 |
+
+The unchanged FAILED 0/0 response could not resolve the missing run.
+Only the exact run's restored History together with its winning intent
+moved it from unknown to confirmed. No production change was needed.
