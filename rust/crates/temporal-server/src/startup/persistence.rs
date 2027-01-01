@@ -20,6 +20,8 @@ use temporal_persistence::sql::db::{Db, Dialect};
 use temporal_persistence::sql::{DbKind, SqlFactory, connect};
 use temporal_persistence::store::DataStoreFactory;
 
+use crate::services::worker;
+
 const XDC_CACHE_TTL: Duration = Duration::from_secs(20);
 
 /// Set once the membership knows the members of the service.
@@ -59,9 +61,14 @@ fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
 }
 
 /// Fails if Cassandra is configured in a way that was never compared with Go. Matching stands on its
-/// own evidence and has no more restrictions than the driver. For History and Frontend see
+/// own evidence and has no more restrictions than the driver. For the others see
 /// `doc/memory/cassandra-startup.md`.
 pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Result<(), String> {
+    let env = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+    reject(config, names, worker::is_batch_only(env))
+}
+
+fn reject(config: &Config, names: &[ServiceName], batch_only: bool) -> Result<(), String> {
     let MainStore::Cassandra(settings) = main_store(&config.persistence)? else {
         return Ok(());
     };
@@ -84,7 +91,10 @@ pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Resul
     let verified = !names.is_empty()
         && names.iter().all(|name| known.contains(name))
         && (names.len() == 1 || has(ServiceName::History) && has(ServiceName::Matching));
-    let gap = if !verified {
+    let worker = names == [ServiceName::Worker];
+    let gap = if worker && !batch_only {
+        "parts of the Worker other than the batcher and the scheduler of a namespace"
+    } else if !worker && !verified {
         "services other than Frontend, History, Matching, or History and Matching with or without \
          Frontend in a process"
     } else if !visibility
@@ -377,7 +387,6 @@ mod tests {
         }
         for names in [
             &[][..],
-            &[Worker],
             &[InternalFrontend],
             &[Frontend, History],
             &[Matching, Frontend],
@@ -387,7 +396,12 @@ mod tests {
         ] {
             let error = reject_unverified(&good, names).unwrap_err();
             assert!(error.contains("services other than"), "{error}");
+            // The parts of a Worker do not matter to the others.
+            assert!(reject(&good, names, true).is_err());
         }
+        let error = reject(&good, &[Worker], false).unwrap_err();
+        assert!(error.contains("parts of the Worker"), "{error}");
+        assert_eq!(reject(&good, &[Worker], true), Ok(()));
 
         type Change = fn(&mut Config);
         let changes: [(&str, Change); 8] = [
@@ -429,6 +443,8 @@ mod tests {
                 let error = reject_unverified(&config, names).unwrap_err();
                 assert!(error.contains(reason), "{error}");
             }
+            let error = reject(&config, &[Worker], true).unwrap_err();
+            assert!(error.contains(reason), "{error}");
             // Matching was verified apart from the other services.
             assert_eq!(reject_unverified(&config, &[Matching]), Ok(()));
         }

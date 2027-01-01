@@ -86,6 +86,21 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
             || env(REPLICATION).is_some_and(|value| value == "true"))
 }
 
+/// Whether these variables turn on the batcher and the scheduler, and nothing else. An unknown variable
+/// of the worker counts as another part.
+pub fn is_batch_only(variables: impl IntoIterator<Item = String>) -> bool {
+    let mut batch = false;
+    for name in variables {
+        match name.as_str() {
+            BATCH_NAMESPACE => batch = true,
+            "TEMPORAL_WORKER_BATCH_PAGE_SIZE" => {}
+            name if name.starts_with("TEMPORAL_WORKER_") => return false,
+            _ => {}
+        }
+    }
+    cfg!(feature = "worker-batch") && batch
+}
+
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
@@ -697,6 +712,32 @@ fn history_inventory_enabled(
 #[cfg(feature = "worker-batch")]
 fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
     sql.database_name == "temporal_scanner_eval" && scanner_target::isolated_endpoint(sql)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{BATCH_NAMESPACE, GLOBAL_NAMESPACE, REPLICATION, is_batch_only};
+
+    #[test]
+    fn batch_only_excludes_all_other_parts() {
+        let selected = |names: &[&str]| is_batch_only(names.iter().map(|name| name.to_string()));
+        let built = cfg!(feature = "worker-batch");
+        assert!(!selected(&["PATH"]));
+        assert_eq!(selected(&["PATH", BATCH_NAMESPACE]), built);
+        let page_size = "TEMPORAL_WORKER_BATCH_PAGE_SIZE";
+        assert!(!selected(&[page_size]));
+        assert_eq!(selected(&[page_size, BATCH_NAMESPACE]), built);
+        for other in [
+            GLOBAL_NAMESPACE,
+            REPLICATION,
+            "TEMPORAL_WORKER_BATCH_JOURNAL_URL",
+            "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL",
+            "TEMPORAL_WORKER_RESTORE_EVAL_TARGET",
+        ] {
+            assert!(!selected(&[BATCH_NAMESPACE, other]), "{other}");
+            assert!(!selected(&[other, BATCH_NAMESPACE]), "{other}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "worker-batch"))]
