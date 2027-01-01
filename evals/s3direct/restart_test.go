@@ -89,6 +89,7 @@ func TestS3DirectRestart(t *testing.T) {
 	var trace, puts []string
 	const outageDuration = 30 * time.Second
 	var outageStart time.Time
+	var restorationLag time.Duration
 	measuring, failures := false, 0
 	var requests []string
 	var groupSizes []int
@@ -137,6 +138,7 @@ func TestS3DirectRestart(t *testing.T) {
 					lastHead = now
 					attemptsInGroup++
 					if elapsed >= outageDuration {
+						restorationLag = elapsed - outageDuration
 						measuring = false
 					}
 				}
@@ -546,6 +548,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Logf("%s to %s outage %s failures %d HEAD2 attempts per pass %v", first, second, outageDuration, failures, groups)
 		t.Logf("verification timeline %s", strings.Join(requests, " | "))
 		t.Logf("within-pass HEAD2 retry gaps %v", retryGaps)
+		t.Logf("first successful HEAD2 after restoration %v", restorationLag.Round(time.Millisecond))
 		incomplete := measuring || failures < 2
 		mu.Unlock()
 		if incomplete {
