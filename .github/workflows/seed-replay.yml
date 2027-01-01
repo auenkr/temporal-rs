@@ -1,10 +1,12 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
         type: choice
-        options: [opposed, routing, concurrent, conflict, durable, recovery, lost, update, open, boundaries]
+        options: [public, opposed, routing, concurrent, conflict, durable, recovery, lost, update, open, boundaries]
         default: open
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      SEED_SCOPE: ${{ inputs.scope || 'opposed' }}
+      SEED_SCOPE: ${{ inputs.scope || 'public' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -55,7 +57,7 @@ jobs:
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/pin"
-          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching,transaction,routing}_test.go ../evals/worker/testdata/migration_seed_fault_test.go
+          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching,transaction,routing,public}_test.go ../evals/worker/testdata/migration_seed_fault_test.go
           rustfmt --edition 2024 crates/temporal-worker/src/replicator/tests.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Capture pinned Go Worker requests and build peers
@@ -72,7 +74,7 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
-          cp worker/testdata/seed_{matching,transaction,routing}_test.go worker/testdata/migration_seed_fault_test.go cmd/evals/
+          cp worker/testdata/seed_{matching,transaction,routing,public}_test.go worker/testdata/migration_seed_fault_test.go cmd/evals/
           go test -mod=readonly -c -o ../bin/replay.test ./cmd/evals
       - name: Capture Rust Worker requests and build Matching
         shell: bash
@@ -92,6 +94,17 @@ jobs:
         shell: bash
         run: |
           root="$RESULTS"
+          if [[ "$SEED_SCOPE" == public ]]; then
+            for kind in go rust; do
+              export GLOBAL_KIND="$kind" RESULTS="$root/$kind"
+              mkdir "$RESULTS"
+              scripts/setup-postgres.sh "temporal_seedapi_$kind" "temporal_visibility_seedapi_$kind"
+              ../bin/replay.test -test.v -test.timeout=9m -test.run '^TestSeedPublicRoutes$' 2>&1 | tee "$RESULTS/live.log"
+              grep -q 'private workflow delivered to green after restart' "$RESULTS/live.log"
+              grep -q 'private workflow delivered to blue after restart' "$RESULTS/live.log"
+            done
+            exit 0
+          fi
           modes=("$SEED_SCOPE")
           if [[ "$SEED_SCOPE" == boundaries ]]; then modes=(pre post); fi
           if [[ "$SEED_SCOPE" == conflict ]]; then modes=(same mixed); fi
