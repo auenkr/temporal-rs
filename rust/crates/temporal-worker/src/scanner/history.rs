@@ -343,7 +343,13 @@ async fn scan(
         + i128::from(progress.skip_count)
         + i128::from(progress.error_count);
     if branches.full_pages()
-        && (finished != i128::from(progress.current_page) * 100
+        && (progress.current_page < 0
+            || progress.success_count < 0
+            || progress.error_count < 0
+            || progress.skip_count < 0
+            // A stale cursor with reset counts would otherwise skip the first pages.
+            || (progress.current_page == 0 && progress.next_page_token.as_ref().is_some_and(|s| !s.is_empty()))
+            || finished != i128::from(progress.current_page) * 100
             || (progress.current_page > 0
                 && progress
                     .next_page_token

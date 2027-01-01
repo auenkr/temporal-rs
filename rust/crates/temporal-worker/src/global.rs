@@ -166,6 +166,19 @@ impl Global {
         Ok(self)
     }
 
+    /// The unfiltered History snapshot is restricted to an explicitly named read group.
+    pub fn with_migration_watermarks(
+        mut self,
+        namespace: &str,
+        history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
+    ) -> Result<Self, String> {
+        let binding = self.migration.as_mut()
+            .filter(|b| self.namespace == namespace && b.reads.is_some() && b.watermarks.is_none())
+            .ok_or("migration watermarks require the same isolated read namespace and a single provider")?;
+        binding.watermarks = Some(Arc::new(migration::watermarks::Reader(history)));
+        Ok(self)
+    }
+
     /// Add local metadata to an isolated read group without registering migration workflows.
     pub fn with_migration_metadata(
         mut self,
