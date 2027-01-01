@@ -25,7 +25,7 @@ assert pre['namespace']==ns and active['query']==f"({pre['query']}) AND (Executi
 assert set(requested)=={w+'/'+r for w,r in pre['selected'][0].items()}
 assert read('stopped-base')['entries']=={w+'/'+r:'Canceled' if w+'/'+r in requested else 'Running' for w,r in selected}
 assert all(status=='Running' for status in active['entries'].values())
-plan = dict(namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'])
+plan = dict(first=list(pre['selected'][0].items()),incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'])
 (root.parent/'plan.json').write_text(json.dumps(plan))
 
 def verify(value, refusal=None):
@@ -42,10 +42,13 @@ def verify(value, refusal=None):
 verify(dict(plan,remaining=plan['remaining']+plan['next']), 'ambiguous membership')
 verify(dict(plan,reaped_pid=0),'missing source fence')
 verify(dict(plan,stopped=dict(stopped,Visible=3)), 'unconfirmed checkpoint')
+if worker['impl']=='go':
+    altered = dict(stopped, PageToken='YWJj')
+    verify(dict(plan,partial=altered,stopped=altered,incoming='YWJj'),'durable cursor')
 if worker['impl']=='rust':
     def sql(statement):
         subprocess.run(['psql',os.environ['TEMPORAL_WORKER_BATCH_JOURNAL_URL'],'-X','-v','ON_ERROR_STOP=1','-c',statement],check=True)
-    sql('UPDATE batch_journal.intent SET confirmed=false')
+    sql("DO $$ BEGIN IF (SELECT count(*) FROM batch_journal.intent WHERE confirmed) <> 2 THEN RAISE EXCEPTION 'unconfirmed before injection'; END IF; UPDATE batch_journal.intent SET confirmed=false; END $$")
     verify(plan,'unconfirmed intent')
     sql('UPDATE batch_journal.intent SET confirmed=true')
 verify(plan)
