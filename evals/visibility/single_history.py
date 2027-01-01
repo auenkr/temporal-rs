@@ -524,8 +524,17 @@ def dual_case(first, second, failed, inline=False):
 
 
 def dual_reads(config, db, language, route, dynamic, settings, indexes, failed):
+    # Bootstrap a separate read-only service ring. The stopped History address
+    # is still in its own membership table until the next owner takes over.
+    readers = db + '_readers'
+    clone(db, readers)
+    sql(readers, 'TRUNCATE cluster_membership')
+    frontend = tmp / 'dual-frontend.yaml'
+    frontend.write_text(config.read_text().replace(f'databaseName: "{db}"', f'databaseName: "{readers}"'))
+    for i, index in enumerate(indexes):
+        es(f'/{index}/_refresh', port=19200 + 2*i)
     with (results / f'{db}-frontend.log').open('w') as log:
-        with services(config, log, 'frontend', rust=language == 'rust'):
+        with services(frontend, log, 'matching', 'frontend', rust=language == 'rust'):
             for secondary, shadow in [(False, False), (True, False), (True, True), (False, True)]:
                 if secondary or shadow:
                     settings['system.enableReadFromSecondaryVisibility'] = [
