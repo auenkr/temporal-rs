@@ -61,7 +61,10 @@ func main() {
 		check(json.Unmarshal([]byte(os.Getenv("PARTIAL_TASKS")), &expectedTasks))
 		start, err := strconv.Atoi(os.Getenv("PARTIAL_START"))
 		check(err)
-		if len(page.DlqTasks) != 2-start {
+		offset:=start
+        beforeDelete:=os.Getenv("BEFORE_DELETE")=="1"
+        if beforeDelete {offset=0}
+        if len(page.DlqTasks) != 2-offset {
 			panic(page.String())
 		}
 		var order []string
@@ -69,7 +72,7 @@ func main() {
 			var t persistence.VisibilityTaskInfo
 			check(proto.Unmarshal(e.Payload.Blob.Data, &t))
 			id := t.WorkflowId + "~" + t.RunId
-			if e.Metadata.MessageId != int64(start+i) || e.Payload.ShardId != 1 || t.TaskType != enums.TASK_TYPE_VISIBILITY_START_EXECUTION || expectedTasks[id] != t.TaskId || t.TaskId == 0 {
+			if e.Metadata.MessageId != int64(offset+i) || e.Payload.ShardId != 1 || t.TaskType != enums.TASK_TYPE_VISIBILITY_START_EXECUTION || expectedTasks[id] != t.TaskId || t.TaskId == 0 {
 				panic(page.String())
 			}
 			delete(expectedTasks, id)
@@ -92,7 +95,16 @@ func main() {
 				panic("remaining DLQ payload changed across replacement")
 			}
 		}
-		fmt.Printf("before merge message IDs %d..1 documents %v\n", start, order)
+		if beforeDelete {
+            if start==0 {
+                raw,err:=proto.Marshal(page);check(err);check(os.WriteFile(path+".before",raw,0600))
+            } else {
+                raw,err:=os.ReadFile(path+".before");check(err)
+                var saved history.GetDLQTasksResponse;check(proto.Unmarshal(raw,&saved))
+                for i,e:=range page.DlqTasks {if !proto.Equal(e,saved.DlqTasks[i]) {panic("DLQ changed before delete")}}
+            }
+        }
+        fmt.Printf("before merge message IDs %d..1 documents %v\n", offset, order)
 		if os.Getenv("ACTIVE_JOB") == "1" {
 			activeMerge(ctx, key, last.Metadata, path, start)
 		} else {
@@ -100,7 +112,10 @@ func main() {
 		}
 		after, err := client.GetDLQTasks(ctx, req)
 		check(err)
-		if len(after.DlqTasks) != 1-start || (start == 0 && !proto.Equal(after.DlqTasks[0], last)) {
+		if beforeDelete && start==0 {
+            if len(after.DlqTasks)!=2 {panic(after.String())}
+            for i,e:=range after.DlqTasks {if !proto.Equal(e,page.DlqTasks[i]) {panic(after.String())}}
+        } else if len(after.DlqTasks) != 1-start || (start == 0 && !proto.Equal(after.DlqTasks[0], last)) {
 			panic(after.String())
 		}
 		fmt.Printf("after merge remaining=%d\n", len(after.DlqTasks))
@@ -181,6 +196,8 @@ func activeMerge(ctx context.Context, key *common.HistoryDLQKey, last *common.Hi
 	token, err := os.ReadFile(path + ".job")
 	check(err)
 	released := false
+    progress:=int64(1)
+    if os.Getenv("BEFORE_DELETE")=="1" {progress=0}
 	for {
 		check(ctx.Err())
 		job, err := client.DescribeDLQJob(ctx, &admin.DescribeDLQJobRequest{JobToken: token})
@@ -191,7 +208,7 @@ func activeMerge(ctx context.Context, key *common.HistoryDLQKey, last *common.Hi
 			}
 			switch job.OperationState {
 			case enums.DLQ_OPERATION_STATE_RUNNING:
-				if _, err := os.Stat(path + ".waiting"); err == nil && !released && job.MessagesProcessed == 1 && job.LastProcessedMessageId == 0 {
+				if _, err := os.Stat(path + ".waiting"); err == nil && !released && job.MessagesProcessed == progress && job.LastProcessedMessageId == 0 {
 					if start == 0 {
 						return
 					}

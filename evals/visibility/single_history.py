@@ -126,6 +126,8 @@ def services(config, log, *names, gate=None):
     args = [arg for name in names for arg in ('--service', name)]
     binary = 'visibility-companions' if gate else 'visibility-go-server'
     env = dict(os.environ, VISIBILITY_GATE=str(gate)) if gate else None
+    if gate and gate.name.startswith('partial_active_delete_'):
+        env['BEFORE_DELETE'] = '1'
     proc = subprocess.Popen([tmp / binary, '--config-file', config, '--allow-no-auth',
                              'start', *args], env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
@@ -149,6 +151,8 @@ def merge_env(db, phase):
                    PARTIAL_START='0' if phase == 'redrive' else '1')
     if db.startswith('partial_active_'):
         env['ACTIVE_JOB'] = '1'
+    if db.startswith('partial_active_delete_'):
+        env['BEFORE_DELETE'] = '1'
     return env
 
 
@@ -163,12 +167,16 @@ def go_owner(db, index, phase, log, previous, expected):
             assert proc.poll() is None, f'Go History exited, see {log.name}'
             owner, pending, dlq = state(db)
             if phase in ('redrive', 'remaining') and owner > previous and not redriven:
-                assert dlq == expected[1] + 1 and not (fixture_items() if admin else items)
+                initial_depth = 2 if db.startswith('partial_active_delete_') else expected[1] + 1
+                assert dlq == initial_depth and not (fixture_items() if admin else items)
                 assert admin or pending == 0
                 subprocess.run([tmp / 'visibility-redrive', bad_version, bad.split('~')[1]],
                                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=100,
                                env=dict(os.environ, **merge_env(db, phase)))
                 redriven = True
+                continue
+            if redriven and not fixture_items():
+                time.sleep(.1)
                 continue
             if owner > previous and (pending, dlq) == expected and (phase != 'reject' or len(items) >= 3):
                 # Allow further queue scans, including after a settled restart.
@@ -302,11 +310,34 @@ def active_companions(db, index):
             assert proc.poll() is None
 
 
-def partial_merge(first, second, active=False):
+def audit_inserts(db, repaired):
+    # Trigger rows commit in the same transaction as each inserted visibility task.
+    for doc in seed:
+        run_id = doc.split('~')[1]
+        rows = sql(db, f"""SELECT task_id FROM visibility_audit
+            WHERE position(convert_to('{run_id}', 'UTF8') IN data)>0 ORDER BY task_id""").splitlines()
+        assert rows == ([str(repaired[doc]['_version'])] if doc in repaired else []), (doc, rows)
+    print(db, 'committed repairs', {doc: hit['_version'] for doc, hit in repaired.items()})
+
+
+def partial_merge(first, second, active=False, before_delete=False):
     prefix = 'partial_active' if active else 'partial'
+    if before_delete:
+        assert active
+        prefix += '_delete'
     db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('partial_seed', db)
+    if before_delete:
+        sql(db, '''CREATE TABLE visibility_audit(task_id bigint, data bytea);
+            CREATE FUNCTION audit_visibility() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              INSERT INTO visibility_audit VALUES (NEW.task_id, NEW.data);
+              RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER visibility_insert AFTER INSERT ON visibility_tasks
+            FOR EACH ROW EXECUTE FUNCTION audit_visibility()''')
     sql(db, 'TRUNCATE cluster_membership')
     es('/' + index, {'mappings': mapping(False)})
     trace = [run(first, index, 'dlq', (0, 2), db)]
@@ -316,7 +347,8 @@ def partial_merge(first, second, active=False):
     repaired = {}
     with active_companions(db, index) if active else nullcontext():
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
-            trace.append(run(owner, index, phase, (0, depth), db))
+            expected_depth = 2 if before_delete and phase == 'redrive' else depth
+            trace.append(run(owner, index, phase, (0, expected_depth), db))
             order = json.loads((results / f'{db}.json').read_text())
             doc = order[1-depth]
             hit = es(f'/{index}/_doc/{doc}')
@@ -324,10 +356,22 @@ def partial_merge(first, second, active=False):
             assert hit['_source']['VisibilityTaskKey'] == f"1~{hit['_version']}"
             assert hit['_source']['WorkflowId'] == doc.split('~')[0]
             repaired[doc] = hit
+            if before_delete:
+                audit_inserts(db, repaired)
             assert es(f'/{index}/_doc/{neighbor}') == peer
             if depth:
                 assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
     trace.append(run(first, index, 'settled', (0, 0), db))
+    if before_delete:
+        audit_inserts(db, repaired)
+        log = (results / f'{db}-companions.log').read_text().splitlines()
+        adds = [line for line in log if line.startswith('visibility AddTasks')]
+        deletes = [line for line in log if line.startswith('visibility delete activity')]
+        assert sum(line.endswith('success=true') for line in adds) == 2, adds
+        assert 'visibility delete activity id=0 attempt=1' in deletes
+        assert 'visibility delete activity id=0 attempt=2' in deletes
+        assert 'visibility delete activity id=1 attempt=1' in deletes
+        print(db, 'AddTasks calls', adds, 'delete attempts', deletes)
     for doc, hit in {neighbor: peer, **repaired}.items():
         assert es(f'/{index}/_doc/{doc}') == hit
     return trace
@@ -362,5 +406,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go')]:
             assert partial_merge(first, second, active=True) == baseline
         print('Active multi-batch AdminService handoff parity', baseline)
+        baseline = partial_merge('go', 'go', active=True, before_delete=True)
+        for first, second in [('go', 'rust'), ('rust', 'go')]:
+            assert partial_merge(first, second, active=True, before_delete=True) == baseline
+        print('Pre-delete AdminService handoff parity', baseline)
     finally:
         recorder.shutdown()
