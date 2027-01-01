@@ -167,7 +167,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 			slot integer PRIMARY KEY CHECK (slot=1), decision bytea NOT NULL, reserved text NOT NULL,
 			phase text NOT NULL CHECK (phase IN ('issued','claimed','rearmed','resumed')),
 			issuer bigint NOT NULL, holder bigint, winner integer,
-			epoch bigint NOT NULL DEFAULT 0, deadline timestamptz);`)
+			epoch bigint NOT NULL DEFAULT 0, deadline timestamptz, receipt bytea);`)
 		if err != nil {
 			return nil, err
 		}

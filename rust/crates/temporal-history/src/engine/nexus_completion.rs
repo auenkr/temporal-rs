@@ -50,6 +50,14 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let id = &reference.key;
         let key = WorkflowKey::new(&id.namespace_id, &id.business_id, &id.run_id);
+        #[cfg(feature = "eval-scheduler-chain")]
+        let routed = if reference.archetype_id == temporal_chasm::scheduler::archetype()
+            && super::scheduler_grant::committed_fixture()
+        {
+            Some(super::scheduler_grant::routed_target(&reference, completion).await?)
+        } else {
+            None
+        };
         let workflow = reference.archetype_id == workflow_archetype_id();
         let mut lease = if workflow {
             self.load_target(&shard, &key).await?
@@ -87,6 +95,17 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
         super::child::require_active(state, shard.as_ref())?;
         if reference.archetype_id == temporal_chasm::scheduler::archetype() {
+            #[cfg(feature = "eval-scheduler-chain")]
+            if let Some(target) = routed {
+                if state.execution_state().run_id != key.run_id
+                    || !state.scheduler_invoker_state()?.buffered_starts.iter().any(|start| {
+                        start.has_callback && start.request_id == completion.request_id
+                            && start.workflow_id == target.workflow_id && start.run_id == target.run_id
+                    })
+                {
+                    return Err(Error::invalid_argument("scheduler callback binding mismatch"));
+                }
+            }
             *invoked = true;
             if !state.complete_scheduler_action(
                 &reference,

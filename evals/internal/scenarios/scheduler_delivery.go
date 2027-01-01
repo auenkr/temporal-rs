@@ -27,7 +27,9 @@ import (
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -473,6 +475,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
 	}
 	owners := []string{original, original, cluster.Go}
+	routed := original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" && strings.HasPrefix(id, "chain-reverse-retry-grant-")
+	if routed {
+		env.Cluster.SchedulerGrantPostgres = true
+		defer func() { env.Cluster.SchedulerGrantPostgres = false }()
+		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
+	}
 	recoveryPhase := 1
 	if outage {
 		owners = []string{original, recovery, cluster.Go}
@@ -491,6 +499,24 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
+				if routed {
+					conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+					if err != nil {
+						return err
+					}
+					defer conn.Close()
+					_, err = historyservice.NewHistoryServiceClient(conn).CompleteNexusOperationChasm(ctx, &historyservice.CompleteNexusOperationChasmRequest{
+						Completion: token, CloseTime: timestamppb.Now(), OperationToken: start.RunId,
+						Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{Success: want},
+					})
+					if status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected rejection before trusted publication: %v", err)
+					}
+					_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+					if err != nil || len(inv.BufferedStarts) != 1 || !proto.Equal(inv.BufferedStarts[0], start) {
+						return fmt.Errorf("premature callback changed action: %v %v", inv, err)
+					}
+				}
 				if !early {
 					if err := complete(start.WorkflowId, start.RunId); err != nil {
 						return err
@@ -584,8 +610,33 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return err
 			}
 			defer conn.Close()
-			_, err = historyservice.NewHistoryServiceClient(conn).CompleteNexusOperationChasm(ctx, &historyservice.CompleteNexusOperationChasmRequest{Completion: token, CloseTime: timestamppb.Now(), Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{Success: &commonpb.Payload{Data: []byte("late")}}})
-			if err != nil {
+			history := historyservice.NewHistoryServiceClient(conn)
+			if routed {
+				row, err := executionRows(ctx, ns, id, start.RunId, `SELECT encode(receipt,'hex') FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND epoch=2;`)
+				if err != nil {
+					return err
+				}
+				raw, err := hex.DecodeString(row)
+				var duplicate historyservice.CompleteNexusOperationChasmRequest
+				if err != nil || proto.Unmarshal(raw, &duplicate) != nil || !proto.Equal(duplicate.Completion, token) || !proto.Equal(duplicate.GetSuccess(), want) || !proto.Equal(duplicate.CloseTime, finished.Completed.CloseTime) {
+					return fmt.Errorf("wrong persisted completion for %s", start.RunId)
+				}
+				if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); err != nil {
+					return fmt.Errorf("duplicate on %s: %w", owner, err)
+				}
+				if owner == cluster.Rust {
+					duplicate.Completion.RequestId = uuid.NewString()
+					if _, err := history.CompleteNexusOperationChasm(ctx, &duplicate); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("stale action result: %v", err)
+					}
+				}
+			}
+			_, err = history.CompleteNexusOperationChasm(ctx, &historyservice.CompleteNexusOperationChasmRequest{Completion: token, CloseTime: timestamppb.Now(), Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{Success: &commonpb.Payload{Data: []byte("late")}}})
+			if routed && owner == cluster.Rust {
+				if status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("conflicting receipt result: %v", err)
+				}
+			} else if err != nil {
 				return err
 			}
 			if err := check(); err != nil {
