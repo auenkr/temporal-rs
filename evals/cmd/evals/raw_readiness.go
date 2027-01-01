@@ -175,6 +175,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 			fmt.Printf("LOW timing middleReleaseToDrainMs=%d finalReleaseToDrainMs=%d totalMs=%d\n", now-r.released[0], now-r.released[2], now-r.firstWave)
 		}
 	}
+	if os.Getenv("RAW_TERMINAL_SHAPES") == "true" {
+		if err := r.replayTerminalProbes(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.stop(); err != nil {
 		return err
 	}

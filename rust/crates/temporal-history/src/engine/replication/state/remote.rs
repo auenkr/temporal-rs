@@ -2218,6 +2218,24 @@ impl WorkflowApi {
             && last.event_id == 5
             && last.version == namespace.failover_version();
         let linked_child = continued_child || retrying_child || recurring_child;
+        // A plain terminal workflow task can also fail or cancel its run.
+        // Keep linked runs and outstanding work on their own ancestry paths.
+        let plain_terminal = !successor
+            && !linked
+            && !scheduled
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && !pending_work
+            && !update
+            && outgoing.is_none()
+            && info.signal_count == 0
+            && info.activity_count == 0
+            && info.user_timer_count == 0
+            && info.child_execution_count == 0
+            && ((status == WorkflowExecutionStatus::Failed
+                && !info.cancel_requested
+                && last.event_id == 5)
+                || (cancellation && matches!(last.event_id, 5 | 6)));
         // A LOW snapshot may be the first delivery of a closed root after
         // promotion. Never use this exception to replace a current owner.
         let delayed_root = forced
@@ -2226,6 +2244,7 @@ impl WorkflowApi {
             && !child
             && (!successor || retry_end || retry_middle)
             && (completed_activities
+                || plain_terminal
                 || retry_end
                 || retry_middle
                 || matches!(
@@ -2766,6 +2785,27 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        if delayed_root && plain_terminal {
+            if start.attempt != 1
+                || start.retry_policy.is_some()
+                || !start.cron_schedule.is_empty()
+                || start.parent_workflow_execution.is_some()
+                || start.initiator() != ContinueAsNewInitiator::Unspecified
+                || start.continued_failure.is_some()
+            {
+                return Err(Error::invalid_argument("invalid delayed terminal ancestry"));
+            }
+            if status == WorkflowExecutionStatus::Failed {
+                let event = batches
+                    .last()
+                    .and_then(|batch| batch.last())
+                    .expect("validated close");
+                let close = WorkflowExecutionFailedEventAttributes::of(event)?;
+                if close.failure.is_none() || !close.new_execution_run_id.is_empty() {
+                    return Err(Error::invalid_argument("invalid delayed terminal failure"));
+                }
+            }
+        }
         if delayed_root
             && (retry_head || retry_end || retry_middle)
             && (!matching_retry_policy(info, start)

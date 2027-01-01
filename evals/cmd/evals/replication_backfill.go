@@ -889,7 +889,18 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if batch.Priority != enums.TASK_PRIORITY_LOW || task.Priority != batch.Priority || raw.TaskId != task.SourceTaskId || !snapshot.GetIsForceReplication() || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId {
 						return fmt.Errorf("invalid unrelated LOW %d", task.SourceTaskId)
 					}
-					r.reverseReport(rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId})
+					report := rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId}
+					if os.Getenv("RAW_TERMINAL_SHAPES") == "true" && snapshot.WorkflowState.NextEventId > 4 {
+						data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
+							NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,
+							IsForceReplication: snapshot.IsForceReplication, IsCloseTransferTaskAcked: snapshot.IsCloseTransferTaskAcked,
+						})
+						if err != nil {
+							return err
+						}
+						report.Page = data
+					}
+					r.reverseReport(report)
 				}
 				keep = append(keep, task)
 			}

@@ -281,6 +281,14 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 			return err
 		}
 		run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		if kind := terminalProbe(i); kind != "" {
+			want, err := closeTerminalProbe(ctx, source, req, run, kind)
+			if err != nil {
+				return err
+			}
+			r.probes[i] = &rawBootstrap{name: b.name, ns: b.ns, run: run, want: want, receiver: b.receiver}
+			continue
+		}
 		if _, err := source.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{
 			Namespace: b.name, WorkflowExecution: run, Reason: "independent LOW " + run.RunId,
 		}); err != nil {
