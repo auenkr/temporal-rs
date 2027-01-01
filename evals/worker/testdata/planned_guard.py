@@ -25,12 +25,14 @@ continuation = read('continuation')
 assert continuation['incoming']==stopped['PageToken']
 assert pre['namespace']==ns and active['query']==f"({pre['query']}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"
 assert set(requested)=={w+'/'+r for page in pre['selected'][:stopped['CurrentPage']] for w,r in page.items()}
-assert read('stopped-base')['entries']=={w+'/'+r:'Canceled' if w+'/'+r in requested else 'Running' for w,r in selected}
+snapshot = read('stopped-base')
+assert snapshot['query'] == pre['query']
+rows = [[*pair.split('/'),status] for pair,status in snapshot['entries'].items()]
 assert all(status=='Running' for status in active['entries'].values())
 scan = read('scan')
 for page in scan:
     page['outgoing'] = page['outgoing'] or ''
-plan = dict(layout=[list(page.items()) for page in pre['selected']],scan=scan,incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'] or '')
+plan = dict(snapshot=rows,layout=[list(page.items()) for page in pre['selected']],scan=scan,incoming=continuation['incoming'],namespace_id=read('namespace-id'),job=ns+'-cancel-job',selector=active['query'],owner=f'temporal-system@{host}@{ns}',source=worker['impl'],source_pid=worker['pid'],reaped_pid=read('reaped'),partial=read('partial'),stopped=stopped,selected=selected,requested=[x.split('/') for x in requested],remaining=[x.split('/') for x in active['entries']],next=continuation['next'],outgoing=continuation['outgoing'] or '')
 if later:
     plan['previous'] = json.loads((base.parent/'plan.json').read_text())
 (base.parent/('later-plan.json' if later else 'plan.json')).write_text(json.dumps(plan))
@@ -46,6 +48,13 @@ def verify(value, refusal=None):
     else:
         print(result.stdout)
 
+change = os.getenv('MEMBERSHIP_CHANGE', 'stable')
+if change != 'stable':
+    reason = {'finish':'unexpected target status', 'reuse':'unexpected matching run'}[change]
+    verify(plan,reason)
+    (root/'refusal.json').write_text(json.dumps(reason))
+    sys.exit(42)
+verify(dict(plan,snapshot=rows[1:]), 'incomplete membership snapshot')
 verify(dict(plan,remaining=plan['remaining']+plan['next']), 'ambiguous membership')
 verify(dict(plan,reaped_pid=0),'missing source fence')
 verify(dict(plan,stopped=dict(stopped,Visible=3)), 'unconfirmed checkpoint')

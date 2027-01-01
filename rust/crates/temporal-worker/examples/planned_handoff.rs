@@ -39,6 +39,7 @@ struct Plan {
     partial: Point,
     stopped: Point,
     selected: Vec<Pair>,
+    snapshot: Vec<(String, String, String)>,
     layout: Vec<Vec<Pair>>,
     scan: Vec<ScanPage>,
     incoming: String,
@@ -70,6 +71,25 @@ struct ScanPage {
     outgoing: String,
 }
 fn evidence(plan: &Plan) -> Result<usize> {
+    // A new matching run can sort before the saved cursor and leave the
+    // entire suffix unchanged. Check the independent full scan first.
+    let selected = unique(&plan.selected)?;
+    let requested = unique(&plan.requested)?;
+    let mut seen_runs = BTreeSet::new();
+    for (workflow, run, status) in &plan.snapshot {
+        let key = (workflow.clone(), run.clone());
+        let expected = if requested.contains(&key) {
+            "Canceled"
+        } else {
+            "Running"
+        };
+        require(
+            selected.contains(&key) && seen_runs.insert(key),
+            "unexpected matching run",
+        )?;
+        require(status == expected, "unexpected target status")?;
+    }
+    require(seen_runs == selected, "incomplete membership snapshot")?;
     let boundary = usize::try_from(plan.stopped.current_page)?;
     let layout = &plan.layout;
     require(
