@@ -152,6 +152,7 @@ func TestS3DirectRestart(t *testing.T) {
 	environment = append(environment, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture")
 	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": first}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	streamEpoch := time.Now()
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: impl, Env: environment, LogDir: os.Getenv("RESULTS")})
 	check(err)
 	defer servers.Kill()
@@ -194,6 +195,8 @@ func TestS3DirectRestart(t *testing.T) {
 	})
 	if failback {
 		check(standby.waitState(ctx, ns, enumspb.NAMESPACE_STATE_REGISTERED, ""))
+		check(waitForReplicationAcks(ctx, "standby", streamEpoch, time.Time{}))
+		check(waitForReplicationAcks(ctx, "active", streamEpoch, time.Time{}))
 	}
 	var version int64
 	var namespaceID string
