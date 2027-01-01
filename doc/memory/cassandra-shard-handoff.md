@@ -14,7 +14,7 @@ through the existing shared session. Startup passes the configured current
 cluster to the factory. The legacy session-only constructor has no cluster
 name. ShardManager uses the same persistence trait and protobuf serializer
 as SQL. This is a store and manager path, not a runnable Cassandra History
-service. ExecutionStore and QueueV2 still return Unimplemented. Other
+service. The [execution store follow-up](cassandra-execution-handoff.md) adds partial ExecutionStore support. QueueV2 remains unavailable. Other
 legacy queue types remain rejected. Keep the Matching-only startup check
 until all required service dependencies and interoperability are covered.
 

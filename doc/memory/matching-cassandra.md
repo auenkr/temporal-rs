@@ -11,7 +11,7 @@ store to a Matching-only service selection. Other services must be Go in
 this fixture. Visibility is independent (PostgreSQL in the comparison).
 The Matching factory supplies task stores, namespace metadata, cluster
 metadata and membership, Nexus endpoints and the namespace replication
-queue. It now provides [shard ownership](cassandra-shard-handoff.md). Execution and history queue-v2 storage remain unavailable.
+queue. It now provides [shard ownership](cassandra-shard-handoff.md). [Execution storage](cassandra-execution-handoff.md) is partial. History queue-v2 remains unavailable.
 The connector checks `schema_version.curr_version` against Go's 1.13,
 defaults to local quorum and local serial, and supports verified TLS,
 per-host pools and discovery filters. See [connection settings](matching-cassandra-config.md)
