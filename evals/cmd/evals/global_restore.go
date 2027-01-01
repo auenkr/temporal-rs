@@ -1236,6 +1236,17 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				continue
 			}
 			if i == sourceIndex+1 && takeover != nil {
+				if os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true" && successor == "retry" {
+					if err := replacePromotedHistory(ctx, active, "go", "rust", "bootstrap-receiver"); err != nil {
+						return err
+					}
+					if err := replacePromotedHistory(ctx, standby, "rust", "go", "bootstrap-sender"); err != nil {
+						return err
+					}
+					if err := waitForReplicationAcks(ctx, active.name, time.Now(), time.Time{}); err != nil {
+						return err
+					}
+				}
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 				terminate := takeover
 				if successor != "" {
