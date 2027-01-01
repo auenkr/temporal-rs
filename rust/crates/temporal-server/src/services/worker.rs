@@ -48,6 +48,7 @@ use crate::startup::{Listener, Service, Shared};
 
 /// Turns on the batcher and the scheduler for one namespace.
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
+const BATCH_NAMESPACES: &str = "TEMPORAL_WORKER_BATCH_NAMESPACES";
 #[cfg(feature = "worker-batch")]
 const DEPLOYMENT_EVAL: &str = "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL";
 #[cfg(feature = "worker-batch")]
@@ -87,6 +88,9 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    if std::env::var_os(BATCH_NAMESPACES).is_some() {
+        return Err("multiple scopes require the isolated standard Worker".into());
+    }
     // Restore selectors never enable the Worker by themselves. Only the discovery
     // list may reserve an exact name that is absent at construction.
     const TARGET: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET";
@@ -192,7 +196,9 @@ async fn build_scoped(
     }
     if is_set(BATCH_NAMESPACE) {
         let namespace = std::env::var(BATCH_NAMESPACE).map_err(|e| e.to_string())?;
-        managers.push(build_batch(shared, namespace)?);
+        let runtime = batch_components(shared, namespace, batch_limiter(shared)?)?;
+        let hostname = format!("rust-worker-{}", std::process::id());
+        managers.push(namespace_manager(shared, hostname, Arc::new(runtime))?);
     }
     if let Some(scope) = std::env::var_os("TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL") {
         for selector in [
@@ -416,9 +422,17 @@ async fn build_global(
     namespace_manager(shared, hostname, Arc::new(global))
 }
 
-/// Opt in for one namespace. No wildcard registration is safe while other per-namespace components
-/// are incomplete.
-fn build_batch(shared: &Shared, namespace: String) -> Result<NamespaceManager, String> {
+/// All selected namespaces share the host quota.
+fn batch_limiter(shared: &Shared) -> Result<Arc<dyn RateLimiter>, String> {
+    let resolver = (shared.monitor.resolver(ServiceName::Worker)).map_err(|e| e.to_string())?;
+    Ok(admin_batch_limiter(&shared.dynamic_config, resolver))
+}
+
+fn batch_components(
+    shared: &Shared,
+    namespace: String,
+    limiter: Arc<dyn RateLimiter>,
+) -> Result<Components, String> {
     if namespace.trim().is_empty() || namespace.starts_with("temporal-") {
         return Err("expected a dedicated non-system batch namespace".into());
     }
@@ -431,7 +445,6 @@ fn build_batch(shared: &Shared, namespace: String) -> Result<NamespaceManager, S
     if !(1..=PAGE_SIZE).contains(&page_size) {
         return Err(format!("batch page size must be between 1 and {PAGE_SIZE}"));
     }
-    let resolver = (shared.monitor.resolver(ServiceName::Worker)).map_err(|e| e.to_string())?;
     let admin = (shared.clients)
         .admin(shared.cluster.current_cluster_name())
         .map_err(|e| e.to_string())?;
@@ -446,7 +459,7 @@ fn build_batch(shared: &Shared, namespace: String) -> Result<NamespaceManager, S
         migration: Arc::new(temporal_worker::scheduler::HistoryMigrationTarget(
             shared.clients.history(),
         )),
-        admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
+        admin_batch_limiter: limiter,
         batch_page_size: page_size,
     });
     #[cfg(feature = "worker-batch")]
@@ -461,8 +474,7 @@ fn build_batch(shared: &Shared, namespace: String) -> Result<NamespaceManager, S
         Err(std::env::VarError::NotPresent) => runtime,
         Err(e) => return Err(e.to_string()),
     };
-    let hostname = format!("rust-worker-{}", std::process::id());
-    namespace_manager(shared, hostname, Arc::new(runtime))
+    Ok(runtime)
 }
 
 struct Worker {

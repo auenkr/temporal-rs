@@ -1,5 +1,18 @@
 //! The standard binary only accepts the isolated per-namespace evaluation profile.
-use super::{BATCH_NAMESPACE, Service, Shared, build_batch, scanner_target, service};
+use std::{collections::BTreeMap, sync::Arc};
+
+use temporal_namespace::Namespace;
+use temporal_worker::{
+    components::Components,
+    per_namespace::WorkerPlan,
+    runtime::{NamespaceRuntime, RuntimeError},
+};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    BATCH_NAMESPACE, BATCH_NAMESPACES, Service, Shared, batch_components, batch_limiter,
+    namespace_service, scanner_target,
+};
 
 fn dedicated(name: &str) -> bool {
     name.strip_prefix("evals-").is_some_and(|id| {
@@ -7,23 +20,38 @@ fn dedicated(name: &str) -> bool {
     })
 }
 
+fn scopes(env: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    match (env(BATCH_NAMESPACE), env(BATCH_NAMESPACES)) {
+        (Some(name), None) if dedicated(&name) => Some(vec![name]),
+        (None, Some(list)) => {
+            let mut names = std::collections::BTreeSet::new();
+            for name in list.split(',') {
+                if !dedicated(name) || !names.insert(name.to_owned()) {
+                    return None;
+                }
+            }
+            Some(names.into_iter().collect())
+        }
+        _ => None,
+    }
+}
+
 pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
-    env(BATCH_NAMESPACE).is_some_and(|name| dedicated(&name))
+    scopes(env).is_some()
 }
 
 fn allowed(key: &str, value: &str) -> bool {
     match key {
-        BATCH_NAMESPACE | "TEMPORAL_WORKER_BATCH_PAGE_SIZE" => true,
+        BATCH_NAMESPACE | BATCH_NAMESPACES | "TEMPORAL_WORKER_BATCH_PAGE_SIZE" => true,
         "TEMPORAL_WORKER_FRONTEND_URL" => value == "http://127.0.0.1:7233",
         _ => !key.starts_with("TEMPORAL_WORKER_"),
     }
 }
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
-    let namespace = std::env::var(BATCH_NAMESPACE).map_err(|e| e.to_string())?;
-    if !dedicated(&namespace)
-        || std::env::vars_os().any(|(k, v)| !allowed(&k.to_string_lossy(), &v.to_string_lossy()))
-    {
+    let names = scopes(|key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()))
+        .ok_or("expected distinct isolated evals-UUID namespaces and one selector")?;
+    if std::env::vars_os().any(|(k, v)| !allowed(&k.to_string_lossy(), &v.to_string_lossy())) {
         return Err("expected only an isolated evals-UUID batch Worker scope".into());
     }
     let stores = &shared.config.persistence;
@@ -41,12 +69,59 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     {
         return Err("isolated Worker requires loopback membership and SQL".into());
     }
-    service(shared, vec![build_batch(shared, namespace)?], None).await
+    let limiter = batch_limiter(shared)?;
+    let mut runtimes = BTreeMap::new();
+    for name in names {
+        let runtime = batch_components(shared, name.clone(), limiter.clone())?;
+        runtimes.insert(name, runtime);
+    }
+    let hostname = format!("rust-worker-{}", std::process::id());
+    namespace_service(shared, hostname, Arc::new(Scoped(runtimes))).await
+}
+
+// One membership listener and start budget, separate registrations and sticky caches.
+struct Scoped(BTreeMap<String, Components>);
+
+#[async_trait::async_trait]
+impl NamespaceRuntime for Scoped {
+    fn components(&self, namespace: &Namespace) -> Vec<&'static str> {
+        self.0
+            .get(namespace.name())
+            .map(|runtime| runtime.components(namespace))
+            .unwrap_or_default()
+    }
+
+    async fn run(
+        &self,
+        namespace: Arc<Namespace>,
+        components: Vec<&'static str>,
+        plan: WorkerPlan,
+        stop: CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        let runtime = self
+            .0
+            .get(namespace.name())
+            .filter(|_| plan.namespace == namespace.name())
+            .ok_or_else(|| RuntimeError::Fatal("isolated Worker scope mismatch".into()))?;
+        runtime.run(namespace, components, plan, stop).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_partial_or_ambiguous_lists() {
+        let a = "evals-12345678-1234-4234-8234-123456789abc";
+        let b = "evals-12345678-1234-4234-8234-123456789abd";
+        let parse = |list: &str| scopes(|k| (k == BATCH_NAMESPACES).then(|| list.to_owned()));
+        assert_eq!(parse(&format!("{a},{b}")).unwrap(), [a, b]);
+        assert!(scopes(|_| Some(a.into())).is_none());
+        for invalid in ["", a, "*", "temporal-system", "default", " evals-x"] {
+            assert!(parse(&format!("{a},{invalid}")).is_none());
+        }
+    }
 
     #[test]
     fn isolated_startup_requires_an_exact_namespace() {
