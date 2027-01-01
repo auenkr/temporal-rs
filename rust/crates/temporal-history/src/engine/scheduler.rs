@@ -709,10 +709,17 @@ impl WorkflowApi {
                 let (version, bound) = self
                     .persisted_scheduler_start(shard, key, c, &request, number)
                     .await?;
-                let Some(bound) = bound else {
+                let Some(mut bound) = bound else {
                     return Err(Error::unavailable("scheduler transfer no longer bound"));
                 };
                 if key.workflow_id.starts_with(super::scheduler_grant::PREFIX) && number == 2 {
+                    let existing = if super::scheduler_grant::adopting() {
+                        bound.task_queue.as_mut().ok_or_else(|| Error::invalid_argument("missing scheduler queue"))?.kind =
+                            temporal_proto::temporal::api::enums::v1::TaskQueueKind::Normal as i32;
+                        Some(super::scheduler_grant::adopt(shard.as_ref(), &key.namespace_id, &mut bound).await?)
+                    } else {
+                        None
+                    };
                     if super::scheduler_grant::recovering() {
                         // The old claim alone must not permit creation. A stale
                         // transfer must also fail to rearm it.
@@ -732,7 +739,7 @@ impl WorkflowApi {
                             ),
                         ] {
                             if self
-                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c, source_range)
+                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c, source_range, existing.as_deref())
                                 .await
                                 .is_ok()
                             {
@@ -745,7 +752,7 @@ impl WorkflowApi {
                             task.task_id
                         );
                     }
-                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c, source_range)
+                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c, source_range, existing.as_deref())
                         .await?;
                     let mut altered = bound.clone();
                     altered.input = None;

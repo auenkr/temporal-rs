@@ -44,7 +44,7 @@ text = text.replace(before, r'''
 ''' + before)
 rpc = 'result, err := h.frontendClient.StartWorkflowExecution(ctx, request)'
 assert text.count(rpc) == 1
-if os.environ.get('SCHEDULER_FIRST_GRANT') == '1':
+if os.environ.get('SCHEDULER_FIRST_GRANT') == '1' and os.environ.get('SCHEDULER_GO_TARGET') != '1':
     text = text.replace(rpc, '''
         if start.Attempt == 1 && strings.HasPrefix(request.WorkflowId, "chain-reverse-retry-grant-") {
             return serviceerror.NewUnavailable("handover before target creation")

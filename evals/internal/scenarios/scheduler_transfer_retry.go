@@ -192,6 +192,17 @@ func observeSchedulerOwner(ctx context.Context, ns, id, target string, probe sch
 	if _, err := call(probe, challenge); status.Code(err) != codes.Unauthenticated {
 		return fmt.Errorf("expected unapproved peer rejection: %v", err)
 	}
+	if os.Getenv("SCHEDULER_GO_TARGET") == "1" {
+		old, err := cluster.PriorSchedulerObserver()
+		if err != nil {
+			return err
+		}
+		defer old.Close()
+		if _, err := call(schedulerpb.NewSchedulerServiceClient(old), challenge); status.Code(err) != codes.Unauthenticated {
+			return fmt.Errorf("expected prior observer rejection: %v", err)
+		}
+		fmt.Println("scheduler prior observer rejected after identity rotation")
+	}
 	stale := append([]byte(nil), challenge...)
 	stale[16] ^= 1
 	if _, err := call(observer, stale); status.Code(err) != codes.Unauthenticated {
@@ -215,6 +226,7 @@ func observeSchedulerOwner(ctx context.Context, ns, id, target string, probe sch
 func checkTransferRetry(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) (*schedulespb.BufferedStart, error) {
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
 	grant := strings.HasPrefix(id, "chain-reverse-retry-grant-")
+	goTarget := os.Getenv("SCHEDULER_GO_TARGET") == "1"
 	crash := grant && original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_RECOVERY") == "1"
 	var reserved string
 	postgres := crash && os.Getenv("SCHEDULER_CLAIM_POSTGRES") == "1"
@@ -344,6 +356,11 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 						}
 					}
 					env.Cluster.SchedulerClaimPhase = "recover"
+					if goTarget {
+						if err := env.Cluster.RotateSchedulerIdentity(); err != nil {
+							return err
+						}
+					}
 					if err := env.Cluster.RecoverHistory(ctx, original); err != nil {
 						return err
 					}
@@ -396,7 +413,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				if err := proto.Unmarshal(ref, &key); err != nil {
 					return err
 				}
-				if grant && phase == 0 {
+				if grant && phase == 0 && !goTarget {
 					if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
 						return err
 					}
@@ -414,8 +431,18 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				actual := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 				if phase == 0 {
 					root, target = key.RunId, actual
+					if goTarget && postgres {
+						row, err := executionRows(ctx, ns, id, "", "SELECT count(*) FROM eval_scheduler_grant;")
+						if err != nil || row != "0" {
+							return fmt.Errorf("unexpected grant before Rust adoption: %q %v", row, err)
+						}
+						fmt.Printf("scheduler native Go start target=%s request=%s\n", target, b.RequestId)
+					}
 				}
 				if grant && phase == 1 {
+					if goTarget && actual != target {
+						return fmt.Errorf("Go target replaced: %s != %s", actual, target)
+					}
 					target = actual
 					if crash && actual != reserved {
 						return fmt.Errorf("reserved run %s changed to %s", reserved, actual)

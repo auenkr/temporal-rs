@@ -15,6 +15,90 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmNexusCompletion, chasm_nexus_completion::Outcome,
 };
 
+pub(in crate::engine) async fn adopt(
+    shard: &dyn ShardContext,
+    namespace: &str,
+    request: &mut StartWorkflowExecutionRequest,
+) -> Result<String> {
+    let invalid = || Error::invalid_argument("unmatched scheduler target");
+    let services = shard.services();
+    let manager = &services.execution_manager;
+    let mut lookup = WorkflowKeyRequest {
+        shard_id: workflow_shard(namespace, &request.workflow_id, services.config.shard_count),
+        namespace_id: namespace.to_owned(),
+        workflow_id: request.workflow_id.clone(),
+        run_id: String::new(),
+        archetype_id: workflow_archetype_id(),
+    };
+    let current = manager.get_current_execution(&lookup).await?;
+    if current.start_request_id != request.request_id || current.run_id.is_empty() {
+        return Err(invalid());
+    }
+    lookup.run_id = current.run_id;
+    let record = manager.get_workflow_execution(&lookup).await?;
+    let state = &record.state;
+    let info = &state.execution_info;
+    if state.execution_state.status() != Status::Running
+        || state.execution_state.run_id != lookup.run_id
+        || state.execution_state.create_request_id != request.request_id
+        || info.first_execution_run_id != lookup.run_id
+        || info.base_execution_info.is_some()
+    {
+        return Err(invalid());
+    }
+    let histories = info.version_histories.as_ref().ok_or_else(invalid)?;
+    let branch = version_history::current(histories)?;
+    if histories.histories.len() != 1 || version_history::last_item(branch)?.event_id != state.next_event_id - 1 {
+        return Err(invalid());
+    }
+    let page = manager.read_history_branch(&ReadHistoryBranchRequest {
+        shard_id: lookup.shard_id,
+        branch_token: branch.branch_token.to_vec(),
+        min_event_id: 1,
+        max_event_id: 2,
+        page_size: 1,
+        next_page_token: Vec::new(),
+    }).await?;
+    let event = page.history_events.first().ok_or_else(invalid)?;
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = event.attributes.as_ref() else {
+        return Err(invalid());
+    };
+    if page.size > 8 * 1024 * 1024 || event.event_id != 1
+        || event.version != version_history::event_version(branch, 1)?
+        || start.original_execution_run_id != lookup.run_id
+        || start.first_execution_run_id != lookup.run_id
+        || start.workflow_id != request.workflow_id
+        || start.workflow_type != request.workflow_type
+        || start.task_queue != request.task_queue
+        || start.input != request.input
+        || start.retry_policy != request.retry_policy
+        || start.workflow_run_timeout != request.workflow_run_timeout
+    {
+        return Err(invalid());
+    }
+    let [callback] = start.completion_callbacks.as_slice() else {
+        return Err(invalid());
+    };
+    let Some(temporal_proto::temporal::api::common::v1::callback::Variant::Nexus(nexus)) = &callback.variant else {
+        return Err(invalid());
+    };
+    let token = nexus.header.get("temporal-callback-token").ok_or_else(invalid)?;
+    let (raw, action) = temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
+    let mut root = ComponentRef::deserialize(&raw)?;
+    if action != request.request_id
+        || *callback != temporal_chasm::nexus::generate_callback(root.serialize(), &action, true)
+    {
+        return Err(invalid());
+    }
+    root.execution_last_update = None;
+    let canonical = temporal_chasm::nexus::generate_callback(root.serialize(), &action, true);
+    if request.completion_callbacks.as_slice() != [canonical] {
+        return Err(invalid());
+    }
+    request.completion_callbacks.clone_from(&start.completion_callbacks);
+    Ok(lookup.run_id)
+}
+
 pub(super) async fn receipt(
     shard: &dyn ShardContext,
     target: &WorkflowKey,

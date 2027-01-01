@@ -24,6 +24,7 @@ import (
 )
 
 var schedulerTLSDir string
+var schedulerGeneration string
 
 func PrepareSchedulerTLS() (func(), error) {
 	if os.Getenv("SCHEDULER_OWNER_TLS") != "1" {
@@ -46,6 +47,7 @@ func PrepareSchedulerTLS() (func(), error) {
 	schedulerTLSDir = dir
 	return func() {
 		schedulerTLSDir = ""
+		schedulerGeneration = ""
 		os.RemoveAll(dir)
 	}, nil
 }
@@ -84,7 +86,7 @@ func issueSchedulerCertificates(dir string) error {
 	if err := write("ca.pem", "CERTIFICATE", der); err != nil {
 		return err
 	}
-	for index, role := range []string{"frontend", "history", "matching", "worker", "observer", "probe"} {
+	for index, role := range []string{"frontend", "history", "matching", "worker", "observer", "probe", "history-next", "observer-next"} {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return err
@@ -94,7 +96,7 @@ func issueSchedulerCertificates(dir string) error {
 			NotBefore: root.NotBefore, NotAfter: root.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature,
 			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		}
-		if role != "observer" && role != "probe" {
+		if !strings.HasPrefix(role, "observer") && role != "probe" {
 			leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
 			leaf.ExtKeyUsage = append(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 		}
@@ -116,16 +118,31 @@ func issueSchedulerCertificates(dir string) error {
 	return nil
 }
 
+func (c *Cluster) RotateSchedulerIdentity() error {
+	if schedulerTLSDir == "" || schedulerGeneration != "" || c.processes["history"] != nil || os.Getenv("SCHEDULER_GO_TARGET") != "1" {
+		return fmt.Errorf("scheduler identity rotation requires stopped History and isolated mTLS")
+	}
+	schedulerGeneration = "-next"
+	return nil
+}
+
 func schedulerInternodeEnv(service string) ([]string, error) {
 	dir := schedulerTLSDir
+	identity := service
+	if service == "history" {
+		identity += schedulerGeneration
+	}
 	env := []string{"TEMPORAL_SERVER_CONFIG_FILE_PATH=" + dir + "/server.yaml",
 		"EVAL_INTERNODE_REQUIRE_AUTH=true", "EVAL_INTERNODE_CA=" + dir + "/ca.pem",
-		"TEMPORAL_TLS_INTERNODE_SERVER_NAME=127.0.0.1", "TEMPORAL_TLS_SERVER_CERT=" + dir + "/" + service + ".pem",
-		"TEMPORAL_TLS_SERVER_KEY=" + dir + "/" + service + ".key"}
+		"TEMPORAL_TLS_INTERNODE_SERVER_NAME=127.0.0.1", "TEMPORAL_TLS_SERVER_CERT=" + dir + "/" + identity + ".pem",
+		"TEMPORAL_TLS_SERVER_KEY=" + dir + "/" + identity + ".key"}
 	if service == "history" {
 		env = append(env, "EVALS_OWNER_MTLS=1")
+		if os.Getenv("SCHEDULER_GO_TARGET") == "1" {
+			env = append(env, "EVALS_ADOPT_GO_TARGET=1")
+		}
 		for _, role := range []string{"history", "observer"} {
-			cert, err := os.ReadFile(filepath.Join(dir, role+".pem"))
+			cert, err := os.ReadFile(filepath.Join(dir, role+schedulerGeneration+".pem"))
 			if err != nil {
 				return nil, err
 			}
@@ -157,17 +174,27 @@ func schedulerTLS(role string) (*tls.Config, error) {
 }
 
 func SchedulerHistory(observer bool) (*grpc.ClientConn, error) {
+	if observer {
+		return schedulerPeer("observer" + schedulerGeneration)
+	}
+	return schedulerPeer("probe")
+}
+
+func PriorSchedulerObserver() (*grpc.ClientConn, error) {
+	if schedulerGeneration != "-next" {
+		return nil, fmt.Errorf("scheduler observer has not rotated")
+	}
+	return schedulerPeer("observer")
+}
+
+func schedulerPeer(role string) (*grpc.ClientConn, error) {
 	var creds credentials.TransportCredentials = insecure.NewCredentials()
 	if schedulerTLSDir != "" {
-		role := "probe"
-		if observer {
-			role = "observer"
-		}
 		cfg, err := schedulerTLS(role)
 		if err != nil {
 			return nil, err
 		}
-		cert, err := os.ReadFile(filepath.Join(schedulerTLSDir, "history.pem"))
+		cert, err := os.ReadFile(filepath.Join(schedulerTLSDir, "history"+schedulerGeneration+".pem"))
 		if err != nil {
 			return nil, err
 		}

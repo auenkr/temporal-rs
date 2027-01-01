@@ -205,10 +205,11 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
           awk 'END { exit (NR != 1) }'
       fi
       grep -rh '^scheduler grant ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-grant.txt" |
-        awk -v committed="${SCHEDULER_CLAIM_COMMITTED:-0}" '$3 == "rejected" { rejected++; ids[$6]++ }
+        awk -v committed="${SCHEDULER_CLAIM_COMMITTED:-0}" -v native="${SCHEDULER_GO_TARGET:-0}" '$3 == "rejected" { rejected++; ids[$6]++ }
              $3 == "created" { created++; ids[$4]++; runs[$5]++ }
+             $3 == "adopted" { adopted++; ids[$4]++; runs[$5]++ }
              $3 == "replay" { replay++; ids[$4]++; runs[$5]++ }
-             END { exit (rejected != 1 || created != 1 || replay != 2 + committed ||
+             END { exit (rejected != 1 || created != 1-native || adopted+0 != native+0 || replay != 2 + committed ||
                          length(ids) != 1 || length(runs) != 1) }'
     fi
     # Both Rust owners must send from a fresh record and reject the same
