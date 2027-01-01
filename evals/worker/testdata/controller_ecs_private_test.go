@@ -35,9 +35,9 @@ func TestPrivateECS(t *testing.T) {
 		name, from, to string
 		single         bool
 	}{
-		{"wrapped-go-rust","go-wrapped","ecs",true}, {"rust-wrapped-go","ecs","go-wrapped",true},
- {"wrapped-go-wrapped-go","go-wrapped","go-wrapped",true},
- {"rust-rust", "ecs", "ecs", false}, {"rust-go", "ecs", "go", false},
+		{"wrapped-go-rust", "go-wrapped", "ecs", true}, {"rust-wrapped-go", "ecs", "go-wrapped", true},
+		{"wrapped-go-wrapped-go", "go-wrapped", "go-wrapped", true},
+		{"rust-rust", "ecs", "ecs", false}, {"rust-go", "ecs", "go", false},
 		{"go-go", "go", "go", false}, {"go-rust", "go", "ecs", false},
 		{"single-go-go", "go", "go", true}, {"single-go-rust", "go", "ecs", true},
 	} {
@@ -79,10 +79,10 @@ func privateECS(t *testing.T, from, to string, single bool) {
 		}
 		cmd.Dir = t.TempDir()
 		cmd.Env = []string{"ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "FRONTEND=" + ts.GetFrontendHostPort(), "PRIVATE_NS=" + ts.GetDefaultNamespace(), "IDENTITY=" + identity}
-		if !goPoll || strings.HasPrefix(identity,"go-wrapped-") {
+		if !goPoll || strings.HasPrefix(identity, "go-wrapped-") {
 			cmd.Env = append(cmd.Env, "PG_CLAIMS="+addr)
 		}
- if goPoll && single {
+		if goPoll && single {
 			cmd.Env = append(cmd.Env, "AWS_MAX_ATTEMPTS=1")
 		}
 		var log bytes.Buffer
@@ -141,8 +141,8 @@ func privateECS(t *testing.T, from, to string, single bool) {
 	writes, _, _ := s.snapshot()
 	require.Equal(t, want, writes)
 	t.Logf("attempt one HTTP writes=%v claim=%s", writes, before)
-	if from == "ecs" || from=="go-wrapped" {
- require.True(t,strings.HasPrefix(before,"us-east-1/fixture/example|"))
+	if from == "ecs" || from == "go-wrapped" {
+		require.True(t, strings.HasPrefix(before, "us-east-1/fixture/example|"))
 		require.Contains(t, before, `["`+ts.GetDefaultNamespace()+`","original","`+original.GetRunID()+`","resize",7]`)
 	} else {
 		require.Empty(t, before)

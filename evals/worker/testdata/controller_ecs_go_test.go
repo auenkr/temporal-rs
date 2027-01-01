@@ -52,11 +52,17 @@ func TestGoECSChild(t *testing.T) {
 			return err
 		}
 		info := activity.GetInfo(ctx)
-		send:=func()error{return provider.UpdateWorkerSetSize(ctx, cp.RequestContext{DeploymentName: "demo"}, cfg, int32(r.UpdatedSize))}
- var err error
- if strings.HasPrefix(identity,"go-wrapped-"){err=claimedUpdate(ctx,ns,cfg,int32(r.UpdatedSize),send)}else{err=send()}
+		send := func() error {
+			return provider.UpdateWorkerSetSize(ctx, cp.RequestContext{DeploymentName: "demo"}, cfg, int32(r.UpdatedSize))
+		}
+		var err error
+		if strings.HasPrefix(identity, "go-wrapped-") {
+			err = claimedUpdate(ctx, ns, cfg, int32(r.UpdatedSize), send)
+		} else {
+			err = send()
+		}
 		fmt.Printf("provider=%s workflow=%s attempt=%d success=%t\n", identity, info.WorkflowExecution.ID, info.Attempt, err == nil)
-		if identity == "go-first" || identity=="go-wrapped-first" {
+		if identity == "go-first" || identity == "go-wrapped-first" {
 			if info.Attempt != 1 || (err != nil) != (os.Getenv("AWS_MAX_ATTEMPTS") == "1") {
 				os.Exit(87)
 			}
