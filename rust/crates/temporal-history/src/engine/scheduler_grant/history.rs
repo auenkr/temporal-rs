@@ -5,7 +5,7 @@ use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::WorkflowKeyRequest;
 use temporal_persistence::version_history;
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewInitiator, RetryState, WorkflowExecutionStatus as Status,
+    ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus as Status,
 };
 use temporal_proto::temporal::api::failure::v1::{
     CanceledFailureInfo, Failure, failure::FailureInfo,
@@ -19,8 +19,9 @@ pub(super) async fn receipt(
     shard: &dyn ShardContext,
     target: &WorkflowKey,
     reference: &ComponentRef,
-    action: &str,
+    decision: &StartWorkflowExecutionRequest,
 ) -> Result<(String, ChasmNexusCompletion)> {
+    let action = decision.request_id.as_str();
     let invalid = || Error::invalid_argument("missing or stale scheduler history evidence");
     let services = shard.services();
     let manager = &services.execution_manager;
@@ -129,6 +130,16 @@ pub(super) async fn receipt(
         };
         let registration =
             temporal_chasm::nexus::generate_callback(reference.serialize(), action, true);
+        if previous.is_empty()
+            && (start.workflow_type != decision.workflow_type
+                || start.task_queue != decision.task_queue
+                || start.input != decision.input
+                || start.retry_policy != decision.retry_policy
+                || start.workflow_run_timeout != decision.workflow_run_timeout
+                || start.completion_callbacks != decision.completion_callbacks)
+        {
+            return Err(Error::invalid_argument("scheduler start decision mismatch"));
+        }
         if start.workflow_id != target.workflow_id
             || start.original_execution_run_id != lookup.run_id
             || start.first_execution_run_id != target.run_id
@@ -149,7 +160,8 @@ pub(super) async fn receipt(
                         || start.retry_policy != policy
                         || start.continued_failure != failure
                 }
-                None => start.initiator() == ContinueAsNewInitiator::Retry,
+                None => start.initiator() == ContinueAsNewInitiator::Retry
+                    || (!previous.is_empty() && start.attempt != 1),
             }
         {
             return Err(Error::invalid_argument("inconsistent scheduler run link"));
@@ -159,6 +171,19 @@ pub(super) async fn receipt(
         if close.event_time.is_none() || close.event_time != info.close_time {
             return Err(invalid());
         }
+        let retry_link = |failure: Failure| {
+            let policy = start.retry_policy.as_ref().ok_or_else(invalid)?;
+            if start.attempt < 1
+                || (policy.maximum_attempts > 0 && start.attempt >= policy.maximum_attempts)
+            {
+                return Err(invalid());
+            }
+            Ok((
+                start.attempt.checked_add(1).ok_or_else(invalid)?,
+                start.retry_policy.clone(),
+                Some(failure),
+            ))
+        };
         let successor = match (execution.status(), close.attributes.as_ref()) {
             (
                 Status::ContinuedAsNew,
@@ -167,18 +192,16 @@ pub(super) async fn receipt(
             (Status::Failed, Some(Attributes::WorkflowExecutionFailedEventAttributes(link)))
                 if link.retry_state() == RetryState::InProgress =>
             {
-                let policy = start.retry_policy.as_ref().ok_or_else(invalid)?;
-                if link.failure.is_none()
-                    || start.attempt < 1
-                    || (policy.maximum_attempts > 0 && start.attempt >= policy.maximum_attempts)
-                {
-                    return Err(invalid());
-                }
-                retry = Some((
-                    start.attempt.checked_add(1).ok_or_else(invalid)?,
-                    start.retry_policy.clone(),
-                    link.failure.clone(),
-                ));
+                retry = Some(retry_link(link.failure.clone().ok_or_else(invalid)?)?);
+                Some(&link.new_execution_run_id)
+            }
+            (Status::TimedOut, Some(Attributes::WorkflowExecutionTimedOutEventAttributes(link)))
+                if link.retry_state() == RetryState::InProgress =>
+            {
+                retry = Some(retry_link(temporal_common::failure::timeout(
+                    "workflow timeout",
+                    TimeoutType::StartToClose,
+                ))?);
                 Some(&link.new_execution_run_id)
             }
             _ => None,
@@ -226,7 +249,12 @@ pub(super) async fn receipt(
                 })
             }
             (Status::TimedOut, Attributes::WorkflowExecutionTimedOutEventAttributes(timeout))
-                if timeout.new_execution_run_id.is_empty() =>
+                if timeout.new_execution_run_id.is_empty()
+                    && (start.initiator() != ContinueAsNewInitiator::Retry
+                        || (timeout.retry_state() == RetryState::MaximumAttemptsReached
+                            && start.retry_policy.as_ref().is_some_and(|policy| {
+                                policy.maximum_attempts == start.attempt
+                            }))) =>
             {
                 Outcome::Failure(Failure {
                     message: "operation exceeded internal timeout".into(),

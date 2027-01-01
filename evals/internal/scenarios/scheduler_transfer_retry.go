@@ -427,7 +427,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					return fmt.Errorf("invalid receipt history length %d", events)
 				}
 				base := 5
-				if os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "timeout" {
+				if strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout") {
 					base = 3
 				}
 				for signal := 0; signal < events-base; signal++ {

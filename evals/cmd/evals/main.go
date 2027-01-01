@@ -1171,8 +1171,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
 	timeout := scenarioTimeout
-	if scenario.Name == "scheduler_transfer_retry" && os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "timeout" {
+	if scenario.Name == "scheduler_transfer_retry" && strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout") {
 		timeout = 5 * time.Minute
+		if strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout_retry_timeout-") {
+			timeout = 7 * time.Minute
+		}
 	}
 	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {
 		// A second default checkpoint interval and graceful replacement.

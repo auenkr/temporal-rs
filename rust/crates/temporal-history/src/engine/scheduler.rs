@@ -715,6 +715,7 @@ impl WorkflowApi {
             }
             let started = if let Some(attempt) = retry {
                 let number = attempt.number;
+                let source_range = shard.range_id();
                 let (version, bound) = self
                     .persisted_scheduler_start(shard, key, c, &request, number)
                     .await?;
@@ -741,7 +742,7 @@ impl WorkflowApi {
                             ),
                         ] {
                             if self
-                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c)
+                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c, source_range)
                                 .await
                                 .is_ok()
                             {
@@ -754,7 +755,7 @@ impl WorkflowApi {
                             task.task_id
                         );
                     }
-                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c)
+                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c, source_range)
                         .await?;
                     let mut altered = bound.clone();
                     altered.input = None;

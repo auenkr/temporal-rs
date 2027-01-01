@@ -58,8 +58,9 @@ func checkRetryDispatch(events []*historypb.HistoryEvent, attempt int32) error {
 	due := events[0].EventTime.AsTime().Add(delay)
 	scheduled := events[1].EventTime.AsTime()
 	started := events[2].EventTime.AsTime()
+	timedOut := events[2].GetWorkflowExecutionTimedOutEventAttributes() != nil
 	if start.GetAttempt() != attempt || delay != time.Second || events[1].GetWorkflowTaskScheduledEventAttributes() == nil ||
-		events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[1].EventId || scheduled.Before(due) || started.Before(scheduled) {
+		(!timedOut && events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[1].EventId) || scheduled.Before(due) || started.Before(scheduled) {
 		return fmt.Errorf("invalid retry dispatch attempt=%d delay=%v due=%v scheduled=%v started=%v", attempt, delay, due, scheduled, started)
 	}
 	fmt.Printf("scheduler retry attempt=%d backoff=%v scheduled-after-due=%v\n", attempt, delay, scheduled.Sub(due))
@@ -123,18 +124,30 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	target := s.Schedule.Action.GetStartWorkflow()
 	wantStatus := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 	var wantFailure *failurepb.Failure
-	outcome, order, _ := strings.Cut(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "-")
+	receipt, timeoutRetry := strings.CutPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout_")
+	outcome, order, _ := strings.Cut(receipt, "-")
 	rustContinuation := strings.HasSuffix(order, "-rustcan")
 	order = strings.TrimSuffix(order, "-rustcan")
-	retrying := outcome == "retry_success" || outcome == "retry_failure"
-	resetExhaustion := outcome == "retry_failure" && order == "retry-can-retry"
-	mixedContinuation := resetExhaustion || (outcome == "retry_success" && (order == "retry-can" || order == "can-retry"))
+	timeoutExhaustion := timeoutRetry && outcome == "retry_timeout"
+	retrying := outcome == "retry_success" || outcome == "retry_failure" || timeoutExhaustion
+	var continuationTimeout *durationpb.Duration
+	if timeoutExhaustion {
+		continuationTimeout = durationpb.New(45 * time.Second)
+	}
+	resetChain := (outcome == "retry_failure" || (timeoutRetry && retrying)) && order == "retry-can-retry"
+	mixedContinuation := resetChain || (outcome == "retry_success" && (order == "retry-can" || order == "can-retry"))
+	if timeoutRetry {
+		if !resetChain {
+			return fmt.Errorf("invalid timeout retry chain %q", receipt)
+		}
+		target.WorkflowRunTimeout = durationpb.New(exhaustedRunTimeout)
+	}
 	if (rustContinuation && !mixedContinuation) || (order != "" && !mixedContinuation && (!retrying || (order != "go-rust" && order != "rust-go"))) {
 		return fmt.Errorf("invalid scheduler retry order %q", order)
 	}
 	if retrying {
 		target.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumInterval: durationpb.New(time.Second), BackoffCoefficient: 1, MaximumAttempts: 3}
-		if resetExhaustion {
+		if resetChain {
 			target.RetryPolicy.MaximumAttempts = 2
 		}
 	}
@@ -143,7 +156,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
 	case "cancellation":
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
-	case "timeout":
+	case "timeout", "retry_timeout":
 		wantStatus = enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
 		target.WorkflowRunTimeout = durationpb.New(exhaustedRunTimeout)
 	}
@@ -177,7 +190,23 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	complete := func(workflow, runID string) error {
 		if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 			blocker := resetWorkflow{env: env, id: workflow, queue: target.TaskQueue.Name}
-			if retrying {
+			if timeoutExhaustion {
+				first, err := env.Client.GetWorkflowHistory(ctx, workflow, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				attrs := first.GetWorkflowExecutionStartedEventAttributes()
+				if err != nil || attrs.GetAttempt() != 2 || !proto.Equal(attrs.GetWorkflowRunTimeout(), continuationTimeout) || attrs.GetRetryPolicy().GetMaximumAttempts() != 2 {
+					return fmt.Errorf("invalid final timeout start %v: %v", attrs, err)
+				}
+				deadline := first.EventTime.AsTime().Add(attrs.GetFirstWorkflowTaskBackoff().AsDuration() + continuationTimeout.AsDuration())
+				if !time.Now().Before(deadline) {
+					return fmt.Errorf("missed terminal timeout handoff: %v", deadline)
+				}
+				end, err := env.Client.GetWorkflowHistory(ctx, workflow, runID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+				link := end.GetWorkflowExecutionTimedOutEventAttributes()
+				if err != nil || link.GetRetryState() != enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || link.GetNewExecutionRunId() != "" || end.GetEventTime().AsTime().Before(deadline.Add(-time.Millisecond)) {
+					return fmt.Errorf("invalid exhausted timeout %v: %v", end, err)
+				}
+				fmt.Printf("scheduler timeout exhausted owner=%s run=%s attempt=2\n", original, runID)
+			} else if retrying {
 				failure, err := failAttempt(blocker, runID, int(target.RetryPolicy.MaximumAttempts))
 				if err != nil {
 					return err
@@ -533,11 +562,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	attempt := int32(1)
 	if continued {
 		hops := 2
-		if resetExhaustion {
+		if resetChain {
 			hops = 3
 		}
 		for hop := 1; hop <= hops; hop++ {
-			continueHop := (order == "can-retry" && hop == 1) || ((order == "retry-can" || resetExhaustion) && hop == 2)
+			continueHop := (order == "can-retry" && hop == 1) || ((order == "retry-can" || resetChain) && hop == 2)
+			timeoutHop := timeoutRetry && hop == 1
 			retryHop := retrying && !continueHop
 			author := cluster.Go
 			if routed && retrying {
@@ -553,7 +583,32 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				previous := terminalRun
 				blocker := resetWorkflow{env: env, id: start.WorkflowId, queue: target.TaskQueue.Name}
 				var failed *failurepb.Failure
-				if retryHop {
+				if timeoutHop {
+					iter := env.Client.GetWorkflowHistory(ctx, start.WorkflowId, previous, true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					first, err := iter.Next()
+					if err != nil || first.GetWorkflowExecutionStartedEventAttributes().GetWorkflowRunTimeout().AsDuration() != exhaustedRunTimeout {
+						return fmt.Errorf("invalid timeout retry start: %v", err)
+					}
+					deadline := first.EventTime.AsTime().Add(exhaustedRunTimeout)
+					if !time.Now().Before(deadline) {
+						return fmt.Errorf("timeout owner %s missed deadline %v", author, deadline)
+					}
+					for iter.HasNext() {
+						event, err := iter.Next()
+						if err != nil {
+							return err
+						}
+						if event.GetWorkflowExecutionTimedOutEventAttributes() != nil {
+							if event.EventTime.AsTime().Before(deadline.Add(-time.Millisecond)) {
+								return fmt.Errorf("early workflow timeout on %s", author)
+							}
+							break
+						}
+					}
+					failed = &failurepb.Failure{Source: "Server", Message: "workflow timeout", FailureInfo: &failurepb.Failure_TimeoutFailureInfo{
+						TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE},
+					}}
+				} else if retryHop {
 					var err error
 					failed, err = failAttempt(blocker, previous, int(attempt))
 					if err != nil {
@@ -564,6 +619,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 						ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
 							WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: input, RetryPolicy: target.RetryPolicy,
+							WorkflowRunTimeout: continuationTimeout,
 						},
 					},
 				}); err != nil {
@@ -579,7 +635,14 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
-				if retryHop {
+				if timeoutHop {
+					attempt++
+					link := events[len(events)-1].GetWorkflowExecutionTimedOutEventAttributes()
+					if link.GetRetryState() != enumspb.RETRY_STATE_IN_PROGRESS || len(events) != 65 {
+						return fmt.Errorf("invalid timeout retry link: %v events=%d", link, len(events))
+					}
+					terminalRun = link.GetNewExecutionRunId()
+				} else if retryHop {
 					attempt++
 					link := events[len(events)-1].GetWorkflowExecutionFailedEventAttributes()
 					if link.GetRetryState() != enumspb.RETRY_STATE_IN_PROGRESS || !proto.Equal(link.GetFailure(), failed) {
@@ -669,13 +732,22 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
 	}
 	owners := []string{original, original, cluster.Go}
+	var probes []string
 	if routed {
-		owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Go}
 		if continued {
-			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Rust, cluster.Go}
-		} else if wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
-			owners = []string{cluster.Rust, cluster.Go, cluster.Rust, cluster.Rust, cluster.Go}
+			probes = []string{"missing-link", "stale-link"}
+			if retrying {
+				probes = append(probes, "changed-input", "changed-policy")
+			}
 		}
+		if timeoutRetry || (!continued && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED) {
+			probes = append(probes, "one-page")
+		}
+		owners = []string{cluster.Rust, cluster.Go}
+		for range probes {
+			owners = append(owners, cluster.Rust)
+		}
+		owners = append(owners, cluster.Rust, cluster.Go)
 	}
 	recoveryPhase := 1
 	if outage {
@@ -690,11 +762,15 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
-		limited := routed && !continued && phase == 2 && wantStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		limited := false
 		linkProbe := ""
-		if routed && continued && (phase == 2 || phase == 3) {
-			linkProbe = []string{"missing-link", "stale-link"}[phase-2]
-			env.Cluster.SchedulerClaimPhase = linkProbe
+		if phase >= 2 && phase-2 < len(probes) {
+			probe := probes[phase-2]
+			limited = probe == "one-page"
+			if !limited {
+				linkProbe = probe
+				env.Cluster.SchedulerClaimPhase = linkProbe
+			}
 		}
 		env.Cluster.SchedulerReceiptOnePage = limited
 		if outage && phase < recoveryPhase {
@@ -824,7 +900,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				}
 				if linkProbe != "" {
 					_, err := history.CompleteNexusOperationChasm(ctx, &duplicate)
-					message := map[string]string{"missing-link": "missing scheduler run link", "stale-link": "inconsistent scheduler run link"}[linkProbe]
+					message := map[string]string{
+						"missing-link":   "missing scheduler run link",
+						"stale-link":     "inconsistent scheduler run link",
+						"changed-input":  "scheduler start decision mismatch",
+						"changed-policy": "scheduler start decision mismatch",
+					}[linkProbe]
 					if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != message {
 						return fmt.Errorf("expected %s: %v", linkProbe, err)
 					}
@@ -923,7 +1004,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 					expected := os.Getenv("SCHEDULER_RECEIPT_EVENTS")
 					if continued {
-						expected = "5"
+						expected = fmt.Sprint(base)
 					}
 					if fmt.Sprint(count) != expected || signals != count-base || completions != 1 {
 						return fmt.Errorf("unexpected receipt events=%d signals=%d completions=%d", count, signals, completions)

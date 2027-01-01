@@ -49,9 +49,12 @@ pub(in crate::engine) async fn validate_callback_task(
             .as_ref()
             .ok_or_else(|| Error::invalid_argument("missing callback"))?;
         let route = ComponentRef::deserialize(&token.component_ref)?;
-        target.run_id = history::receipt(shard, &target, &route, &token.request_id)
-            .await?
-            .0;
+        let start = grant
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.start_request.as_ref())
+            .ok_or_else(|| Error::invalid_argument("missing scheduler decision"))?;
+        target.run_id = history::receipt(shard, &target, &route, start).await?.0;
     }
     if phase != "resumed" || target != *task {
         return Err(Error::invalid_argument(
@@ -78,15 +81,20 @@ pub(in crate::engine) async fn routed_target(
     .ok_or_else(invalid)?;
     let grant = Grant::decode(bytes.as_slice()).map_err(|_| invalid())?;
     let decision = grant.decision.ok_or_else(invalid)?;
-    let start = decision.start_request.ok_or_else(invalid)?;
-    let target = WorkflowKey::new(decision.namespace_id, start.workflow_id, reserved);
+    let mut start = decision.start_request.ok_or_else(invalid)?;
+    let target = WorkflowKey::new(decision.namespace_id, &start.workflow_id, reserved);
     if target.run_id != grant.target_run
         || target.namespace_id != reference.key.namespace_id
         || start.request_id != completion.request_id
     {
         return Err(invalid());
     }
-    let (_, expected) = history::receipt(shard, &target, reference, &start.request_id).await?;
+    match std::env::var("EVALS_CLAIM_PHASE").as_deref() {
+        Ok("changed-input") => start.input = None,
+        Ok("changed-policy") => start.retry_policy = None,
+        _ => {}
+    }
+    let (_, expected) = history::receipt(shard, &target, reference, &start).await?;
     if completion != &expected {
         return Err(invalid());
     }
@@ -122,8 +130,72 @@ async fn connect() -> Result<PgConnection> {
         .map_err(unavailable)
 }
 
-pub(super) async fn issue(grant: &Grant) -> Result<()> {
+async fn lock_source(
+    db: &mut PgConnection,
+    key: &WorkflowKey,
+    shard: i32,
+    range: i64,
+    version: i64,
+    run: &str,
+) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM shards s
+         JOIN current_chasm_executions c ON c.shard_id=s.shard_id
+         JOIN executions e ON e.shard_id=c.shard_id AND e.namespace_id=c.namespace_id
+             AND e.workflow_id=c.business_id AND e.run_id=c.run_id
+         WHERE s.shard_id=$1 AND s.range_id=$2 AND c.namespace_id=uuid_send($3::text::uuid)
+             AND c.business_id=$4 AND c.archetype_id=$5 AND c.run_id=uuid_send($6::text::uuid)
+             AND e.db_record_version=$7 FOR SHARE OF s,c,e",
+    )
+    .bind(shard)
+    .bind(range)
+    .bind(&key.namespace_id)
+    .bind(&key.workflow_id)
+    .bind(i64::from(temporal_chasm::scheduler::archetype()))
+    .bind(run)
+    .bind(version)
+    .fetch_optional(db)
+    .await
+    .map_err(unavailable)?;
+    Ok(row.is_some())
+}
+
+pub(super) async fn publish(
+    grant: &Grant,
+    key: &WorkflowKey,
+    shard: i32,
+    range: i64,
+    version: i64,
+    rearm: bool,
+) -> Result<()> {
     let mut db = connect().await?;
+    let mut tx = db.begin().await.map_err(unavailable)?;
+    let run = key.run_id.as_str();
+    if !lock_source(&mut tx, key, shard, range, version, run).await? {
+        return Err(Error::unavailable("scheduler source changed before publication"));
+    }
+    if committed_fixture() {
+        let other = uuid::Uuid::new_v4().to_string();
+        if lock_source(&mut tx, key, shard, range.saturating_sub(1), version, run).await?
+            || lock_source(&mut tx, key, shard, range, version.saturating_sub(1), run).await?
+            || lock_source(&mut tx, key, shard, range, version, &other).await?
+        {
+            return Err(Error::internal("stale scheduler source accepted"));
+        }
+    }
+    if rearm {
+        advance_locked(&mut tx, grant, "claimed", "rearmed").await?;
+    } else {
+        issue(&mut tx, grant).await?;
+    }
+    tx.commit().await.map_err(unavailable)?;
+    if committed_fixture() {
+        eprintln!("scheduler publication fenced {rearm} {shard} {range} {version} {run}");
+    }
+    Ok(())
+}
+
+async fn issue(db: &mut PgConnection, grant: &Grant) -> Result<()> {
     sqlx::query(
         "INSERT INTO eval_scheduler_grant (slot, decision, reserved, phase, issuer)
          VALUES (1, $1, $2, 'issued', $3)",
@@ -131,7 +203,7 @@ pub(super) async fn issue(grant: &Grant) -> Result<()> {
     .bind(grant.encode_to_vec())
     .bind(&grant.target_run)
     .bind(i64::from(std::process::id()))
-    .execute(&mut db)
+    .execute(db)
     .await
     .map_err(unavailable)?;
     Ok(())
@@ -251,7 +323,16 @@ async fn confirm(
 
 pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
     let mut db = connect().await?;
-    let (stored, bytes, phase) = snapshot(&mut db).await?;
+    advance_locked(&mut db, grant, from, to).await
+}
+
+async fn advance_locked(
+    db: &mut PgConnection,
+    grant: &Grant,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let (stored, bytes, phase) = snapshot(db).await?;
     if &stored != grant || phase != from {
         return Err(Error::invalid_argument("inactive scheduler claim"));
     }
@@ -259,11 +340,11 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
         let owner = i64::from(std::process::id());
         let winner: i32 =
             sqlx::query_scalar("SELECT winner FROM eval_scheduler_grant WHERE slot=1")
-                .fetch_one(&mut db)
+                .fetch_one(&mut *db)
                 .await
                 .map_err(unavailable)?;
         if to == "resumed" {
-            if !confirm(&mut db, &bytes, &grant.target_run, 2, owner, winner).await? {
+            if !confirm(db, &bytes, &grant.target_run, 2, owner, winner).await? {
                 return Err(Error::invalid_argument("inactive scheduler claim"));
             }
             return Ok(());
@@ -272,10 +353,10 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
             "SELECT issuer FROM eval_scheduler_grant WHERE slot=1 AND epoch=1
              AND holder=issuer AND deadline <= clock_timestamp()",
         )
-        .fetch_one(&mut db)
+        .fetch_one(&mut *db)
         .await
         .map_err(unavailable)?;
-        if confirm(&mut db, &bytes, &grant.target_run, 1, issuer, winner).await? {
+        if confirm(db, &bytes, &grant.target_run, 1, issuer, winner).await? {
             return Err(Error::internal("expired scheduler confirmation accepted"));
         }
         let result = sqlx::query(
@@ -287,12 +368,12 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
         .bind(owner)
         .bind(&bytes)
         .bind(&grant.target_run)
-        .execute(&mut db)
+        .execute(&mut *db)
         .await
         .map_err(unavailable)?;
         if result.rows_affected() != 1
-            || confirm(&mut db, &bytes, &grant.target_run, 1, owner, winner).await?
-            || confirm(&mut db, &bytes, &grant.target_run, 2, issuer, winner).await?
+            || confirm(db, &bytes, &grant.target_run, 1, owner, winner).await?
+            || confirm(db, &bytes, &grant.target_run, 2, issuer, winner).await?
         {
             return Err(Error::internal("scheduler lease fencing failed"));
         }
@@ -312,7 +393,7 @@ pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
     .bind(from)
     .bind(bytes)
     .bind(&grant.target_run)
-    .execute(&mut db)
+    .execute(&mut *db)
     .await
     .map_err(unavailable)?;
     if updated.rows_affected() != 1 {
