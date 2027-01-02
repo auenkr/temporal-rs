@@ -337,3 +337,35 @@ The failure is on the public HTTP return path after Frontend success. History
 is the only process killed. This does not simulate a crash during commit,
 concurrent deliveries, Frontend failure or an external endpoint. Negative
 polls are bounded and use dedicated synthetic queues on the isolated runner.
+
+## Concurrent valid public callbacks with a single History owner
+
+[Actions 53287413732](https://github.com/auenkr/temporal-rs/actions/runs/53287413732)
+passed `delivery-concurrent` at `452324168a6da56fdff6cca952e9ae256a1236d2`
+from `1b8e30deb984fc56eae31bd9bf00358538436ed1`. The pinned Go revision
+was `6f1263af4e13f70502187053004d4680d582e043`. No Rust change was needed.
+
+For each start or cancellation backoff, stage four source namespace POSTs
+on separate loopback TCP connections with the same valid callback token.
+Send success, failure, cancellation and a duplicate, rotating which outcome
+is repeated. Hold the last body byte of each request until all four are
+ready, then release together. Read all responses before changing owners.
+Go takes HSM write access in `CompletionHandler.Handle`. Rust acquires the
+workflow lease in `complete_nexus_operation`. Both accepted one outcome
+and rejected the others as missing.
+
+All four Frontend and Matching combinations passed with both Go and Rust
+History owning the race (48 races, 192 POSTs). The logs show 20 success,
+16 failure and 12 cancellation winners with HTTP 200 and 144 HTTP 404s.
+The sole terminal event had to match the accepted payload, with one new
+workflow task and no live operation or mutable timer group. After SIGKILL
+and a sequential takeover, all 288 scoped and unscoped replays returned
+404 with unchanged history. Private polls across the retry deadline and
+on retired and wrong-namespace queues observed no duplicate dispatch.
+The original retry row disappeared and a final takeover preserved history.
+
+The release synchronizes client writes. It cannot prescribe server-side
+ordering or force simultaneous entry into History. Counts describe this
+run only. The dedicated polls are bounded, the timer checkpoint interval
+is 1s, and this mode receives all responses before the crash. Use the
+separate `delivery-recovery` mode for a dropped HTTP response.
