@@ -778,7 +778,6 @@ fn time_skipping_overdue_replay_counts_recorded_skips_once() {
         initial_skipped_duration: Some(to_proto_duration(Duration::from_secs(10))),
         fast_forward_target_time: Some(to_proto_timestamp(NOW)),
         initial_skip_count: 1,
-        ..Default::default()
     };
     state.start_skipping(&config, Some(&propagation)).unwrap();
     let next = state.next_event_id();
@@ -881,7 +880,6 @@ fn time_skipping_child_retry_stops_at_inherited_deadline() {
         initial_skipped_duration: Some(to_proto_duration(Duration::from_secs(10))),
         initial_skip_count: 1,
         fast_forward_target_time: Some(at(30)),
-        ..Default::default()
     };
     state.start_skipping(&config, Some(&propagation)).unwrap();
     let next = state.next_event_id();
