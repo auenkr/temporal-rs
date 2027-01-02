@@ -258,6 +258,12 @@ func schedulerScenario(original, name string) Scenario {
 			}
 			return nil
 		}
+		if name == "scheduler_closed_target" {
+			interval = 5 * time.Second
+			return checkClosedTargets(ctx, env, original, run, func(kind string) *schedulerpb.CreateFromMigrationStateRequest {
+				return migrate(crossShardScheduleID(namespaceID, "chain-reverse-retry-closed-"+kind+"-", interval))
+			})
+		}
 		if name == "scheduler_transfer_retry" {
 			interval = 5 * time.Second
 			id := crossShardRetryID(namespaceID, interval)

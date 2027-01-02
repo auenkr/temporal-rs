@@ -35,6 +35,38 @@ fn callback_target(
     ))
 }
 
+// Completion handling drops the execution watermark before resolving the root.
+// Take the exact registration from the durable decision, and accept only the
+// reference that it becomes at the same consistency level.
+fn registered(
+    start: &StartWorkflowExecutionRequest,
+    reference: &ComponentRef,
+) -> Result<ComponentRef> {
+    use temporal_chasm::component_ref::RefConsistency;
+    use temporal_proto::temporal::api::common::v1::callback::Variant;
+    let invalid = || Error::invalid_argument("untrusted scheduler completion");
+    let [callback] = start.completion_callbacks.as_slice() else {
+        return Err(invalid());
+    };
+    let Some(Variant::Nexus(nexus)) = &callback.variant else {
+        return Err(invalid());
+    };
+    let token = nexus
+        .header
+        .get("temporal-callback-token")
+        .ok_or_else(invalid)?;
+    let (raw, action) =
+        temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
+    let stored = ComponentRef::deserialize(&raw)?;
+    let resolved = stored
+        .clone()
+        .for_consistency(RefConsistency::ComponentCreation)?;
+    if action != start.request_id || resolved != *reference {
+        return Err(invalid());
+    }
+    Ok(stored)
+}
+
 pub(in crate::engine) async fn validate_callback_task(
     shard: &dyn ShardContext,
     task: &WorkflowKey,
@@ -89,12 +121,13 @@ pub(in crate::engine) async fn routed_target(
     {
         return Err(invalid());
     }
+    let registration = registered(&start, reference)?;
     match std::env::var("EVALS_CLAIM_PHASE").as_deref() {
         Ok("changed-input") => start.input = None,
         Ok("changed-policy") => start.retry_policy = None,
         _ => {}
     }
-    let (_, expected) = history::receipt(shard, &target, reference, &start).await?;
+    let (_, expected) = history::receipt(shard, &target, &registration, &start).await?;
     if completion != &expected {
         return Err(invalid());
     }
@@ -511,4 +544,43 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
         }
     }
     Ok(grant.target_run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_chasm::component_ref::ExecutionKey;
+    use temporal_proto::temporal::server::api::persistence::v1::VersionedTransition;
+
+    #[test]
+    fn registration_ignores_only_the_execution_watermark() {
+        let root = ComponentRef::root(
+            ExecutionKey {
+                namespace_id: "namespace".into(),
+                business_id: "schedule".into(),
+                run_id: "run".into(),
+            },
+            temporal_chasm::scheduler::archetype(),
+        );
+        let mut stored = root.clone();
+        stored.execution_last_update = Some(VersionedTransition {
+            namespace_failover_version: 1,
+            transition_count: 7,
+        });
+        let mut start = StartWorkflowExecutionRequest {
+            request_id: "action".into(),
+            completion_callbacks: vec![temporal_chasm::nexus::generate_callback(
+                stored.serialize(),
+                "action",
+                true,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(registered(&start, &root).unwrap(), stored);
+        let mut replaced = root.clone();
+        replaced.key.run_id = "other".into();
+        assert!(registered(&start, &replaced).is_err());
+        start.request_id = "other".into();
+        assert!(registered(&start, &root).is_err());
+    }
 }

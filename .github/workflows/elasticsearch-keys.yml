@@ -42,11 +42,11 @@ jobs:
       - name: Format focused sources and prepare comparison
         run: |
           mkdir results
-          gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node,history,list,manager,frontend,dual,queue_errors,redrive,merge_gate}.go.inc
+          gofmt -w evals/visibility/{bulk,acks,lifecycle,http,outage,node,history,list,manager,frontend,dual,queue_errors,redrive,merge_gate}.go.inc
           cd rust
           rustfmt --edition 2024 --config skip_children=true crates/temporal-persistence-visibility/src/{factory,lib}.rs crates/temporal-server/src/services/matching.rs crates/temporal-server/src/startup/cluster.rs
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-persistence-visibility/src/{dual,elasticsearch/{http,list,store}}.rs crates/temporal-persistence-visibility-manager/src/lib.rs crates/temporal-common/src/headers/scope.rs crates/temporal-frontend/src/{chain,operator,operator/restore,operator/search_attributes,workflow_handler}.rs crates/temporal-server/src/services/frontend.rs
-          rustfmt --edition 2024 evals/elasticsearch_{queue_errors,dual,bulk,acks,lifecycle,http,node,history,list,frontend,postgres,service}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-persistence-visibility/src/{dual,elasticsearch/{http,list,processor,store}}.rs crates/temporal-persistence-visibility-manager/src/lib.rs crates/temporal-common/src/headers/scope.rs crates/temporal-frontend/src/{chain,operator,operator/restore,operator/search_attributes,workflow_handler}.rs crates/temporal-server/src/services/frontend.rs
+          rustfmt --edition 2024 evals/elasticsearch_{queue_errors,dual,bulk,acks,lifecycle,http,outage,node,history,list,frontend,postgres,service}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/queues/error.rs crates/temporal-server/src/services/history{.rs,/background.rs,/preallocated_search_attributes.rs} crates/temporal-server/src/services/frontend/workflows.rs
           git diff -- . ../evals > ../results/format.patch
       - name: Capture typed dual write errors in both completion orders
@@ -63,8 +63,8 @@ jobs:
         run: |
           dir=crates/temporal-persistence-visibility/examples
           mkdir -p "$dir"
-          cp evals/elasticsearch_{http,node,list}.rs "$dir/"
-          cargo build --locked -p temporal-persistence-visibility --example elasticsearch_http --example elasticsearch_node --example elasticsearch_list
+          cp evals/elasticsearch_{http,outage,node,list}.rs "$dir/"
+          cargo build --locked -p temporal-persistence-visibility --example elasticsearch_http --example elasticsearch_outage --example elasticsearch_node --example elasticsearch_list
       - name: Capture pinned Go processor requests
         working-directory: go
         run: |
@@ -73,10 +73,15 @@ jobs:
           cp ../evals/visibility/acks.go.inc "$pkg/acks_eval_test.go"
           cp ../evals/visibility/lifecycle.go.inc "$pkg/lifecycle_eval_test.go"
           cp ../evals/visibility/http.go.inc "$pkg/http_eval_test.go"
+          cp ../evals/visibility/outage.go.inc "$pkg/outage_eval_test.go"
+          export RUST_OUTAGE_EVAL="$GITHUB_WORKSPACE/rust/target/debug/examples/elasticsearch_outage"
           export RUST_HTTP_EVAL="$GITHUB_WORKSPACE/rust/target/debug/examples/elasticsearch_http"
           export LIFECYCLE_OUTPUT="$GITHUB_WORKSPACE/results/go-lifecycle.txt"
           export ACK_INPUT="$GITHUB_WORKSPACE/evals/visibility/acks.json" ACK_OUTPUT="$GITHUB_WORKSPACE/results/go-acks.txt"
           BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -timeout 180s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^Test(ESVisibilitySuite|ElasticsearchProcessorSuite|VisibilityLifecycle|VisibilityHTTP)$/^Test(Bulk|Ack)Parity$' "./$pkg"
+          # Its subtests have other names than those of the suites above.
+          set -o pipefail
+          go test -timeout 240s -parallel 8 -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestVisibilityOutage$' "./$pkg" | tee ../results/outage.log
           test -s ../results/go.jsonl
       - name: Construct Rust bulk requests
         if: success() || failure()
@@ -154,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [inflight, registration, public, bootstrap]
+        group: [inflight, registration, public, bootstrap, closed, connections, tombstone, refused-400, refused-413, count, bytes]
     name: transitions (${{ matrix.group }})
     services:
       postgres:

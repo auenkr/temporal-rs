@@ -1,5 +1,6 @@
 //! One irreversible dispatch decision per isolated History fixture.
 mod history;
+pub(super) use history::{Proof, adopt, reconcile, reject_unmatched};
 pub(crate) mod owner;
 mod postgres;
 use super::*;
@@ -12,6 +13,9 @@ use temporal_proto::temporal::api::enums::v1::{TaskQueueKind, WorkflowIdConflict
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 
 pub(super) const PREFIX: &str = "chain-reverse-retry-grant-";
+/// Starts whose earlier owner may have created the target. They are resolved
+/// from history, without a grant and without another start call.
+pub(super) const RECONCILE_PREFIX: &str = "chain-reverse-retry-closed-";
 
 #[derive(Clone, PartialEq, Message)]
 struct Grant {
@@ -44,6 +48,12 @@ pub(super) fn committed_fixture() -> bool {
     postgres::enabled() && std::env::var("EVALS_CLAIM_COMMITTED").as_deref() == Ok("1")
 }
 
+pub(super) fn adopting() -> bool {
+    committed_fixture()
+        && std::env::var("EVALS_OWNER_MTLS").as_deref() == Ok("1")
+        && std::env::var("EVALS_ADOPT_GO_TARGET").as_deref() == Ok("1")
+}
+
 pub(super) async fn stale_source_version() -> Result<i64> {
     let issued = if postgres::enabled() {
         postgres::load("claimed").await?
@@ -70,10 +80,10 @@ impl WorkflowApi {
         &self,
         key: &WorkflowKey,
         mut request: StartWorkflowExecutionRequest,
-        source_version: i64,
+        (source_version, source_range): (i64, i64),
         transfer_id: i64,
         transfer: &crate::tasks::Chasm,
-        source_range: i64,
+        existing: Option<&str>,
     ) -> Result<()> {
         if !key.workflow_id.starts_with(PREFIX)
             || !temporal_chasm::scheduler::isolated_target(&request)
@@ -97,7 +107,9 @@ impl WorkflowApi {
             source_version,
             transfer_id,
             transfer_info: transfer.info.encode_to_vec(),
-            target_run: uuid::Uuid::new_v4().to_string(),
+            target_run: existing
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         };
         if recovering() {
             let issued = if sql {
@@ -105,6 +117,9 @@ impl WorkflowApi {
             } else {
                 read("issued")?
             };
+            if existing.is_some_and(|run| run != issued.target_run) {
+                return Err(Error::invalid_argument("replaced scheduler target"));
+            }
             grant.target_run.clone_from(&issued.target_run);
             // A generator wake may advance the row without superseding the
             // live transfer. Keep the issuance version as a lower bound.
@@ -161,6 +176,9 @@ impl WorkflowApi {
 
 // Reserve a single recovery of the same run, without replacing the claim.
 pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<String> {
+    if adopting() {
+        return Err(Error::invalid_argument("scheduler grant mismatch"));
+    }
     if postgres::enabled() {
         return postgres::claim(input).await;
     }
@@ -197,6 +215,15 @@ pub(super) async fn verify_claim(
     request: &str,
     run: &str,
 ) -> Result<()> {
+    if adopting() && std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
+        let grant = postgres::load("issued").await?;
+        if grant.target_run != run || grant.decision.as_ref() != Some(input) {
+            return Err(Error::invalid_argument("scheduler grant mismatch"));
+        }
+        postgres::claim(input).await?;
+        eprintln!("scheduler grant adopted {request} {run}");
+        std::future::pending::<()>().await;
+    }
     if committed_fixture() && recovering() {
         let grant = postgres::load("rearmed").await?;
         if grant.target_run != run || grant.decision.as_ref() != Some(input) {

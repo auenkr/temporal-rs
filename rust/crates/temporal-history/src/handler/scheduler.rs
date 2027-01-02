@@ -208,7 +208,7 @@ impl SchedulerService for HistoryHandler {
             && f.schedule_id.starts_with("chain-buffer-")
             && *patch
                 == (SchedulePatch {
-                    trigger_immediately: Some(trigger.clone()),
+                    trigger_immediately: Some(*trigger),
                     ..Default::default()
                 }) {
             Operation::Trigger(&f.request_id, trigger.overlap_policy)

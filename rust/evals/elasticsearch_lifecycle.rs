@@ -10,7 +10,7 @@ use std::{
 };
 use temporal_persistence::PersistenceError;
 use temporal_persistence_visibility::elasticsearch::{
-    BulkProcessor, BulkRequest, BulkResponse, BulkTransport, ProcessorConfig,
+    BulkFailure, BulkProcessor, BulkRequest, BulkResponse, BulkTransport, ProcessorConfig,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -22,7 +22,7 @@ struct Fixture {
 
 #[async_trait]
 impl BulkTransport for Fixture {
-    async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
+    async fn submit(&self, batch: &[BulkRequest]) -> Result<BulkResponse, BulkFailure> {
         let ids = batch.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
         self.calls.send(ids.join(",")).unwrap();
         if ids == ["late"] {
@@ -39,7 +39,7 @@ impl BulkTransport for Fixture {
                 json!({"delete":{"_id":id,"status":status}})
             })
             .collect::<Vec<_>>();
-        Some(serde_json::from_value(json!({"items":items})).unwrap())
+        Ok(serde_json::from_value(json!({"items":items})).unwrap())
     }
 }
 

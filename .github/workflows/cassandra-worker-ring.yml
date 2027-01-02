@@ -2,8 +2,6 @@ name: Cassandra ring, lost replies, Worker and namespace deletion
 
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/cassandra-namespace-deletion]
 
 permissions:
   contents: read

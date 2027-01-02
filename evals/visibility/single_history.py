@@ -36,6 +36,23 @@ class Hold:
         self.rejected = []
 
 
+class Cut:
+    """Closes the connections of the bulk requests to one store until it is restored.
+
+    The store never sees them, or applies them if `deliver` is set and only the response is lost.
+    With a `status` they are answered instead. `match` selects them by their actions, by default all."""
+    def __init__(self, deliver=False, status=None, match=lambda actions: True):
+        self.deliver = deliver
+        self.status = status
+        self.match = match
+        self.count = 0
+        # The actions and the plain size of each of them.
+        self.bulks = []
+        self.restored = threading.Event()
+        # A request that would have been cut reached the store.
+        self.passed = threading.Event()
+
+
 def bulk_actions(body):
     """The operation and target of every action in a bulk request."""
     actions = []
@@ -84,7 +101,28 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
         hold = (route or {}).get('holds', {}).get(port) if operation == '_bulk' else None
-        if hold:
+        matched = False
+        if isinstance(hold, Cut):
+            plain = gzip.decompress(body) if self.headers.get('Content-Encoding') == 'gzip' else body
+            actions = bulk_actions(plain)
+            matched = hold.match(actions)
+        cut = matched and not hold.restored.is_set()
+        if cut:
+            hold.bulks.append((actions, len(plain)))
+            hold.count += 1
+            if hold.status:
+                payload = json.dumps({'error': {'type': 'fixture', 'reason': 'by the fixture'}, 'status': hold.status}).encode()
+                self.send_response(hold.status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('X-Elastic-Product', 'Elasticsearch')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if not hold.deliver:
+                self.close_connection = True
+                return
+        if isinstance(hold, Hold):
             # Shorter than the 30 s that both servers wait for an acknowledgement.
             late = hold.released.is_set()
             hold.arrived.set()
@@ -132,6 +170,9 @@ class Recorder(http.server.BaseHTTPRequestHandler):
                 for op in json.loads(decoded)['items']:
                     item = next(iter(op.values()))
                     items.append((item['_id'], item['status'], item.get('error', {}).get('type')))
+            if cut:
+                self.close_connection = True
+                return
             self.send_response(res.status)
             for name, value in res.getheaders():
                 if name.lower() not in omit:
@@ -139,6 +180,8 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+            if matched:
+                hold.passed.set()
         finally:
             conn.close()
 
