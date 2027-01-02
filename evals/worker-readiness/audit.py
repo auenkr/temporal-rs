@@ -140,6 +140,36 @@ for row in rows("worker-go"):
 assert not rules and len(names) == 28 and len(slots) == 53
 write("worker", "priority family kind admission wire_name go_call go_name rust_name rust_binding historical_note limit expression", slots)
 
+# A single RegisterActivity(struct) conceals the legacy ramp handler. Expand
+# both deployment receivers and keep incompatible fixture registries distinct.
+deployment = worker / "deployment/workflow"
+routes = {
+    "activities": ("routing / deletion", "RegisterWorkerInVersion SyncWorkerDeploymentVersion DeleteWorkerDeploymentVersion DeleteWorkerControllerInstance"),
+    "propagation": ("routing", "SyncDeploymentVersionUserData SyncDeploymentVersionUserDataFromWorkerDeployment CheckWorkerDeploymentUserDataPropagation CheckUnversionedRampUserDataPropagation"),
+    "reads": ("discovery", "DescribeVersionFromWorkerDeployment IsVersionMissingTaskQueues"),
+    "pollers": ("deletion", "CheckIfTaskQueuesHavePollers"),
+    "creation": ("version start", "StartWorkerDeploymentVersionWorkflow"),
+    "version/compute": ("controller query", "DescribeWorkerControllerInstanceStatus"),
+    "provision": ("provision / SDK scaling", "UpdateWorkerControllerInstance UpdateWorkerControllerInstanceFromDeployment DeleteWorkerControllerInstanceFromDeployment"),
+    "legacy_ramp": ("legacy-ramp-eval", "SyncUnversionedRamp"),
+}
+sites = {name: (scope, deployment / (file + ".rs"))
+         for file, (scope, methods) in routes.items() for name in methods.split()}
+sites["GetVersionDrainageStatus"] = ("deletion", worker / "components/deployment.rs")
+sites["StartWorkerDeploymentWorkflow"] = ("mock start", worker / "components/deployment.rs")
+methods = []
+for path in sorted(Path("go/service/worker/workerdeployment").glob("*.go")):
+    if path.name.endswith("_test.go"):
+        continue
+    for i, line in enumerate(path.read_text().splitlines(), 1):
+        match = re.match(r"func \(\w+ \*(VersionActivities|Activities)\) ([A-Z]\w*)\(", line)
+        if match:
+            receiver, name = match.groups()
+            scope, rust = sites.pop(name)
+            methods.append((receiver, name, f"{path}:{i}", "eval-only", scope, ref(rust, '"' + name + '"')))
+assert not sites and len(methods) == 19
+write("deployment", "receiver activity go_method admission provider rust_name", methods)
+
 services = server / "services"
 implemented = (services / "mod.rs").read_text().split("pub const IMPLEMENTED:", 1)[1].split("];", 1)[0]
 enabled = set(re.findall(r"ServiceName::(\w+)", implemented))
