@@ -14,6 +14,8 @@ use temporal_proto::temporal::api::workflowservice::v1::{
     self as public, workflow_service_server::WorkflowService,
 };
 use temporal_proto::temporal::server::api::schedule::v1::BufferedStart;
+#[cfg(feature = "eval-scheduler-chain")]
+use temporal_proto::temporal::server::api::schedule::v1::CompletedResult;
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelRequest, DescribeScheduleResponse, SchedulerMigrationState,
 };
@@ -21,7 +23,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 // History stdout and stderr share a file. Format the entire marker, including
 // its newline, before writing so a shard log cannot split its arguments.
 #[cfg(feature = "eval-scheduler-chain")]
-fn write_marker(mut output: impl std::io::Write, args: std::fmt::Arguments<'_>) {
+pub(super) fn write_marker(mut output: impl std::io::Write, args: std::fmt::Arguments<'_>) {
     let line = format!("{args}\n");
     output.write_all(line.as_bytes()).expect("scheduler marker");
 }
@@ -628,7 +630,11 @@ impl WorkflowApi {
         queued: &crate::tasks::Chasm,
         request: &public::StartWorkflowExecutionRequest,
         attempt: i64,
-    ) -> Result<(i64, Option<public::StartWorkflowExecutionRequest>)> {
+    ) -> Result<(
+        i64,
+        Option<public::StartWorkflowExecutionRequest>,
+        Option<CompletedResult>,
+    )> {
         let mut lookup = WorkflowKeyRequest {
             namespace_id: key.namespace_id.clone(),
             workflow_id: key.workflow_id.clone(),
@@ -647,6 +653,13 @@ impl WorkflowApi {
             version,
         )?;
         super::child::require_active(&state, shard.as_ref())?;
+        // A result can be stored before the run ID is known.
+        let completed = state
+            .scheduler_invoker_state()?
+            .buffered_starts
+            .iter()
+            .find(|start| start.request_id == request.request_id)
+            .and_then(|start| start.completed);
         let bound = state
             .resolve_scheduler_transfer(&shard.services().metrics)?
             .and_then(|transfer| transfer.bind(key, queued, request));
@@ -656,9 +669,9 @@ impl WorkflowApi {
         if current.run_id != key.run_id
             || (bound.is_some() && state.scheduler_attempt(&request.request_id)?.number != attempt)
         {
-            return Ok((version, None));
+            return Ok((version, None, completed));
         }
-        Ok((version, bound))
+        Ok((version, bound, completed))
     }
 
     // An earlier owner may have created this target and lost the response. Its
@@ -670,14 +683,16 @@ impl WorkflowApi {
         shard: &Arc<dyn ShardContext>,
         key: &WorkflowKey,
         queued: &crate::tasks::Chasm,
+        transfer: i64,
         request: &public::StartWorkflowExecutionRequest,
         attempt: i64,
     ) -> Result<(BufferedStart, super::scheduler_grant::Proof)> {
-        use super::scheduler_grant::{reconcile, reject_unmatched};
+        use super::scheduler_grant::{handoff, reconcile, reject_unmatched};
         if !temporal_chasm::scheduler::isolated_target(request) {
             return Err(Error::NotPorted("tracked start outside scheduler fixture"));
         }
-        let (_, bound) = self
+        let range = shard.range_id();
+        let (version, bound, completed) = self
             .persisted_scheduler_start(shard, key, queued, request, attempt)
             .await?;
         let mut bound =
@@ -688,8 +703,41 @@ impl WorkflowApi {
             .as_mut()
             .ok_or_else(|| Error::invalid_argument("missing scheduler queue"))?
             .kind = temporal_proto::temporal::api::enums::v1::TaskQueueKind::Normal as i32;
-        let proof = match reconcile(shard.as_ref(), &key.namespace_id, &bound).await {
-            Ok(proof) => proof,
+        // Opt-in. Without it a refusal leaves no record.
+        let source = handoff::enabled().then(|| handoff::Source {
+            shard: shard.as_ref(),
+            key,
+            range,
+            version,
+            generation: handoff::generation(queued, transfer),
+            request: &bound,
+            completed: completed.as_ref(),
+        });
+        let result = match reconcile(shard.as_ref(), &key.namespace_id, &bound).await {
+            Ok(proof) if source.is_some() && !proof.agrees(completed.as_ref()) => Err(
+                Error::unavailable("scheduler result disagrees with target history"),
+            ),
+            result => result,
+        };
+        let proof = match result {
+            Ok(proof) => {
+                let cases =
+                    reject_unmatched(shard.as_ref(), &key.namespace_id, &bound, true).await?;
+                if let Some(source) = &source {
+                    source.prove(&proof.run_id).await?;
+                }
+                scheduler_marker!(
+                    "scheduler reconcile proven {} {} {} {cases}",
+                    request.request_id,
+                    proof.run_id,
+                    if proof.completion.is_some() {
+                        "closed"
+                    } else {
+                        "open"
+                    }
+                );
+                proof
+            }
             Err(err) => {
                 let reason = match &err {
                     Error::Persistence(PersistenceError::NotFound(_)) => "missing",
@@ -704,22 +752,15 @@ impl WorkflowApi {
                     "scheduler reconcile refused {} {reason} {attempt}",
                     request.request_id
                 );
-                return Err(Error::unavailable(format!(
-                    "scheduler target is {reason}: {err}"
-                )));
+                let evidence = match &source {
+                    Some(source) => source.refuse(reason).await?,
+                    None => None,
+                };
+                evidence.ok_or_else(|| {
+                    Error::unavailable(format!("scheduler target is {reason}: {err}"))
+                })?
             }
         };
-        let cases = reject_unmatched(shard.as_ref(), &key.namespace_id, &bound, true).await?;
-        scheduler_marker!(
-            "scheduler reconcile proven {} {} {} {cases}",
-            request.request_id,
-            proof.run_id,
-            if proof.completion.is_some() {
-                "closed"
-            } else {
-                "open"
-            }
-        );
         let started = BufferedStart {
             request_id: request.request_id.clone(),
             workflow_id: request.workflow_id.clone(),
@@ -728,6 +769,52 @@ impl WorkflowApi {
             ..Default::default()
         };
         Ok((started, proof))
+    }
+
+    /// Whether a planned handoff of this schedule to Go is safe, as the run,
+    /// range and record version it was checked at. The caller has to compare
+    /// them again after this process has stopped.
+    #[cfg(feature = "eval-scheduler-chain")]
+    pub(crate) async fn scheduler_handoff(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> Result<std::result::Result<String, String>> {
+        use super::scheduler_grant::{RECONCILE_PREFIX, handoff};
+        validate_namespace(namespace)?;
+        if !id.starts_with(RECONCILE_PREFIX) {
+            return Err(Error::invalid_argument("unexpected scheduler handoff"));
+        }
+        let shard = self.shard()?;
+        shard.assert_ownership().await?;
+        let range = shard.range_id();
+        let mut lookup = WorkflowKeyRequest {
+            namespace_id: namespace.into(),
+            workflow_id: id.into(),
+            run_id: String::new(),
+            archetype_id: archetype(),
+            shard_id: shard.shard_id(),
+        };
+        lookup.run_id = shard.get_current_execution(lookup.clone()).await?.run_id;
+        let key = WorkflowKey::new(namespace, id, &lookup.run_id);
+        let entry = shard.services().namespaces.by_id(namespace).await?;
+        let record = shard.get_workflow_execution(lookup).await?;
+        let version = record.db_record_version;
+        let state = MutableState::from_record(
+            shard.clone(),
+            (self.settings)(namespace),
+            entry,
+            record.state,
+            version,
+        )?;
+        super::child::require_active(&state, shard.as_ref())?;
+        let starts = &state.scheduler_invoker_state()?.buffered_starts;
+        let blocked = handoff::blocked(&key, shard.shard_id(), range, version, starts).await?;
+        shard.assert_ownership().await?;
+        Ok(match blocked {
+            Some(reason) => Err(reason),
+            None => Ok(format!("{} {range} {version}", key.run_id)),
+        })
     }
 
     #[cfg(feature = "eval-scheduler-chain")]
@@ -776,7 +863,7 @@ impl WorkflowApi {
         });
         let result = if let Some(attempt) = reconciling {
             let (started, proven) = self
-                .reconcile_scheduler_start(shard, key, c, &request, attempt.number)
+                .reconcile_scheduler_start(shard, key, c, task.task_id, &request, attempt.number)
                 .await?;
             proof = Some(proven);
             started
@@ -789,7 +876,7 @@ impl WorkflowApi {
             let started = if let Some(attempt) = retry {
                 let number = attempt.number;
                 let source_range = shard.range_id();
-                let (version, bound) = self
+                let (version, bound, _) = self
                     .persisted_scheduler_start(shard, key, c, &request, number)
                     .await?;
                 let Some(mut bound) = bound else {
@@ -973,7 +1060,7 @@ impl WorkflowApi {
                             )
                             .await?
                             .release()?;
-                        let (next, stale) = self
+                        let (next, stale, _) = self
                             .persisted_scheduler_start(shard, key, c, &request, number)
                             .await?;
                         if next <= version || stale.is_some() {

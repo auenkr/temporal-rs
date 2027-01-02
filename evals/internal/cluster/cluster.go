@@ -76,6 +76,10 @@ type process struct {
 }
 
 type Cluster struct {
+	// ReconcileSchedulerHandoff makes Rust History keep a durable record of
+	// starts that an earlier owner may have sent.
+	ReconcileSchedulerHandoff bool
+
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply      bool
 	LoseStartResponse       bool
@@ -257,13 +261,19 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.SchedulerQueueProbe != "" && os.Getenv("EVALS_SCENARIO") == "scheduler_predispatch" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_QUEUE="+c.SchedulerQueueProbe)
 	}
+	if service == "history" && impl == Rust && c.ReconcileSchedulerHandoff {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" {
+			return fmt.Errorf("scheduler reconciliation requires a clean Actions candidate")
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_RECONCILE=1")
+	}
 	if service == "history" && c.HoldSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_HOLD_SCHEDULER_REPLY="+logPath+".release")
 	}
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
-	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.LoseStartResponse && (scenario == "scheduler_transfer_retry" || scenario == "scheduler_transfer_limit" || scenario == "scheduler_closed_target") {
+	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.LoseStartResponse && (scenario == "scheduler_transfer_retry" || scenario == "scheduler_transfer_limit" || scenario == "scheduler_closed_target" || scenario == "scheduler_handoff_ready") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_LOSE_START_RESPONSE=1")
 	}
 	cmd.Env = append(append([]string{}, cmd.Env...), c.cfg.ServiceEnv[service]...)

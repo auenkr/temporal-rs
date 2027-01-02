@@ -60,7 +60,12 @@ func schedulerScenario(original, name string) Scenario {
 			}, &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)}, &schedulespb.InternalState{Namespace: env.Namespace, NamespaceId: namespaceID, ScheduleId: id, LastProcessedTime: timestamppb.New(now)}, nil, nil, now)
 		}
 		run := func(owner string, check func(schedulerpb.SchedulerServiceClient) error) error {
-			if name == "scheduler_timer_terminate_restart" && env.Cluster.PIDs()["history"] == 0 {
+			if (name == "scheduler_handoff_ready" || name == "scheduler_closed_target") && env.Cluster.PIDs()["history"] == 0 {
+				// The scenario stopped the previous owner itself.
+				if err := env.Cluster.StartStoppedHistory(ctx, owner); err != nil {
+					return err
+				}
+			} else if name == "scheduler_timer_terminate_restart" && env.Cluster.PIDs()["history"] == 0 {
 				if err := env.Cluster.RecoverHistory(ctx, owner); err != nil {
 					return err
 				}
@@ -261,6 +266,12 @@ func schedulerScenario(original, name string) Scenario {
 		if name == "scheduler_closed_target" {
 			interval = 5 * time.Second
 			return checkClosedTargets(ctx, env, original, run, func(kind string) *schedulerpb.CreateFromMigrationStateRequest {
+				return migrate(crossShardScheduleID(namespaceID, "chain-reverse-retry-closed-"+kind+"-", interval))
+			})
+		}
+		if name == "scheduler_handoff_ready" {
+			interval = 5 * time.Second
+			return checkHandoffReady(ctx, env, original, run, func(kind string) *schedulerpb.CreateFromMigrationStateRequest {
 				return migrate(crossShardScheduleID(namespaceID, "chain-reverse-retry-closed-"+kind+"-", interval))
 			})
 		}
