@@ -1,0 +1,88 @@
+# Batch 20 integration queue
+
+Status on 2027-01-02: queued, not integrated. Nothing here has been compiled or
+tested as a combination. Batch 19 is frozen separately at
+`58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386`. Main is
+`5e5ea49fb3b8c963f22f9fffcfe6baee5c077484`.
+
+## Sources
+
+Take one delta per row. Each tip contains the earlier tips named in its row, so
+do not apply those again. Commits after the tested one change only notes or
+formatting.
+
+| Source | Base | Tip | Tested at | Run |
+|---|---|---|---|---|
+| Replication retries, contains da4209919 and 51e15683c | 5e5ea49fb | 9939759bc1364a74eb7ab240870f58f55ff270fa | c262263f5 | 53261392996 |
+| Nexus endpoint fallback and callbacks, contains a0224fe8c | 5e5ea49fb | 70177dbc361f32562c5b5fff454fad6e00cfc61c | 4b4ef098d | 53262146520 |
+| Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
+| History rebuild | 5e5ea49fb | 52594c3d9af5e5c83aa77f7e8257585e9e3049b9 | 9532704e4 | 53257879337 |
+| Worker registration and parent close, contains ba63d0b2b and 6029d87b7 | 5e5ea49fb | 9e418d0628fbe6a5cf7a56f656701f2847d60179 | 65e79148c | 53264764637 |
+| Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
+
+A trial merge of all six on the batch 19 candidate has one conflict: the push
+filter in `elasticsearch-keys.yml`. Keep the `branches` line of main and take
+everything else from the source. `services/history/background.rs` is changed by
+both the Nexus and the Elasticsearch source, in separate places.
+
+## Elasticsearch protection
+
+The source branch left main at 52050a59d, so use 5ea5b7447 as the base. Its
+content up to there is already on main, including the shared first startup of
+3228c4511. The delta 5ea5b7447..3150980c1 holds the first protection (up to
+cc0ba8899) and the follow-up (cc0ba8899..3150980c1), and no startup file. Never
+take the first part alone: it dropped delayed writes of workflows that exist.
+In the `count` outage all 1,006 new workflows then needed a refresh.
+
+### Where Rust differs from Go on purpose
+
+Go lets a delayed bulk write bring back a deleted visibility record once
+Elasticsearch has forgotten the deletion (`index.gc_deletes`, 60 s by default).
+Rust sends a write that was confirmed more than 30 s ago only if its document
+still exists, or if History proves that the exact run exists and that the shard
+has not changed owner since. Otherwise it drops the write. The workflow and its
+history are not affected in either language. Comparisons assert each language's
+behavior separately, so these cases are not parity results.
+
+### What still needs a refresh
+
+- Rust writes that a full bulk worker had not taken when the mode changed from
+  `dual` to `off`: 5 or 6 of 1,006 in `count`, 6 or 7 of 41 in `bytes`. Go
+  needed none, but its tasks stay blocked and its History does not stop.
+- A run that the store never had, if the shard moved or was loaded again, or if
+  the process stopped after the task had ended.
+- A write that the store refuses on its own with 400 or 413, if the mode then
+  excludes that store.
+- To refresh, use `tdbg workflow refresh-tasks` (History `RefreshWorkflowTasks`)
+  while in `dual`. If it returns NotFound, the
+  workflow is gone: remove the record with admin `DeleteWorkflowExecution`.
+
+While a Go History can still run, raise `index.gc_deletes` above the longest
+expected outage. Rust does not remove records that Go has already brought back.
+Multi-node clusters with lagging replicas are not tested. See
+[elasticsearch-keys.md](elasticsearch-keys.md), which the source updates.
+
+## Checks for the combined candidate
+
+- `history-raw-terminal` with the unequal readiness case of the replication
+  source, and its Go control
+- `history-direct-reapply` with `delivery-backoff` and with `delivery-recreate`
+- `s3-direct-restart`: nested, reset (sibling control) and restart. Push trigger
+  only, so it needs a pinned driver
+- `history-time` by default and with `rebuild=true`
+- `worker-readiness`, `worker-parent-composition` and `worker-parent-sequential`.
+  Not on main, so they need pinned drivers
+- `elasticsearch-keys`: all 21 jobs, including `reuse`, `bounded`, `unseen` and
+  `partial`
+- `history-readiness` by default and with `offline_stamps=true`. The source ran
+  the default at 99750c1c4, before its last formatting and fixture changes
+- Preflight, full CI and all ignored tests, including the new
+  `legacy_ramp::tests::compare_go_ramp`
+
+## Known fixture weakness
+
+A pinned Go server that restarts within 20 s of its peers stopping still finds
+them in the membership table. Its first join then fails. Go retries only within
+one minute, so a first join longer than that ends the process. This failed two
+batch 19 jobs before any check of the candidate (66 s and 77 s, against 32 to
+42 s in passing runs). Wait until the stopped peers expire before restarting.
