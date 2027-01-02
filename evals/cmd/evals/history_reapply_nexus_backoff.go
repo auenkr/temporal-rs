@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
 	server "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
@@ -39,6 +40,17 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 		if err := active.swap(ctx, frontend, "nexus-frontend"); err != nil {
 			return err
 		}
+	}
+	// Frontend can be ready while its channel to the old Matching process
+	// is still reconnecting. Probe a private queue before the first mutation.
+	probe := smokeStartRequest(worker)
+	if err := awaitRestoreFor(ctx, 30*time.Second, "Nexus Matching ready via Frontend", func(call context.Context) error {
+		_, err := active.workflow.DescribeTaskQueue(call, &wf.DescribeTaskQueueRequest{
+			Namespace: worker, TaskQueue: probe.TaskQueue, TaskQueueType: enums.TASK_QUEUE_TYPE_NEXUS,
+		})
+		return err
+	}); err != nil {
+		return err
 	}
 	for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
 		if _, err := verifyBinary(active.frontend.Process.Pid, frontend); err != nil {
