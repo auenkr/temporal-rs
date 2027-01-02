@@ -854,3 +854,82 @@ synthetic or PostgreSQL-backed fixtures. This does not cover live MySQL
 resets or multi-cluster ownership moves. Timer checks are point observations,
 not a durable fence. Keep ownership and storage quiescent through handoff.
 Stock Go does not enforce the preflight. No real AWS resources are used.
+
+## Public reset siblings before planned archival handoff
+
+[Reset job 164924451036](https://github.com/auenkr/temporal-rs/actions/runs/53256168559/job/164924451036)
+passed at `8e71f16b7665a8ef98ca45f6c13bf168ca832a4d` with pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Go → Go, Go → Rust
+and Rust → Go ran on MySQL 8.4 and PostgreSQL 17.5. Each case uses new
+databases, a random local namespace, a private queue with one explicit
+base workflow task poll, and loopback fake S3. Matching and Worker stay Go.
+
+Complete the first workflow task at event 4. Signal and terminate the base.
+Twice call ResetWorkflowExecution on that same base UUID at event 4 with
+reapplication disabled, unique request IDs and separate reasons. Signal and
+terminate each fork before the next operation. The first three events match
+the base. Event 4 on each fork is a reset failure naming the base and new
+run. Each of the three runs has four distinct large signals, ten events and
+three objects. Start a separate live successor using the same workflow ID.
+On this shard all three category 5 tasks coexist. Filter by exact run before
+decoding and validating the task, since a shard join alone can pick a sibling.
+
+The fake denies object publication until the resets and reuse finish, stores
+each final PUT but denies its acknowledgement and subsequent final HEADs.
+Stop History gracefully. Compare all headers and events to exact SkipArchival
+reads. The Rust --live comparison refuses a missing middle key and the other
+sibling's middle body, then verifies three runs and nine parts on a fresh
+pass. Faults affect responses only. Check unchanged execution versions, task
+bytes, current successor and absence of delete-history timers on refusal.
+
+After handoff, keep denying the last sibling's final HEAD until SQL deletion
+and SkipArchival NotFound for the base and first fork. Require the pending
+sibling's full live history and task to survive before allowing it to finish.
+Only nine PUTs occurred per case. Both Frontends read all three archives and
+the live successor. Each resumed both raw version-zero cursor boundaries from
+the other reader for each archive, 72 transfers over six cases.
+
+No Rust service change was needed. This covers terminated one-level siblings
+in disposable local namespaces. It does not exercise concurrent reset and
+retention, scanner cleanup, real AWS, or a durable ownership fence. Keep
+writers quiescent during preflight. Stock Go does not enforce the result.
+
+[Full run 53257118986](https://github.com/auenkr/temporal-rs/actions/runs/53257118986)
+passed both the reset and existing restart suites at
+`2036cecaa88152c174ef69a7c248557726973039`. The strengthened reset checks
+decode the persisted current version-history token for each exact execution
+with History stopped. In all six cases the base tree UUID was the base run
+UUID. Both distinct leaf branch IDs referenced the root branch over [1,4).
+All four signals on each branch matched its own label in order.
+
+## Public reset of a reset before archival
+
+[Actions nested job 164940507726](https://github.com/auenkr/temporal-rs/actions/runs/53261233246/job/164940507726)
+passed at `5a3b255ebb1f0430f05d449b2e6578b1ef7cb5a6` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. The nested job adds
+ARCHIVE_NESTED=true to the public reset fixture. The sibling job remains
+independent. Both ran Go → Go, Go → Rust and Rust → Go on MySQL 8.4 and
+PostgreSQL 17.5 with separate disposable database pairs.
+
+Reset the terminated base at completed task event 4. On the resulting run,
+poll its private queue once, check the exact new run and started event 6,
+then complete the task at event 7 before signaling and terminating. Reset
+that closed run explicitly at event 7. Reusing event 4 would skip the
+intermediate branch. The descendant token referenced root [1,4) and parent
+[4,7) on both stores. Event 7 is a reset failure naming the parent and
+child. The six inherited events matched the parent by protobuf equality.
+
+The base, parent and descendant had 10, 13 and 13 events respectively.
+All resets and ID reuse preceded publication. With History stopped, Rust
+refused an omitted parent part and the parent's middle body served for the
+descendant, then verified all nine parts. No object mutation was required.
+The replacement removed the first two executions while the fake held back
+the descendant's final HEAD. Its exact live history, pending task and
+successor remained intact. After release, sequential Go → Rust → Go
+Frontends read the three exact archives and live successor and exchanged
+both cursor boundaries for each archive, 72 transfers across six cases.
+
+No Rust archival change was required. This covers two reset levels, local
+version zero, terminated synthetic workflows, a single History owner at a
+time and loopback S3. It provides no concurrent reset or cleanup coverage,
+atomic handoff guarantee, or evidence about real AWS.
