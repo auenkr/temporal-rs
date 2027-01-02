@@ -84,20 +84,23 @@ func TestParentController(t *testing.T) {
 			w.WriteHeader(403)
 			return
 		}
-		if phase=="receipted" || phase=="closed" {
-			if updateOne(ctx,db,`UPDATE eval_parent_handoff SET acknowledgements=acknowledgements+1 WHERE epoch=$1 AND handoff=$2 AND phase IN ('receipted','closed') AND issued=1 AND receipt_run<>'' AND receipt_event>0`,epoch,handoff){
-				w.WriteHeader(http.StatusAlreadyReported);return
+		if phase == "receipted" || phase == "closed" {
+			if updateOne(ctx, db, `UPDATE eval_parent_handoff SET acknowledgements=acknowledgements+1 WHERE epoch=$1 AND handoff=$2 AND phase IN ('receipted','closed') AND issued=1 AND receipt_run<>'' AND receipt_event>0`, epoch, handoff) {
+				w.WriteHeader(http.StatusAlreadyReported)
+				return
 			}
 		}
-		g.exited = phase == "authorized" || phase=="resuming"
+		g.exited = phase == "authorized" || phase == "resuming"
 		if g.exclusive() {
 			// The first controller dies after claim commit, before a send permit
 			// can leave the process. Only the new epoch can resume this claim.
-			if phase=="authorized" && updateOne(ctx,db,`UPDATE eval_parent_handoff SET phase='claimed',claims=1 WHERE epoch=$1 AND handoff=$2 AND phase='authorized' AND next_pid=$3 AND proof<>'' AND claims=0`,epoch,handoff,g.next){
-				<-ctx.Done();return
+			if phase == "authorized" && updateOne(ctx, db, `UPDATE eval_parent_handoff SET phase='claimed',claims=1 WHERE epoch=$1 AND handoff=$2 AND phase='authorized' AND next_pid=$3 AND proof<>'' AND claims=0`, epoch, handoff, g.next) {
+				<-ctx.Done()
+				return
 			}
-			if phase=="resuming" && updateOne(ctx,db,`UPDATE eval_parent_handoff SET phase='issued',issued=1 WHERE epoch=$1 AND handoff=$2 AND phase='resuming' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=0`,epoch,handoff,g.next){
-				w.WriteHeader(http.StatusNoContent);return
+			if phase == "resuming" && updateOne(ctx, db, `UPDATE eval_parent_handoff SET phase='issued',issued=1 WHERE epoch=$1 AND handoff=$2 AND phase='resuming' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=0`, epoch, handoff, g.next) {
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
 		}
 		_, _ = db.ExecContext(ctx, `UPDATE eval_parent_handoff SET denied=denied+1 WHERE epoch=$1 AND handoff=$2`, epoch, handoff)
