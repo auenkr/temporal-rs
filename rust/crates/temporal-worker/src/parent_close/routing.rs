@@ -80,8 +80,17 @@ pub(super) async fn authorize(batch: &Batch, count: i64) -> Result<Decision, Ser
             .map_err(|_| held())?;
         match reply.status().as_u16() {
             204 => {
-                let id = reply.headers().get("X-Parent-Request-Id").and_then(|v| v.to_str().ok()).filter(|id| canonical(id)).ok_or_else(held)?;
-                match reply.headers().get("X-Parent-Attempt").and_then(|v| v.to_str().ok()) {
+                let id = reply
+                    .headers()
+                    .get("X-Parent-Request-Id")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|id| canonical(id))
+                    .ok_or_else(held)?;
+                match reply
+                    .headers()
+                    .get("X-Parent-Attempt")
+                    .and_then(|v| v.to_str().ok())
+                {
                     Some("1") => {
                         eprintln!("synthetic issued parent permit lost before send");
                         return Err(held());
@@ -89,7 +98,7 @@ pub(super) async fn authorize(batch: &Batch, count: i64) -> Result<Decision, Ser
                     Some("2") => return Ok(Decision::Send(name, id.to_owned())),
                     _ => return Err(held()),
                 }
-            },
+            }
             208 => return Ok(Decision::Committed),
             403 | 409 => tokio::time::sleep(Duration::from_millis(100)).await,
             _ => return Err(held()),

@@ -114,11 +114,16 @@ async fn send(
     let (namespace, request_id) = if remote_from.is_none() {
         match routing::authorize(&batch, count).await? {
             routing::Decision::Send(name, id) => {
-                if !keys::ENABLE_SIGNAL_WITH_START_REQUEST_ID_DEDUPLICATION.get(config).value(&name) {
-                    return Err(ServiceError::unavailable("parent signal deduplication disabled"));
+                if !keys::ENABLE_SIGNAL_WITH_START_REQUEST_ID_DEDUPLICATION
+                    .get(config)
+                    .value(&name)
+                {
+                    return Err(ServiceError::unavailable(
+                        "parent signal deduplication disabled",
+                    ));
                 }
                 (name, id)
-            },
+            }
             routing::Decision::Committed => return Ok(()),
         }
     } else {
@@ -161,7 +166,9 @@ async fn send(
     #[cfg(feature = "eval-parent-routing")]
     if remote_from.is_none() && std::env::var("PARENT_DROP_ACK").as_deref() == Ok("1") {
         eprintln!("synthetic lost parent signal acknowledgement");
-        return Err(ServiceError::unavailable("synthetic lost parent signal acknowledgement"));
+        return Err(ServiceError::unavailable(
+            "synthetic lost parent signal acknowledgement",
+        ));
     }
     Ok(())
 }

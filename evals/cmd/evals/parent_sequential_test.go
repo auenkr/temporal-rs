@@ -254,7 +254,7 @@ func TestParentSequential(t *testing.T) {
 		require.True(t, gate.grant(t, current))
 		require.False(t, gate.grant(t, current))
 		gate.beforeSend(t, ctx, cli, func() string { return probe(recovered) }, ns, id)
-		gate.retryMissing(t,ctx,cli,func()string{return probe(recovered)},ns,id)
+		gate.retryMissing(t, ctx, cli, func() string { return probe(recovered) }, ns, id)
 		require.Eventually(t, func() bool {
 			d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
 			if e != nil {
@@ -297,7 +297,7 @@ func TestParentSequential(t *testing.T) {
 		require.Len(t, after, 12)
 		require.Equal(t, gate.receiptEvent(t), after[1].EventId)
 		require.NotNil(t, after[1].GetWorkflowExecutionSignaledEventAttributes())
-		gate.checkDuplicate(t,ctx,cli,ns,proc,after)
+		gate.checkDuplicate(t, ctx, cli, ns, proc, after)
 	}
 	for _, e := range after {
 		t.Logf("TRACE processor %s", e.EventType)

@@ -27,7 +27,7 @@ func routedParent(ctx workflow.Context) ([]workflow.Execution, error) {
 
 // Snapshot loaded from the durable handoff row for each dispatch request.
 type parentGate struct {
-	requestID string
+	requestID      string
 	parent, run    string
 	expected       map[string]pcp.RequestDetail
 	previous, next int
