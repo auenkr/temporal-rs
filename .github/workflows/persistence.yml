@@ -6,7 +6,7 @@ concurrency:
   group: persistence-${{ github.ref }}
   cancel-in-progress: false
 env:
-  CANDIDATE: d4e769d99aa5374aa8aadfc0435c8f902aa2374c
+  CANDIDATE: 64980da211b6ca1f538490d802e9144ec0f61db1
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d4e769d99aa5374aa8aadfc0435c8f902aa2374c
+          ref: 64980da211b6ca1f538490d802e9144ec0f61db1
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -111,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d4e769d99aa5374aa8aadfc0435c8f902aa2374c
+          ref: 64980da211b6ca1f538490d802e9144ec0f61db1
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c

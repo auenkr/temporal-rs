@@ -333,8 +333,11 @@ func latencies(list []*rpc, owners []owner) {
 	}
 }
 
-// A start is lost if its caller stopped waiting and History later says that the
-// attempt has started.
+// A start is lost if its caller stopped waiting and History then either says that
+// the attempt has started or pushes nothing until much later. History pushes a
+// task that did not start again within moments.
+const lostAfter = 3 * time.Second
+
 func starts(list []*rpc, owners []owner) (runs []string) {
 	slow := 0
 	for i, r := range list {
@@ -350,7 +353,8 @@ func starts(list []*rpc, owners []owner) (runs []string) {
 			if next.method != r.method || next.run != r.run || next.event != r.event || next.start.Before(r.end) {
 				continue
 			}
-			if verdict = "repeated: " + next.outcome(); strings.Contains(strings.ToLower(next.message), "already started") {
+			verdict = "repeated: " + next.outcome()
+			if strings.Contains(strings.ToLower(next.message), "already started") || next.start.Sub(r.end) > lostAfter {
 				verdict = "lost"
 				runs = append(runs, r.run)
 			}

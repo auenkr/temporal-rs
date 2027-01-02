@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use tonic::metadata::MetadataMap;
 
 use super::{CallerInfo, propagate, set_principal};
+use crate::deadline;
 
 tokio::task_local! {
     static CURRENT: Arc<MetadataMap>;
@@ -85,7 +86,7 @@ pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future<Output: Send + 'static> + Send + 'static,
 {
-    tokio::spawn(CURRENT.scope(current(), future))
+    tokio::spawn(deadline::carry(CURRENT.scope(current(), future)))
 }
 
 /// Copies the current headers to a request to another service. Existing headers stay.

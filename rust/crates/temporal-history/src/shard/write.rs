@@ -1,12 +1,15 @@
 //! Writes to a shard (`context_impl.go`).
 //!
 //! A write runs in a task of its own, so that it completes and its result is handled even if the
-//! caller stops waiting. Go detaches the context of the request instead. A write that takes longer
-//! than [`WRITE_TIMEOUT`] counts as one with an unknown result. Go uses the deadline of the request
-//! here; the connection timeout of the databases is the same for both.
+//! caller stops waiting. Go detaches the context of the request instead. A caller that stops waiting
+//! before its write has the permit of the shard writes nothing, as in Go. Otherwise, for example,
+//! the start of an activity would be recorded long after Matching gave it up.
+//!
+//! A write that takes longer than [`write_limit`] counts as one with an unknown result.
 
 use std::sync::Arc;
 
+use temporal_common::deadline;
 use temporal_common::go::Duration;
 use temporal_common::headers::{caller_type, current_caller, scope};
 use temporal_common::locks::{Permit, Priority};
@@ -38,6 +41,8 @@ use crate::tasks::{Category, DeleteStage, Task, TaskKind};
 use crate::time::ZERO;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A write may take this long although its caller stops waiting earlier (`minContextTimeout`).
+const MIN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Appending more than this at once is logged.
 const HISTORY_SIZE_LOG_THRESHOLD: usize = 10 * 1024 * 1024;
@@ -144,15 +149,22 @@ async fn detached<T: Send + 'static>(
     result.unwrap_or_else(|error| Err(Error::internal(format!("write to shard: {error}"))))
 }
 
+/// The rest of the request's time, as in Go's `newDetachedContext`, or [`WRITE_TIMEOUT`] for work
+/// that has no deadline here.
+fn write_limit() -> std::time::Duration {
+    match deadline::remaining() {
+        Some(left) => left.max(MIN_WRITE_TIMEOUT.to_std()),
+        None => WRITE_TIMEOUT.to_std(),
+    }
+}
+
 async fn with_timeout<T>(
     write: impl Future<Output = PersistenceResult<T>>,
 ) -> PersistenceResult<T> {
-    let result = tokio::time::timeout(WRITE_TIMEOUT.to_std(), write).await;
+    let limit = write_limit();
+    let result = tokio::time::timeout(limit, write).await;
     result.unwrap_or_else(|_| {
-        let message = format!(
-            "write took longer than {} s",
-            WRITE_TIMEOUT.to_std().as_secs()
-        );
+        let message = format!("write took longer than {} s", limit.as_secs_f64());
         Err(PersistenceError::Timeout(message))
     })
 }
@@ -328,14 +340,15 @@ impl ShardImpl {
         mut request: CreateWorkflowExecutionRequest<Task>,
     ) -> Result<Written> {
         let shard = self.arc()?;
+        shard
+            .validate_events(&[&request.new_workflow_events])
+            .await?;
+        let info = &request.new_workflow_snapshot.execution_info;
+        let namespace = shard.namespace(&info.namespace_id).await?;
+        let workflow_id = info.workflow_id.clone();
+        let permit = shard.acquire_io().await?;
         detached(async move {
-            shard
-                .validate_events(&[&request.new_workflow_events])
-                .await?;
-            let info = &request.new_workflow_snapshot.execution_info;
-            let namespace = shard.namespace(&info.namespace_id).await?;
-            let workflow_id = info.workflow_id.clone();
-            let _permit = shard.acquire_io().await?;
+            let _permit = permit;
             let snapshot = &mut request.new_workflow_snapshot;
             let write = shard
                 .begin(&namespace, &workflow_id, &mut [&mut snapshot.tasks])
@@ -367,24 +380,24 @@ impl ShardImpl {
         mut request: UpdateWorkflowExecutionRequest<Task>,
     ) -> Result<WrittenUpdate> {
         let shard = self.arc()?;
+        if request.update_workflow_mutation.execution_state.status()
+            == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::ContinuedAsNew
+            || shard.services.config.replication_merge_successor.get()
+        {
+            link_continuation(&mut request)?;
+        }
+        shard
+            .validate_events(&[
+                &request.update_workflow_events,
+                &request.new_workflow_events,
+            ])
+            .await?;
+        let info = &request.update_workflow_mutation.execution_info;
+        let namespace = shard.namespace(&info.namespace_id).await?;
+        let workflow_id = info.workflow_id.clone();
+        let permit = shard.acquire_io().await?;
         detached(async move {
-            if request.update_workflow_mutation.execution_state.status()
-                == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::ContinuedAsNew
-                || shard.services.config.replication_merge_successor.get()
-            {
-                link_continuation(&mut request)?;
-            }
-            shard
-                .validate_events(&[
-                    &request.update_workflow_events,
-                    &request.new_workflow_events,
-                ])
-                .await?;
-            let info = &request.update_workflow_mutation.execution_info;
-            let namespace = shard.namespace(&info.namespace_id).await?;
-            let workflow_id = info.workflow_id.clone();
-            let _permit = shard.acquire_io().await?;
-
+            let _permit = permit;
             let mutation = &mut request.update_workflow_mutation;
             let mut new = request.new_workflow_snapshot.as_mut();
             let mut tasks = vec![&mut mutation.tasks];
@@ -429,18 +442,18 @@ impl ShardImpl {
         reset_signal: bool,
     ) -> Result<WrittenConflictResolve> {
         let shard = self.arc()?;
+        let events = [
+            request.current_workflow_events.as_slice(),
+            &request.reset_workflow_events,
+            &request.new_workflow_events,
+        ];
+        shard.validate_events(&events).await?;
+        let info = &request.reset_workflow_snapshot.execution_info;
+        let namespace = shard.namespace(&info.namespace_id).await?;
+        let workflow_id = info.workflow_id.clone();
+        let permit = shard.acquire_io().await?;
         detached(async move {
-            let events = [
-                request.current_workflow_events.as_slice(),
-                &request.reset_workflow_events,
-                &request.new_workflow_events,
-            ];
-            shard.validate_events(&events).await?;
-            let info = &request.reset_workflow_snapshot.execution_info;
-            let namespace = shard.namespace(&info.namespace_id).await?;
-            let workflow_id = info.workflow_id.clone();
-            let _permit = shard.acquire_io().await?;
-
+            let _permit = permit;
             let mut tasks = Vec::with_capacity(3);
             let current = request.current_workflow_mutation.as_mut();
             tasks.extend(current.map(|current| &mut current.tasks));
@@ -473,13 +486,13 @@ impl ShardImpl {
 
     pub(super) async fn set(&self, mut request: SetWorkflowExecutionRequest<Task>) -> Result<()> {
         let shard = self.arc()?;
+        let info = &request.set_workflow_snapshot.execution_info;
+        let namespace = shard.namespace(&info.namespace_id).await?;
+        let workflow_id = info.workflow_id.clone();
+        let permit = shard.acquire_io().await?;
         detached(async move {
+            let _permit = permit;
             let snapshot = &mut request.set_workflow_snapshot;
-            let namespace = shard
-                .namespace(&snapshot.execution_info.namespace_id)
-                .await?;
-            let workflow_id = snapshot.execution_info.workflow_id.clone();
-            let _permit = shard.acquire_io().await?;
             let write = shard
                 .begin(&namespace, &workflow_id, &mut [&mut snapshot.tasks])
                 .await?;
@@ -498,8 +511,9 @@ impl ShardImpl {
         let shard = self.arc()?;
         // Nobody would process the tasks soon without an engine.
         self.wait_for_engine().await?;
+        let permit = shard.acquire_io().await?;
         detached(async move {
-            let _permit = shard.acquire_io().await?;
+            let _permit = permit;
             shard.add_with_permit(request).await
         })
         .await
