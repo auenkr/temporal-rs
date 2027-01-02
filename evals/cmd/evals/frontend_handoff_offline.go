@@ -76,6 +76,7 @@ type offlineGroup struct {
 	outages map[codes.Code]int
 	closed  map[string]bool
 	rebinds []int
+	expired int // sticky tasks that no poll took in time
 }
 
 func (g *offlineGroup) name() string {
@@ -721,7 +722,18 @@ func (g *offlineGroup) checkOpen(run string, open []*workflow.PendingActivityInf
 func (g *offlineGroup) checkEvents(run, key string, h *historypb.History, total map[enums.EventType]int) error {
 	var bindings []string
 	events, ids, outcomes, attempts := map[enums.EventType]int{}, map[int64]string{}, map[string]string{}, map[string]int32{}
+	var waiting time.Time
 	for _, e := range h.Events {
+		if e.EventType == enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
+			waiting = runTime(e.EventTime)
+		}
+		if a := e.GetWorkflowTaskTimedOutEventAttributes(); a != nil {
+			if !g.live || a.TimeoutType != enums.TIMEOUT_TYPE_SCHEDULE_TO_START {
+				return fmt.Errorf("run=%s workflow task %v", run, a)
+			}
+			g.expired++
+			fmt.Printf("Handoff offline sticky timeout %s run=%s scheduled=%s waited_ms=%d\n", g.name(), run, waiting.UTC().Format(time.RFC3339Nano), runTime(e.EventTime).Sub(waiting).Milliseconds())
+		}
 		events[e.EventType]++
 		total[e.EventType]++
 		if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil {
@@ -750,7 +762,9 @@ func (g *offlineGroup) checkEvents(run, key string, h *historypb.History, total 
 	tasks, scheduled, signals := 2, 0, 1
 	wantOutcomes, wantAttempts := map[string]string{}, map[string]int32{}
 	if g.live {
-		// One more task each time that the run was released and bound again.
+		// One more task each time that the run was released and bound again. The
+		// sticky queue hands a task back after one second, for example when the
+		// worker's poll is not open yet. Nobody started such a task.
 		tasks, signals = max(2, events[enums.EVENT_TYPE_WORKFLOW_TASK_STARTED]), 0
 		g.rebinds = append(g.rebinds, tasks-2)
 	} else {
@@ -759,9 +773,10 @@ func (g *offlineGroup) checkEvents(run, key string, h *historypb.History, total 
 			wantOutcomes[runActiveSession], wantAttempts[runActiveSession] = "completed "+g.key, 1
 		}
 	}
+	timedOut := events[enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT]
 	want := map[enums.EventType]int{
 		enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED: 1, enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED: signals,
-		enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED: tasks, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED: tasks, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED: tasks,
+		enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED: tasks + timedOut, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT: timedOut, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED: tasks, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED: tasks,
 	}
 	if g.cancels(run) {
 		want[enums.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED], want[enums.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED] = 1, 1
@@ -839,7 +854,7 @@ func (g *offlineGroup) report(outages []offlineOutage) error {
 			total += n
 			runs += min(n, 1)
 		}
-		fmt.Printf("Handoff offline rebinds %s runs=%d total=%d max_per_run=%d\n", g.name(), runs, total, slices.Max(g.rebinds))
+		fmt.Printf("Handoff offline rebinds %s runs=%d total=%d max_per_run=%d sticky_timeouts=%d\n", g.name(), runs, total, slices.Max(g.rebinds), g.expired)
 	}
 	fmt.Printf("Handoff offline pollers %s interrupted_polls=%v dead_tokens_refused=%d\n", g.name(), g.outages, g.dead)
 	return nil
