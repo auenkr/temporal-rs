@@ -81,6 +81,11 @@ impl MutableState {
         event: &HistoryEvent,
     ) -> Result<()> {
         let attributes = StartChildWorkflowExecutionInitiatedEventAttributes::of(event)?;
+        if self.execution_info.time_skipping_info.is_some()
+            && attributes.namespace_id != self.execution_info.namespace_id
+        {
+            return Err(Error::NotPorted("remote child clock"));
+        }
         // The child is created only once, even if the task runs again.
         let create_request_id = format!(
             "{}:{}:{}",

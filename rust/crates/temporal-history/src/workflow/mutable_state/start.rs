@@ -166,7 +166,7 @@ impl MutableState {
                 || event.first_execution_run_id != execution.run_id
                 || !event.continued_execution_run_id.is_empty()
                 || propagated.is_none_or(|p| p.initial_skip_count != 0)
-                || event.retry_policy.is_some()
+                || (!self.administrative_rebuild && event.retry_policy.is_some())
                 || from_proto_duration(event.first_workflow_task_backoff.as_ref()) > Duration::ZERO
                 || !event.cron_schedule.is_empty()
                 || !event.completion_callbacks.is_empty()

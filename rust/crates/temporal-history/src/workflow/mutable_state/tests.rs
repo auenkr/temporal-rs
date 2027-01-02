@@ -810,6 +810,50 @@ fn time_skipping_overdue_replay_counts_recorded_skips_once() {
 }
 
 #[test]
+fn time_skipping_child_deadline_is_local_and_count_is_fresh() {
+    use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};
+    let (mut state, _) = run_after_first_task();
+    state.settings.time_skipping_enabled = true;
+    state.settings.max_skip = Duration::from_secs(100);
+    let mut config = TimeSkippingConfig {
+        enabled: true,
+        max_session_skip_count: 3,
+        fast_forward_config: Some(FastForwardConfig {
+            id: "child".to_owned(),
+            duration: Some(to_proto_duration(Duration::from_secs(70))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ns = "namespace-id";
+    state.start_skipping(&config, None).unwrap();
+    assert!(state.child_clock(ns).is_err());
+    let ff = config.fast_forward_config.as_mut().unwrap();
+    ff.enable_fast_forward_propagation = true;
+    state.start_skipping(&config, None).unwrap();
+    assert!(state.child_clock("another-namespace").is_err());
+    let (child, propagation) = state.child_clock(ns).unwrap();
+    assert_eq!(child, Some(config));
+    let propagation = propagation.unwrap();
+    assert!(propagation.initial_skipped_duration.is_none());
+    assert_eq!(propagation.initial_skip_count, 0);
+    assert_eq!(
+        propagation.fast_forward_target_time,
+        Some(to_proto_timestamp(NOW + chrono::Duration::seconds(70)))
+    );
+    state.advance_time().unwrap();
+    let (child, propagation) = state.child_clock(ns).unwrap();
+    assert!(child.unwrap().fast_forward_config.is_none());
+    let propagation = propagation.unwrap();
+    assert!(propagation.fast_forward_target_time.is_none());
+    assert_eq!(propagation.initial_skip_count, 0);
+    assert_eq!(
+        propagation.initial_skipped_duration,
+        Some(to_proto_duration(Duration::from_secs(70)))
+    );
+}
+
+#[test]
 fn time_skipping_bounds_and_physical_deadline() {
     use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
     use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};

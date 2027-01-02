@@ -179,6 +179,40 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 		}
 		events := history.History.Events
 		child := w.runs["parent-"+wid] != ""
+		if child {
+			first := events[0].GetWorkflowExecutionStartedEventAttributes()
+			parent := first.GetParentWorkflowExecution()
+			if parent.GetWorkflowId() != "parent-"+wid || parent.GetRunId() != w.runs["parent-"+wid] {
+				return fmt.Errorf("wrong parent for %s: %v", wid, parent)
+			}
+			pr, err := svc.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: e.Namespace, Execution: parent})
+			if err != nil || len(pr.GetNextPageToken()) != 0 {
+				return fmt.Errorf("parent history %s: %v", wid, err)
+			}
+			initiated, started := 0, 0
+			for _, event := range pr.GetHistory().GetEvents() {
+				if a := event.GetStartChildWorkflowExecutionInitiatedEventAttributes(); a != nil {
+					initiated++
+					if a.WorkflowId != wid || event.EventId != first.ParentInitiatedEventId || !proto.Equal(a.TimeSkippingStatePropagation, first.TimeSkippingStatePropagation) ||
+						!proto.Equal(a.GetTimeSkippingConfig().GetFastForwardConfig(), first.GetTimeSkippingConfig().GetFastForwardConfig()) {
+						return fmt.Errorf("child clock changed during transfer %s: %v -> %v", wid, a, first)
+					}
+				}
+				if a := event.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+					started++
+					if !proto.Equal(a.WorkflowExecution, ex) || a.InitiatedEventId != first.ParentInitiatedEventId {
+						return fmt.Errorf("wrong child link %s: %v", wid, a)
+					}
+				}
+			}
+			rows, err := repairRows(ctx, id, run, `SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid'`)
+			if err != nil || rows != "1" || initiated != 1 || started != 1 || first.GetTimeSkippingConfig().GetEnabled() {
+				return fmt.Errorf("child %s rows=%s initiated=%d started=%d start=%v err=%v", wid, rows, initiated, started, first, err)
+			}
+			if wid != "clockOffset" && !proto.Equal(events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetTargetTime(), first.GetTimeSkippingStatePropagation().GetFastForwardTargetTime()) {
+				return fmt.Errorf("wrong inherited skip target %s", wid)
+			}
+		}
 		if strings.HasPrefix(key, "clock") && !child {
 			if len(events) != 7+int(count) || !events[4].GetWorkflowExecutionOptionsUpdatedEventAttributes().GetTimeSkippingConfigUpdated() ||
 				events[5].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes() == nil || !events[6].GetWorkflowExecutionOptionsUpdatedEventAttributes().GetTimeSkippingConfigUpdated() ||
