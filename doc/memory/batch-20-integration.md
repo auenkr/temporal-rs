@@ -20,10 +20,11 @@ formatting.
 | Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
 | Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7 and ba63d0b2b | 5e5ea49fb | 1108556bcd971142371a1a587b7b4a3ceb946125 | db43e92d8 | 53275663486 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
+| Scheduler starts without a target, evals only, apply on batch 19 | ba504ab95 | df3cebcb0fe763d4fe90b1bf38b550256f807065 | 400a2a52d | 53264866937, 53275172206, 53275175126, 53275177808, 53264867948 |
 | Worker DLQ activities and routing, contains cd488186f, apply after the Worker source | 6029d87b7 | 555119e6468e3ee889cb16d6cc9cb3d07698d97b | 555119e64 | 53279926344 |
 | Standby restart wait, evals only, apply on batch 19 | 58960e410 | 3ac0fe6216943cd6c2adf7600838266e845b7fb8 | 86df9fe03, a8c139768, 4f3a52252 | 53273821165, 53273853805, 53276684476 |
 
-A trial merge of all nine on the batch 19 candidate has one conflict: the push
+A trial merge of all ten on the batch 19 candidate has one conflict: the push
 filter in `elasticsearch-keys.yml`. Keep the `branches` line of main and take
 everything else from the source. `services/history/background.rs` is changed by
 both the Nexus and the Elasticsearch source, in separate places.
@@ -56,6 +57,27 @@ with any other source here.
   and 4f3a52252, also add one workflow each, which the range leaves out. Run
   53273853805 took its Rust History from 58960e410, so rerun it with every binary
   built from the combined candidate.
+
+## Scheduler starts without a target
+
+Apply this after batch 19, which holds the base ba504ab95. Batch 19 is its only
+file overlap, and every file it changes has the same content at ba504ab95 and at
+the frozen candidate.
+
+This is for evals only. The server code needs the feature `eval-scheduler-chain`,
+and the permits also need `EVALS_SCHEDULER_PERMIT=1` and a schedule named
+`chain-buffer-fresh-*`. Production registration stays disabled.
+
+It differs from Go on purpose. Rust sends a start that has no target only if its
+own permit proves that nobody sent it before. Otherwise the start stays pending.
+Go sends it, and in the comparison created second runs for deleted and expired
+targets. So a return to Go is safe only once no start is pending, and nothing in
+production enforces that. The cost in Rust is progress: after a short Frontend
+outage a start can stay pending, and no tool resolves it.
+
+The source was tested without the callback signal fix 1564b3800. Its scenario
+closes workflows through workflow tasks because Rust refused those signals. The
+fix makes that remark in the scenario and its note out of date.
 
 ## Parent-close routing
 
@@ -155,6 +177,11 @@ Multi-node clusters with lagging replicas are not tested. See
 - Evals with `iterations=1 frontend=go history=rust matching=go worker=go` for
   `callback_handoff` (nine selections, 18 workflow runs), `callback_retry`,
   `callback_multi`, `callback_timer` and `callback_start`
+- Evals with `iterations=1` for `scheduler_missing_target`,
+  `scheduler_claim_go_target` (two jobs), `scheduler_closed_target` and
+  `scheduler_handoff_ready`, with the callback signal fix applied
+- Scheduler preflight with and without `eval-scheduler-chain`: format, go vet,
+  Clippy, server check, fixture tests and History tests
 - `worker-parent-sequential`, both jobs: `parent_sequential` (retry) and
   `parent_routing`. Each compares Go to Go, Go to Rust and Rust to Go, so six
   passes are needed, with every trace equal to its Go to Go control
