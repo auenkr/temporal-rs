@@ -752,6 +752,64 @@ fn time_skipping_rebuild_requires_clock_and_does_not_append() {
 }
 
 #[test]
+fn time_skipping_overdue_replay_counts_recorded_skips_once() {
+    use temporal_proto::temporal::api::common::v1::{
+        FastForwardConfig, TimeSkippingConfig, TimeSkippingStatePropagation,
+    };
+    use temporal_proto::temporal::api::history::v1::{
+        WorkflowExecutionTimeSkippingTransitionedEventAttributes as Transition,
+        history_event::Attributes,
+    };
+    let (mut state, _) = run_after_first_task();
+    state.administrative_rebuild = true;
+    state.settings.time_skipping_enabled = true;
+    state.settings.max_skip = Duration::from_secs(100);
+    let config = TimeSkippingConfig {
+        enabled: true,
+        max_session_skip_count: 5,
+        fast_forward_config: Some(FastForwardConfig {
+            id: "inherited".to_owned(),
+            duration: Some(to_proto_duration(Duration::from_secs(60))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let propagation = TimeSkippingStatePropagation {
+        initial_skipped_duration: Some(to_proto_duration(Duration::from_secs(10))),
+        fast_forward_target_time: Some(to_proto_timestamp(NOW)),
+        initial_skip_count: 1,
+        ..Default::default()
+    };
+    state.start_skipping(&config, Some(&propagation)).unwrap();
+    let next = state.next_event_id();
+    for id in [5, 10] {
+        let event = HistoryEvent {
+            event_id: id,
+            event_time: Some(to_proto_timestamp(crate::time::add(
+                NOW,
+                -Duration::from_secs(3),
+            ))),
+            attributes: Some(
+                Attributes::WorkflowExecutionTimeSkippingTransitionedEventAttributes(Transition {
+                    target_time: Some(to_proto_timestamp(NOW)),
+                    disabled_after_fast_forward: id == 10,
+                    ..Default::default()
+                }),
+            ),
+            ..Default::default()
+        };
+        state.replay_time_transition(&event).unwrap();
+        assert!(state.replay_time_transition(&event).is_err());
+    }
+    assert_eq!(state.next_event_id(), next);
+    assert_eq!(state.skipped(), Duration::from_secs(16));
+    let ts = state.execution_info.time_skipping_info.as_ref().unwrap();
+    assert_eq!(ts.session_skip_count, 3);
+    assert!(ts.fast_forward_info.as_ref().unwrap().has_reached);
+    assert!(!ts.config.as_ref().unwrap().enabled);
+}
+
+#[test]
 fn time_skipping_bounds_and_physical_deadline() {
     use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
     use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};

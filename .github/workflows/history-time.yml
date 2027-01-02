@@ -56,7 +56,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           if [[ "$TIME_REBUILD" == true ]]; then
-            rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset/repair,workflow/mutable_state/{mod,options,rebuild,reset,time_skipping,transaction}}.rs
+            rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset/repair,workflow/mutable_state/{mod,options,rebuild,reset,start,tests,time_skipping,transaction}}.rs
             gofmt -d ../evals/internal/scenarios/history_time_rebuild.go
           else
             cargo fmt -p temporal-history -p temporal-server --check
@@ -94,8 +94,8 @@ jobs:
               test "$(wc -l < "$RESULTS/$side.txt")" = 32
               if [[ "$side" == go ]]; then
                 grep '^TIME_REBUILD clock' "$RESULTS/$side.log" > "$RESULTS/options.txt"
-                test "$(wc -l < "$RESULTS/options.txt")" = 8
-                diff -u <(head -4 "$RESULTS/options.txt") <(tail -4 "$RESULTS/options.txt")
+                test "$(wc -l < "$RESULTS/options.txt")" = 20
+                diff -u <(head -10 "$RESULTS/options.txt") <(tail -10 "$RESULTS/options.txt")
               fi
             done
             diff -u "$RESULTS/"{go,rust}.txt
