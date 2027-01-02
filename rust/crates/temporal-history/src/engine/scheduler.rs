@@ -816,35 +816,40 @@ impl WorkflowApi {
             generation: handoff::generation(queued, transfer),
             request: &bound,
         };
-        match source.issue().await? {
-            permit::Decision::Send => {}
-            permit::Decision::Reconcile => {
+        let call = match source.issue().await? {
+            permit::Decision::Send => true,
+            permit::Decision::Drop => false,
+            permit::Decision::Refuse(reason) if !handoff::enabled() => {
+                return Err(Error::unavailable(format!(
+                    "scheduler start may have been sent: {reason}"
+                )));
+            }
+            // With the durable record, a refused start can be resolved too.
+            permit::Decision::Reconcile | permit::Decision::Refuse(_) => {
                 let (started, proof) = self
                     .reconcile_scheduler_start(shard, key, queued, transfer, request, 1)
                     .await?;
                 return Ok(Some((started, Some(proof))));
             }
-            permit::Decision::Refuse(reason) => {
-                return Err(Error::unavailable(format!(
-                    "scheduler start may have been sent: {reason}"
-                )));
-            }
-        }
-        if permit::lost_before_call(key) {
-            Self::block_scheduler_dispatch(request)?;
-        }
-        shard.assert_ownership().await?;
-        let err = match Self::send_scheduler_start(shard, &bound, frontend).await {
-            Ok(started) => return Ok(Some((started, None))),
-            Err(err) => err,
         };
-        // Only this answer proves that the call created nothing. After any
-        // other error the start is ambiguous, and the permit is gone.
-        if !matches!(err.kind(), ErrorKind::WorkflowExecutionAlreadyStarted(other)
-            if !other.start_request_id.is_empty()
-                && other.start_request_id != request.request_id)
-        {
-            return Err(Error::unavailable(err.to_string()));
+        if call {
+            if permit::lost_before_call(key) {
+                Self::block_scheduler_dispatch(request)?;
+            }
+            shard.assert_ownership().await?;
+            let err = match Self::send_scheduler_start(shard, &bound, frontend).await {
+                Ok(started) => return Ok(Some((started, None))),
+                Err(err) => err,
+            };
+            // Only this answer proves that the call created nothing. After any
+            // other error the start is ambiguous, and the permit is gone.
+            if !matches!(err.kind(), ErrorKind::WorkflowExecutionAlreadyStarted(other)
+                if !other.start_request_id.is_empty()
+                    && other.start_request_id != request.request_id)
+            {
+                return Err(Error::unavailable(err.to_string()));
+            }
+            permit::settle(key, &request.request_id, None, false).await?;
         }
         shard.assert_ownership().await?;
         let mut lease = self.any_run(shard, key, archetype()).await?;
@@ -905,9 +910,11 @@ impl WorkflowApi {
         namespace: &str,
         id: &str,
     ) -> Result<std::result::Result<String, String>> {
-        use super::scheduler_grant::{RECONCILE_PREFIX, handoff};
+        use super::scheduler_grant::{RECONCILE_PREFIX, handoff, permit};
         validate_namespace(namespace)?;
-        if !id.starts_with(RECONCILE_PREFIX) {
+        if !id.starts_with(RECONCILE_PREFIX)
+            && !permit::required(&WorkflowKey::new(namespace, id, ""))
+        {
             return Err(Error::invalid_argument("unexpected scheduler handoff"));
         }
         let shard = self.shard()?;
@@ -1275,6 +1282,11 @@ impl WorkflowApi {
                 scheduler_marker!("scheduler stale rejection {} {}", request.request_id, err);
             }
             return Err(err);
+        }
+        if super::scheduler_grant::permit::required(key) {
+            let run = Some(result.run_id.as_str());
+            super::scheduler_grant::permit::settle(key, &request.request_id, run, proof.is_some())
+                .await?;
         }
         let mut lease = self.any_run(shard, &task.workflow_key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");

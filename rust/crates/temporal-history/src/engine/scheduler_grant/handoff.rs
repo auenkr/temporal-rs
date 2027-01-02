@@ -17,6 +17,7 @@ use temporal_common::error::ErrorKind;
 use temporal_persistence::PersistenceError;
 use temporal_proto::temporal::api::enums::v1::{ContinueAsNewInitiator, WorkflowExecutionStatus};
 use temporal_proto::temporal::api::history::v1::{History, history_event::Attributes};
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 use temporal_proto::temporal::server::api::schedule::v1::{BufferedStart, CompletedResult};
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
@@ -364,10 +365,38 @@ fn exported(request: &StartWorkflowExecutionRequest, run: &str, bytes: &[u8]) ->
     })
 }
 
+/// Counts the open records of a table. Nobody sends the starts of a schedule run
+/// that is closed or was replaced under the same ID, so those do not count. This
+/// needs a stored row: a run that is merely absent still counts.
+macro_rules! open_records {
+    ($table:literal, $done:literal) => {
+        concat!(
+            "SELECT count(*) FROM ",
+            $table,
+            " r WHERE r.state<>'",
+            $done,
+            "' AND NOT EXISTS (SELECT 1 FROM current_chasm_executions c
+                 WHERE c.namespace_id=uuid_send(r.namespace_id::uuid)
+                     AND c.business_id=r.schedule_id AND c.archetype_id=$1
+                     AND (c.run_id<>uuid_send(r.schedule_run::uuid) OR c.state=$2))"
+        )
+    };
+}
+
+async fn count_open(db: &mut PgConnection, query: &'static str) -> Result<i64> {
+    sqlx::query_scalar(query)
+        .bind(i64::from(temporal_chasm::scheduler::archetype()))
+        .bind(WorkflowExecutionState::Completed as i32)
+        .fetch_one(db)
+        .await
+        .map_err(unavailable)
+}
+
 fn blockers(
     starts: &[BufferedStart],
     resolved: &[(String, Option<String>)],
     unresolved: i64,
+    permits: Option<i64>,
 ) -> Option<String> {
     let unrecorded = starts.iter().filter(|s| s.run_id.is_empty()).count();
     let mismatched = starts
@@ -379,13 +408,20 @@ fn blockers(
                 })
         })
         .count();
-    (unrecorded != 0 || mismatched != 0 || unresolved != 0)
-        .then(|| format!("unrecorded={unrecorded} unresolved={unresolved} mismatched={mismatched}"))
+    if unrecorded == 0 && mismatched == 0 && unresolved == 0 && permits.unwrap_or(0) == 0 {
+        return None;
+    }
+    let mut reason =
+        format!("unrecorded={unrecorded} unresolved={unresolved} mismatched={mismatched}");
+    if let Some(permits) = permits {
+        reason.push_str(&format!(" permits={permits}"));
+    }
+    Some(reason)
 }
 
-/// Why a handoff has to wait. Unresolved records of every schedule count, but
-/// starts without a run ID only for this one. The next owner takes over all
-/// schedules, so the caller has to ask for each of them.
+/// Why a handoff has to wait. Unresolved records and unsettled permits of every
+/// schedule count, but starts without a run ID only for this one. The next owner
+/// takes over all schedules, so the caller has to ask for each of them.
 pub(in crate::engine) async fn blocked(
     key: &WorkflowKey,
     shard: i32,
@@ -398,13 +434,12 @@ pub(in crate::engine) async fn blocked(
     if !lock_source(&mut tx, key, shard, range, version, &key.run_id).await? {
         return Err(Error::unavailable("scheduler source changed"));
     }
-    let unresolved: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM eval_scheduler_reconciliation WHERE state<>'resolved'",
+    let unresolved = count_open(
+        &mut tx,
+        open_records!("eval_scheduler_reconciliation", "resolved"),
     )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(unavailable)?;
-    let records: Vec<(String, Option<String>)> = sqlx::query_as(
+    .await?;
+    let mut records: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT request_id, target_run FROM eval_scheduler_reconciliation
          WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3",
     )
@@ -414,7 +449,13 @@ pub(in crate::engine) async fn blocked(
     .fetch_all(&mut *tx)
     .await
     .map_err(unavailable)?;
-    Ok(blockers(starts, &records, unresolved))
+    let permits = if permit::enabled() {
+        records.extend(permit::outcomes(&mut tx, key).await?);
+        Some(count_open(&mut tx, open_records!("eval_scheduler_permit", "settled")).await?)
+    } else {
+        None
+    };
+    Ok(blockers(starts, &records, unresolved, permits))
 }
 
 pub(crate) fn is_check(request: &Request<DescribeScheduleRequest>) -> bool {
@@ -588,9 +629,15 @@ mod tests {
             ..Default::default()
         };
         let record = |run: Option<&str>| vec![("a".to_owned(), run.map(str::to_owned))];
-        assert_eq!(blockers(&[], &[], 0), None);
+        assert_eq!(blockers(&[], &[], 0, None), None);
+        assert_eq!(blockers(&[], &[], 0, Some(0)), None);
+        // A permit without an outcome blocks, also if a run was recorded.
         assert_eq!(
-            blockers(&[start("a", "run")], &record(Some("run")), 0),
+            blockers(&[start("a", "run")], &record(None), 0, Some(1)).as_deref(),
+            Some("unrecorded=0 unresolved=0 mismatched=1 permits=1")
+        );
+        assert_eq!(
+            blockers(&[start("a", "run")], &record(Some("run")), 0, None),
             None
         );
         for (starts, records, unresolved, want) in [
@@ -624,7 +671,7 @@ mod tests {
             (vec![], vec![], 2, "unrecorded=0 unresolved=2 mismatched=0"),
         ] {
             assert_eq!(
-                blockers(&starts, &records, unresolved).as_deref(),
+                blockers(&starts, &records, unresolved, None).as_deref(),
                 Some(want)
             );
         }

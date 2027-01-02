@@ -798,6 +798,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_missing_target" {
 		selected = []scenarios.Scenario{scenarios.SchedulerMissingTarget(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_permit_handoff" {
+		selected = []scenarios.Scenario{scenarios.SchedulerPermitHandoff(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_handoff_ready" {
 		selected = []scenarios.Scenario{scenarios.SchedulerHandoffReady(impl["history"])}
 	}
@@ -1193,7 +1196,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 			timeout = 7 * time.Minute
 		}
 	}
-	if scenario.Name == "scheduler_closed_target" || scenario.Name == "scheduler_handoff_ready" || scenario.Name == "scheduler_missing_target" {
+	if scenario.Name == "scheduler_closed_target" || scenario.Name == "scheduler_handoff_ready" || scenario.Name == "scheduler_missing_target" || scenario.Name == "scheduler_permit_handoff" {
 		timeout = 12 * time.Minute
 	}
 	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {

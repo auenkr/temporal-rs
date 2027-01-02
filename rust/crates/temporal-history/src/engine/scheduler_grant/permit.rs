@@ -6,6 +6,9 @@
 //! the permit up in a transaction before the only call. Once it is used, or if
 //! another owner may have held the shard in between, the start is ambiguous
 //! again: history can still prove its run, but nothing may send it.
+//!
+//! A permit is settled once its outcome is known: the exact run, or that the
+//! call created nothing. Until then it blocks a planned handoff.
 use super::postgres::{connect, lock_source, unavailable};
 use super::*;
 use crate::engine::scheduler::write_marker;
@@ -20,9 +23,12 @@ const PREFIX: &str = "chain-buffer-fresh-";
 const LOST_PREFIX: &str = "chain-buffer-fresh-issued-";
 
 /// Opt-in. Without it these schedules send their starts unchecked.
+pub(super) fn enabled() -> bool {
+    std::env::var("EVALS_SCHEDULER_PERMIT").as_deref() == Ok("1")
+}
+
 pub(in crate::engine) fn required(key: &WorkflowKey) -> bool {
-    key.workflow_id.starts_with(PREFIX)
-        && std::env::var("EVALS_SCHEDULER_PERMIT").as_deref() == Ok("1")
+    key.workflow_id.starts_with(PREFIX) && enabled()
 }
 
 pub(in crate::engine) fn lost_before_call(key: &WorkflowKey) -> bool {
@@ -171,6 +177,8 @@ pub(in crate::engine) enum Decision {
     Send,
     /// The start may have been sent. Only history can tell.
     Reconcile,
+    /// The only call created nothing. The start still has to be dropped.
+    Drop,
     /// Nothing shows that the start was never sent.
     Refuse(&'static str),
 }
@@ -193,13 +201,22 @@ struct Permit {
     source_version: i64,
     state: String,
     request_digest: Option<Vec<u8>>,
+    target_run: Option<String>,
 }
 
-type Row = (String, i32, i64, i64, String, Option<Vec<u8>>);
+type Row = (String, i32, i64, i64, String, Option<Vec<u8>>, Option<String>);
 
 impl From<Row> for Permit {
     fn from(row: Row) -> Self {
-        let (target_id, source_shard, source_range, source_version, state, request_digest) = row;
+        let (
+            target_id,
+            source_shard,
+            source_range,
+            source_version,
+            state,
+            request_digest,
+            target_run,
+        ) = row;
         Self {
             target_id,
             source_shard,
@@ -207,6 +224,7 @@ impl From<Row> for Permit {
             source_version,
             state,
             request_digest,
+            target_run,
         }
     }
 }
@@ -224,6 +242,9 @@ fn decide(permit: Option<&Permit>, source: &Source<'_>, digest: &[u8]) -> Decisi
     }
     match permit.state.as_str() {
         "issued" if permit.request_digest.as_deref() == Some(digest) => Decision::Reconcile,
+        // The outcome is known, but the schedule does not have it yet.
+        "settled" if permit.target_run.is_some() => Decision::Reconcile,
+        "settled" if permit.request_digest.as_deref() == Some(digest) => Decision::Drop,
         // Each owner raises the range. With none skipped, the witness was this
         // owner or the one before it, and neither sends without the permit.
         "fresh" if source.range - permit.source_range > 1 => Decision::Refuse("gap"),
@@ -282,7 +303,8 @@ impl Source<'_> {
             return Err(Error::unavailable("scheduler source changed"));
         }
         let row: Option<Row> = sqlx::query_as(
-            "SELECT target_id, source_shard, source_range, source_version, state, request_digest
+            "SELECT target_id, source_shard, source_range, source_version, state, request_digest,
+                    target_run
              FROM eval_scheduler_permit
              WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
              FOR UPDATE",
@@ -305,7 +327,7 @@ impl Source<'_> {
         tx.commit().await.map_err(unavailable)?;
         match decision {
             Decision::Send => self.report("issued", &self.generation),
-            Decision::Reconcile => {}
+            Decision::Reconcile | Decision::Drop => {}
             Decision::Refuse(reason) => self.report("refused", reason),
         }
         Ok(decision)
@@ -320,6 +342,71 @@ impl Source<'_> {
             ),
         );
     }
+}
+
+/// Stores the outcome of a start before the schedule records it. This is a fact
+/// about a single call or a proven run, so it does not depend on who owns the
+/// shard. Without a run, the call created nothing. A start that another owner
+/// sent may have no permit, and is accepted only if history has proven it.
+pub(in crate::engine) async fn settle(
+    key: &WorkflowKey,
+    request: &str,
+    run: Option<&str>,
+    proven: bool,
+) -> Result<()> {
+    let mut db = connect().await?;
+    let mut tx = db.begin().await.map_err(unavailable)?;
+    let settled = sqlx::query(
+        "UPDATE eval_scheduler_permit SET state='settled', target_run=$5::text
+         WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
+             AND (state='issued' OR (state='fresh' AND $6)
+                 OR (state='settled' AND target_run IS NOT DISTINCT FROM $5::text))",
+    )
+    .bind(&key.namespace_id)
+    .bind(&key.workflow_id)
+    .bind(&key.run_id)
+    .bind(request)
+    .bind(run)
+    .bind(proven)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .rows_affected();
+    if settled == 0 {
+        let exists = outcomes(&mut tx, key)
+            .await?
+            .iter()
+            .any(|(known, _)| known == request);
+        if exists || !proven {
+            return Err(Error::internal("scheduler permit has another outcome"));
+        }
+    }
+    tx.commit().await.map_err(unavailable)?;
+    write_marker(
+        std::io::stderr(),
+        format_args!(
+            "scheduler permit settled {request} {} {settled}",
+            run.unwrap_or("-")
+        ),
+    );
+    Ok(())
+}
+
+/// The run of every permit of one schedule run, if it is settled with one.
+pub(super) async fn outcomes(
+    db: &mut PgConnection,
+    key: &WorkflowKey,
+) -> Result<Vec<(String, Option<String>)>> {
+    sqlx::query_as(
+        "SELECT request_id, target_run FROM eval_scheduler_permit
+         WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3",
+    )
+    .bind(&key.namespace_id)
+    .bind(&key.workflow_id)
+    .bind(&key.run_id)
+    .fetch_all(db)
+    .await
+    .map_err(unavailable)
 }
 
 #[cfg(test)]
@@ -404,6 +491,7 @@ mod tests {
             source_version: 4,
             state: "fresh".into(),
             request_digest: None,
+            target_run: None,
         };
         let ask = |permit: &Permit, range, version| {
             decide(Some(permit), &source(range, version), b"digest")
@@ -432,7 +520,19 @@ mod tests {
         for range in [7, 8, 20] {
             assert_eq!(ask(&issued, range, 5), Decision::Reconcile);
         }
+        // A settled permit never sends either.
+        let mut settled = issued.clone();
+        settled.state = "settled".into();
+        assert_eq!(ask(&settled, 20, 5), Decision::Drop);
+        settled.target_run = Some("run".into());
+        assert_eq!(ask(&settled, 20, 5), Decision::Reconcile);
+        // History proved a start that this owner could not send.
+        settled.request_digest = None;
+        assert_eq!(ask(&settled, 20, 5), Decision::Reconcile);
+
         issued.request_digest = Some(b"other".to_vec());
+        assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
+        issued.state = "settled".into();
         assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
     }
 }

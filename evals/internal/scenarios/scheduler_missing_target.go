@@ -3,7 +3,9 @@ package scenarios
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -41,10 +43,11 @@ func SchedulerMissingTarget(original string) Scenario {
 const permitTable = `CREATE TABLE eval_scheduler_permit (
 	namespace_id text NOT NULL, schedule_id text NOT NULL, schedule_run text NOT NULL, request_id text NOT NULL,
 	target_id text NOT NULL, source_shard integer NOT NULL, source_range bigint NOT NULL, source_version bigint NOT NULL,
-	state text NOT NULL CHECK (state IN ('fresh','issued')),
-	issued_range bigint, issued_version bigint, generation text, request_digest bytea,
+	state text NOT NULL CHECK (state IN ('fresh','issued','settled')),
+	issued_range bigint, issued_version bigint, generation text, request_digest bytea, target_run text,
 	PRIMARY KEY (namespace_id, schedule_id, schedule_run, request_id),
-	CHECK ((state='issued') = (request_digest IS NOT NULL)));`
+	CHECK (state<>'fresh' OR request_digest IS NULL), CHECK (state<>'issued' OR request_digest IS NOT NULL),
+	CHECK (state='settled' OR target_run IS NULL));`
 
 // The result of each case once the selected owner has handled it. Go sends
 // every start again that has no recorded run. Rust leaves it pending if it
@@ -83,6 +86,8 @@ type missingTarget struct {
 	first         string // created by the first call, if the scenario saw it
 	exists        bool   // whether that run is still stored
 	foreign       string // other workflow with the same ID
+	reused        string // request ID to repeat under the existing schedule ID
+	earlier       int    // targets of a deleted schedule with the same ID
 	state         string
 	recorded      *schedulespb.BufferedStart
 }
@@ -141,7 +146,13 @@ func (t *missingTarget) seed(ctx context.Context, c schedulerpb.SchedulerService
 	now := time.Now().UTC().Truncate(time.Second)
 	var req *schedulerpb.CreateFromMigrationStateRequest
 	for {
-		req = migrate(missingTargetPrefix + t.kind + "-" + uuid.NewString())
+		if t.reused == "" {
+			t.id = missingTargetPrefix + t.kind + "-" + uuid.NewString()
+		} else {
+			// Only the time in the target ID can select another shard.
+			now = now.Add(-time.Second)
+		}
+		req = migrate(t.id)
 		t.ns, t.id = req.NamespaceId, req.State.SchedulerState.ScheduleId
 		target := req.State.SchedulerState.Schedule.Action.GetStartWorkflow().WorkflowId
 		starts := make([]*schedulespb.BufferedStart, 2)
@@ -153,6 +164,9 @@ func (t *missingTarget) seed(ctx context.Context, c schedulerpb.SchedulerService
 				RequestId:  "sched-" + uuid.NewString() + "-" + uuid.NewString(),
 				WorkflowId: target + "-" + at.Format(time.RFC3339),
 			}
+		}
+		if t.reused != "" {
+			starts[1].RequestId = t.reused
 		}
 		starts[0].Attempt, starts[1].Attempt = 1, -1
 		t.leader, t.start = starts[0], starts[1]
@@ -187,7 +201,7 @@ func (t *missingTarget) seed(ctx context.Context, c schedulerpb.SchedulerService
 	}); err != nil {
 		return err
 	}
-	_, root, err := schedulerRoot(ctx, t.ns, t.id, true)
+	root, _, _, err := t.rows(ctx)
 	if err != nil {
 		return err
 	}
@@ -206,8 +220,38 @@ func (t *missingTarget) seed(ctx context.Context, c schedulerpb.SchedulerService
 	return nil
 }
 
+// rows reads the current run only. A deleted schedule with the same ID is kept
+// for a while.
+func (t *missingTarget) rows(ctx context.Context) (*schedulerpb.SchedulerState, *schedulerpb.InvokerState, *schedulerpb.LastCompletionResult, error) {
+	root, inv, last := &schedulerpb.SchedulerState{}, &schedulerpb.InvokerState{}, &schedulerpb.LastCompletionResult{}
+	out, err := executionRows(ctx, t.ns, t.id, "", `SELECT 'x'||encode(r.data,'hex'),'x'||encode(i.data,'hex'),'x'||coalesce(encode(l.data,'hex'),'')
+		FROM current_chasm_executions c
+		JOIN chasm_node_maps r ON r.shard_id=c.shard_id AND r.namespace_id=c.namespace_id AND r.workflow_id=c.business_id AND r.run_id=c.run_id
+		JOIN chasm_node_maps i ON i.shard_id=r.shard_id AND i.namespace_id=r.namespace_id AND i.workflow_id=r.workflow_id AND i.run_id=r.run_id
+		JOIN chasm_node_maps l ON l.shard_id=r.shard_id AND l.namespace_id=r.namespace_id AND l.workflow_id=r.workflow_id AND l.run_id=r.run_id
+		WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.business_id=:'wid' AND octet_length(r.chasm_path)=0
+		AND i.chasm_path=convert_to('Invoker','UTF8') AND l.chasm_path=convert_to('LastCompletionResult','UTF8');`)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 3 {
+		return nil, nil, nil, fmt.Errorf("%s: unexpected schedule rows %.400q", t.kind, out)
+	}
+	for n, m := range []proto.Message{root, inv, last} {
+		data, err := hex.DecodeString(fields[n][1:])
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := proto.Unmarshal(data, m); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return root, inv, last, nil
+}
+
 func (t *missingTarget) load(ctx context.Context) (leader, start *schedulespb.BufferedStart, actions int64, err error) {
-	_, inv, _, err := schedulerCallbackRows(ctx, t.ns, t.id)
+	root, inv, _, err := t.rows(ctx)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -220,10 +264,6 @@ func (t *missingTarget) load(ctx context.Context) (leader, start *schedulespb.Bu
 		default:
 			return nil, nil, 0, fmt.Errorf("unexpected start %v", b)
 		}
-	}
-	_, root, err := schedulerRoot(ctx, t.ns, t.id, true)
-	if err != nil {
-		return nil, nil, 0, err
 	}
 	return leader, start, root.GetInfo().GetActionCount(), nil
 }
@@ -313,7 +353,7 @@ func (t *missingTarget) check(ctx context.Context, want string) error {
 	if actions != wantActions {
 		return fmt.Errorf("%s: %s start has %d actions, want %d", t.kind, want, actions, wantActions)
 	}
-	if err := schedulerTargetCount(ctx, t.ns, t.id, targets); err != nil {
+	if err := schedulerTargetCount(ctx, t.ns, t.id, t.earlier+targets); err != nil {
 		return fmt.Errorf("%s: %w", t.kind, err)
 	}
 	if t.foreign != "" {
@@ -436,6 +476,38 @@ func (t *missingTarget) takeOver(ctx context.Context, owner string) error {
 	return t.env.Cluster.ReleaseSchedulerReply()
 }
 
+// ownerPhases returns a function that runs one owner with at most one fault.
+func ownerPhases(ctx context.Context, env *Env, label string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error) func(string, string, *bool, func(schedulerpb.SchedulerServiceClient) error) error {
+	first := true
+	return func(name, owner string, fault *bool, check func(schedulerpb.SchedulerServiceClient) error) error {
+		if fault != nil {
+			*fault = true
+			defer func() { *fault = false }()
+		}
+		if !first {
+			// A Frontend that saw the previous History stop is still waiting to
+			// reconnect. It would fail the first call, which is then ambiguous.
+			if err := restartFrontendWithoutHistory(ctx, env); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		first = false
+		if err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
+			if err := eventually(ctx, 30*time.Second, func() error {
+				_, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+				return err
+			}); err != nil {
+				return err
+			}
+			return check(c)
+		}); err != nil {
+			return fmt.Errorf("%s (%s): %w", name, owner, err)
+		}
+		fmt.Printf("scheduler %s phase=%s owner=%s\n", label, name, owner)
+		return nil
+	}
+}
+
 func checkMissingTargets(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, migrate func(string) *schedulerpb.CreateFromMigrationStateRequest) error {
 	desc, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
@@ -464,35 +536,7 @@ func checkMissingTargets(ctx context.Context, env *Env, original string, run fun
 		}
 		cl.SchedulerPermit = true
 	}
-	first := true
-	// phase runs one owner with at most one fault.
-	phase := func(name, owner string, fault *bool, check func(schedulerpb.SchedulerServiceClient) error) error {
-		if fault != nil {
-			*fault = true
-			defer func() { *fault = false }()
-		}
-		if !first {
-			// A Frontend that saw the previous History stop is still waiting to
-			// reconnect. It would fail the first call, which is then ambiguous.
-			if err := restartFrontendWithoutHistory(ctx, env); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-		first = false
-		if err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
-			if err := eventually(ctx, 30*time.Second, func() error {
-				_, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
-				return err
-			}); err != nil {
-				return err
-			}
-			return check(c)
-		}); err != nil {
-			return fmt.Errorf("%s (%s): %w", name, owner, err)
-		}
-		fmt.Printf("scheduler missing target phase=%s owner=%s\n", name, owner)
-		return nil
-	}
+	phase := ownerPhases(ctx, env, "missing target", run)
 	blocked := func(t *missingTarget) error { return t.readyBlocked(ctx) }
 	dropped := func(t *missingTarget) error { return t.dropped(ctx) }
 	ready := func(t *missingTarget) error { return t.ready(ctx) }
