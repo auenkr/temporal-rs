@@ -312,15 +312,23 @@ async fn server_poll() {
     };
     use temporal_rpc::client::{Connection, Options, Target};
     use temporal_workflow::worker::{self, Frontend, WorkerConfig, WorkflowCache};
-    use tokio::time::{sleep, timeout, Duration as WallTime};
+    use tokio::time::{Duration as WallTime, sleep, timeout};
 
     assert_eq!(env_var("GITHUB_ACTIONS"), "true");
     assert!(env::var_os("DLQ_TASK").is_none());
-    let addr = env_var("DLQ_ADDR").parse::<std::net::SocketAddrV4>().unwrap();
+    let addr = env_var("DLQ_ADDR")
+        .parse::<std::net::SocketAddrV4>()
+        .unwrap();
     assert_eq!(*addr.ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(addr.port(), 0);
     let ns = env_var("DLQ_NS");
-    assert!(ns.strip_prefix("temporaltest-").unwrap().parse::<u32>().unwrap() < 1_000_000);
+    assert!(
+        ns.strip_prefix("temporaltest-")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+            < 1_000_000
+    );
     let queue = env_var("DLQ_QUEUE");
     let engine = env_var("DLQ_ENGINE");
     let mode = env_var("DLQ_MODE");
@@ -329,16 +337,27 @@ async fn server_poll() {
     assert!(matches!(mode.as_str(), "merge" | "purge"));
     assert!(matches!(owner.as_str(), "sgr" | "srg"));
     assert_eq!(queue, format!("evals-dlq-{engine}-{}-{mode}", &owner[1..]));
-    let execution = WorkflowExecution { workflow_id: env_var("DLQ_ID"), run_id: env_var("DLQ_RUN") };
+    let execution = WorkflowExecution {
+        workflow_id: env_var("DLQ_ID"),
+        run_id: env_var("DLQ_RUN"),
+    };
     assert_eq!(execution.workflow_id, queue);
     uuid::Uuid::parse_str(&execution.run_id).unwrap();
-    let mut frontend = Frontend::new(Connection::new(Target::Host(addr.to_string()), Options::default()).unwrap());
+    let mut frontend =
+        Frontend::new(Connection::new(Target::Host(addr.to_string()), Options::default()).unwrap());
     let describe = DescribeWorkflowExecutionRequest {
         namespace: ns.clone(),
         execution: Some(execution.clone()),
         ..Default::default()
     };
-    let before = timeout(WallTime::from_secs(10), frontend.describe_workflow_execution(describe.clone())).await.unwrap().unwrap().into_inner();
+    let before = timeout(
+        WallTime::from_secs(10),
+        frontend.describe_workflow_execution(describe.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .into_inner();
     let info = before.workflow_execution_info.unwrap();
     assert_eq!(info.execution.as_ref(), Some(&execution));
     assert_eq!(info.r#type.unwrap().name, WORKFLOW_TYPE);
@@ -356,18 +375,31 @@ async fn server_poll() {
     tokio::pin!(running);
     let observe = async {
         loop {
-            let d = frontend.describe_workflow_execution(describe.clone()).await.unwrap().into_inner();
+            let d = frontend
+                .describe_workflow_execution(describe.clone())
+                .await
+                .unwrap()
+                .into_inner();
             let status = d.workflow_execution_info.unwrap().status();
-            if status == WorkflowExecutionStatus::Completed || !d.pending_activities.is_empty() {break;}
+            if status == WorkflowExecutionStatus::Completed || !d.pending_activities.is_empty() {
+                break;
+            }
             assert_eq!(status, WorkflowExecutionStatus::Running);
             sleep(WallTime::from_millis(25)).await;
         }
-        let response = frontend.query_workflow(QueryWorkflowRequest {
-            namespace: ns,
-            execution: Some(execution),
-            query: Some(WorkflowQuery { query_type: PROGRESS_QUERY.into(), ..Default::default() }),
-            ..Default::default()
-        }).await.unwrap().into_inner();
+        let response = frontend
+            .query_workflow(QueryWorkflowRequest {
+                namespace: ns,
+                execution: Some(execution),
+                query: Some(WorkflowQuery {
+                    query_type: PROGRESS_QUERY.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
         value::from_json::<Progress>(value::first(response.query_result.as_ref())).unwrap()
     };
     let progress = tokio::select! {
@@ -375,6 +407,9 @@ async fn server_poll() {
         progress = timeout(WallTime::from_secs(30), observe) => progress.unwrap(),
     };
     stop.cancel();
-    timeout(WallTime::from_secs(15), running).await.unwrap().unwrap();
+    timeout(WallTime::from_secs(15), running)
+        .await
+        .unwrap()
+        .unwrap();
     fs::write(env_var("DLQ_REPLY"), serde_json::to_vec(&progress).unwrap()).unwrap();
 }
