@@ -1,0 +1,170 @@
+name: Combined services integration preflight
+on:
+  push:
+    branches: [wip/preflight-1d85ab790]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d85ab790e720c250755d7950880e110693db78e
+          persist-credentials: false
+          submodules: true
+      - run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - run: |
+          gofmt -w ../evals
+          test -z "$(gofmt -l ../evals)"
+          cargo fmt --all
+          cargo fmt --all --check
+          git diff --binary :/ > "$RUNNER_TEMP/format.patch"
+          git add -u :/
+          git write-tree
+          cat "$RUNNER_TEMP/format.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: format
+          path: ${{ runner.temp }}/format.patch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - run: cargo clippy --workspace --keep-going --all-targets --locked -- -D warnings
+      - name: Formatting must not change anything
+        if: ${{ !cancelled() }}
+        run: git diff --cached --exit-code HEAD -- :/
+  features:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d85ab790e720c250755d7950880e110693db78e
+          persist-credentials: false
+          submodules: true
+      - run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - run: |
+          cargo clippy --locked -p temporal-server --all-targets --features eval-scheduler-chain -- -D warnings
+          cargo clippy --locked -p temporal-server --all-targets --features worker-batch -- -D warnings
+          cargo clippy --locked -p temporal-server --all-targets --features eval-live-reclaim -- -D warnings
+      - name: Check independent Worker feature combinations
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features batch-journal -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features ecs-loopback-eval -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features batch-journal,ecs-loopback-eval -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features legacy-ramp-eval -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features eval-parent-routing -- -D warnings
+          cargo clippy --locked -p temporal-history --all-targets --features eval-parent-routing -- -D warnings
+          cargo clippy --locked -p temporal-server --all-targets --features eval-parent-routing -- -D warnings
+  scheduler:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d85ab790e720c250755d7950880e110693db78e
+          persist-credentials: false
+          submodules: true
+      - run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - run: |
+          cargo clippy --locked -p temporal-history --all-targets --features eval-scheduler-chain -- -D warnings
+          cargo test --locked -p temporal-history --lib --features eval-scheduler-chain -- scheduler | tee "$RUNNER_TEMP/out"
+          grep -qE '^test result: ok. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/out"
+  evals:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d85ab790e720c250755d7950880e110693db78e
+          persist-credentials: false
+          submodules: true
+      - run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - working-directory: evals
+        run: |
+          go vet ./...
+          go test ./...
+          git diff --exit-code HEAD -- :/
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d85ab790e720c250755d7950880e110693db78e
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - run: python3 evals/core-parity/audit.py inventory
+      - run: cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
+      - if: ${{ !cancelled() }}
+        run: |
+          cmp inventory/worker-go.tsv doc/memory/core-parity/worker-go.tsv
+          cmp inventory/worker-modules.tsv doc/memory/core-parity/worker-modules.tsv
+          cmp inventory/roles.tsv doc/memory/core-parity/roles.tsv
+          cp doc/memory/core-parity/chasm-manual/*.jsonl inventory/
+          python3 evals/core-parity/check_chasm.py inventory
+          python3 evals/core-parity/check_cross.py inventory
+          cp doc/memory/core-parity/chasm-manual/*.trace inventory/
+          python3 evals/core-parity/check_manual.py inventory
+          cmp inventory/methods.tsv doc/memory/core-parity/chasm-manual/methods.tsv
+          cp -r doc/memory/core-parity/chasm-tracked tracked
+          python3 evals/core-parity/check_chasm.py tracked
+          python3 evals/core-parity/check_cross.py tracked
+          python3 evals/core-parity/check_manual.py tracked
+          python3 evals/core-parity/check_tracked.py tracked
+          cmp tracked/methods.tsv doc/memory/core-parity/chasm-tracked/methods.tsv
+          cp -r doc/memory/core-parity/chasm-interval interval
+          python3 evals/core-parity/check_chasm.py interval
+          python3 evals/core-parity/check_cross.py interval
+          python3 evals/core-parity/check_manual.py interval
+          python3 evals/core-parity/check_tracked.py interval
+          python3 evals/core-parity/check_interval.py interval
+          cmp interval/methods.tsv doc/memory/core-parity/chasm-interval/methods.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: core-parity
+          path: inventory
+          if-no-files-found: error
+          retention-days: 30
