@@ -410,6 +410,10 @@ func pollRun(ctx context.Context, ns string, run client.WorkflowRun, row storedR
 }
 
 func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want string) error {
+	return rereadSignal(ctx, namespace, ns, run, impl, row, want, "")
+}
+
+func rereadSignal(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want, signalID string) error {
 	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
@@ -492,6 +496,9 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 		}
 	}
 	wantTypes := []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED}
+	if signalID != "" {
+		wantTypes = slices.Insert(wantTypes, 2, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+	}
 	if len(events) != len(wantTypes) {
 		return fmt.Errorf("reread got %d events", len(events))
 	}
@@ -501,7 +508,13 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 		}
 	}
 	var got string
-	if err := converter.GetDefaultDataConverter().FromPayloads(events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), &got); err != nil {
+	if signalID != "" {
+		signal := events[2].GetWorkflowExecutionSignaledEventAttributes()
+		if signal.GetRequestId() != signalID || signal.GetSignalName() != finishSignal || converter.GetDefaultDataConverter().FromPayloads(signal.GetInput(), &got) != nil || got != want {
+			return fmt.Errorf("incorrect persisted callback signal %v", signal)
+		}
+	}
+	if err := converter.GetDefaultDataConverter().FromPayloads(events[len(events)-1].GetWorkflowExecutionCompletedEventAttributes().GetResult(), &got); err != nil {
 		return err
 	}
 	if got != want {
@@ -522,6 +535,6 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 			}
 		}
 	}
-	fmt.Printf("direct %s history reread verified five ordered events and payload for %s\n", impl, run.GetRunID())
+	fmt.Printf("direct %s history reread verified %d ordered events and payload for %s\n", impl, len(events), run.GetRunID())
 	return nil
 }
