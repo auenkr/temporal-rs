@@ -90,11 +90,11 @@ Branch `wip/jan02-handoff-due-retries` starts at 5255314c7c93825bb51145ef6c81896
 
 ## Limitations
 
-- Retries fall due after both replacements. One falling due between them, or while a service is down, is not covered.
+- Retries fall due after both replacements. One falling due between them, or while a service is down, is covered in [the follow-up](planned-handoff-offline.md).
 - Before the due time a live poller waited only for ordinary retries. No worker polled for session retries then, so their timing is checked by state, not by a waiting poller.
 - With History replaced first, the old Matching owner keeps draining between the replacements. Releases after the early cancellations cannot be attributed to the cancellation alone.
-- Each activity fails once and is then completed or canceled. Exhausted retries, repeated failures, activity timeouts, pause and reset are not covered.
-- The cancel always comes from the retiring worker's held workflow task. Cancellation from a new worker while other runs are stranded, a workflow-level cancellation or termination, and a held task that times out are not covered.
+- Each activity fails once and is then completed or canceled. Exhausted retries are covered in [the follow-up](planned-handoff-offline.md). Activity timeouts, pause and reset are not covered.
+- The cancel always comes from the retiring worker's held workflow task. Cancellation from a new worker while other runs are stranded, workflow termination, and a held task that times out are not covered. Workflow-level cancellation is covered in [the follow-up](planned-handoff-offline.md).
 - No request is in flight while a service is being replaced.
 - Each worker has one pinned version. Routing changes, Cassandra, single-session workers, multiple partitions or hosts, abrupt exits, overlapping owners and actual key reuse are not covered.
 - The guard, allocation counts and completeness flag remain eval inputs. No server code or default changed.
