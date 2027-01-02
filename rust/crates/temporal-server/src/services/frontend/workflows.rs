@@ -33,8 +33,8 @@ pub async fn workflow_handler(
 ) -> Result<WorkflowHandler, String> {
     let config = &shared.dynamic_config;
     let persistence = &shared.config.persistence;
-    let history = shared.clients.history();
-    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let history = shared.retrying_history();
+    let matching = shared.retrying_matching().map_err(|e| e.to_string())?;
     let metadata = shared
         .persistence
         .cluster_metadata_manager()

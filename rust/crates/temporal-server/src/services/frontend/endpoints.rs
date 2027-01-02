@@ -10,7 +10,7 @@ pub(super) fn client(shared: &Shared) -> Result<NexusEndpoints, String> {
     Ok(NexusEndpoints::new(
         &shared.dynamic_config,
         shared.namespaces.clone(),
-        shared.matching().map_err(|e| e.to_string())?,
+        shared.retrying_matching().map_err(|e| e.to_string())?,
         Arc::new(table.map_err(|e| e.to_string())?),
     ))
 }
