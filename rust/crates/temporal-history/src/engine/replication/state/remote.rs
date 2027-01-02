@@ -2498,10 +2498,16 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let services = shard.services();
         let namespace = services.namespaces.by_id(&info.namespace_id).await?;
+        // A fired timer and resolved activities leave no pending rows. Use
+        // the counters to select replay, then require every link and result.
+        // Timer-free completed activity histories retain their own validator.
+        let drained_work = !pending_work && info.activity_count > 1 && info.user_timer_count > 0;
         let delayed_work = forced
             && (status == WorkflowExecutionStatus::Canceled
-                || (matches!(status, WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed)
-                    && activity
+                || (matches!(
+                    status,
+                    WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed
+                ) && (activity || drained_work)
                     && !timers
                     && !info.cancel_requested
                     && info.activity_count > snapshot.activity_infos.len() as i64))
@@ -2875,7 +2881,7 @@ impl WorkflowApi {
             && info.child_execution_count == 0
             && outgoing.is_none();
         match execution.status() {
-            _ if update || completed_activities => {}
+            _ if update || completed_activities || (delayed_work && drained_work) => {}
             _ if signaled || outgoing.is_some() || pending_work => {}
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
@@ -3696,7 +3702,9 @@ impl WorkflowApi {
         if (plain_signal || work_chain) && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid workflow run ancestry"));
         }
-        let plain_work = update || (pending_work && !work_retry && !work_cron);
+        let plain_work = update
+            || (pending_work && !work_retry && !work_cron)
+            || (delayed_work && drained_work);
         if (termination || plain_cancel || continued_child || plain_signal || plain_work)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
@@ -5260,6 +5268,57 @@ mod tests {
         assert!(check("other", 8, 1).is_err());
         assert!(check("fire", 7, 1).is_err());
         assert!(check("fire", 8, 2).is_err());
+    }
+
+    #[test]
+    fn delayed_cancel_replay_requires_drained_activity_results() {
+        let check = |count, leftover, pending| {
+            let mut replay = TerminalReplay {
+                activities: 3,
+                timers: 1,
+                parallel_timeout_seen: true,
+                pending,
+                ..Default::default()
+            };
+            if leftover {
+                replay.results.insert(5, (None, false));
+            }
+            let snapshot = WorkflowMutableState {
+                execution_info: Some(WorkflowExecutionInfo {
+                    user_timer_count: 1,
+                    activity_count: count,
+                    ..Default::default()
+                }),
+                next_event_id: 26,
+                ..Default::default()
+            };
+            let done = event(
+                24,
+                WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 18,
+                    started_event_id: 23,
+                    ..Default::default()
+                },
+            );
+            let close = event(
+                25,
+                WorkflowExecutionCompletedEventAttributes {
+                    workflow_task_completed_event_id: 24,
+                    ..Default::default()
+                },
+            );
+            replay.advance(
+                RootBatch::InputCompletion(18),
+                &[done, close],
+                None,
+                &snapshot,
+                WorkflowExecutionStatus::Completed,
+            )
+        };
+        assert_eq!(check(3, false, 0).unwrap(), RootBatch::Closed);
+        assert!(check(2, false, 0).is_err());
+        assert!(check(3, true, 0).is_err());
+        assert!(check(3, false, 1).is_err());
     }
 
     #[test]
