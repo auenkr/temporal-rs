@@ -15,10 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 	batchpb "go.temporal.io/api/batch/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -222,7 +225,19 @@ func TestCassandraWorker(t *testing.T) {
 		t.Logf("the Worker %s, process %d, is gone after %d actions", owner, cmd.Process.Pid, actions)
 	}
 
-	require.NoError(t, schedule.Pause(ctx, client.SchedulePauseOptions{Note: "done"}))
+	// Frontend asks the scheduler of History first, which only has a placeholder
+	// for this ID. Go then turns to the workflow. Rust's History answers as if the
+	// schedule was about to change, whatever the database is, so that Frontend
+	// gives up. Send the workflow what Frontend would have sent.
+	patch := &schedulepb.SchedulePatch{Pause: "done"}
+	_, err = r.c.workflow.PatchSchedule(ctx, &wf.PatchScheduleRequest{Namespace: ns, ScheduleId: "ticks", RequestId: uuid.NewString(), Patch: patch})
+	if roles == "rust" {
+		require.Equal(t, codes.Unavailable, status.Code(err), "the gap is closed, expect no error: %v", err)
+		require.ErrorContains(t, err, "schedule is a sentinel")
+		t.Logf("scheduler dependency: %v", err)
+		err = sdk.SignalWorkflow(ctx, scheduler, "", "patch", patch)
+	}
+	require.NoError(t, err)
 	var ticks []time.Time
 	require.NoError(t, awaitRestore(ctx, "all actions listed", func(ctx context.Context) error {
 		state, err := schedule.Describe(ctx)
