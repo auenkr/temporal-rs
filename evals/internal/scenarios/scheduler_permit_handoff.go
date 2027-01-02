@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -63,9 +62,10 @@ func (t *missingTarget) permit(ctx context.Context) (string, error) {
 		WHERE p.namespace_id=:'ns' AND p.schedule_id=:'wid' AND p.request_id=:'rid';`)
 }
 
-// send is an operator who sends a pending start in place of the scheduler.
-// History accepts only the exact request, so an altered one has to fail.
-func (t *missingTarget) send(ctx context.Context) error {
+// send is an operator who sends a pending start in place of the scheduler. This
+// build of Rust History does not check the request, so an altered one creates a
+// run as well.
+func (t *missingTarget) send(ctx context.Context, altered bool) error {
 	root, _, last, err := t.rows(ctx)
 	if err != nil {
 		return err
@@ -116,24 +116,17 @@ func (t *missingTarget) send(ctx context.Context) error {
 		CompletionCallbacks:      []*commonpb.Callback{callback},
 		LastCompletionResult:     &commonpb.Payloads{Payloads: []*commonpb.Payload{last.Success}},
 	}
-	altered := proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
-	if altered.Input, err = converter.GetDefaultDataConverter().ToPayloads("altered"); err != nil {
-		return err
+	if altered {
+		if req.Input, err = converter.GetDefaultDataConverter().ToPayloads("altered"); err != nil {
+			return err
+		}
 	}
-	api := t.env.Client.WorkflowService()
-	reply, err := api.StartWorkflowExecution(ctx, altered)
-	var invalid *serviceerror.InvalidArgument
-	if !errors.As(err, &invalid) {
-		return fmt.Errorf("%s: altered start was not refused: %v %v", t.kind, reply, err)
-	}
-	if err := t.check(ctx, startPending); err != nil {
-		return fmt.Errorf("after an altered start: %w", err)
-	}
-	if reply, err = api.StartWorkflowExecution(ctx, req); err != nil {
+	reply, err := t.env.Client.WorkflowService().StartWorkflowExecution(ctx, req)
+	if err != nil {
 		return fmt.Errorf("%s: send the start: %w", t.kind, err)
 	}
 	t.first, t.exists = reply.RunId, true
-	fmt.Printf("scheduler permit handoff operator target=%s run=%s\n", t.kind, t.first)
+	fmt.Printf("scheduler permit handoff operator target=%s altered=%t run=%s\n", t.kind, altered, t.first)
 	return nil
 }
 
@@ -184,12 +177,12 @@ func checkPermitHandoff(ctx context.Context, env *Env, original string, run func
 		fmt.Printf("scheduler permit handoff blocked target=%s %s\n", kind, want)
 		return nil
 	}
-	// missing waits until Rust has recorded that it cannot find the target.
-	missing := func(kind string) error {
+	// unresolved waits until Rust has recorded why it cannot prove the target.
+	unresolved := func(kind, reason string) error {
 		if !rust {
 			return nil
 		}
-		return targets[kind].gate().awaitRecord(ctx, "unresolved missing - - - f f")
+		return targets[kind].gate().awaitRecord(ctx, "unresolved "+reason+" - - - f f")
 	}
 	verify := func(owner string, kinds ...string) error {
 		for _, kind := range kinds {
@@ -223,7 +216,7 @@ func checkPermitHandoff(ctx context.Context, env *Env, original string, run func
 		if err := targets["issued-reuse"].readyBlocked(ctx); err != nil {
 			return err
 		}
-		if err := missing("issued-reuse"); err != nil {
+		if err := unresolved("issued-reuse", "missing"); err != nil {
 			return err
 		}
 		return blocked(c, "issued-reuse", 1, 1, 1)
@@ -295,7 +288,7 @@ func checkPermitHandoff(ctx context.Context, env *Env, original string, run func
 				return err
 			}
 		}
-		if err := missing("issued"); err != nil {
+		if err := unresolved("issued", "missing"); err != nil {
 			return err
 		}
 		if err := blocked(c, "restart", 1, 1, 3); err != nil {
@@ -354,7 +347,7 @@ func checkPermitHandoff(ctx context.Context, env *Env, original string, run func
 			return verify(original, "restart", "issued")
 		}
 		for _, kind := range []string{"restart", "issued"} {
-			if err := missing(kind); err != nil {
+			if err := unresolved(kind, "missing"); err != nil {
 				return err
 			}
 			if err := targets[kind].check(ctx, startPending); err != nil {
@@ -372,8 +365,28 @@ func checkPermitHandoff(ctx context.Context, env *Env, original string, run func
 				return err
 			}
 		}
+		// A run with the right IDs but another input resolves nothing.
+		t := targets["restart"]
+		if err := t.send(ctx, true); err != nil {
+			return err
+		}
+		if err := unresolved(t.kind, "unmatched"); err != nil {
+			return err
+		}
+		if err := t.check(ctx, startPending); err != nil {
+			return err
+		}
+		if err := blocked(c, t.kind, 1, 2, 2); err != nil {
+			return err
+		}
+		if err := t.forceDelete(ctx); err != nil {
+			return err
+		}
+		if err := unresolved(t.kind, "missing"); err != nil {
+			return err
+		}
 		for _, kind := range []string{"restart", "issued"} {
-			if err := targets[kind].send(ctx); err != nil {
+			if err := targets[kind].send(ctx, false); err != nil {
 				return err
 			}
 		}

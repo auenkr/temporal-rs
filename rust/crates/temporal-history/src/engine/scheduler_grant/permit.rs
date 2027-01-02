@@ -204,7 +204,15 @@ struct Permit {
     target_run: Option<String>,
 }
 
-type Row = (String, i32, i64, i64, String, Option<Vec<u8>>, Option<String>);
+type Row = (
+    String,
+    i32,
+    i64,
+    i64,
+    String,
+    Option<Vec<u8>>,
+    Option<String>,
+);
 
 impl From<Row> for Permit {
     fn from(row: Row) -> Self {
