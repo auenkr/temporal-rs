@@ -1,6 +1,8 @@
 //! Opt-in migration queues for a dedicated test namespace.
 mod catchup;
 mod count;
+mod generation;
+pub use generation::GenerationServices;
 mod list;
 pub use catchup::Catchup;
 pub(super) use catchup::ScopedCatchup;
@@ -42,6 +44,7 @@ pub enum Reads {
 }
 
 pub struct Bindings {
+    pub(super) generation: Option<Arc<dyn Activities>>,
     pub(super) reads: Option<Reads>,
     pub(super) watermarks: Option<Arc<dyn Activities>>,
     pub(super) handover: Option<Arc<dyn Activities>>,
@@ -91,6 +94,7 @@ impl Bindings {
             return Err("migration requires a dedicated evals-migration- namespace".into());
         }
         Ok(Self {
+            generation: None,
             reads: None,
             watermarks: None,
             waits: None,

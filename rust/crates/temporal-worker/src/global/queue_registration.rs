@@ -88,6 +88,10 @@ pub(super) fn validate(
                 }
             }
         }
+        if binding.generation.is_some() {
+            classic.activities.insert("GenerateReplicationTasks");
+            sharded.activities.insert("ShardedGenerateReplicationTasks");
+        }
         if binding.watermarks.is_some() {
             classic.activities.insert("GetMaxReplicationTaskIDs");
             sharded.activities.insert("ShardedGetMaxReplicationTaskIDs");

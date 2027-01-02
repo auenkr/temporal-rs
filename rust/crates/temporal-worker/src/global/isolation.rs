@@ -14,6 +14,7 @@ use temporal_workflow::{ActivityContext, Error};
 struct Offline;
 
 mod scanner_age;
+mod generation;
 
 #[tokio::test]
 async fn global_queue_manifest_and_negative_controls() {

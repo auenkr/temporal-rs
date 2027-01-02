@@ -57,6 +57,11 @@ impl Bindings {
                 self.activity(&mut registry, name, provider);
             }
             for (provider, classic, sharded) in [
+                (
+                    &self.generation,
+                    "GenerateReplicationTasks",
+                    "ShardedGenerateReplicationTasks",
+                ),
                 (&self.waits, "WaitReplication", "ShardedWaitReplication"),
                 (&self.handover, "WaitHandover", "ShardedWaitHandover"),
                 (&self.catchup, "WaitCatchup", "ShardedWaitCatchup"),
