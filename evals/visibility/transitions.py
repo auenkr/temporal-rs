@@ -565,11 +565,22 @@ def connections_case(first, second):
     return trace
 
 
-def tombstone_case(first, second):
-    """A bulk worker keeps a write while another one deletes its workflow, which the store forgets."""
-    db = f'tombstone_{first}_{second}'
+DROPPED = 'Dropped delayed visibility writes'
+
+
+def tombstone_case(kind, first, second):
+    """A bulk worker keeps a write while another one deletes its workflow, which the store forgets.
+
+    Go then recreates the record. Rust must never do that, and must not lose a record of a workflow
+    that exists. The expectations of each language are asserted here. The traces have the rest."""
+    db = f'{kind}_{first}_{second}'
     indexes, config, settings = lifecycle_setup(db)
-    settings.write({'worker.ESProcessorNumOfWorkers': 3, 'worker.ESProcessorBulkActions': 1})
+    if kind == 'tombstone':
+        settings.write({'worker.ESProcessorNumOfWorkers': 3, 'worker.ESProcessorBulkActions': 1})
+    else:
+        # The defaults, which the base fixture replaces.
+        settings.write({'worker.ESProcessorNumOfWorkers': 2, 'worker.ESProcessorBulkActions': 500,
+                        'worker.ESProcessorFlushInterval': '1s'})
     trace = []
 
     def settled():
@@ -578,10 +589,16 @@ def tombstone_case(first, second):
     def gone(doc):
         return documents(indexes, doc) == [None, None]
 
+    def remember(duration):
+        es(f'/{indexes[1]}/_settings', {'index': {'gc_deletes': duration}}, port=19202)
+
     for n, language in enumerate((first, second)):
         def note(*line):
             print(db, language, *line, flush=True)
             trace.append((n, *line))
+
+        def dropped():
+            return (base.results / f'{db}-{n}-{language}.log').read_text().count(DROPPED)
 
         with companions(db, config, n, language), owner(db, config, n, language) as until:
             def closed(role):
@@ -592,8 +609,8 @@ def tombstone_case(first, second):
                       and values(indexes, doc, 'ExecutionStatus') == ['Terminated'] * 2)
                 return doc
 
-            def retain(doc):
-                """One worker keeps a repeated close record. Its task ends in another mode."""
+            def retain(doc, switch=True):
+                """One worker keeps a repeated close record. With `switch`, its task ends in another mode."""
                 kept = []
 
                 def match(actions):
@@ -605,9 +622,10 @@ def tombstone_case(first, second):
                 route['holds'] = {SECONDARY: lost}
                 helper('refresh', doc)
                 until(lambda: lost.count)
-                settings.change({MODE: 'off'})
-                until(settled, 200)
-                settings.change({MODE: 'dual'})
+                if switch:
+                    settings.change({MODE: 'off'})
+                    until(settled, 200)
+                    settings.change({MODE: 'dual'})
                 assert documents(indexes, doc)[1]['_version'] < kept[0]
                 return lost, kept[0]
 
@@ -616,61 +634,126 @@ def tombstone_case(first, second):
                 seen = lost.count
                 until(lambda: lost.count > seen)
                 helper('delete', doc)
-                until(lambda: gone(doc) and settled(), 150)
-                return not any(operation == 'delete' for actions, _ in lost.bulks for operation, _ in actions)
 
-            def outlived(role, wait):
-                """The kept write arrives `wait` seconds after the deletion. Returns the document ID."""
-                for attempt in range(4):
-                    doc = closed(f'{role}-{n}-{attempt}')
-                    lost, version = retain(doc)
+                def joined():
+                    return any(operation == 'delete' and target['_id'] == doc
+                               for actions, _ in lost.bulks for operation, target in actions)
+                until(lambda: joined() or gone(doc), 150)
+                return not joined()
+
+            def outlived(role, wait, switch=True, reuse=False):
+                """The kept write may go out `wait` seconds after the deletion. Checks what comes of it."""
+                for attempt in range(8):
+                    wid = f'{role}-{n}-{attempt}'
+                    doc = closed(wid)
+                    before = dropped()
+                    lost, version = retain(doc, switch)
+                    other = helper('start', wid, 'reused', 2) if reuse else None
+                    assert other != doc
                     apart = delete(doc, lost)
                     print(db, language, role, 'attempt', attempt, 'deletion by another worker', apart, flush=True)
-                    if apart:
-                        time.sleep(wait)
+                    deadline = time.monotonic() + (wait if apart else 0)
+                    while time.monotonic() < deadline:
                         assert gone(doc) and not lost.passed.is_set()
+                        time.sleep(1)
                     lost.restored.set()
-                    until(lost.passed.is_set, 60)
-                    time.sleep(3)
+                    if language == 'go':
+                        until(lost.passed.is_set, 60)
+                        time.sleep(3)
+                    else:
+                        until(lambda: lost.passed.is_set() or dropped() > before, 60)
+                        for _ in range(20):
+                            time.sleep(.5)
+                            assert not apart or gone(doc), documents(indexes, doc)
+                        if apart and wait > 60:
+                            assert dropped() > before and not lost.passed.is_set(), 'the old write was sent'
+                    until(lambda: gone(doc) if not apart else settled(), 100)
+                    if other:
+                        until(lambda: equal(indexes, other) and settled())
                     if apart:
-                        return doc, version
-                    assert gone(doc), documents(indexes, doc)
+                        return doc, version, other
                 raise AssertionError('the deletion always joined the kept write')
 
-            if n:
-                # The other owner ended with the kept write.
-                lost.restored.set()
-                route['holds'] = {}
-                settings.change({MODE: 'dual'})
-                helper('delete', handed)
-                until(lambda: gone(handed) and settled())
+            def stale(doc, version, other=None):
+                """Go has brought the record back. Rust has not. Both end without it."""
+                wid = doc.split('~')[0]
+                primary, secondary = documents(indexes, doc)
+                assert primary is None, primary
+                es(f'/{indexes[1]}/_refresh', port=19202)
+                hits = es(f'/{indexes[1]}/_search?q=WorkflowId:%22{wid}%22', port=19202)['hits']['hits']
+                expected = {other} - {None}
+                if language == 'go':
+                    assert secondary and secondary['_version'] == version, (secondary, version)
+                    expected.add(doc)
+                else:
+                    assert secondary is None, secondary
+                assert {hit['_id'] for hit in hits} == expected, (hits, expected)
+                settings.change({READ: True})
+                answer = helper('listed', wid)
+                settings.change({READ: False})
+                print(db, language, 'read from the secondary', answer, flush=True)
+                assert f'Terminated={int(language == "go")}' in answer and f'Running={len(expected - {doc})}' in answer
+                refreshed = helper('refreshed', doc)
+                assert refreshed.endswith('code=NotFound'), refreshed
+                note('the workflow itself is gone')
+                if language == 'go':
+                    print(db, language, helper('purge', doc), flush=True)
+                until(lambda: gone(doc))
+                if other:
+                    time.sleep(3)
+                    assert equal(indexes, other), documents(indexes, other)
+                    note('the other run of the same workflow ID keeps its record')
+
+            if kind == 'reuse':
+                if n:
+                    # The other owner ended with an undelivered write of a workflow that exists.
+                    assert state(db)[1] and not equal(indexes, handed), state(db)
+                    lost.restored.set()
+                    route['holds'] = {}
+                    until(lambda: equal(indexes, handed) and settled())
+                    note('the next owner delivers the write of a workflow that exists')
+                    helper('delete', handed)
+                    until(lambda: gone(handed) and settled())
+                # No mode changes at all for the first owner. Its task ends because the workflow is gone.
+                stale(*outlived('reused', 75, switch=bool(n), reuse=True))
+                if not n:
+                    handed = closed('handed')
+                    lost, _ = retain(handed, switch=False)
+                    time.sleep(40)
+            elif kind == 'bounded':
+                # For Go, remember deletions for longer. That helps up to the new limit only.
+                remember('100s')
+                if not n:
+                    doc, *_ = outlived('bounded', 80)
+                    assert gone(doc), documents(indexes, doc)
+                    note('within the longer index.gc_deletes, the deletion wins')
+                else:
+                    stale(*outlived('exceeded', 115))
+                remember(None)
             else:
-                doc, _ = outlived('fresh', 0)
-                assert gone(doc), documents(indexes, doc)
-                note('within a minute, the deletion still wins')
-            doc, version = outlived('expired', 75)
-            primary, secondary = documents(indexes, doc)
-            assert primary is None and secondary and secondary['_version'] == version, (primary, secondary, version)
-            note('after a minute, the kept write recreates the record', secondary['_source']['ExecutionStatus'])
-            settings.change({READ: True})
-            es(f'/{indexes[1]}/_refresh', port=19202)
-            role = doc.split('~')[0].rsplit('-', 1)[0]
-            note('read from the secondary', helper('listed', doc.split('~')[0]).replace(doc.split('~')[0], role))
-            settings.change({READ: False})
-            note(helper('refreshed', doc).replace(doc.split('~')[0], role))
-            note(helper('purge', doc).replace(doc.split('~')[0], role))
-            until(lambda: gone(doc))
-            if n:
-                assert gone(handed), documents(indexes, handed)
-                note('a replaced owner does not bring a record back')
-                es(f'/{indexes[1]}/_settings', {'index': {'gc_deletes': '10m'}}, port=19202)
-                doc, _ = outlived('protected', 75)
-                assert gone(doc), documents(indexes, doc)
-                note('with a longer index.gc_deletes, the deletion wins')
-            else:
-                handed = closed('handed')
-                lost, _ = retain(handed)
-        route['holds'] = {} if n else {SECONDARY: lost}
+                if n:
+                    # The other owner ended with the kept write.
+                    lost.restored.set()
+                    route['holds'] = {}
+                    settings.change({MODE: 'dual'})
+                    helper('delete', handed)
+                    until(lambda: gone(handed) and settled())
+                else:
+                    doc, *_ = outlived('fresh', 0)
+                    assert gone(doc), documents(indexes, doc)
+                    note('within a minute, the deletion still wins')
+                stale(*outlived('expired', 75))
+                if n:
+                    assert gone(handed), documents(indexes, handed)
+                    note('a replaced owner does not bring a record back')
+                    remember('10m')
+                    doc, *_ = outlived('protected', 75)
+                    assert gone(doc), documents(indexes, doc)
+                    note('with a longer index.gc_deletes, the deletion wins')
+                else:
+                    handed = closed('handed')
+                    lost, _ = retain(handed)
+        route['holds'] = {} if n else {SECONDARY: lost} if kind != 'bounded' else {}
     return trace
 
 
@@ -801,10 +884,10 @@ def limits_case(kind, first, second):
         if language == 'go':
             until(lambda: full(lost)[-1][0] > full(lost)[0][0], 200)
         else:
-            until(lambda: len(full(lost)) > seen + 12, 200)
-            assert len(set(full(lost))) == 1, full(lost)
-            count, length = full(lost)[0]
-            assert count == 1000 if kind == 'count' else size <= length < size + 2000, (count, length)
+            until(lambda: len(full(lost)) > seen + 12, 300)
+            # Writes without a record are dropped in between, and their tasks submit them again.
+            for count, length in full(lost):
+                assert count == 1000 if kind == 'count' else size <= length < size + 2000, (count, length)
         print(db, language, prefix, 'started', total, 'bulks', sorted(set(full(lost))), flush=True)
         return lost, total
 
@@ -830,15 +913,19 @@ def limits_case(kind, first, second):
                     assert not lost.restored.is_set()
                     kept = {target['_id'] for _, target in lost.bulks[-1][0]}
                     lost.restored.set()
-                    until(lambda: kept <= set(copies()[1]) and settled(), 300)
+                    if language == 'go':
+                        until(lambda: kept <= set(copies()[1]) and settled(), 300)
+                    else:
+                        # Only writes of the last half minute may still create records.
+                        time.sleep(20)
                     primary, secondary = copies()
                     missing = sorted(set(primary) - set(secondary))
                     print(db, language, 'kept', len(kept), 'missing in the secondary', len(missing), flush=True)
                     assert len(primary) == total and (language == 'go' or missing), (len(primary), total)
                     settings.change({MODE: 'dual'})
                     if missing:
-                        helper('refresh', *missing)
-                    until(lambda: settled() and matching(), 150)
+                        helper('refresh', *missing, timeout=160)
+                    until(lambda: settled() and matching(), 200)
                     trace.append((n, 'kept writes and a refresh fill the secondary'))
                     lost, more = fill(f'{kind}-second', language)
                     total += more
@@ -960,7 +1047,9 @@ def main():
         'bootstrap': [(bootstrap_case, pair) for pair in PAIRS],
         'closed': [(closed_case, pair) for pair in PAIRS],
         'connections': [(connections_case, pair) for pair in PAIRS],
-        'tombstone': [(tombstone_case, pair) for pair in PAIRS],
+        'tombstone': [(tombstone_case, ('tombstone', *pair)) for pair in PAIRS],
+        'reuse': [(tombstone_case, ('reuse', *pair)) for pair in PAIRS],
+        'bounded': [(tombstone_case, ('bounded', *pair)) for pair in PAIRS],
         'refused-400': [(refused_case, (400, *pair)) for pair in PAIRS],
         'refused-413': [(refused_case, (413, *pair)) for pair in PAIRS],
         'count': [(limits_case, ('count', *pair)) for pair in PAIRS],

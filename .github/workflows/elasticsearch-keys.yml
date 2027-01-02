@@ -2,7 +2,7 @@ name: Elasticsearch visibility writes and workflow lists
 on:
   push:
     branches: [t3/appointy-visibility-indexing, t3/appointy-visibility-failover, t3/elasticsearch-dual-store-visibility]
-    paths: ["rust/crates/temporal-history/src/queues/error.rs", "rust/crates/temporal-persistence/src/error.rs", "rust/crates/temporal-persistence-visibility/src/dual.rs", "rust/crates/temporal-server/src/services/history.rs", "rust/crates/temporal-server/src/startup/cluster.rs", "rust/crates/temporal-server/src/services/history/*.rs", "rust/crates/temporal-common/src/headers/scope.rs", "rust/crates/temporal-frontend/src/chain.rs", "rust/crates/temporal-frontend/src/operator.rs", "rust/crates/temporal-frontend/src/operator/**", "rust/crates/temporal-frontend/src/workflow_handler.rs", "rust/crates/temporal-server/src/services/frontend.rs", "rust/crates/temporal-persistence-visibility-manager/src/lib.rs", "rust/crates/temporal-server/src/services/frontend/workflows.rs", "rust/crates/temporal-persistence-visibility/src/factory.rs", "evals/visibility/**", "rust/evals/elasticsearch_*.rs", "rust/crates/temporal-persistence-visibility/src/elasticsearch/**", ".github/workflows/elasticsearch-keys.yml"]
+    paths: ["rust/crates/temporal-history/src/queues/error.rs", "rust/crates/temporal-persistence/src/error.rs", "rust/crates/temporal-persistence-visibility/src/dual.rs", "rust/crates/temporal-server/src/services/history.rs", "rust/crates/temporal-server/src/startup/cluster.rs", "rust/crates/temporal-server/src/services/history/*.rs", "rust/crates/temporal-common/src/headers/scope.rs", "rust/crates/temporal-frontend/src/chain.rs", "rust/crates/temporal-frontend/src/operator.rs", "rust/crates/temporal-frontend/src/operator/**", "rust/crates/temporal-frontend/src/workflow_handler.rs", "rust/crates/temporal-server/src/services/frontend.rs", "rust/crates/temporal-persistence-visibility-manager/src/lib.rs", "rust/crates/temporal-server/src/services/frontend/workflows.rs", "rust/crates/temporal-persistence-visibility/src/factory.rs", "evals/visibility/**", "rust/evals/elasticsearch_*.rs", "rust/crates/temporal-persistence-visibility/src/elasticsearch/**", "rust/crates/temporal-persistence-visibility/Cargo.toml", ".github/workflows/elasticsearch-keys.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -159,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [inflight, registration, public, bootstrap, closed, connections, tombstone, refused-400, refused-413, count, bytes]
+        group: [inflight, registration, public, bootstrap, closed, connections, tombstone, reuse, bounded, refused-400, refused-413, count, bytes]
     name: transitions (${{ matrix.group }})
     services:
       postgres:
