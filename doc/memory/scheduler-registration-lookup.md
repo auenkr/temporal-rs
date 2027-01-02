@@ -640,8 +640,8 @@ nothing again within 15 seconds and every recorded run stayed the same.
 * Deleted or expired targets of this prefix cannot be resolved. An early result
   stops the dispatcher before the permit, so exported evidence is not read.
 * Rust cannot delete a schedule with pending starts. Go deleted it here.
-* A permit whose schedule commit failed stays `fresh` and blocks the gate until
-  that start is readied again.
+* A permit whose schedule commit failed stays `fresh` and blocks the gate. The
+  next section describes how it is renewed or closed.
 * The gate is a check, not a fence. Go ignores it, and an unplanned takeover is
   as unsafe as before. Production registration is unchanged and disabled.
 * All owners ran on one host and one database.
@@ -657,6 +657,82 @@ nothing again within 15 seconds and every recorded run stayed the same.
 | [Evals 53286281240](https://github.com/auenkr/temporal-rs/actions/runs/53286281240) | `23ad8de8a` | `scheduler_claim_go_target` passed, both jobs |
 | [Checks 53286227267](https://github.com/auenkr/temporal-rs/actions/runs/53286227267) | `23ad8de8a` | Format, go vet, default and fixture Clippy and server checks, 48 fixture tests and 534 History tests passed (10 ignored) |
 
+### A permit whose schedule commit failed
+
+The permit and the schedule are separate commits, so either can survive alone.
+`scheduler_permit_recovery` loses the schedule commit at four points and then
+replaces the owner. Both opt-ins are on. `EVALS_FAIL_SCHEDULER_COMMIT=1` selects
+the point from the ID, `chain-buffer-fresh-commit-<point>-`. For three points it
+advances `executions.db_record_version` after the permit write, so the real
+conditional write fails. For `readied` the write succeeds and the caller gets an
+error.
+
+**When a start may be sent or closed**
+
+| Stored state | Next owner |
+|---|---|
+| `fresh`, start never readied | The leader callback is delivered again. Rust renews the permit and sends once. |
+| `fresh`, start readied, at most one range later | Send once. |
+| `fresh`, start has a run of another owner | Close the permit with that run. |
+| `fresh`, start gone from the record | `retired`: nobody will send it, its outcome is unknown. |
+| `fresh`, start readied, a range skipped | Refused as `gap`. Only history can settle it. |
+| `settled` with a run, not recorded | Look the run up and record it. No call. |
+| `settled` without a run, not dropped, at most one range later | Drop it without a call, even if the ID is free now. |
+| The same, a range skipped | Refused as `gap`: an owner in between may have sent it. |
+| `issued` | Never closed this way. The call may have created another run. |
+
+**Closing obsolete permits.** The handoff check closes the `fresh` permits of the
+schedule it is asked about, in one transaction with the source locked at the
+exact range and version. It requires a later record version than the permit's,
+because the lost commit could otherwise still arrive. Permits count globally, so
+ask every schedule once and then again.
+
+**Mismatch.** A permit `settled` without a run only says that its own call
+created nothing. A run that Go created later is no mismatch.
+
+**Result.** Owners ran one after another.
+
+| Lost commit | Next owner | Outcome |
+|---|---|---|
+| Ready | Rust | permit renewed, sent once |
+| Ready, stored but reported as failed | same Rust | sent once |
+| Record of the run | Rust | same run recorded, no second call |
+| Drop, then the other workflow closed | Rust | dropped, no call |
+| Ready | Go | Go's run; permit closed with it |
+| Ready, ID taken | Go | Go dropped it; permit `retired` |
+| Record of the run | Go | Go's repeated request returned the same run |
+| Drop, then the other workflow closed | Go | Go created a run; gate opens |
+| Ready | Go, reply lost | refused as `gap` and blocked, then proven from history |
+| Drop, then the other workflow closed | Go, reply lost | same |
+
+The gate refused while any start was open. After the handoff Go sent nothing
+again within 15 seconds. Go has one commit and no permit, so its baseline runs
+the same starts and owners without the faults.
+
+**Different from Go.** If a drop fails and the ID becomes free, pinned Go sends
+the start again and may create a run. Rust completes the drop. Each start has at
+most one run either way, but the outcome depends on the next owner.
+
+**Limits**
+
+* The faults are injected, except that three of them fail in the real
+  conditional write. No database outage or lost connection was tested.
+* An `issued` permit whose run only Go recorded stays blocked until history
+  proves that run. There is no operator tool to close it.
+* A `retired` permit does not say whether the start was sent.
+* The limits of the previous section still hold: the gate is no fence, Go
+  ignores it, and all owners shared one host and one database. Production
+  registration is unchanged and disabled.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53293126364](https://github.com/auenkr/temporal-rs/actions/runs/53293126364) | `59f8d545a` | `scheduler_permit_recovery` passed; 10 lost commits, 7 permits used, 4 runs created by Rust, 2 permits closed, 2 starts refused |
+| [Evals 53303280802](https://github.com/auenkr/temporal-rs/actions/runs/53303280802) | `59f8d545a` | `scheduler_permit_handoff` passed |
+| [Evals 53303289643](https://github.com/auenkr/temporal-rs/actions/runs/53303289643) | `59f8d545a` | `scheduler_missing_target` passed |
+| [Evals 53303298617](https://github.com/auenkr/temporal-rs/actions/runs/53303298617) | `59f8d545a` | `scheduler_handoff_ready` passed |
+| [Evals 53303307144](https://github.com/auenkr/temporal-rs/actions/runs/53303307144) | `59f8d545a` | `scheduler_closed_target` passed |
+| [Evals 53303315737](https://github.com/auenkr/temporal-rs/actions/runs/53303315737) | `59f8d545a` | `scheduler_claim_go_target` passed, both jobs |
+| [Checks 53293127071](https://github.com/auenkr/temporal-rs/actions/runs/53293127071) | `59f8d545a` | Format, go vet, default and fixture Clippy and server checks, 50 fixture tests and 534 History tests passed (10 ignored) |
 ### What still blocks registration
 
 * **Missing targets.** Rust sends a start without a target only if its own
