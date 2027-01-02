@@ -97,6 +97,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	if held && os.Getenv("EVALS_HANDOFF_SLOW_START") == "true" {
+		if err := slowStarts(ctx, ns, api, c, history); err != nil {
+			return err
+		}
+		return verify()
+	}
 	if running, due, offline := os.Getenv("EVALS_HANDOFF_RUNNING") != "", os.Getenv("EVALS_HANDOFF_DUE") != "", os.Getenv("EVALS_HANDOFF_OFFLINE") != ""; held && (running || due || offline || os.Getenv("EVALS_HANDOFF_HISTORY") == "true") {
 		replaced, handoff := 0, plannedHistoryHandoff
 		if running {

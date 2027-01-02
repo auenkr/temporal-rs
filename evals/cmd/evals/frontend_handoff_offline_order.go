@@ -227,12 +227,16 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 	}
 	// Each replacement's gap between the two processes contains its deadlines.
 	outages := make([]offlineOutage, 2)
+	if err := handoffOwners(c, map[string]string{"frontend": cluster.Go, "matching": owner, "history": history}, time.Now()); err != nil {
+		return err
+	}
 	step, slot := 0, offFirst
 	c.Offline = func(service string) error {
 		o := &outages[step]
 		if o.stopped = time.Now(); !o.stopped.Before(earliest[slot]) {
 			return fmt.Errorf("%s stopped %s after the first deadline", service, o.stopped.Sub(earliest[slot]))
 		}
+		fmt.Printf("Handoff owner service=%s impl=none pid=0 exe=none at=%s\n", service, o.stopped.UTC().Format(time.RFC3339Nano))
 		if service == "matching" {
 			// Activity results and heartbeats need only History.
 			if err := eachOffline(groups, func(g *offlineGroup) error {
@@ -274,6 +278,13 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 			return err
 		}
 		outages[step].ready = time.Now()
+		replaced, impl := "matching", nextMatching
+		if (order == "history") == (step == 0) {
+			replaced, impl = "history", nextHistory
+		}
+		if err := handoffOwners(c, map[string]string{replaced: impl}, outages[step].started); err != nil {
+			return err
+		}
 		return nil
 	}
 	settle := func(slot int, until time.Time) error {
@@ -454,6 +465,17 @@ func finishOffline(ctx context.Context, ns string, stranded, live []*offlineGrou
 		if err := g.report(outages); err != nil {
 			return err
 		}
+	}
+	// Last, so that a strict failure still shows every durable effect.
+	if os.Getenv("EVALS_HANDOFF_STRICT") == "true" {
+		expired := 0
+		for _, g := range groups {
+			expired += g.expired
+		}
+		if expired > 0 {
+			return fmt.Errorf("strict handoff: %d sticky workflow tasks timed out before a worker took them", expired)
+		}
+		fmt.Println("Handoff offline strict verified timeouts=0")
 	}
 	return nil
 }
