@@ -1767,3 +1767,39 @@ The mixed control 53264121363 on b653b3e4cc4ecb845f43178859c2ab69ab647882
 reached 6/6 and 12/12 but only 15/18, then timed out at 16/25 after
 63 blocked reads. Wire and durable LOW both held at 3149465, so the
 observed regression was stalled import without an unsafe ACK.
+
+## Completed and failed roots after repeated heartbeat expiry
+
+From 7161a4548864f287d035bfce097a6d3120e4a325, fixture
+c51fb16d3e725731ffbd936fa6b532451fe12a63 passed pinned Go
+6f1263af4e13f70502187053004d4680d582e043 in Actions 53280276880.
+Unchanged mixed run 53280279583 stopped with `unsupported pending
+activity snapshot`. Visibility stayed at zero through the 18-probe wave
+while wire and durable LOW held safely at 3149926. The original pending
+activity path expected all scheduled activities to remain outstanding.
+
+Actions 53280526660 passed seven selected Rust checks and the same
+isolated n64wavedlshapeworkp comparison at
+f25ec36f5cb992eb6bb955aed0278575d4342a53. TerminalReplay validates
+standalone delayed roots with both resolved and pending activities,
+requires a parallel timeout, checks status and close links, and rejects
+successors and failed closes missing their failure or carrying the wrong
+retry state. The final attempt must exhaust its policy. Only the prior
+failure survives as a cause, so replay bounds its delay using the actual
+prior attempt number. The live source separately verifies the first
+and second heartbeat payloads on pickup and the third on expiry.
+
+Completed probes 19/81 had 26 events with starts and timeouts 17/18,
+20/21 and 22/23. Failed probes 20/82 buffered starts 23–25 and results
+26–28 in 32 events. Both preserved one queued sibling, no pending timer
+or workflow task and no cancellation request. Before and after reconnect,
+duplicates kept ordered history, current ownership, SQL versions and
+pending maps unchanged. Insert triggers detected no activity transfers,
+activity retries, timeouts or user timers for these closed executions.
+
+At 6/6, 12/12 and 18/18, both ACKs held at Go 3149933 or Rust 3149945.
+At 57/57 under 4194336, wire/durable were Go 4194336/4194316 and Rust
+4194329/3149946. Both reached 87/87 with durable next 4194391 before
+reconnect and 4194395 after. Evidence covers sequential owners, three
+heartbeat attempts and a queued sibling. Fully drained roots, concurrent
+owners and arbitrary retry depths are outside this comparison.
