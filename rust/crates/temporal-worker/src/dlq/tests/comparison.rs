@@ -291,7 +291,10 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
         assert_eq!(reply.commands.len(), 1);
         let command = reply.commands[0].attributes.as_ref().unwrap();
         if permanent && step == 2 {
-            assert!(matches!(command, C::FailWorkflowExecutionCommandAttributes(_)));
+            assert!(matches!(
+                command,
+                C::FailWorkflowExecutionCommandAttributes(_)
+            ));
             let trace = q.0.lock().unwrap();
             assert_eq!((trace.dials, trace.deletes), (1, 0));
             let mut lines = trace.lines.clone();
@@ -384,7 +387,9 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
                 E::ActivityTaskFailedEventAttributes(h::ActivityTaskFailedEventAttributes {
                     scheduled_event_id,
                     started_event_id: scheduled_event_id + 1,
-                    retry_state: temporal_proto::temporal::api::enums::v1::RetryState::NonRetryableFailure as i32,
+                    retry_state:
+                        temporal_proto::temporal::api::enums::v1::RetryState::NonRetryableFailure
+                            as i32,
                     failure: Some(err.into()),
                     ..Default::default()
                 }),
@@ -397,7 +402,10 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
         token.data = json.as_bytes().to_vec().into();
         let services = failing([]);
         let input = payload::payloads([value::json(&merge_params()), token]);
-        super::dlq(&services).read(&context(), Some(&input)).await.unwrap();
+        super::dlq(&services)
+            .read(&context(), Some(&input))
+            .await
+            .unwrap();
         lines.push(format!(
             "cursor {}",
             hex(&services.reads.lock().unwrap()[0].next_page_token)

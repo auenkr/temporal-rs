@@ -22,8 +22,8 @@ use temporal_workflow::{ActivityContext, Error, Registry, value};
 use tonic::{Code, Request, Response, Status};
 
 use super::{
-    ACTIVITY_NAMES, DELETE_TASKS, DeleteParams, Dlq, INVALID_REQUEST, Key, MergeParams, READ_TASKS,
-    RE_ENQUEUE_TASKS, json::HistoryTaskJson,
+    ACTIVITY_NAMES, DELETE_TASKS, DeleteParams, Dlq, INVALID_REQUEST, Key, MergeParams,
+    RE_ENQUEUE_TASKS, READ_TASKS, json::HistoryTaskJson,
 };
 use crate::service_error;
 
