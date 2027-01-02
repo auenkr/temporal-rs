@@ -833,14 +833,23 @@ def unseen_case(kind, first, second):
                 """Start workflows whose first write stays in a bulk worker and whose task is done."""
                 cut.runs.update(dict.fromkeys(wids))
                 docs = [helper('start', wid, 'started', 1) for wid in wids]
-                until(lambda: [cut.runs[wid] for wid in wids] == docs)
+                # Go flushes its workers in turn and waits for the retries of each. So do not wait here for
+                # all writes: after about 20 s their tasks would put copies of them into more workers.
+                until(lambda: any(cut.runs[wid] for wid in wids))
+                time.sleep(2)
                 settings.change({MODE: 'off'})
-                until(settled, 200)
+                until(lambda: settled() and [cut.runs[wid] for wid in wids] == docs, 200)
                 assert [secondary(doc) for doc in docs] == [None] * len(docs)
                 return docs
 
             def deleted(cut, doc):
                 """False if the deletion joined the kept write in a bulk."""
+                def last_worker():
+                    """Go now retries the last kept write. The next worker in turn has none."""
+                    bulks = [{target['_id'] for _, target in actions} for actions, _ in list(cut.bulks)[-2:]]
+                    return len(bulks) == 2 and bulks[1] - {doc} and (doc in bulks[1] or not bulks[0] - {doc})
+                if kind == 'unseen':
+                    until(last_worker, 60)
                 helper('delete', doc)
 
                 def joined():
@@ -870,7 +879,8 @@ def unseen_case(kind, first, second):
 
             def outlast():
                 """Wait until the store has forgotten the deletion."""
-                deadline = time.monotonic() + (25 if n else 75)
+                # Without the end of its task, the deletion may still wait for the retries of Go's other worker.
+                deadline = time.monotonic() + (25 if n else 75) + (20 if kind == 'partial' else 0)
                 while time.monotonic() < deadline:
                     refresh_index()
                     assert secondary(doc) is None and not cut.passed.is_set()
@@ -966,8 +976,14 @@ def unseen_case(kind, first, second):
                 cut = outage()
                 moved, = hold(cut, f'moved-{n}')
                 settings.change({MODE: 'dual'})
-                sql(db, 'UPDATE shards SET range_id=range_id+1 WHERE shard_id=1')
+                # An owner reads the range ID from the shard info, where it is the second field, after the
+                # shard ID. Both are small, so each field has two bytes.
+                before_bump = state(db)[0]
+                sql(db, '''UPDATE shards SET range_id=range_id+1, data=set_byte(data, 3, range_id::int+1)
+                    WHERE shard_id=1 AND range_id<127 AND substring(data for 3)=decode('080110','hex')
+                    AND get_byte(data, 3)=range_id''')
                 bumped = state(db)[0]
+                assert bumped == before_bump + 1, (before_bump, bumped)
                 try:
                     # Its next write tells the owner, which then loads the shard again.
                     helper('start', f'nudge-{n}', 'nudge', 1)
