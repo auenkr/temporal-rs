@@ -1,9 +1,11 @@
 //! Legacy Go activity for synthetic dispatch only. No server component installs this registry.
-use super::{Arc, Error, Registry, WORKFLOW_TYPE, decode, encode, propagation, reads::VersionReader};
+use super::{
+    Arc, Error, Registry, WORKFLOW_TYPE, decode, encode, propagation, reads::VersionReader,
+};
 use temporal_proto::temporal::server::api::{
     deployment::v1::{
-        DeploymentVersionData, SyncDeploymentVersionUserDataRequest, SyncUnversionedRampActivityArgs,
-        sync_deployment_version_user_data_request::SyncUserData,
+        DeploymentVersionData, SyncDeploymentVersionUserDataRequest,
+        SyncUnversionedRampActivityArgs, sync_deployment_version_user_data_request::SyncUserData,
     },
     matchingservice::v1::matching_service_server::MatchingService,
 };

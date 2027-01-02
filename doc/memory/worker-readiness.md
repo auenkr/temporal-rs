@@ -100,3 +100,23 @@ messages. Cases cover set, clear, no queues, lookup failure and a failed
 write alongside successful writes. Separate guards reject wrong scope and
 pre-cancelled work. No live history takeover, transport retries, real
 Matching mutation, provider calls or mixed ownership are exercised.
+
+## GitHub Actions evidence
+
+[Initial inventory](https://github.com/auenkr/temporal-rs/actions/runs/53256475302)
+passed at `e2f4d619ff4ff8b5e58e07e4d04daf2309647520`. The [first ramp comparison](https://github.com/auenkr/temporal-rs/actions/runs/53256813416)
+passed at `995ca34efcb5fd8576a30aec8ba7d2eaae567978`. The [expanded run](https://github.com/auenkr/temporal-rs/actions/runs/53257060167)
+passed both jobs at `de649aabc96ef31481c0a550f4158089d1e13fd2`.
+The [inventory](https://github.com/auenkr/temporal-rs/actions/runs/53257060167/artifacts/18449794213)
+reproduced byte for byte, rejected the missing batch alias and checked all
+19 deployment methods. The Worker table SHA-256 stayed
+`8569209546ab22a5d271862b5eb7cba82894ce508600bd2903412e882e9dfc22`
+from the initial inventory through the expanded run.
+
+The [vectors and runner formatting patch](https://github.com/auenkr/temporal-rs/actions/runs/53257060167/artifacts/18450167009)
+cover five passing Go cases, two passing Rust tests and library Clippy with
+warnings denied. Set, clear and failed write each issued three synthetic
+Matching calls. Empty and failed lookup issued zero. The follow-up applies
+the Rust formatting used before the runner tests, shifting the legacy name
+reference by two lines in subsequent deployment reports. No local build,
+formatter or tests ran.

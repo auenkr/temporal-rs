@@ -141,7 +141,12 @@ async fn compare_go_ramp() {
             .await
             .unwrap();
         if let Some(kind) = case.strip_suffix("-error") {
-            assert!(result.unwrap_err().to_string().contains(&format!("{kind} failed")));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("{kind} failed"))
+            );
         } else {
             let actual: SyncDeploymentVersionUserDataResponse =
                 decode(result.unwrap().as_ref()).unwrap();
@@ -149,7 +154,8 @@ async fn compare_go_ramp() {
         }
         let mut calls = fixture.calls.lock().unwrap().clone();
         calls.sort_by_key(|r| (r.task_queue.clone(), r.task_queue_types.clone()));
-        let expected: Vec<SyncDeploymentUserDataRequest> = if matches!(case, "read-error" | "empty") {
+        let expected: Vec<SyncDeploymentUserDataRequest> = if matches!(case, "read-error" | "empty")
+        {
             vec![]
         } else {
             ["alpha-1", "alpha-2", "beta-1"]
