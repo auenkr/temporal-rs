@@ -1887,3 +1887,40 @@ Scope remains forced delayed standalone roots with sequential owners.
 The live fixture covers depths one through five across its controls.
 It does not establish linked runs, concurrent ownership, arbitrary
 failure chains or explicitly present empty payload lists.
+
+## Delayed LOW continue-as-new after an activity retry (2027-01-02)
+
+Base `0aefe340c7895180da85f7cfb477b97d87014c19`, pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. In the n64wavedlshapeworkp
+2-to-4 sequential swap, probes 25 and 26 share a workflow and private
+queue. Fail activity attempt one, complete attempt two, then pass its
+binary result as continue-as-new input. Close the successor on its first
+task. Generate forced LOW for the predecessor first, withholding ordinary
+HIGH. Both runs share the first outage gate. Go 53288434547 and Rust
+53288732635 reached 25/25 with 62 blocked reads. The same workflow can
+serialize behind its first read. Count every gated workflow head, require
+both run IDs absent while blocked and a final source page for each run.
+
+On `b0de920b7f9d009acf7b56e1e66b8f459dfca9e8` Go 53290351030 passed
+and unchanged Rust 53290354074 rejected snapshot shape or ownership and
+stalled healthy progress. On `23256744207a7a27521d5c9b9000e29cf16db73e`
+Rust 53290376841 reached 57/57 but the SQL audit caught an activity
+transfer for predecessor schedule 5. Use closed snapshot replay for this
+predecessor to validate empty maps without dispatching the schedule.
+Keep the predecessor non-current. Require a durable matching predecessor
+before publishing the successor. Check the terminal task, forward and
+reverse links, first and original IDs, workflow initiator, attempts,
+version, type, queue and input. Missing predecessors remain retryable.
+
+Rust `596d22919dbdea09266614b1ff740e910aa36844` passed 53293517941
+including 10 selected tests. At 57/57 with ceiling 4194336 Go wire/durable
+was 4194336/4194310 and Rust was 4194329/4194329. Both reached 87/87
+with durable next 4194391 then 4194395 after reconnect. Duplicate LOW
+replay on each side of reconnect preserved SQL row versions, ordered
+11-event predecessor and 5-event current successor histories, exact
+links, drained activity and timer maps, no pending workflow task and no
+buffered events. No activity transfer, activity retry, timeout or user
+timer dispatch was observed for the pair. This covers direct two-run
+workflow continuation with one retried activity, sequential owners and
+predecessor-first delivery. It does not establish successor-first
+recovery, longer continuation chains, cron or overlapping owners.
