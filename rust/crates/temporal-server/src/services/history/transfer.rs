@@ -215,10 +215,16 @@ impl Transfer {
                         if !batch.is_empty() {
                             #[cfg(feature = "eval-parent-routing")]
                             {
-                                let ns = shard.services().namespaces.by_id(&task.workflow_key.namespace_id).await?;
+                                let ns = shard
+                                    .services()
+                                    .namespaces
+                                    .by_id(&task.workflow_key.namespace_id)
+                                    .await?;
                                 if ns.is_global()
                                     || ns.id() != task.workflow_key.namespace_id
-                                    || batch.iter().any(|c| c.namespace != ns.name() || c.namespace_id != ns.id())
+                                    || batch.iter().any(|c| {
+                                        c.namespace != ns.name() || c.namespace_id != ns.id()
+                                    })
                                 {
                                     return Err(TaskError::Retry);
                                 }
@@ -293,13 +299,24 @@ pub fn build(
     #[cfg(feature = "eval-parent-routing")]
     {
         let stores = &shared.config.persistence;
-        let local = stores.data_stores.get(&stores.default_store).and_then(|s| s.sql.as_ref()).is_some_and(|s| {
-            matches!(s.plugin_name.as_str(), "postgres12" | "postgres12_pgx")
-                && s.connect_protocol == "tcp" && s.connect_addr == "127.0.0.1:5432"
-                && s.connect_attributes.is_empty()
-                && matches!(s.database_name.as_str(), "temporal_parent_rh_go_go" | "temporal_parent_rh_go_rust" | "temporal_parent_rh_rust_go")
-        });
-        if !local || shared.cluster.is_global_namespace_enabled()
+        let local = stores
+            .data_stores
+            .get(&stores.default_store)
+            .and_then(|s| s.sql.as_ref())
+            .is_some_and(|s| {
+                matches!(s.plugin_name.as_str(), "postgres12" | "postgres12_pgx")
+                    && s.connect_protocol == "tcp"
+                    && s.connect_addr == "127.0.0.1:5432"
+                    && s.connect_attributes.is_empty()
+                    && matches!(
+                        s.database_name.as_str(),
+                        "temporal_parent_rh_go_go"
+                            | "temporal_parent_rh_go_rust"
+                            | "temporal_parent_rh_rust_go"
+                    )
+            });
+        if !local
+            || shared.cluster.is_global_namespace_enabled()
             || !shared.host.address().starts_with("127.0.0.1:")
             || !temporal_worker::parent_close::valid_eval_route()
         {

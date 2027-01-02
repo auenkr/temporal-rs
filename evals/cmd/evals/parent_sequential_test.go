@@ -54,9 +54,14 @@ func TestParentSequential(t *testing.T) {
 	require.Equal(t, "5432", os.Getenv("SQL_PORT"))
 	fixture := pair
 	historyKind := os.Getenv("PARENT_HISTORY")
-	if historyKind == "" {historyKind=cluster.Go}
-	require.Contains(t,[]string{cluster.Go,cluster.Rust},historyKind)
-	if historyKind==cluster.Rust {require.Equal(t,"parent_routing",os.Getenv("EVALS_SCENARIO"));fixture="rh_"+pair}
+	if historyKind == "" {
+		historyKind = cluster.Go
+	}
+	require.Contains(t, []string{cluster.Go, cluster.Rust}, historyKind)
+	if historyKind == cluster.Rust {
+		require.Equal(t, "parent_routing", os.Getenv("EVALS_SCENARIO"))
+		fixture = "rh_" + pair
+	}
 	require.Equal(t, "temporal_parent_"+fixture, os.Getenv("DBNAME"))
 	require.Equal(t, "temporal_visibility_parent_"+fixture, os.Getenv("VISIBILITY_DBNAME"))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
@@ -77,18 +82,20 @@ func TestParentSequential(t *testing.T) {
 	cluster.Services = []string{"matching", "history", "frontend"}
 	defer func() { cluster.Services = previous }()
 	impl := map[string]string{"matching": cluster.Go, "history": historyKind, "frontend": cluster.Go}
-	peerBins:=map[string]string{cluster.Go:bins[cluster.Go],cluster.Rust:os.Getenv("RUST_HISTORY")}
+	peerBins := map[string]string{cluster.Go: bins[cluster.Go], cluster.Rust: os.Getenv("RUST_HISTORY")}
 	ns := "evals-parent-" + uuid.NewString()
 	var gate parentGate
 	serviceEnv := map[string][]string{}
 	if routing {
-		serviceEnv["history"] = []string{"PARENT_GATE=" + gate.listen(t),"PARENT_NAMESPACE="+ns}
+		serviceEnv["history"] = []string{"PARENT_GATE=" + gate.listen(t), "PARENT_NAMESPACE=" + ns}
 	}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: peerBins, ServiceEnv: serviceEnv})
 	require.NoError(t, err)
 	defer c.Kill()
 	peers := c.PIDs()
-	path,err:=verifyBinary(peers["history"],peerBins[historyKind]);require.NoError(t,err);t.Logf("history pid=%d exe=%s",peers["history"],path)
+	path, err := verifyBinary(peers["history"], peerBins[historyKind])
+	require.NoError(t, err)
+	t.Logf("history pid=%d exe=%s", peers["history"], path)
 	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
 	require.NoError(t, err)
 	defer cli.Close()
