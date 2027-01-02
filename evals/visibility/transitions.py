@@ -1244,11 +1244,15 @@ def recovery_case(first, second):
         lost = Cut(status=503)
         route['holds'] = {SECONDARY: lost}
         total = 0
+        started = time.monotonic()
+        # The worker takes writes only between two bulks, and retries each for about 10 s. About 40 fill it.
         while not any(length >= 20000 for _, length in lost.bulks):
-            assert total < 200, lost.bulks[-1:]
-            helper('burst', f'{prefix}-kept', total, total + 5)
-            total += 5
+            assert time.monotonic() - started < 240, [(len(items), length) for items, length in lost.bulks]
+            if total < 80:
+                helper('burst', f'{prefix}-kept', total, total + 5)
+                total += 5
             time.sleep(1)
+        print(db, prefix, 'full after', f'{time.monotonic() - started:.0f} s', 'started', total, flush=True)
         helper('burst', f'{prefix}-live', 0, 20)
         docs = {role: helper('start', f'{prefix}-{role}', 'started', 1) for role in ('closed', 'gone', 'reused')}
         until(lambda: documents(indexes, docs['reused'])[0], 30)
