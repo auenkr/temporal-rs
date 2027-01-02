@@ -274,7 +274,9 @@ jobs:
           if [[ -n "$REAPPLY_NEXUS_PEERS" ]]; then
             grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
             for target in GO_SERVER RUST_SERVER; do
-              grep -Fx "Nexus backoff verified peers=$REAPPLY_NEXUS_PEERS target=$target" "$RESULTS/reapply.trace"
+              for outcome in failed canceled succeeded; do
+                grep -Fx "Nexus backoff verified peers=$REAPPLY_NEXUS_PEERS target=$target outcome=$outcome" "$RESULTS/reapply.trace"
+              done
             done
           elif [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
             grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"

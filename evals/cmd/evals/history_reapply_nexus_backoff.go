@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	server "go.temporal.io/server/api/enums/v1"
@@ -52,18 +53,61 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 	}); err != nil {
 		return err
 	}
-	for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+	for _, state := range []string{"failed", "canceled", "succeeded"} {
 		if _, err := verifyBinary(active.frontend.Process.Pid, frontend); err != nil {
 			return err
 		}
 		if _, err := verifyBinary(active.peers[1].Process.Pid, matching); err != nil {
 			return err
 		}
-		test := nexusLoss{phase: "backoff", recreate: "default"}
-		if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, target, false, false, test); err != nil {
-			return fmt.Errorf("backoff peers=%s target=%s: %w", peers, target, err)
+		for _, owner := range []string{"RUST_SERVER", "GO_SERVER"} {
+			test := nexusLoss{phase: "backoff", recreate: "default", outcome: state}
+			if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, owner, false, false, test); err != nil {
+				return fmt.Errorf("backoff peers=%s target=%s outcome=%s: %w", peers, owner, state, err)
+			}
+			fmt.Printf("Nexus backoff verified peers=%s target=%s outcome=%s\n", peers, owner, state)
 		}
-		fmt.Printf("Nexus backoff verified peers=%s target=%s\n", peers, target)
+	}
+	return nil
+}
+
+func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusOperationScheduledEventAttributes, state string) error {
+	cause := &failure.Failure{Message: "operation " + state}
+	if state == "canceled" {
+		cause.FailureInfo = &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{}}
+	}
+	wrapped := &failure.Failure{
+		Message: "nexus operation completed unsuccessfully", Cause: cause,
+		FailureInfo: &failure.Failure_NexusOperationExecutionFailureInfo{NexusOperationExecutionFailureInfo: &failure.NexusOperationFailureInfo{
+			Endpoint: scheduled.Endpoint, Service: "test", Operation: "echo", ScheduledEventId: 5,
+			OperationId: "test-token", OperationToken: "test-token",
+		}},
+	}
+	switch state {
+	case "failed":
+		want := &history.NexusOperationFailedEventAttributes{ScheduledEventId: 5, RequestId: scheduled.RequestId, Failure: wrapped}
+		if event.EventType == enums.EVENT_TYPE_NEXUS_OPERATION_FAILED && proto.Equal(event.GetNexusOperationFailedEventAttributes(), want) {
+			return nil
+		}
+	case "canceled":
+		want := &history.NexusOperationCanceledEventAttributes{ScheduledEventId: 5, RequestId: scheduled.RequestId, Failure: wrapped}
+		if event.EventType == enums.EVENT_TYPE_NEXUS_OPERATION_CANCELED && proto.Equal(event.GetNexusOperationCanceledEventAttributes(), want) {
+			return nil
+		}
+	}
+	return fmt.Errorf("unexpected %s terminal event %v", state, event)
+}
+
+func nexusTerminalState(ctx context.Context, db *workerCluster, run string) error {
+	key := uuid.MustParse(run)
+	raw, err := db.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=14", key[:]))
+	data, decode := hex.DecodeString(raw)
+	var info pb.WorkflowExecutionInfo
+	if err != nil || decode != nil || len(data) == 0 || proto.Unmarshal(data, &info) != nil {
+		return fmt.Errorf("terminal execution read: %v %v", err, decode)
+	}
+	if len(info.SubStateMachinesByType["nexusoperations.Operation"].GetMachinesById()) != 0 {
+		return fmt.Errorf("terminal operation retained retry state")
 	}
 	return nil
 }

@@ -198,6 +198,7 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 type nexusLoss struct {
 	phase     string
 	recreate  string
+	outcome   string
 	configure func() (context.Context, error)
 }
 
@@ -597,12 +598,19 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if namespace != "" {
 			path = "/namespaces/" + url.PathEscape(namespace) + path
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", active.httpPort, path), bytes.NewReader(payload.Data))
+		state, content, body := "succeeded", "application/octet-stream", payload.Data
+		switch test.outcome {
+		case "failed":
+			state, content, body = "failed", "application/json", []byte(`{"message":"operation failed"}`)
+		case "canceled":
+			state, content, body = "canceled", "application/json", []byte(`{"message":"wrapper","metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"canceled"},"cause":{"message":"operation canceled"}}`)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", active.httpPort, path), bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Nexus-Operation-State", "succeeded")
+		req.Header.Set("Content-Type", content)
+		req.Header.Set("Nexus-Operation-State", state)
 		req.Header.Set("Nexus-Operation-Token", "test-token")
 		req.Header.Set("Temporal-Callback-Token", callback)
 		local := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -713,8 +721,17 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	}
 	count := 0
 	for _, event := range final.Events {
+		if backoff && event.EventId != 13 && (event.GetNexusOperationFailedEventAttributes() != nil || event.GetNexusOperationCanceledEventAttributes() != nil || event.GetNexusOperationCompletedEventAttributes() != nil) {
+			return fmt.Errorf("early terminal event %v", event)
+		}
+		if event.GetNexusOperationFailedEventAttributes() != nil || event.GetNexusOperationCanceledEventAttributes() != nil {
+			if err := nexusTerminalFailure(event, scheduled, test.outcome); err != nil {
+				return err
+			}
+			count++
+		}
 		if result := event.GetNexusOperationCompletedEventAttributes(); result != nil {
-			if result.ScheduledEventId != 5 || result.RequestId != scheduled.RequestId || !proto.Equal(result.Result, payload) || (buffered && event.EventId != 11) {
+			if (backoff && test.outcome != "succeeded") || result.ScheduledEventId != 5 || result.RequestId != scheduled.RequestId || !proto.Equal(result.Result, payload) || (buffered && event.EventId != 11) {
 				return fmt.Errorf("invalid completion: %v", event)
 			}
 			count++
@@ -745,8 +762,11 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		ack := final.Events[10].GetNexusOperationCancelRequestCompletedEventAttributes()
 		if started.GetScheduledEventId() != 5 || started.GetOperationToken() != "test-token" || started.GetRequestId() != scheduled.RequestId ||
 			ack.GetScheduledEventId() != 5 || ack.GetRequestedEventId() != 10 || !final.Events[10].WorkerMayIgnore ||
-			final.Events[11].GetWorkflowTaskScheduledEventAttributes() == nil || final.Events[12].GetNexusOperationCompletedEventAttributes() == nil {
+			final.Events[11].GetWorkflowTaskScheduledEventAttributes() == nil || final.Events[12].EventId != 13 {
 			return fmt.Errorf("unexpected start, cancellation ACK or terminal ordering: %v", final)
+		}
+		if err := nexusTerminalState(ctx, db, run.RunId); err != nil {
+			return err
 		}
 		if err := replace(target, 14); err != nil {
 			return err
@@ -757,6 +777,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		reloaded, err := fullLocalHistory(ctx, client, name, run)
 		if err != nil || !proto.Equal(final, reloaded) {
 			return fmt.Errorf("terminal history changed across takeover: %v", err)
+		}
+		if err := nexusTerminalState(ctx, db, run.RunId); err != nil {
+			return err
 		}
 	}
 	if move {
