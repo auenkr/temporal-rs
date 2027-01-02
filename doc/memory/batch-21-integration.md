@@ -12,7 +12,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 | DLQ workflow driver handoff and server-backed replacement, `t3/worker-dlq-server`, tests and evals only, needs batch 20, contains 57f6be3cd (run [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022)) | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | a10e3e007722c833e0e813bf570d02cb974cf87a | af22eb3e0 | [53289318594](https://github.com/auenkr/temporal-rs/actions/runs/53289318594) |
 | Nexus lost responses and concurrent callbacks, `t3/nexus-concurrent-callbacks`, evals only, needs batch 20, contains 1b8e30deb (run [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) at 6cf0c2dfc) | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 10225779cac645ee8ae6ce87d90b66c8b4da328c | 452324168 | [53287413732](https://github.com/auenkr/temporal-rs/actions/runs/53287413732) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
-| Parent-close controller loss, `t3/worker-parent-recovery`, evals only, needs batch 20 | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 680f10177e2d03002cfbf7a48745fa9cdbd6fdf7 | 083727029 | [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) |
+| Parent-close controller loss, claims and lost acknowledgements, `t3/worker-parent-ack`, evals only with opt-in server code, needs batch 20, contains 680f10177 (run [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) at 083727029) | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 96eae9112c440f9790cdb6dfa26ba2e0131bce5d | c0ee8bddc | [53288632929](https://github.com/auenkr/temporal-rs/actions/runs/53288632929) |
 | Scheduler permits in the planned handoff, `wip/scheduler-permit-handoff`, evals only with opt-in server code, needs batch 20 | df3cebcb0fe763d4fe90b1bf38b550256f807065 | 0db7f6a679df2ac0840790184f0c9eeb55ea6ac5 | 23ad8de8a | [53286226652](https://github.com/auenkr/temporal-rs/actions/runs/53286226652), [53286229544](https://github.com/auenkr/temporal-rs/actions/runs/53286229544), [53286232354](https://github.com/auenkr/temporal-rs/actions/runs/53286232354), [53286235158](https://github.com/auenkr/temporal-rs/actions/runs/53286235158), [53286281240](https://github.com/auenkr/temporal-rs/actions/runs/53286281240), [53286227267](https://github.com/auenkr/temporal-rs/actions/runs/53286227267) |
 
 The child clock base is the History tip in batch 20. Apply one delta from there, which
@@ -49,13 +49,15 @@ after the base only through 1d85ab790, which ran rustfmt and removed one redunda
 
 Do not take the batch 20 side of a hunk, which would drop the new logic.
 
-The parent-close base is the Worker tip in batch 20. That source changes Go test
-files, one workflow and a note, no server code. After the tested commit it adds the
-note and formatting. The formatted files equal the tested ones with the
-`format.patch` of the run, which applied it before it compiled the tests. The one
-conflict is the push trigger in `worker-parent-sequential.yml`, which batch 20
-removed. Keep `workflow_dispatch` only and take the `gofmt` line that adds
-`recovery`.
+The parent-close base is the Worker tip in batch 20. Apply one delta from there, which
+includes the earlier controller loss tip. It changes Go test files, a fixture script, one
+workflow, notes and, since 96eae9112, two Rust files in `temporal-worker`
+(`parent_close.rs` and `parent_close/routing.rs`). The Rust changes are behind
+`eval-parent-routing`, so ordinary builds do not change. After the tested commit there is
+only a note and formatting: c0ee8bddc with the `format.patch` of its run is the same tree
+as the tip without the note. The one conflict is the push trigger in
+`worker-parent-sequential.yml`, which batch 20 removed. Keep `workflow_dispatch` only and
+take the `gofmt` line that adds `recovery` and `ack`.
 
 The scheduler base is the scheduler tip in batch 20. Only its note changed after the
 tested commit. Batch 20 has not touched its eleven files since the base, so it merges
@@ -242,19 +244,36 @@ request helper they share, so the combined runs cover that as well.
 `worker-parent-sequential`, with a pinned driver because it is not on main. It
 replaces the batch 20 run of this workflow:
 
-- `parent_routing`: six controller-loss cases, `go_go`, `go_rust` and `rust_go` with
-  Go History and the same three with Rust History (`rh_`). Six passes and six equal
-  traces of 28 lines. Each trace has ten `history held` lines, including `controller
-  offline`, `recovered uncertain` and `five stale grants rejected`, then one release
-  and one `single durable claim`
-- In each case `controller-1.log` has epoch 1 and `controller-2.log` has epoch 2 with
-  another PID. `handoff.json` ends with epoch 2, phase `closed` and one claim. Its
-  `denied` count varies (7 or 8 in the source run), so do not compare it
+- `parent_routing`: six cases, `go_go`, `go_rust` and `rust_go` with Go History and the
+  same three with Rust History (`rh_`). Six passes and six equal traces of 31 lines. Each
+  case first repeats the earlier controller loss (`controller offline`, `recovered
+  uncertain`, `five stale grants rejected`), then adds a loss after the claim and a lost
+  acknowledgement. Four lines show the new part:
+  - `history held claim recovered without send permission`
+  - `resumed one unissued claim after fresh canary`
+  - `issued claim held on missing wrong-run mismatched-parent and duplicate evidence`
+  - `exact committed signal acknowledged without resending`
+- Single signal: each trace has one `WorkflowExecutionSignaled` in 12 processor events, and
+  each History log has one `synthetic lost parent signal acknowledgement` line
+- The durable row at each step, in every case. The `denied` counts vary, so do not compare
+  them:
+
+  | File | Epoch | Phase | Claims | Issued | Receipt event | Acknowledgements |
+  |---|---|---|---|---|---|---|
+  | `claimed-before-send.json` | 2 | claimed | 1 | 0 | 0 | 0 |
+  | `issued-without-ack.json` | 3 | issued | 1 | 1 | 0 | 0 |
+  | `uncertain-no-reissue.json` | 4 | uncertain | 1 | 1 | 0 | 0 |
+  | `handoff.json` | 4 | closed | 1 | 1 | 2 | at least 1 |
+
+- `controller-1.log` to `controller-4.log` have epochs 1 to 4 and four different PIDs
 - `parent_sequential`: the three retry regressions with Go History, `go_go`,
   `go_rust` and `rust_go`. Three passes and three equal traces of 23 lines. The retry
   runs after the Worker was replaced, `attempts=[2 1]`
 - `parent_route_rejects_unscoped_or_mixed_batches` passes. Both `format.patch` files
   are empty. In the source run they were not
+- Clippy on all targets with `eval-parent-routing` for `temporal-worker`,
+  `temporal-history` and `temporal-server`, as in the batch 20 preflight. The source run
+  built this feature but did not run Clippy on it
 
 ## What the controller loss shows
 
@@ -264,10 +283,17 @@ replacement starts a new epoch in SQL, drops the old proof and needs a new hando
 a fresh Worker process. The supervisor, History, Frontend, Matching and PostgreSQL
 survive, and the supervisor supplies the process and canary observations.
 
-Not covered: loss after the claim and before a durable signal, which can strand the
-transfer, loss of the supervisor or database, network partitions and PID reuse. This is
-not exactly-once delivery, and not a production feature. Rust History takes part only
-with `eval-parent-routing`, Go through a fixture patch.
+The later losses are covered as well. A claim that was never issued is resumed once, by the
+next controller and after a fresh canary. A claim that was issued is never sent again:
+it stays held until the exact signal is found in the processor history. Empty, wrong-run,
+wrong-parent and duplicate evidence is rejected. The repeated transfer then ends without
+another signal.
+
+Not covered: a permit that was issued without any signal stays held for good. Loss of the
+supervisor or database, network partitions, retention expiry and PID reuse are also open.
+The lost acknowledgement is injected inside History, not on the network, and the supervisor
+writes the receipt itself. This is not exactly-once delivery, and not a production feature.
+Rust History takes part only with `eval-parent-routing`, Go through a fixture patch.
 
 ## What the timer-free recovery shows
 
