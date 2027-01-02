@@ -1,0 +1,19 @@
+# Driver branch only: run the uncalled reusable proofs once, with their own assertions, on the pinned candidate.
+name: Ignored Worker proofs without a caller
+on:
+  push:
+    branches: [wip/ignored-batch18]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registry:
+    uses: ./.github/workflows/worker-migration-registry.yml
+  delete-parent:
+    uses: ./.github/workflows/worker-delete-parent.yml
+  lookup-replay:
+    uses: ./.github/workflows/worker-lookup-replay.yml
+    with:
+      rust_producer: true
+  lookup-sql:
+    uses: ./.github/workflows/worker-lookup-sql.yml
