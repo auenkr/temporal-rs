@@ -682,8 +682,11 @@ func (g *offlineGroup) verify(ctx context.Context, ns, key string, apis []wf.Wor
 		var h *historypb.History
 		for _, api := range apis {
 			r, err := api.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: g.runs[run]})
-			if err != nil || r.GetWorkflowExecutionInfo().GetStatus() != want || len(r.PendingActivities) != 0 || r.PendingWorkflowTask != nil {
+			if err != nil || r.GetWorkflowExecutionInfo().GetStatus() != want || r.PendingWorkflowTask != nil {
 				return fmt.Errorf("closed run=%s %v: %v", run, r, err)
+			}
+			if err := g.checkOpen(run, r.PendingActivities); err != nil {
+				return err
 			}
 			got, err := fullLocalHistory(ctx, api, ns, g.runs[run])
 			if err != nil || h != nil && !proto.Equal(h, got) {
@@ -698,6 +701,21 @@ func (g *offlineGroup) verify(ctx context.Context, ns, key string, apis []wf.Wor
 	fmt.Printf("Handoff offline effects %s runs=%d deliveries=%d started_events=%d completed_events=%d exhausted_events=%d canceled_workflows=%d\n", g.name(), len(g.order), g.deliveries,
 		total[enums.EVENT_TYPE_ACTIVITY_TASK_STARTED], total[enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED], total[enums.EVENT_TYPE_ACTIVITY_TASK_FAILED], total[enums.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED])
 	return nil
+}
+
+// A canceled workflow still lists the activity that was open when it closed, and
+// every other run lists none.
+func (g *offlineGroup) checkOpen(run string, open []*workflow.PendingActivityInfo) error {
+	want, state, attempt := "", enums.PENDING_ACTIVITY_STATE_STARTED, int32(1)
+	if g.cancels(run) {
+		if want = runActiveSession; g.live {
+			want, state, attempt = runRetrySession, enums.PENDING_ACTIVITY_STATE_SCHEDULED, 2
+		}
+	}
+	if want == "" && len(open) == 0 || len(open) == 1 && open[0].ActivityId == want && open[0].State == state && open[0].Attempt == attempt {
+		return nil
+	}
+	return fmt.Errorf("closed run=%s has unexpected open activities %v", run, open)
 }
 
 func (g *offlineGroup) checkEvents(run, key string, h *historypb.History, total map[enums.EventType]int) error {
