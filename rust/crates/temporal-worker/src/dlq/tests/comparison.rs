@@ -87,7 +87,10 @@ impl HistoryService for Queue {
         let mut q = self.trace();
         if q.lost {
             let (through, acknowledged, writes) = if q.deletes < 2 { (2, 3, 4) } else { (3, 4, 5) };
-            assert_eq!(r.inclusive_max_task_metadata.as_ref().unwrap().message_id, through);
+            assert_eq!(
+                r.inclusive_max_task_metadata.as_ref().unwrap().message_id,
+                through
+            );
             assert_eq!((q.acknowledged, q.committed.len()), (acknowledged, writes));
         }
         q.lines.push(format!(
@@ -193,8 +196,12 @@ fn registries(q: &Arc<Queue>, key: &Key) -> (&'static str, Arc<Registry>, Regist
     assert!(register_routed(&mut default, key.clone(), "to", q.clone(), &routes).is_err());
     routes.insert("from".into(), source);
     assert!(register_routed(&mut default, key.clone(), "from", q.clone(), &routes).is_err());
-    assert_eq!(default.workflow_names().count() + default.activity_names().count(), 0);
-    let (queue, dedicated) = register_routed(&mut default, key.clone(), "to", q.clone(), &routes).unwrap();
+    assert_eq!(
+        default.workflow_names().count() + default.activity_names().count(),
+        0
+    );
+    let (queue, dedicated) =
+        register_routed(&mut default, key.clone(), "to", q.clone(), &routes).unwrap();
     assert!(register_routed(&mut default, key.clone(), "to", q.clone(), &routes).is_err());
     (queue, Arc::new(default), dedicated)
 }
@@ -213,7 +220,9 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
         },
     ));
     let mut scope_key = key();
-    if lost { scope_key.task_category_id = 3; }
+    if lost {
+        scope_key.task_category_id = 3;
+    }
     let (queue, default, dedicated) = registries(&q, &scope_key);
     assert_eq!(
         default.workflow_names().collect::<Vec<_>>(),
@@ -300,7 +309,11 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
             previous_started_event_id: previous,
             started_event_id,
             history: Some(h::History {
-                events: if lost { events.clone() } else { std::mem::take(&mut events) },
+                events: if lost {
+                    events.clone()
+                } else {
+                    std::mem::take(&mut events)
+                },
             }),
             ..Default::default()
         };
@@ -376,7 +389,9 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
             let handlers = if lost {
                 fresh = registries(&q, &scope_key);
                 if compat { fresh.1.as_ref() } else { &fresh.2 }
-            } else { handlers };
+            } else {
+                handlers
+            };
             match handlers
                 .dispatch_for_test(ctx.clone(), a.input.clone())
                 .await

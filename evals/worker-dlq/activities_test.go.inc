@@ -23,9 +23,9 @@ import (
 )
 
 type recordingQueue struct {
-	lost bool
-	committed []string
-	acknowledged int
+	lost                  bool
+	committed             []string
+	acknowledged          int
 	permanent             bool
 	lines                 []string
 	reads, deletes, dials int
@@ -62,7 +62,9 @@ func (q *recordingQueue) GetDLQTasks(_ context.Context, r *history.GetDLQTasksRe
 func (q *recordingQueue) DeleteDLQTasks(_ context.Context, r *history.DeleteDLQTasksRequest, _ ...grpc.CallOption) (*history.DeleteDLQTasksResponse, error) {
 	if q.lost {
 		through, acks, writes := int64(2), 3, 4
-		if q.deletes >= 2 { through, acks, writes = 3, 4, 5 }
+		if q.deletes >= 2 {
+			through, acks, writes = 3, 4, 5
+		}
 		if r.InclusiveMaxTaskMetadata.MessageId != through || q.acknowledged != acks || len(q.committed) != writes {
 			return nil, serviceerror.NewInvalidArgument("premature deletion")
 		}
@@ -71,7 +73,9 @@ func (q *recordingQueue) DeleteDLQTasks(_ context.Context, r *history.DeleteDLQT
 	q.log("delete %d %s %s through=%d", k.TaskCategory, k.SourceCluster, k.TargetCluster, r.InclusiveMaxTaskMetadata.MessageId)
 	q.deletes++
 	if q.deletes == 1 {
-		if q.lost { q.log("deleted 3 reply lost") }
+		if q.lost {
+			q.log("deleted 3 reply lost")
+		}
 		return nil, serviceerror.NewUnavailable("retry delete")
 	}
 	if q.lost && q.deletes == 2 {
@@ -81,7 +85,9 @@ func (q *recordingQueue) DeleteDLQTasks(_ context.Context, r *history.DeleteDLQT
 	return &history.DeleteDLQTasksResponse{MessagesDeleted: 1}, nil
 }
 func (q *recordingQueue) dial(_ context.Context, cluster string) (TaskClient, error) {
-	if cluster != "from" { return nil, serviceerror.NewInvalidArgument("wrong Admin destination") }
+	if cluster != "from" {
+		return nil, serviceerror.NewInvalidArgument("wrong Admin destination")
+	}
 	q.dials++
 	q.log("dial %s", cluster)
 	q.shards = nil
