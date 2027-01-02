@@ -10,6 +10,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 |---|---|---|---|---|
 | Child retry delivery, `t3/history-child-retry-delivery`, evals only, needs batch 20 | d9193c88f45135c6392d610425cc91572d70ec2e | 421122b951b8b32b3091b7623220195d8200e73d | 1f43db5a1 | [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849) |
 | DLQ workflow driver handoff, `t3/worker-dlq-driver-handoff`, tests and evals only, needs batch 20 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 57f6be3cdf9380bd721f279490ce7aa015eea8bf | 57f6be3cd | [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022) |
+| Nexus lost responses, `t3/nexus-lost-response-recovery`, evals only, needs batch 20 | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 1b8e30deb984fc56eae31bd9bf00358538436ed1 | 6cf0c2dfc | [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) |
 
 The child retry base is the History tip in batch 20. That source changes evals, one workflow
 and a note, no server code. Only the note changed after the tested commit. It
@@ -17,8 +18,10 @@ merges into the frozen batch 20 commit without conflicts.
 
 The DLQ base is the DLQ tip in batch 20. That source changes Rust test modules,
 evals, one workflow and a note, no production code. It also merges into the frozen
-commit without conflicts, and the workflow keeps its manual trigger only. The two
-sources share no file.
+commit without conflicts, and the workflow keeps its manual trigger only. 
+The Nexus base is the Nexus tip in batch 20. That source changes evals, one
+workflow and a note, and only the note changed after the tested commit. It merges
+into the frozen commit without conflicts. No two of the three sources share a file.
 
 ## Checks for the combined candidate
 
@@ -51,6 +54,33 @@ batch 20 and eight driver handoffs: PostgreSQL and MySQL, both alternating order
   each merge and three for each purge here
 - a final replay by the other language for each case, which makes no SQL call
 - an empty `format.patch`
+
+`history-direct-reapply` with `nexus_rejections=delivery-recovery`, next to batch
+20's `delivery-conflict`, `delivery-backoff` and `delivery-recreate`, which it does
+not replace. Four jobs (`go`, `frontend`, `matching`, `both`). In each job:
+
+- 12 distinct `Nexus recovery verified` lines, 48 in total: two History
+  directions, three outcomes, start and cancel. Each appears twice in the log
+- 12 `Nexus callback Frontend=200 client=EOF` lines: the callback was committed
+  and its response lost
+- 12 `Nexus stale retry removed` lines with distinct runs, six per owner, 48 in
+  total. This is the physical row in `timer_tasks`, read from SQL before the
+  callback, after the restart and until it is gone
+- 72 rejected replays, 288 in total. They are not logged. The fixture requires
+  HTTP 404 for each of six per case and checks history and SQL after every one,
+  so the evidence is the `verified` line of the case
+
+## What the Nexus recovery shows
+
+The mode sets `history.timerProcessorUpdateAckInterval` to one second. The stale
+row goes away when the timer queue saves its checkpoint, so the run shows that it is
+removed in the end, within 20 seconds after the observation window. It says nothing
+about how long removal takes with the default interval. Only this mode changes the
+setting.
+
+History is killed after the callback has committed and is the only process killed.
+A crash during the commit, concurrent deliveries, a failing Frontend and external
+endpoints are not covered.
 
 ## What the DLQ driver handoff shows
 
