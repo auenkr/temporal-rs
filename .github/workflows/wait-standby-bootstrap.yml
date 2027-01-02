@@ -1,0 +1,14 @@
+name: Standby eval frontend bootstrap comparison
+on:
+  push:
+    branches: [t3/wait-standby-bootstrap-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bootstrap:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: bootstrap
+      global_restore: true
+      frontend_bootstrap: true
