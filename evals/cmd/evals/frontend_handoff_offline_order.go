@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -16,7 +18,9 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,6 +30,33 @@ const (
 	offLead = 10 * time.Second
 	offHold = 2 * time.Second
 )
+
+// Repeats a Frontend's answers that say it could not connect to History. A Go
+// Frontend that tried during the outage waits for gRPC's backoff before the next
+// attempt, and SDK workers repeat such requests. None of them reached History.
+type offlineRedial struct {
+	name  string
+	count atomic.Int64
+	last  atomic.Int64 // Unix milliseconds
+}
+
+func (r *offlineRedial) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if strings.Contains(method, "/Poll") {
+		return invoke(ctx, method, req, reply, cc, opts...) // the worker loops count these
+	}
+	until := time.Now().Add(15 * time.Second)
+	for {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if status.Code(err) != codes.Unavailable || !strings.Contains(status.Convert(err).Message(), "Error while dialing: dial tcp 127.0.0.1:7234: ") || time.Now().After(until) {
+			return err
+		}
+		r.count.Add(1)
+		r.last.Store(time.Now().UnixMilli())
+		if err := offlineSleep(ctx, time.Now().Add(100*time.Millisecond)); err != nil {
+			return err
+		}
+	}
+}
 
 func offlineSleep(ctx context.Context, until time.Time) error {
 	select {
@@ -71,20 +102,24 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 		return err
 	}
 	nsID := uuid.MustParse(desc.GetNamespaceInfo().GetId())
-	dial := func(addr string) (*grpc.ClientConn, error) {
-		return grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	dial := func(addr string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+		return grpc.NewClient("passthrough:///"+addr, append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())...)
 	}
 	mc, err := dial("127.0.0.1:7235")
 	if err != nil {
 		return err
 	}
 	defer mc.Close()
-	rc, err := dial(signalRustAddress)
-	if err != nil {
-		return err
+	redials := []*offlineRedial{{name: cluster.Go}, {name: cluster.Rust}}
+	var listeners []wf.WorkflowServiceClient
+	for i, addr := range []string{publicGRPC, signalRustAddress} {
+		conn, err := dial(addr, grpc.WithUnaryInterceptor(redials[i].intercept))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		listeners = append(listeners, wf.NewWorkflowServiceClient(conn))
 	}
-	defer rc.Close()
-	listeners := []wf.WorkflowServiceClient{api, wf.NewWorkflowServiceClient(rc)}
 	opposite := map[string]string{cluster.Go: cluster.Rust, cluster.Rust: cluster.Go}
 	owner, control := os.Getenv("EVALS_FIXED_MATCHING"), os.Getenv("EVALS_SHUTDOWN_CONTROL") == "true"
 	if opposite[owner] == "" || opposite[history] == "" || control && (owner != cluster.Go || history != cluster.Go) {
@@ -234,7 +269,7 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 		return nil
 	}
 	settle := func(slot int, until time.Time) error {
-		return eachOffline(groups, func(g *offlineGroup) error { return g.settled(ctx, ns, slot, until, db, nsID, peer) })
+		return eachOffline(groups, func(g *offlineGroup) error { return g.settled(ctx, slot, until) })
 	}
 	bound := func(call context.Context, g *offlineGroup) (int, error) {
 		n, err := g.bound(call, db, nsID)
@@ -361,6 +396,17 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 			if err := shutdownOK(ctx, peer, g.req); err != nil {
 				return err
 			}
+		}
+		historyUp := outages[0].started
+		if order == "matching" {
+			historyUp = outages[1].started
+		}
+		for _, r := range redials {
+			n, last := r.count.Load(), int64(0)
+			if n > 0 {
+				last = r.last.Load() - historyUp.UnixMilli()
+			}
+			fmt.Printf("Handoff offline History redial frontend=%s refused=%d last_after_restart_ms=%d\n", r.name, n, last)
 		}
 		fmt.Printf("Handoff offline sequential verified first=%s runs=%d replay_recovered=%d matching=%s->%s history=%s->%s\n", order, len(groups)*offRuns, recovered, owner, nextMatching, history, nextHistory)
 		return nil

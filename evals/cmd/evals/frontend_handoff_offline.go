@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -76,7 +75,7 @@ type offlineGroup struct {
 	dead    int
 	outages map[codes.Code]int
 	closed  map[string]bool
-	nudged  map[string]int
+	rebinds []int
 }
 
 func (g *offlineGroup) name() string {
@@ -137,7 +136,7 @@ func (g *offlineGroup) start(ctx context.Context, ns string, first, peer wf.Work
 	g.identity, g.key, g.runs = key, key, map[string]*common.WorkflowExecution{}
 	g.q = &tq.TaskQueue{Name: "offline-" + key, Kind: enums.TASK_QUEUE_KIND_NORMAL}
 	g.tokens, g.views = map[string]map[string][]byte{}, runningManifest{}
-	g.outages, g.closed, g.nudged = map[codes.Code]int{}, map[string]bool{}, map[string]int{}
+	g.outages, g.closed = map[codes.Code]int{}, map[string]bool{}
 	for range offRuns {
 		req := smokeStartRequest(ns)
 		req.TaskQueue = g.q
@@ -511,50 +510,30 @@ func (g *offlineGroup) await(ctx context.Context, until time.Time, label string,
 }
 
 // Wait for the slot's deliveries. Matching forgets its pollers when it restarts,
-// so a session retry may find the live worker missing. That releases the run, and
-// only another workflow task can bind it again, which a signal provides.
-func (g *offlineGroup) settled(ctx context.Context, ns string, slot int, until time.Time, db *sql.DB, nsID uuid.UUID, api wf.WorkflowServiceClient) error {
-	patience := time.Now().Add(5 * time.Second)
-	released := 0
+// so a session retry may find the live worker missing. History then releases the
+// run and adds a workflow task, with which the worker binds it again.
+func (g *offlineGroup) settled(ctx context.Context, slot int, until time.Time) error {
 	if err := g.await(ctx, until, "waiting for retries due "+offSlots[slot], func() error {
 		g.mu.Lock()
-		var missing []string
+		defer g.mu.Unlock()
+		missing := 0
 		for _, r := range g.list {
 			pending := r.slot == slot && r.attempt < 3
 			if slot == offAfter {
 				pending = r.attempt == 3
 			}
 			if pending && !r.done && !r.dropped {
-				missing = append(missing, r.run)
+				missing++
 			}
 		}
-		g.mu.Unlock()
-		if len(missing) == 0 {
-			return nil
+		if missing > 0 {
+			return fmt.Errorf("%d undelivered", missing)
 		}
-		if g.live && time.Now().After(patience) {
-			for _, run := range missing {
-				one := dueGroup{runningGroup: g.runningGroup}
-				one.runs = map[string]*common.WorkflowExecution{run: g.runs[run]}
-				n, err := one.bound(ctx, db, nsID)
-				if err != nil {
-					return err
-				}
-				if n[run] || g.nudged[run] > 0 {
-					continue
-				}
-				if err := g.signal(ctx, ns, api, run, "rebind"); err != nil {
-					return err
-				}
-				g.nudged[run]++
-				released++
-			}
-		}
-		return fmt.Errorf("%d undelivered", len(missing))
+		return nil
 	}); err != nil {
 		return err
 	}
-	fmt.Printf("Handoff offline settled due=%q %s released_then_signaled=%d\n", offSlots[slot], g.name(), released)
+	fmt.Printf("Handoff offline settled due=%q %s\n", offSlots[slot], g.name())
 	return nil
 }
 
@@ -750,7 +729,9 @@ func (g *offlineGroup) checkEvents(run, key string, h *historypb.History, total 
 	tasks, scheduled, signals := 2, 0, 1
 	wantOutcomes, wantAttempts := map[string]string{}, map[string]int32{}
 	if g.live {
-		tasks, signals = 2+g.nudged[run], g.nudged[run]
+		// One more task each time that the run was released and bound again.
+		tasks, signals = max(2, events[enums.EVENT_TYPE_WORKFLOW_TASK_STARTED]), 0
+		g.rebinds = append(g.rebinds, tasks-2)
 	} else {
 		scheduled++
 		if !g.cancels(run) {
@@ -830,6 +811,14 @@ func (g *offlineGroup) report(outages []offlineOutage) error {
 			return fmt.Errorf("no delivery for %s due=%q", g.name(), label)
 		}
 		fmt.Printf("Handoff offline delivery due=%q %s deliveries=%d early=%d max_late_ms=%d max_after_restart_ms=%d max_transit_ms=%d\n", label, g.name(), n, early, late.Milliseconds(), up.Milliseconds(), transit.Milliseconds())
+	}
+	if g.live {
+		total, runs := 0, 0
+		for _, n := range g.rebinds {
+			total += n
+			runs += min(n, 1)
+		}
+		fmt.Printf("Handoff offline rebinds %s runs=%d total=%d max_per_run=%d\n", g.name(), runs, total, slices.Max(g.rebinds))
 	}
 	fmt.Printf("Handoff offline pollers %s interrupted_polls=%v dead_tokens_refused=%d\n", g.name(), g.outages, g.dead)
 	return nil

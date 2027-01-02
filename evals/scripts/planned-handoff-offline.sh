@@ -41,5 +41,7 @@ expect 2 '^Handoff offline delivery due="after" live=false .* deliveries=12 earl
 expect 2 '^Handoff offline delivery due="after" live=true .* deliveries=3 early=0 '
 expect 2 '^Handoff offline effects live=false .* runs=24 deliveries=180 started_events=84 completed_events=48 exhausted_events=36 canceled_workflows=12$'
 expect 2 '^Handoff offline effects live=true .* runs=24 deliveries=45 started_events=18 completed_events=9 exhausted_events=9 canceled_workflows=6$'
+expect 2 '^Handoff offline rebinds live=true '
+expect 2 '^Handoff offline History redial frontend='
 expect 1 "^Handoff offline sequential verified first=$first runs=96 "
 expect 1 "^Handoff History replaced=1 owner=$final\$"
