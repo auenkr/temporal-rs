@@ -24,6 +24,7 @@ promoted and not yet tested as a combination. Main is
 | 59671c28e | DLQ process replacement, `555119e64..030b391cd`, tests and evals only |
 | f8a846138 | Child retry clocks, `f0fb49a46..d9193c88f` |
 | e1aee4d1e | Drained parallel terminal replay, `9b108d824..430cfe580` |
+| 5050b94b5 | Parent-close routing with Rust History, `1108556bc..e9a0d69d7`, behind `eval-parent-routing` |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
 The preflight is run 53284578070 on `wip/preflight-f8a846138`, pinned to
@@ -47,7 +48,7 @@ formatting.
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild, live child clocks and child retries, contains 52594c3d9 and f0fb49a46 (run 53263906326) | 5e5ea49fb | d9193c88f45135c6392d610425cc91572d70ec2e | 9a4114721 | 53282373106 |
 | Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
-| Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7 and ba63d0b2b | 5e5ea49fb | 1108556bcd971142371a1a587b7b4a3ceb946125 | db43e92d8 | 53275663486 |
+| Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7, ba63d0b2b and 1108556bc (run 53275663486) | 5e5ea49fb | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | e5baa7965 | 53280726255, 53280726202 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
 | Scheduler starts without a target, evals only, apply on batch 19 | ba504ab95 | df3cebcb0fe763d4fe90b1bf38b550256f807065 | 400a2a52d | 53264866937, 53275172206, 53275175126, 53275177808, 53264867948 |
 | Worker DLQ activities, routing and process replacement, contains cd488186f and 555119e64 (run 53279926344), apply after the Worker source | 6029d87b7 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 7e2f58b4b | 53282392799 |
@@ -134,6 +135,29 @@ the new one has answered. This is a planned replacement run by one controller.
 It adds no production routing or ownership fence, and a test overlay replaces
 the system namespace in Go History. The Worker source does not contain the DLQ
 source. Both fork from 6029d87b7 and change no file in common after it.
+
+The step from 1108556bc to e9a0d69d7 repeats the comparison with Rust History.
+Its tip differs from the tested commit by a note and by the formatting patch that
+run 53280726255 applied before it compiled. All six routing traces are identical,
+and so are the three pending retry traces, which use Go History only. Four files
+are shared with other sources, in separate places. Only the push filter
+conflicted.
+
+This is an evaluation controller, not routing for production:
+
+- All new server code is behind `eval-parent-routing`. Ordinary builds keep
+  sending to the system namespace.
+- A server built with the feature starts only on loopback, with a local cluster
+  and one of three named PostgreSQL fixture databases, and never falls back to the
+  shared route. The build also loses one reply on purpose after a termination has
+  committed. It must never be deployed.
+- One controller alone decides when the old Worker is gone and the new one is
+  ready. Neither History service can check that itself. Its decision can be stale
+  by the time the signal is sent.
+- The gate accepts one slot and one batch shape: two children, one terminated and
+  one asked to cancel. Several slots, other namespaces or clusters, long outages,
+  loss of the controller and crashes are not tested. Production needs durable
+  ownership and fencing at dispatch and at task consumption.
 
 ## Worker DLQ activities
 
@@ -276,6 +300,14 @@ Multi-node clusters with lagging replicas are not tested. See
 - `worker-parent-sequential`, both jobs: `parent_sequential` (retry) and
   `parent_routing`. Each compares Go to Go, Go to Rust and Rust to Go, so six
   passes are needed, with every trace equal to its Go to Go control
+- `worker-parent-sequential`: `parent_routing` with six passes (Go and Rust
+  History, each with go_go, go_rust and rust_go) and six equal traces, and
+  `parent_sequential` with three pending retry passes and three equal traces. Its
+  Rust scope test must pass and `format.patch` must be empty
+- `history-import`: all four orders and `verify-import`, because the source
+  changes the features of `temporal-history`
+- Clippy on all targets with `eval-parent-routing`, for `temporal-server`,
+  `temporal-history` and `temporal-worker`, and the ordinary builds without it
 - `worker-readiness`, `worker-parent-composition` and `worker-parent-sequential`.
   Not on main, so they need pinned drivers
 - `worker-dlq-activities`: pinned Go trace against the Rust trace, all 11 Rust DLQ
