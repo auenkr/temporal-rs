@@ -169,6 +169,9 @@ impl WorkflowApi {
             req.child_workflow_only,
             req.external_workflow_execution.as_ref(),
         )?;
+        // A signal can schedule a workflow task, but the running workflow's
+        // completion callbacks must stay on standby until a later close.
+        state.prepare_callback_workflow_task()?;
         let signal = Signal {
             attributes: WorkflowExecutionSignaledEventAttributes {
                 signal_name: signal.signal_name,

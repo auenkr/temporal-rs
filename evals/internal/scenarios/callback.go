@@ -21,15 +21,21 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/server/api/historyservice/v1"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
 func CallbackHandoff(original string) Scenario {
-	return callbackScenario("callback_handoff", original, false)
+	return Scenario{Name: "callback_handoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+		for _, name := range []string{"callback_handoff", "callback_idle"} {
+			if err := callbackScenario(name, original, false).Run(ctx, env); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		return nil
+	}}
 }
 
 func CallbackTimer(original string) Scenario {
@@ -138,7 +144,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		server.Start()
 		defer server.Close()
 		queue := "callbacks-" + uuid.NewString()
-		payload, err := converter.GetDefaultDataConverter().ToPayloads(input)
+		payload, err := converter.GetDefaultDataConverter().ToPayloads(want)
 		if err != nil {
 			return err
 		}
@@ -154,8 +160,8 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		requestID := uuid.NewString()
 		start, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: requestID,
-			WorkflowType: &commonpb.WorkflowType{Name: "completeWorkflow"},
-			TaskQueue:    &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
+			WorkflowType:        &commonpb.WorkflowType{Name: "waitWorkflow"},
+			TaskQueue:           &taskqueuepb.TaskQueue{Name: queue},
 			CompletionCallbacks: callbacks,
 		})
 		if err != nil {
@@ -172,6 +178,23 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		}
 		close(ready)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
+		idle := name == "callback_idle"
+		before, after := int64(3), int64(4)
+		if idle {
+			// Finish the first task without commands before handing the idle run
+			// to the signal writer. No SDK poller owns this queue yet.
+			task, err := env.pollWorkflow(ctx, queue)
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), execution) {
+				return fmt.Errorf("initial callback task %v: %v", task.GetWorkflowExecution(), err)
+			}
+			_, err = env.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: "transfer-eval",
+			})
+			if err != nil {
+				return err
+			}
+			before, after = 5, 7
+		}
 		open, err := inspectNodes(ctx, id, run, len(callbacks))
 		if err != nil {
 			return err
@@ -179,38 +202,42 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
+		signalID := uuid.NewString()
 		checkOpen := func() error {
-			conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 			if err != nil {
 				return err
 			}
 			defer conn.Close()
 			h := historyservice.NewHistoryServiceClient(conn)
-			read := func() error {
+			read := func(next int64) error {
 				snapshot, err := h.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: id, Execution: execution})
 				if err != nil {
 					return err
 				}
-				if snapshot.GetExecution().GetRunId() != start.RunId || snapshot.NextEventId != 3 || snapshot.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				if snapshot.GetExecution().GetRunId() != start.RunId || snapshot.NextEventId != next || snapshot.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 					return fmt.Errorf("callback workflow changed before worker start: %v", snapshot.GetExecution())
 				}
 				return nil
 			}
-			if err := read(); err != nil {
+			if err := read(before); err != nil {
 				return err
 			}
-			if original == cluster.Rust {
-				_, err = h.SignalWorkflowExecution(ctx, &historyservice.SignalWorkflowExecutionRequest{NamespaceId: id, SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
-					Namespace: env.Namespace, WorkflowExecution: execution, SignalName: "must-not-commit", RequestId: uuid.NewString(),
-				}})
-				if status.Code(err) != codes.Unimplemented {
-					return fmt.Errorf("callback write guard: expected Unimplemented, got %v", err)
+			req := &historyservice.SignalWorkflowExecutionRequest{NamespaceId: id, SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace: env.Namespace, WorkflowExecution: execution, SignalName: finishSignal, RequestId: signalID, Input: payload,
+			}}
+			var first *historyservice.SignalWorkflowExecutionResponse
+			for pass := 1; pass <= 2; pass++ {
+				r, err := h.SignalWorkflowExecution(ctx, req)
+				if err != nil || r.GetLink() == nil || (pass == 2 && !proto.Equal(first, r)) {
+					return fmt.Errorf("callback signal %s pass %d: %v %v", original, pass, r, err)
 				}
-				if err := read(); err != nil {
+				first = r
+				if err := read(after); err != nil {
 					return err
 				}
 			}
-			fmt.Printf("callback run %s read on %s next=3 before delivery\n", start.RunId, original)
+			fmt.Printf("callback signal on %s next=%d after duplicate request\n", original, after)
 			return nil
 		}
 		if err := checkOpen(); err != nil {
@@ -220,16 +247,16 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		if err != nil {
 			return err
 		}
-		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != 3 || guarded.next != 3 || open.nodeBytes != guarded.nodeBytes {
+		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != before || guarded.next != after || open.nodeBytes != guarded.nodeBytes || attempts.Load() != 0 || successes.Load() != 0 {
 			return fmt.Errorf("callback handoff failed ownership or persisted state check for %s", start.RunId)
 		}
-		if !retry {
+		if !retry && !idle {
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 				return err
 			}
 		}
 		w := worker.New(env.Client, queue, worker.Options{})
-		w.RegisterWorkflow(completeWorkflow)
+		w.RegisterWorkflow(waitWorkflow)
 		if err := w.Start(); err != nil {
 			return err
 		}
@@ -319,10 +346,10 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		if err != nil {
 			return err
 		}
-		if closed.next != 6 || closed.nodeBytes == guarded.nodeBytes || closed.epoch <= guarded.epoch {
+		if closed.next != after+3 || closed.nodeBytes == guarded.nodeBytes || closed.epoch <= guarded.epoch {
 			return fmt.Errorf("missing persisted callback transition for %s", start.RunId)
 		}
-		if err := reread(ctx, env.Namespace, id, run, original, closed, want); err != nil {
+		if err := rereadSignal(ctx, env.Namespace, id, run, original, closed, want, signalID, idle); err != nil {
 			return err
 		}
 		if retry {
@@ -334,7 +361,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		case <-delivered:
 			return fmt.Errorf("duplicate callback after takeover")
 		case <-time.After(3 * time.Second):
-			if multi && (attempts.Load() != 2 || successes.Load() != 1) {
+			if (!retry && attempts.Load() != 1) || (retry && attempts.Load() != 2) || (multi && successes.Load() != 1) {
 				return fmt.Errorf("unexpected independent delivery counts %d/%d", attempts.Load(), successes.Load())
 			}
 			fmt.Printf("run %s delivery counts primary=%d sibling=%d\n", start.RunId, attempts.Load(), successes.Load())
