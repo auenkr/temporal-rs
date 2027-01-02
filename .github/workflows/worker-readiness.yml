@@ -49,3 +49,48 @@ jobs:
           name: worker-readiness
           path: report
           if-no-files-found: error
+  ramp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RAMP_VECTORS: ${{ github.workspace }}/vectors
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture synthetic requests from the Go SDK activity registry
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir "$RAMP_VECTORS"
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          cp ../evals/worker-readiness/ramp_test.go.inc service/worker/workerdeployment/eval_ramp_test.go
+          gofmt -w service/worker/workerdeployment/eval_ramp_test.go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestLegacyRampVectors$' ./service/worker/workerdeployment
+      - name: Dispatch Rust through a private registry and compare decoded protobufs
+        if: success() || failure()
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/src/deployment/workflow/legacy_ramp.rs
+          git diff -- crates > "$RAMP_VECTORS/format.patch"
+          cat "$RAMP_VECTORS/format.patch"
+          cargo test --locked -p temporal-worker --features legacy-ramp-eval --lib -- legacy_ramp::tests:: --include-ignored --nocapture | tee "$RAMP_VECTORS/rust.log"
+          grep -F '2 passed; 0 failed' "$RAMP_VECTORS/rust.log"
+          cargo clippy --locked -p temporal-worker --features legacy-ramp-eval --lib -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: legacy-ramp-vectors
+          path: vectors
