@@ -1618,11 +1618,12 @@ struct ActivityDeadlines {
     budget: crate::time::Duration,
 }
 
-// Delayed standalone cancellations can span several task cycles. Track
+// Delayed standalone closes can span several task cycles. Track
 // links across source batches, including page boundaries, without changing
 // the batches handed to mutable-state replay.
 #[derive(Default)]
-struct CancelReplay {
+struct TerminalReplay {
+    parallel_timeout_seen: bool,
     requested: bool,
     timers: i64,
     activities: i64,
@@ -1631,7 +1632,7 @@ struct CancelReplay {
     deadlines: std::collections::BTreeMap<i64, ActivityDeadlines>,
 }
 
-impl CancelReplay {
+impl TerminalReplay {
     fn parallel_timeout(&mut self, start: &HistoryEvent, end: &HistoryEvent) -> Result<()> {
         use crate::time::{Duration, add, from_proto_timestamp};
         use crate::workflow::retry::{next_backoff, requested_delay};
@@ -1651,7 +1652,7 @@ impl CancelReplay {
         if result.scheduled_event_id != id
             || result.started_event_id != start.event_id
             || result.retry_state() != RetryState::MaximumAttemptsReached
-            || picked.attempt != 2
+            || picked.attempt < 2
             || picked.attempt != policy.maximum_attempts
             || picked.last_failure.as_ref() != Some(prior)
             || prior.cause.is_some()
@@ -1666,7 +1667,9 @@ impl CancelReplay {
         let started = from_proto_timestamp(Some(start.event_time.as_ref().ok_or_else(invalid)?));
         let ended = from_proto_timestamp(Some(end.event_time.as_ref().ok_or_else(invalid)?));
         let expires = add(scheduled, times.budget);
-        let first = match prior.failure_info.as_ref() {
+        // Transient earlier attempts are absent. Only the immediately
+        // preceding failure and its backoff give a reliable lower bound.
+        let prior_end = match prior.failure_info.as_ref() {
             Some(FailureInfo::ApplicationFailureInfo(_)) => scheduled,
             Some(FailureInfo::TimeoutFailureInfo(info)) if info.last_heartbeat_details.is_none() => {
                 match info.timeout_type() {
@@ -1681,9 +1684,10 @@ impl CancelReplay {
         };
         let delay = match requested_delay(Some(prior)) {
             Some(delay) => delay,
-            None => next_backoff(first, 1, &policy, Some(expires), None).map_err(|_| invalid())?,
+            None => next_backoff(prior_end, picked.attempt - 1, &policy, Some(expires), None)
+                .map_err(|_| invalid())?,
         };
-        if delay <= Duration::ZERO || started < add(first, delay) || ended >= expires {
+        if delay <= Duration::ZERO || started < add(prior_end, delay) || ended >= expires {
             return Err(invalid());
         }
         match timeout.timeout_type() {
@@ -1746,6 +1750,7 @@ impl CancelReplay {
             let start = starts.remove(&id).ok_or_else(invalid)?;
             if event.event_type() == EventType::ActivityTaskTimedOut {
                 self.parallel_timeout(start, event)?;
+                self.parallel_timeout_seen = true;
             } else {
                 RootBatch::parallel_result(start, event, &mut self.results)?;
             }
@@ -2007,10 +2012,10 @@ impl CancelReplay {
         batch: &[Stored<HistoryEvent>],
         previous: Option<&Stored<HistoryEvent>>,
         snapshot: &WorkflowMutableState,
+        status: WorkflowExecutionStatus,
     ) -> Result<RootBatch> {
         use RootBatch::*;
-        let invalid = || Error::invalid_argument("invalid cancellation history");
-        let status = WorkflowExecutionStatus::Canceled;
+        let invalid = || Error::invalid_argument("invalid delayed terminal history");
         let last = snapshot.next_event_id - 1;
         match (phase, batch) {
             (TaskStart | InputReceived(_), [request])
@@ -2029,7 +2034,12 @@ impl CancelReplay {
             (TaskCompletion | InputCompletion(_) | ParallelTask(_), [done, commands @ .., end])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
             {
-                let closing = end.event_type() == EventType::WorkflowExecutionCanceled;
+                let closing = matches!(
+                    end.event_type(),
+                    EventType::WorkflowExecutionCanceled
+                        | EventType::WorkflowExecutionCompleted
+                        | EventType::WorkflowExecutionFailed
+                );
                 let (work, flush) = if let ParallelTask(task) = phase {
                     InputCompletion(task).check_completion(done)?;
                     if end.event_type() != EventType::WorkflowTaskScheduled {
@@ -2178,17 +2188,35 @@ impl CancelReplay {
                     return Ok(Parallel(None));
                 }
                 let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
-                let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
                 if !closing
                     || !self.results.is_empty()
                     || end.event_id != last
-                    || close.workflow_task_completed_event_id != done.event_id
                     || self.requested != info.cancel_requested
                     || self.activities != info.activity_count
                     || self.timers != info.user_timer_count
                     || self.pending != snapshot.activity_infos.len() + snapshot.timer_infos.len()
                 {
                     return Err(invalid());
+                }
+                if status == WorkflowExecutionStatus::Canceled {
+                    let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
+                    if end.event_type() != EventType::WorkflowExecutionCanceled
+                        || close.workflow_task_completed_event_id != done.event_id
+                    {
+                        return Err(invalid());
+                    }
+                } else {
+                    if self.requested || !self.parallel_timeout_seen || !commands.is_empty()
+                        || phase.validate(batch, status, last, "")? != Closed
+                    {
+                        return Err(invalid());
+                    }
+                    if status == WorkflowExecutionStatus::Failed {
+                        let close = WorkflowExecutionFailedEventAttributes::of(end)?;
+                        if close.retry_state() != RetryState::RetryPolicyNotSet || close.failure.is_none() {
+                            return Err(invalid());
+                        }
+                    }
                 }
                 Ok(if self.pending == 0 {
                     Closed
@@ -2470,8 +2498,13 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let services = shard.services();
         let namespace = services.namespaces.by_id(&info.namespace_id).await?;
-        let delayed_cancel = forced
-            && status == WorkflowExecutionStatus::Canceled
+        let delayed_work = forced
+            && (status == WorkflowExecutionStatus::Canceled
+                || (matches!(status, WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed)
+                    && activity
+                    && !timers
+                    && !info.cancel_requested
+                    && info.activity_count > snapshot.activity_infos.len() as i64))
             && !fork
             && !chain
             && !child
@@ -2580,7 +2613,7 @@ impl WorkflowApi {
                     && ((linked && status == WorkflowExecutionStatus::Failed && attempts_left)
                         || (!linked && successor && status == WorkflowExecutionStatus::Completed))
             };
-        if timers && !delayed_cancel {
+        if timers && !delayed_work {
             let linked_timer = work_chain || work_retry || work_cron;
             if fork
                 || (chain && !linked_timer)
@@ -2619,7 +2652,7 @@ impl WorkflowApi {
         let recurring_task = (work_retry || work_cron) && !timed_out;
         let second_task = cancel_activity || work_chain || recurring_task;
         let require_started = second_task || work_timeout;
-        if activity && !delayed_cancel {
+        if activity && !delayed_work {
             if fork
                 || (chain && !work_chain && !work_retry && !work_cron)
                 || (work_timeout && !work_retry && !work_cron)
@@ -2751,7 +2784,7 @@ impl WorkflowApi {
             && last.event_id > info.signal_count
             && last.event_id - info.signal_count >= 5
             && (last.event_id - info.signal_count) % 3 == 2;
-        let cancellation = delayed_cancel
+        let cancellation = (delayed_work && status == WorkflowExecutionStatus::Canceled)
             || (status == WorkflowExecutionStatus::Canceled
                 && !fork
                 && !linked
@@ -2898,7 +2931,7 @@ impl WorkflowApi {
         let linked_child = continued_child || retrying_child || recurring_child;
         // A plain terminal workflow task can also fail or cancel its run.
         // Keep linked runs and outstanding work on their own ancestry paths.
-        let plain_terminal = delayed_cancel
+        let plain_terminal = delayed_work
             || (!successor
                 && !linked
                 && !scheduled
@@ -3066,7 +3099,7 @@ impl WorkflowApi {
         };
         let mut batches: Vec<Vec<Stored<HistoryEvent>>> = Vec::new();
         let mut completed_count = 0;
-        let mut cancel_replay = CancelReplay::default();
+        let mut terminal_replay = TerminalReplay::default();
         let mut outstanding = std::collections::BTreeMap::new();
         let mut expected = 1;
         let mut phase = if child && !successor && !recurring_child {
@@ -3096,12 +3129,13 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if delayed_cancel {
-                    cancel_replay.advance(
+                phase = if delayed_work {
+                    terminal_replay.advance(
                         phase,
                         &batch,
                         batches.last().and_then(|prior| prior.last()),
                         &snapshot,
+                        status,
                     )?
                 } else if completed_activities
                     && propagated
@@ -4173,7 +4207,7 @@ impl WorkflowApi {
                 &execution.create_request_id,
                 batches,
                 NewRun::default(),
-                (pending_work || outgoing.is_some() || delayed_cancel).then_some(&snapshot),
+                (pending_work || outgoing.is_some() || delayed_work).then_some(&snapshot),
             )?;
             if signaled {
                 for id in &snapshot.signal_requested_ids {
@@ -4817,7 +4851,7 @@ mod tests {
 
         let stamp = |seconds| prost_types::Timestamp { seconds, nanos: 0 };
         let check = |id, link, at, details: bool, same: bool| {
-            let mut replay = CancelReplay::default();
+            let mut replay = TerminalReplay::default();
             let policy = RetryPolicy {
                 maximum_attempts: 2,
                 initial_interval: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
@@ -4939,7 +4973,7 @@ mod tests {
             );
             end.event_time = stamp(at);
             let picked = (attempt > 0).then_some(&*start);
-            CancelReplay::terminal_timeout(&schedule, picked, &end).is_ok()
+            TerminalReplay::terminal_timeout(&schedule, picked, &end).is_ok()
         };
         let exhausted = RetryState::MaximumAttemptsReached;
         let limit = TimeoutType::StartToClose;
@@ -5007,7 +5041,7 @@ mod tests {
             ..Default::default()
         };
         let valid = |row: &ActivityInfo, closing| {
-            CancelReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
+            TerminalReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
         };
         assert!(valid(&row, false));
         assert!(!valid(&row, true));
@@ -5053,7 +5087,7 @@ mod tests {
     #[test]
     fn delayed_cancel_matches_buffered_results_to_live_task() {
         let check = |task, result, started| {
-            let mut replay = CancelReplay::default();
+            let mut replay = TerminalReplay::default();
             replay.results.insert(5, (None, false));
             replay.results.insert(6, (None, false));
             let snapshot = WorkflowMutableState {
@@ -5067,7 +5101,8 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let phase = replay.advance(RootBatch::Parallel(Some(9)), &[start], None, &snapshot)?;
+            let status = WorkflowExecutionStatus::Canceled;
+            let phase = replay.advance(RootBatch::Parallel(Some(9)), &[start], None, &snapshot, status)?;
             let pick = |id, scheduled_event_id| {
                 event(
                     id,
@@ -5103,7 +5138,7 @@ mod tests {
                 finish(15, result, started),
                 event(16, WorkflowTaskScheduledEventAttributes::default()),
             ];
-            replay.advance(phase, &batch, None, &snapshot)
+            replay.advance(phase, &batch, None, &snapshot, status)
         };
         assert_eq!(check(9, 5, 13).unwrap(), RootBatch::InputReceived(16));
         assert!(check(8, 5, 13).is_err());
@@ -5145,7 +5180,7 @@ mod tests {
             ..Default::default()
         };
         let valid = |row: &ActivityInfo, closing| {
-            CancelReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
+            TerminalReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
         };
         assert!(valid(&row, false));
         assert!(!valid(&row, true));
@@ -5169,7 +5204,7 @@ mod tests {
             },
         );
         let check = |id: &str, started, count| {
-            let mut replay = CancelReplay {
+            let mut replay = TerminalReplay {
                 timers: 1,
                 ..Default::default()
             };
@@ -5194,6 +5229,7 @@ mod tests {
                 &[fire, schedule],
                 Some(&timer),
                 &snapshot,
+                WorkflowExecutionStatus::Canceled,
             )?;
             let start = event(
                 11,
@@ -5202,7 +5238,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let phase = replay.advance(phase, &[start], None, &snapshot)?;
+            let phase = replay.advance(phase, &[start], None, &snapshot, WorkflowExecutionStatus::Canceled)?;
             let done = event(
                 12,
                 WorkflowTaskCompletedEventAttributes {
@@ -5218,12 +5254,48 @@ mod tests {
                     ..Default::default()
                 },
             );
-            replay.advance(phase, &[done, close], None, &snapshot)
+            replay.advance(phase, &[done, close], None, &snapshot, WorkflowExecutionStatus::Canceled)
         };
         assert_eq!(check("fire", 8, 1).unwrap(), RootBatch::Closed);
         assert!(check("other", 8, 1).is_err());
         assert!(check("fire", 7, 1).is_err());
         assert!(check("fire", 8, 2).is_err());
+    }
+
+    #[test]
+    fn delayed_cancel_replay_checks_non_cancel_terminal_evidence() {
+        let check = |status, link, seen, retry: RetryState, failure| {
+            let mut replay = TerminalReplay {
+                parallel_timeout_seen: seen,
+                ..Default::default()
+            };
+            let snapshot = WorkflowMutableState {
+                execution_info: Some(WorkflowExecutionInfo::default()),
+                next_event_id: 15,
+                ..Default::default()
+            };
+            let done = event(13, WorkflowTaskCompletedEventAttributes {
+                scheduled_event_id: 9,
+                started_event_id: 12,
+                ..Default::default()
+            });
+            let end = event(14, WorkflowExecutionFailedEventAttributes {
+                workflow_task_completed_event_id: link,
+                retry_state: retry as i32,
+                failure,
+                ..Default::default()
+            });
+            replay.advance(RootBatch::InputCompletion(9), &[done, end], None, &snapshot, status)
+        };
+        let failed = WorkflowExecutionStatus::Failed;
+        let policy = RetryState::RetryPolicyNotSet;
+        let cause = || Some(Failure::default());
+        assert_eq!(check(failed, 13, true, policy, cause()).unwrap(), RootBatch::Closed);
+        assert!(check(WorkflowExecutionStatus::Completed, 13, true, policy, cause()).is_err());
+        assert!(check(failed, 12, true, policy, cause()).is_err());
+        assert!(check(failed, 13, false, policy, cause()).is_err());
+        assert!(check(failed, 13, true, RetryState::InProgress, cause()).is_err());
+        assert!(check(failed, 13, true, policy, None).is_err());
     }
 
     #[test]
