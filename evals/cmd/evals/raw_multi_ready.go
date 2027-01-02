@@ -457,7 +457,7 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 			blocked, last := middle, middle
 			visible := 0
 			var waiting []string
-			var seen, maxHits int64
+			var seen, required, maxHits int64
 			expected := len(r.probes)
 			for i, probe := range r.probes {
 				value, ok := r.probeIDs.Load(probe.run.RunId)
@@ -472,8 +472,17 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 					last = event.ID
 				}
 				if gate := lowProbeGate(i); gate >= 0 {
+					// Go may serialize both runs behind the first blocked read.
+					// Require every head to hit its gate and both runs to stay
+					// absent. reportCatchup requires a final page per run.
+					head := i == 0 || r.probes[i-1].next != probe
+					if head {
+						required++
+					}
 					if count, ok := r.probeHits.Load(probe.run.RunId); ok {
-						seen++
+						if head {
+							seen++
+						}
 						maxHits = max(maxHits, count.(int64))
 					}
 					if stage <= gate+1 {
@@ -507,7 +516,7 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 			if source.terminal.unsafe.Load() {
 				return fmt.Errorf("unsafe staggered progress or excess retries")
 			}
-			if visible != expected || seen != int64(len(r.probes)-25) || time.Since(started) < 8*time.Second {
+			if visible != expected || seen != required || time.Since(started) < 8*time.Second {
 				return fmt.Errorf("visible=%d/%d blocked reads=%d", visible, expected, seen)
 			}
 			b := r.bootstrap
