@@ -20,7 +20,7 @@ formatting.
 | Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
 | Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7 and ba63d0b2b | 5e5ea49fb | 1108556bcd971142371a1a587b7b4a3ceb946125 | db43e92d8 | 53275663486 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
-| Worker DLQ activities, apply after the Worker source | 6029d87b7 | cd488186fc9f8507a804e8962f561ac30b10ad71 | cd488186f | 53275485458 |
+| Worker DLQ activities and routing, contains cd488186f, apply after the Worker source | 6029d87b7 | 555119e6468e3ee889cb16d6cc9cb3d07698d97b | 555119e64 | 53279926344 |
 | Standby restart wait, evals only, apply on batch 19 | 58960e410 | 3ac0fe6216943cd6c2adf7600838266e845b7fb8 | 86df9fe03, a8c139768, 4f3a52252 | 53273821165, 53273853805, 53276684476 |
 
 A trial merge of all nine on the batch 19 candidate has one conflict: the push
@@ -69,15 +69,34 @@ source. Both fork from 6029d87b7 and change no file in common after it.
 ## Worker DLQ activities
 
 The source forked from the Worker source at 6029d87b7, so its base is that
-commit and not main. It shares no file with the other sources. It adds
-`dlq::register_scoped`, which nothing in production calls yet: it starts no
-poller and the existing registrations keep working. One change does affect those
+commit and not main. It shares no file with the other sources, parent close
+included. It adds `dlq::register_scoped` and `dlq::register_routed`, which
+nothing in production calls yet: they start no poller and the existing
+registrations keep working. `register_routed` requires the target to be the local
+cluster and the source to have an Admin route, or it refuses to register. One change does affect those
 registrations. `ReadTasks` now decodes its page token by payload encoding as Go
 does, and rejects malformed or unsupported encodings before it calls History.
 
 The comparison uses synthetic services. It does not cover a live queue, backoff
-times, a standalone purge, or authorization and ownership fencing. As in Go, a
-retry can write a shard's tasks twice.
+times, a standalone purge, or authorization and ownership fencing. Workers are
+rebuilt between attempts, but no process is killed.
+
+### Lost replies write tasks twice
+
+This is the same in Go and Rust. Merging is at least once, not exactly once:
+
+- If a write commits but its reply is lost, the retry sends the whole page again,
+  to shards that had already confirmed it too. In the comparison, both shards
+  commit and one reply is lost, so tasks 0, 1 and 2 are each written twice.
+- Messages are deleted from the DLQ only after the whole page is confirmed, so a
+  lost write reply does not lose tasks.
+- If a delete commits but its reply is lost, the repeated delete removes nothing
+  and the merge continues. Task 3, on the next page, is written once.
+- If a shard fails for good, nothing is deleted and no progress is counted, but
+  another shard may already have its tasks. Merging again writes those twice.
+- Reported progress counts messages read, not writes, so it hides duplicates.
+
+Nothing here removes duplicates. Whatever processes the tasks must tolerate them.
 
 ## Elasticsearch protection
 
@@ -141,8 +160,9 @@ Multi-node clusters with lagging replicas are not tested. See
   passes are needed, with every trace equal to its Go to Go control
 - `worker-readiness`, `worker-parent-composition` and `worker-parent-sequential`.
   Not on main, so they need pinned drivers
-- `worker-dlq-activities`: pinned Go trace against the Rust trace, all Rust DLQ
-  tests and Clippy. Not on main, so it needs a pinned driver. The job formats the
+- `worker-dlq-activities`: pinned Go trace against the Rust trace, all 11 Rust DLQ
+  tests and library Clippy. Check that both traces have 42 lines: the job compares
+  them but does not check their length. Not on main, so it needs a pinned driver. The job formats the
   code before testing, so also check that its `format.patch` is empty. Run the
   `worker-readiness` audit with this source applied
 - `elasticsearch-keys`: all 21 jobs, including `reuse`, `bounded`, `unseen` and
