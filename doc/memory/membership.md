@@ -78,6 +78,7 @@ TChannel service `ringpop`. Endpoints (`swim/handlers.go`, `handlers.go`): `/pro
 - Partition healing (`swim/heal_*.go`): every 30 s with probability 3/N, hosts from the bootstrap list that are
   unknown or faulty are sent a join. Members one side calls faulty and the other pingable are first marked
   suspect so that they reincarnate; a later attempt merges the lists. Temporal's list is fixed at bootstrap.
+  A host that nobody listed is never healed in; see [cassandra-startup.md](cassandra-startup.md).
 - Leaving (`swim/self_evict.go`): the node marks itself faulty and pings up to 40% of pingable members at once.
 
 ## Hash ring

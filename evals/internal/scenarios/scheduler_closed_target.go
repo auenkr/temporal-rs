@@ -124,13 +124,14 @@ func (t *closedTarget) check(ctx context.Context, want string) error {
 	if t.kind == "retries" || t.kind == "reuse" {
 		targets = 2
 	}
+	// Recording the original run does not bring its execution back.
+	if (t.kind == "deletion" || t.kind == "retention") && want != startRecreated {
+		targets = 0
+	}
 	switch want {
 	case startPending:
 		if !proto.Equal(t.start, start) {
 			return fmt.Errorf("pending start changed from %v to %v", t.start, start)
-		}
-		if t.kind == "deletion" || t.kind == "retention" {
-			targets = 0
 		}
 	case startDropped:
 		if start != nil {

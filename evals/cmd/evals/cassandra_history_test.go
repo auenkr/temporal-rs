@@ -21,10 +21,10 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func TestCassandraHistoryCertification(t *testing.T) {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("CASSANDRA_CERT") != "isolated" {
-		t.Skip("requires disposable Actions services")
-	}
+// cassandraCluster has the configuration of a cluster with its stores in the
+// keyspace global_active. It does not start servers.
+func cassandraCluster(t *testing.T) *restoreCluster {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -32,9 +32,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 		}
 	}
 	check(os.Chdir("../.."))
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
-	defer cancel()
-	c := restoreCluster{name: "active", address: "127.0.0.1:7233", config: filepath.Join(os.Getenv("RESULTS"), "active.yaml")}
+	c := &restoreCluster{name: "active", address: "127.0.0.1:7233", config: filepath.Join(os.Getenv("RESULTS"), "active.yaml")}
 	template, err := os.ReadFile("../rust/crates/temporal-config/src/config_template_embedded.yaml")
 	check(err)
 	prefix, sql, ok := strings.Cut(string(template), `{{- else if eq $db "postgres12" "postgres12_pgx" }}`)
@@ -55,6 +53,22 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	check(err)
 	c.workflow = wf.NewWorkflowServiceClient(c.conn)
+	return c
+}
+
+func TestCassandraHistoryCertification(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("CASSANDRA_CERT") != "isolated" {
+		t.Skip("requires disposable Actions services")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+	defer cancel()
+	c := cassandraCluster(t)
 	defer func() {
 		if err := c.close(); err != nil {
 			t.Error(err)
@@ -72,7 +86,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	c.peers = append(c.peers, launch(rust, "matching", "matching"))
 	c.peers = append(c.peers, launch(rust, "history-first", "history"))
 	const ns = "cass-cert"
-	_, err = c.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	_, err := c.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 	check(err)
 	q := &queue.TaskQueue{Name: "cert"}
 	start := &wf.StartWorkflowExecutionRequest{Namespace: ns, WorkflowId: "handoff", WorkflowType: &common.WorkflowType{Name: "cert"}, TaskQueue: q, RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af01", WorkflowTaskTimeout: durationpb.New(4 * time.Minute)}
@@ -128,7 +142,7 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	finish := &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "finish", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af03"}
 	cut := func(signal *wf.SignalWorkflowExecutionRequest) func() {
 		if live {
-			return cassandraLiveCut(t, ctx, &c, signal)
+			return cassandraLiveCut(t, ctx, c, signal)
 		}
 		check(stopRestoreServer(c.peers[1]))
 		c.peers[1] = nil

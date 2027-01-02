@@ -1,7 +1,10 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use temporal_client::{HistoryClient, MatchingClient, Retryable};
 use temporal_common::authorization::{Authorizer, ClaimMapper, InternalClaimMapper};
+use temporal_common::backoff::policies;
+use temporal_common::error::ServiceError;
 use temporal_common::metrics::{Handler, tags};
 use temporal_config::{Config, FORCE_TLS_CONFIG_FRONTEND, FORCE_TLS_CONFIG_INTERNODE, Rpc};
 use temporal_dynamicconfig::{Collection, keys};
@@ -125,16 +128,36 @@ impl Shared {
         })
     }
 
-    pub fn matching(
-        &self,
-    ) -> Result<Arc<dyn temporal_client::MatchingClient>, temporal_common::error::ServiceError>
-    {
+    /// Repeats requests that fail because no host is known or reachable, like Go's
+    /// `resource.HistoryClient`. Task queues use `clients.history()`, because they repeat their tasks.
+    pub fn history(&self) -> Arc<dyn HistoryClient> {
+        let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&self.dynamic_config);
+        Arc::new(Retryable::new(
+            self.clients.history(),
+            policies::history_client(move || extended.get()),
+            ServiceError::is_client_transient,
+        ))
+    }
+
+    /// Like [`Self::history`]. Polls go on for up to a minute, which bridges the time until a new host
+    /// has joined.
+    pub fn matching(&self) -> Result<Arc<dyn MatchingClient>, ServiceError> {
+        let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&self.dynamic_config);
+        Ok(Arc::new(Retryable::new(
+            self.raw_matching()?,
+            policies::matching_client(move || extended.get()),
+            ServiceError::is_client_transient,
+        )))
+    }
+
+    /// Does not repeat requests. For task queues, and for matching itself.
+    pub fn raw_matching(&self) -> Result<Arc<dyn MatchingClient>, ServiceError> {
         let namespaces = self.namespaces.clone();
         self.clients.matching(Arc::new(move |id| {
             namespaces
                 .cached(temporal_namespace::Lookup::Id(id))
                 .map(|ns| ns.name().to_owned())
-                .ok_or_else(|| temporal_common::error::ServiceError::namespace_not_found(id))
+                .ok_or_else(|| ServiceError::namespace_not_found(id))
         }))
     }
 

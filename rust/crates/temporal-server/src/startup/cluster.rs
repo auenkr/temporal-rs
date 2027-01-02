@@ -64,37 +64,43 @@ async fn apply(config: &mut Config, manager: &ClusterMetadataManager) -> Result<
             "missing current cluster metadata under clusterMetadata.ClusterInformation".into(),
         );
     };
-    match manager.get_cluster_metadata(name).await {
-        Ok(mut row) => {
-            if update(&mut row.metadata, config, current, indexes) {
-                match manager.save_cluster_metadata(name, &row).await {
-                    Ok(true) => {}
-                    // The odd text is Go's.
-                    Ok(false) => {
-                        return Err("error while updating cluster metadata: %!w(<nil>)".into());
-                    }
-                    Err(e) => return Err(format!("error while updating cluster metadata: {e}")),
-                }
-            }
-            overwrite(config, &row.metadata);
-        }
+    let existing = match manager.get_cluster_metadata(name).await {
+        Ok(row) => Some(row),
         Err(PersistenceError::NotFound(_)) => {
-            create(config, name, current, indexes, manager).await?;
+            create(config, name, current, indexes.clone(), manager).await?
         }
         Err(e) => return Err(format!("error while fetching cluster metadata: {e}")),
+    };
+    if let Some(mut row) = existing {
+        if update(&mut row.metadata, config, current, indexes) {
+            match manager.save_cluster_metadata(name, &row).await {
+                Ok(true) => {}
+                // The odd text is Go's.
+                Ok(false) => {
+                    return Err("error while updating cluster metadata: %!w(<nil>)".into());
+                }
+                Err(e) => return Err(format!("error while updating cluster metadata: {e}")),
+            }
+        }
+        overwrite(config, &row.metadata);
     }
     load_clusters(config, manager)
         .await
         .map_err(|e| format!("error while loading metadata from cluster: {e}"))
 }
 
+/// Creates the row. Returns that of another server if it was first.
+///
+/// The services of a new cluster start at the same time, and each makes up an ID. In Go, all but one
+/// then exit and need a restart. Here they go on as if they had started after the first one, so
+/// settings that differ are handled as for any existing row.
 async fn create(
     config: &Config,
     name: &str,
     current: &ClusterInformation,
     indexes: Indexes,
     manager: &ClusterMetadataManager,
-) -> Result<(), String> {
+) -> Result<Option<VersionedClusterMetadata>, String> {
     let settings = config.cluster_metadata.clone().unwrap_or_default();
     let metadata = ClusterMetadata {
         cluster_name: name.to_owned(),
@@ -116,9 +122,19 @@ async fn create(
         metadata: Stored::new(metadata),
         version: 0,
     };
-    match manager.save_cluster_metadata(name, &row).await {
-        Ok(true) => Ok(()),
-        Ok(false) => {
+    let saved = manager.save_cluster_metadata(name, &row).await;
+    if matches!(saved, Ok(true)) {
+        return Ok(None);
+    }
+    if let Ok(row) = manager.get_cluster_metadata(name).await {
+        tracing::info!(
+            { tags::CLUSTER_NAME } = %name,
+            "Another server initialized the cluster metadata. Continuing with it."
+        );
+        return Ok(Some(row));
+    }
+    match saved {
+        Ok(_) => {
             tracing::error!(
                 { tags::CLUSTER_NAME } = %name,
                 "Failed to apply cluster metadata."
@@ -335,8 +351,13 @@ fn index_name(store: Option<&DataStore>) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use temporal_config::Sql;
+    use temporal_persistence::manager::Calls;
+    use temporal_persistence::store::ClusterMetadataStore;
+    use temporal_persistence::types;
 
     fn config() -> Config {
         let mut config = Config::default();
@@ -434,5 +455,175 @@ mod tests {
         ));
         let known = &row.index_search_attributes["first"].custom_search_attributes;
         assert!(known.contains_key("Int02") && known.contains_key("Mine"));
+    }
+
+    /// One row. A rival server can create it right before the first write.
+    #[derive(Default)]
+    struct Store {
+        row: Mutex<Option<types::ClusterMetadata>>,
+        rival: Mutex<Option<types::ClusterMetadata>>,
+        broken: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ClusterMetadataStore for Store {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        async fn list_cluster_metadata(
+            &self,
+            _: &PageRequest,
+        ) -> temporal_persistence::Result<types::ListClusterMetadataResponse> {
+            Ok(types::ListClusterMetadataResponse {
+                cluster_metadata: self.row.lock().unwrap().iter().cloned().collect(),
+                next_page_token: Vec::new(),
+            })
+        }
+
+        async fn get_cluster_metadata(
+            &self,
+            _: &str,
+        ) -> temporal_persistence::Result<types::ClusterMetadata> {
+            let row = self.row.lock().unwrap().clone();
+            row.ok_or_else(|| PersistenceError::NotFound("no row".into()))
+        }
+
+        async fn save_cluster_metadata(
+            &self,
+            request: &types::SaveClusterMetadataRequest,
+        ) -> temporal_persistence::Result<bool> {
+            if self.broken {
+                return Err(PersistenceError::Internal("disk full".into()));
+            }
+            let mut row = self.row.lock().unwrap();
+            if let Some(rival) = self.rival.lock().unwrap().take() {
+                *row = Some(rival);
+            }
+            if row.as_ref().map_or(0, |row| row.version) != request.version {
+                return Err(PersistenceError::Unavailable("version mismatch".into()));
+            }
+            *row = Some(types::ClusterMetadata {
+                cluster_metadata: request.cluster_metadata.clone(),
+                version: request.version + 1,
+            });
+            Ok(true)
+        }
+
+        async fn delete_cluster_metadata(&self, _: &str) -> temporal_persistence::Result<()> {
+            unreachable!()
+        }
+
+        async fn get_cluster_members(
+            &self,
+            _: &types::GetClusterMembersRequest,
+        ) -> temporal_persistence::Result<types::GetClusterMembersResponse> {
+            unreachable!()
+        }
+
+        async fn upsert_cluster_membership(
+            &self,
+            _: &types::UpsertClusterMembershipRequest,
+        ) -> temporal_persistence::Result<()> {
+            unreachable!()
+        }
+
+        async fn prune_cluster_membership(&self) -> temporal_persistence::Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn clustered(address: &str, shards: i32) -> Config {
+        let mut config = config();
+        config.persistence.num_history_shards = shards;
+        let settings = config.cluster_metadata.get_or_insert_default();
+        settings.current_cluster_name = "active".into();
+        settings.failover_version_increment = 10;
+        let current = ClusterInformation {
+            enabled: true,
+            initial_failover_version: 1,
+            rpc_address: address.into(),
+            ..Default::default()
+        };
+        settings
+            .cluster_information
+            .insert("active".into(), current);
+        config
+    }
+
+    fn manager(store: &Arc<Store>) -> ClusterMetadataManager {
+        ClusterMetadataManager::new(store.clone(), Calls::default(), "active".into())
+    }
+
+    /// The row that a server with `config` creates.
+    async fn created(mut config: Config) -> types::ClusterMetadata {
+        let store = Arc::new(Store::default());
+        apply(&mut config, &manager(&store)).await.unwrap();
+        store.row.lock().unwrap().clone().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_loser_of_a_concurrent_initialization_uses_the_row_of_the_winner() {
+        let winner = created(clustered("a:1", 4)).await;
+        let store = Arc::new(Store {
+            rival: Mutex::new(Some(winner.clone())),
+            ..Default::default()
+        });
+        let mut config = clustered("a:1", 4);
+        apply(&mut config, &manager(&store)).await.unwrap();
+        assert!(store.rival.lock().unwrap().is_none());
+        assert_eq!(*store.row.lock().unwrap(), Some(winner));
+        assert_eq!(config.persistence.num_history_shards, 4);
+    }
+
+    #[tokio::test]
+    async fn the_loser_handles_other_settings_as_for_an_existing_row() {
+        let winner = created(clustered("a:1", 8)).await;
+        let late = Arc::new(Store {
+            row: Mutex::new(Some(winner.clone())),
+            ..Default::default()
+        });
+        let racing = Arc::new(Store {
+            rival: Mutex::new(Some(winner.clone())),
+            ..Default::default()
+        });
+        let mut rows = Vec::new();
+        for store in [late, racing] {
+            let mut config = clustered("b:1", 4);
+            apply(&mut config, &manager(&store)).await.unwrap();
+            // The number of shards cannot change. The address can.
+            assert_eq!(config.persistence.num_history_shards, 8);
+            rows.push(
+                manager(&store)
+                    .get_cluster_metadata("active")
+                    .await
+                    .unwrap(),
+            );
+        }
+        let first = Stored::<ClusterMetadata>::from_blob(&winner.cluster_metadata).unwrap();
+        for row in rows {
+            assert_eq!(row.version, 2);
+            assert_eq!(row.metadata.cluster_id, first.cluster_id);
+            assert_eq!(row.metadata.history_shard_count, 8);
+            assert_eq!(row.metadata.cluster_address, "b:1");
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_without_another_server_are_errors() {
+        let store = Arc::new(Store {
+            broken: true,
+            ..Default::default()
+        });
+        let result = apply(&mut clustered("a:1", 4), &manager(&store)).await;
+        assert_eq!(result.unwrap_err(), "disk full");
+        let store = Arc::new(Store {
+            row: Mutex::new(Some(created(clustered("a:1", 4)).await)),
+            broken: true,
+            ..Default::default()
+        });
+        let result = apply(&mut clustered("b:1", 4), &manager(&store)).await;
+        let error = "error while updating cluster metadata: disk full";
+        assert_eq!(result.unwrap_err(), error);
     }
 }

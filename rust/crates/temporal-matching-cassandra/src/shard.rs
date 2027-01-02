@@ -12,7 +12,7 @@ const CREATE: &str = "INSERT INTO executions (shard_id, type, namespace_id, work
     30000000-1000-f000-f000-000000000000, 946684800000, -11, ?, ?, ?) IF NOT EXISTS";
 
 pub(super) struct CassandraShards {
-    pub(super) session: Arc<Session>,
+    pub(super) session: Prepared,
     pub(super) cluster_name: String,
 }
 
