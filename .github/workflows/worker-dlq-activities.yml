@@ -108,6 +108,21 @@ jobs:
             cat "rust-$engine.txt"
           done
           diff -u rust-postgres.txt rust-mysql.txt
+      - name: Alternate workflow processes using the persisted attempt transcript
+        shell: bash
+        run: |
+          cd "$QUEUE_RESULTS"
+          for engine in postgres mysql; do
+            for owner in gr rg; do
+              for mode in merge purge; do
+                python3 "$DLQ_DEST" "$engine" "$owner" "$mode" init
+                python3 "$DLQ_DEST" "$engine" "$owner" "$mode" drive | tee -a handoffs.log
+                python3 "$DLQ_DEST" "$engine" "$owner" "$mode" verify >> "$owner-$engine.txt" 2>> workers.log
+              done
+            done
+            diff -u "gr-$engine.txt" "rg-$engine.txt"
+          done
+          diff -u gr-postgres.txt gr-mysql.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

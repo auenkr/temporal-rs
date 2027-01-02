@@ -210,6 +210,8 @@ fn registries(q: &Arc<Queue>, key: &Key) -> (&'static str, Arc<Registry>, Regist
 async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -> Vec<String> {
     let mut timings = vec![];
     let purge = sql == Some("purge");
+    let mut journal = sql.and_then(|_| replacement::Journal::load());
+    let two_pages = journal.is_some() && !purge;
     let q = Arc::new(Queue(
         Mutex::new(Trace {
             permanent,
@@ -264,7 +266,7 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
         },
         merge_params: MergeParams {
             key: scope_key.clone(),
-            max_message_id: if sql.is_some() { 2 } else { 3 },
+            max_message_id: if sql.is_some() && !two_pages { 2 } else { 3 },
             batch_size: 3,
         },
     };
@@ -368,7 +370,7 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
         if step
             == if purge {
                 1
-            } else if sql.is_some() {
+            } else if sql.is_some() && !two_pages {
                 3
             } else {
                 6
@@ -380,7 +382,8 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
             ));
             if let Some(mode) = sql {
                 assert_eq!(progress.dlq_key, scope_key);
-                assert_eq!(progress.last_processed_message_id, 2);
+                assert_eq!(progress.last_processed_message_id, if two_pages {3} else {2});
+                if let Some(j)=journal { j.finish(&progress,true); return timings; }
                 timings.push(format!(
                     "{mode} last={} count={}",
                     progress.last_processed_message_id, progress.number_of_messages_processed
@@ -408,13 +411,18 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
         }
         .into();
         let result = if let Some(mode) = sql {
-            Ok(replacement::dispatch(
+            let Some(output)=replacement::dispatch(
                 mode,
                 &mut ctx,
                 a.input.as_ref().unwrap(),
                 policy,
                 &mut timings,
-            ))
+                &mut journal,
+            ) else {
+                journal.unwrap().finish(&progress,false);
+                return timings;
+            };
+            Ok(output)
         } else {
             loop {
                 let fresh;

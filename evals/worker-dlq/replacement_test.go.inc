@@ -2,6 +2,7 @@ package dlq
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -17,12 +18,14 @@ import (
 	common "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	pb "go.temporal.io/server/api/common/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/sdk"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type replacement struct {
@@ -39,6 +42,7 @@ type replacement struct {
 
 func (r *replacement) rpc(op string, args ...string) string {
 	argv := []string{os.Getenv("DLQ_DEST"), os.Getenv("DLQ_ENGINE"), "go", r.Mode, op, strconv.Itoa(r.Attempt), strconv.Itoa(os.Getpid())}
+	if owner:=os.Getenv("DLQ_OWNER");owner!="" {argv[2]=owner}
 	cmd := exec.Command("python3", append(argv, args...)...)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
@@ -49,11 +53,9 @@ func (r *replacement) rpc(op string, args ...string) string {
 }
 func (r *replacement) GetDLQTasks(_ context.Context, req *history.GetDLQTasksRequest, _ ...grpc.CallOption) (*history.GetDLQTasksResponse, error) {
 	k := req.DlqKey
-	if len(req.NextPageToken) != 0 {
-		panic("extra read")
-	}
-	ids := r.rpc("read", fmt.Sprint(k.TaskCategory), k.SourceCluster, k.TargetCluster, fmt.Sprint(req.PageSize))
+	ids := r.rpc("read", fmt.Sprint(k.TaskCategory), k.SourceCluster, k.TargetCluster, fmt.Sprint(req.PageSize),fmt.Sprintf("%x",req.NextPageToken))
 	page := &history.GetDLQTasksResponse{}
+	if os.Getenv("DLQ_OWNER")!="" && len(req.NextPageToken)==0 {page.NextPageToken=[]byte{0,255,128}}
 	for _, s := range strings.Fields(ids) {
 		id, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
@@ -121,12 +123,16 @@ func TestDLQReplacement(t *testing.T) {
 	}
 	var lines []string
 	for _, mode := range []string{"merge", "purge"} {
+		if selected:=os.Getenv("DLQ_CASE"); selected!="" && selected!=mode {continue}
+		journal:=loadJournal(t)
 		dir := t.TempDir()
 		var failedAt time.Time
 		invoke := func(ctx context.Context, r *replacement) error {
 			r.Mode = mode
 			r.Attempt = int(activity.GetInfo(ctx).Attempt)
-			if r.Attempt > 1 {
+			if journal!=nil {
+				if handled,err:=journal.replay(r);handled {return err}
+			} else if r.Attempt > 1 {
 				policy := mergeActivityRetryPolicy
 				if r.Op == "delete" {
 					policy = deleteActivityRetryPolicy
@@ -158,6 +164,7 @@ func TestDLQReplacement(t *testing.T) {
 			if err = json.Unmarshal(data, r); err != nil {
 				panic(err)
 			}
+			if journal!=nil {journal.record(r)}
 			if r.Retry {
 				failedAt = time.Now()
 				return serviceerror.NewUnavailable("lost reply")
@@ -183,20 +190,74 @@ func TestDLQReplacement(t *testing.T) {
 		key := Key{TaskCategoryID: 3, SourceCluster: "from", TargetCluster: "to"}
 		p := WorkflowParams{WorkflowType: WorkflowTypeMerge, MergeParams: MergeParams{Key: key, MaxMessageID: 2, BatchSize: 3}}
 		want := int64(3)
+		if journal!=nil {p.MergeParams.MaxMessageID=3}
 		if mode == "purge" {
 			p = WorkflowParams{WorkflowType: WorkflowTypeDelete, DeleteParams: DeleteParams{Key: key, MaxMessageID: 2}}
 			want = 0
 		}
 		env.ExecuteWorkflow(WorkflowName, p)
-		require.NoError(t, env.GetWorkflowError())
+		if journal==nil || !journal.paused {require.NoError(t, env.GetWorkflowError())} else {
+		 var app *temporal.ApplicationError
+		 require.ErrorAs(t,env.GetWorkflowError(),&app);require.Equal(t,"fixture-pause",app.Type())
+		}
 		result, err := env.QueryWorkflow(QueryTypeProgress)
 		require.NoError(t, err)
 		var progress ProgressQueryResponse
 		require.NoError(t, result.Get(&progress))
+		if journal!=nil {
+		 require.Equal(t,key,progress.DlqKey);require.Equal(t,len(journal.history),journal.index)
+		 data,err:=json.Marshal(append(journal.output,progress.LastProcessedMessageID,progress.NumberOfMessagesProcessed,!journal.paused));require.NoError(t,err)
+		 require.NoError(t,os.WriteFile(os.Getenv("DLQ_CHECKPOINT"),data,0600));return
+		}
 		require.Equal(t, want, progress.NumberOfMessagesProcessed)
 		require.Equal(t, int64(2), progress.LastProcessedMessageID)
 		require.Equal(t, key, progress.DlqKey)
 		lines = append(lines, fmt.Sprintf("%s last=%d count=%d", mode, progress.LastProcessedMessageID, progress.NumberOfMessagesProcessed))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("QUEUE_RESULTS"), "go-"+os.Getenv("DLQ_ENGINE")+".txt"), []byte(strings.Join(lines, "\n")+"\n"), 0600))
+}
+
+// An SDK test environment has no server journal. Replay past outcomes before
+// admitting one new attempt. A test-only terminal error stops the next call.
+type driverJournal struct {
+ history [][]any
+ index int
+ output []any
+ paused bool
+}
+func loadJournal(t *testing.T)*driverJournal {
+ if os.Getenv("DLQ_OWNER")=="" {return nil}
+ j:=&driverJournal{output:[]any{"replay",0,0,""}}
+ require.NoError(t,json.Unmarshal([]byte(os.Getenv("DLQ_HISTORY")),&j.history));return j
+}
+func (j *driverJournal) replay(r *replacement)(bool,error){
+ if j.index==len(j.history){
+  if j.output[0]=="replay" {return false,nil}
+  j.paused=true
+  return true,temporal.NewNonRetryableApplicationError("handoff","fixture-pause",nil)
+ }
+ row:=j.history[j.index];j.index++
+ if row[0]!=r.Op || int(row[1].(float64))!=r.Attempt {panic("divergent operation or retry attempt")}
+ if row[3]=="lost" {return true,serviceerror.NewUnavailable("lost reply")}
+ if r.Op!="add" {
+  data,err:=base64.StdEncoding.DecodeString(row[3].(string));if err!=nil {panic(err)}
+  var payloads common.Payloads
+  if err=proto.Unmarshal(data,&payloads);err!=nil {panic(err)}
+  if r.Op=="read" {r.Page=&history.GetDLQTasksResponse{};err=sdk.PreferProtoDataConverter.FromPayloads(&payloads,r.Page)} else {r.Deleted=&history.DeleteDLQTasksResponse{};err=sdk.PreferProtoDataConverter.FromPayloads(&payloads,r.Deleted)}
+  if err!=nil {panic(err)}
+ }
+ return true,nil
+}
+func (j *driverJournal) record(r *replacement){
+ delay:=int64(0);payload:=""
+ if r.Retry {
+  p:=mergeActivityRetryPolicy;if r.Op=="delete" {p=deleteActivityRetryPolicy}
+  if r.Attempt>=int(p.MaximumAttempts){panic("exhausted retries")}
+  delay=time.Duration(float64(p.InitialInterval)*math.Pow(p.BackoffCoefficient,float64(r.Attempt-1))).Milliseconds();payload="lost"
+ } else if r.Op!="add" {
+  var result any=r.Page;if r.Op=="delete" {result=r.Deleted}
+  payloads,err:=sdk.PreferProtoDataConverter.ToPayloads(result);if err!=nil {panic(err)}
+  data,err:=proto.Marshal(payloads);if err!=nil {panic(err)};payload=base64.StdEncoding.EncodeToString(data)
+ }
+ j.output=[]any{r.Op,r.Attempt,delay,payload}
 }

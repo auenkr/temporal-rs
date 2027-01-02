@@ -13,7 +13,7 @@ fn rpc(op: &str, args: Vec<String>) -> String {
         .arg(env_var("DLQ_DEST"))
         .args([
             env_var("DLQ_ENGINE"),
-            "rust".into(),
+            env::var("DLQ_OWNER").unwrap_or_else(|_|"rust".into()),
             env_var("DLQ_MODE"),
             op.into(),
             env_var("DLQ_ATTEMPT"),
@@ -44,11 +44,9 @@ impl HistoryService for Destination {
         req: Request<GetDlqTasksRequest>,
     ) -> Result<Response<HistoryPage>, Status> {
         let r = req.into_inner();
-        assert!(r.next_page_token.is_empty());
-        let ids = rpc(
-            "read",
-            history_args(r.dlq_key.unwrap(), i64::from(r.page_size)),
-        );
+        let mut args=history_args(r.dlq_key.unwrap(), i64::from(r.page_size));
+        args.push(hex(&r.next_page_token));
+        let ids = rpc("read",args);
         Ok(Response::new(HistoryPage {
             dlq_tasks: ids
                 .split_whitespace()
@@ -66,7 +64,7 @@ impl HistoryService for Destination {
                     }
                 })
                 .collect(),
-            ..Default::default()
+            next_page_token: if env::var_os("DLQ_OWNER").is_some() && r.next_page_token.is_empty() {vec![0,255,128].into()} else {Default::default()}
         }))
     }
     async fn delete_dlq_tasks(
@@ -144,13 +142,29 @@ async fn sql_child() {
 fn results() -> PathBuf {
     PathBuf::from(env_var("QUEUE_RESULTS"))
 }
+type Entry=(String,i32,u128,String,i64,i64,bool);
+pub(super) struct Journal {
+    history:VecDeque<Entry>,
+    output:Option<(String,i32,u128,String)>,
+}
+impl Journal {
+    pub(super) fn load()->Option<Self>{
+        env::var("DLQ_HISTORY").ok().map(|data|Self{history:serde_json::from_str(&data).unwrap(),output:None})
+    }
+    pub(super) fn finish(self,p:&Progress,done:bool){
+        assert!(self.history.is_empty());
+        let (op,attempt,delay,result)=self.output.unwrap_or_else(||("replay".into(),0,0,String::new()));
+        fs::write(env_var("DLQ_CHECKPOINT"),serde_json::to_vec(&(op,attempt,delay,result,p.last_processed_message_id,p.number_of_messages_processed,done)).unwrap()).unwrap();
+    }
+}
 pub(super) fn dispatch(
     mode: &str,
     ctx: &mut ActivityContext,
     input: &Payloads,
     policy: &RetryPolicy,
     lines: &mut Vec<String>,
-) -> Option<Payloads> {
+    journal:&mut Option<Journal>,
+) -> Option<Option<Payloads>> {
     let op = match ctx.info.activity_type.as_str() {
         READ_TASKS => "read",
         DELETE_TASKS => "delete",
@@ -160,6 +174,17 @@ pub(super) fn dispatch(
     let initial = std::time::Duration::try_from(policy.initial_interval.unwrap()).unwrap();
     loop {
         let n = ctx.info.attempt;
+        if let Some(j)=journal {
+            if let Some((kind,attempt,delay,encoded,_,_,_))=j.history.pop_front(){
+                assert_eq!(kind,op);assert_eq!(n,attempt);
+                if encoded=="lost" {
+                    assert_eq!(delay,initial.mul_f64(policy.backoff_coefficient.powi(n-1)).as_millis());
+                    assert!(n<policy.maximum_attempts);ctx.info.attempt+=1;continue;
+                }
+                return Some((!encoded.is_empty()).then(||Payloads::decode(&STANDARD.decode(encoded).unwrap()[..]).unwrap()));
+            }
+            if j.output.is_some(){return None;}
+        }
         let path = results().join(format!("{}-{mode}-{op}-{n}.reply", env_var("DLQ_ENGINE")));
         let status = Command::new(env::current_exe().unwrap())
             .args([
@@ -177,8 +202,16 @@ pub(super) fn dispatch(
         assert!(status.success());
         let data = fs::read(&path).unwrap();
         fs::remove_file(path).unwrap();
+        if let Some(j)=journal {
+            let (delay,encoded)=if data==b"lost" {
+                assert!(n<policy.maximum_attempts);
+                (initial.mul_f64(policy.backoff_coefficient.powi(n-1)).as_millis(),"lost".into())
+            } else {(0,STANDARD.encode(&data))};
+            j.output=Some((op.into(),n,delay,encoded));
+            if delay>0 {return None;}
+        }
         if data != b"lost" {
-            return (!data.is_empty()).then(|| Payloads::decode(&data[..]).unwrap());
+            return Some((!data.is_empty()).then(|| Payloads::decode(&data[..]).unwrap()));
         }
         assert!(n < policy.maximum_attempts);
         let delay = initial.mul_f64(policy.backoff_coefficient.powi(n - 1));
@@ -204,6 +237,8 @@ async fn sql_replacement() {
         return;
     };
     let mut lines = vec![];
+    if let Ok(mode)=env::var("DLQ_CASE") {compare(false,false,true,Some(&mode)).await;return;}
+    fs::write(results().join("rust-driver"),env::current_exe().unwrap().to_str().unwrap()).unwrap();
     for mode in ["merge", "purge"] {
         lines.extend(compare(false, false, true, Some(mode)).await);
     }

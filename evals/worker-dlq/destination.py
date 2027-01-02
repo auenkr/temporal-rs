@@ -5,7 +5,9 @@ import time
 
 assert os.environ['GITHUB_ACTIONS'] == 'true'
 engine, owner, mode, operation, *args = sys.argv[1:]
-assert owner in ('go', 'rust') and mode in ('merge', 'purge')
+assert owner in ('go', 'rust', 'gr', 'rg') and mode in ('merge', 'purge')
+handoff = owner in ('gr', 'rg')
+two_pages = handoff and mode == 'merge'
 config = dict(host='127.0.0.1', user='fixture', password='fixture')
 if engine == 'postgres':
     import psycopg
@@ -27,15 +29,26 @@ if operation == 'init':
     sql('CREATE TABLE @effects (attempt INT, shard INT, blob_hex VARCHAR(8))')
     sql('CREATE TABLE @calls (kind VARCHAR(12), attempt INT, pid INT, stamp BIGINT, affected INT)')
     sql('INSERT INTO @pending VALUES (0),(1),(2),(3)')
+    if two_pages:
+        sql('INSERT INTO @pending VALUES (4)')
+    if handoff:
+        sql('CREATE TABLE @journal (seq INT PRIMARY KEY, driver VARCHAR(4), pid INT, due BIGINT, checkpoint TEXT)')
+elif operation == 'drive':
+    from handoff import drive
+    drive(engine, owner, mode, sql, db)
 elif operation == 'verify':
-    assert sql('SELECT id FROM @pending')[0] == (3,)
+    assert sql('SELECT id FROM @pending')[0] == (4 if two_pages else 3,)
     assert len(sql('SELECT id FROM @pending')) == 1
     calls = sql('SELECT kind,attempt,pid,stamp,affected FROM @calls ORDER BY stamp')
     expected = [('delete', 1, 3), ('delete', 2, 0), ('delete', 3, 0)]
     effects = sql('SELECT attempt,shard,blob_hex FROM @effects ORDER BY attempt,shard,blob_hex')
     if mode == 'merge':
         expected = [('read', 1, 3)] + [('add', i, 3) for i in range(1, 4)] + expected
-        assert list(effects) == [(i, s, b) for i in range(1, 4) for s, b in [(1, '00ff'), (1, '02ff'), (2, '01ff')]], effects
+        writes = [(i, s, b) for i in range(1, 4) for s, b in [(1, '00ff'), (1, '02ff'), (2, '01ff')]]
+        if two_pages:
+            expected.extend([('read', 1, 2), ('add', 1, 1), ('delete', 1, 1)])
+            writes.append((1, 2, '03ff'))
+        assert list(effects) == sorted(writes), effects
     else:
         assert not effects
     assert [(k, a, n) for k, a, _, _, n in calls] == expected, calls
@@ -51,13 +64,23 @@ else:
     def record(count):
         sql('INSERT INTO @calls VALUES (%s,%s,%s,%s,%s)', (operation, attempt, pid, time.monotonic_ns(), count))
     if operation == 'read':
-        assert mode == 'merge' and args[2:] == ['3', 'from', 'to', '3']
+        assert mode == 'merge' and args[2:6] == ['3', 'from', 'to', '3']
         rows = sql('SELECT id FROM @pending ORDER BY id LIMIT 3')
+        assert args[6:] == (['00ff80'] if two_pages and rows[0][0] == 3 else [''])
         record(len(rows))
         print(*(i for i, in rows))
     elif operation == 'add':
         assert mode == 'merge' and args[2] == 'from'
         shard = int(args[3])
+        if two_pages and args[4:] == ['3/1/03ff']:
+            assert shard == 2 and attempt == 1
+            assert len(sql("SELECT * FROM @calls WHERE kind='delete'")) == 3
+            sql("INSERT INTO @effects VALUES (1,2,'03ff')")
+            record(1)
+            db.commit()
+            db.close()
+            print('ok')
+            sys.exit(0)
         assert args[4:] == {1: ['3/1/00ff', '3/1/02ff'], 2: ['3/1/01ff']}[shard]
         assert not sql("SELECT * FROM @calls WHERE kind='delete'")
         for blob in args[4:]:
@@ -67,12 +90,15 @@ else:
             record(count)
         print('lost' if count == 3 and attempt < 3 else 'ok')
     else:
-        assert operation == 'delete' and args[2:] == ['3', 'from', 'to', '2']
+        last = two_pages and len(sql("SELECT * FROM @calls WHERE kind='delete'")) == 3
+        assert operation == 'delete' and args[2:] == ['3', 'from', 'to', '3' if last else '2']
         if mode == 'merge':
             assert len(sql("SELECT * FROM @calls WHERE kind='add' AND attempt=3")) == 1
-        sql('DELETE FROM @pending WHERE id <= 2')
+        if last:
+            assert sql("SELECT * FROM @effects WHERE blob_hex='03ff'")
+        sql('DELETE FROM @pending WHERE id <= %s', (3 if last else 2,))
         deleted = c.rowcount
         record(deleted)
-        print('lost' if attempt < 3 else deleted)
+        print('lost' if not last and attempt < 3 else deleted)
 db.commit()
 db.close()
