@@ -20,6 +20,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	archiverpb "go.temporal.io/server/api/archiver/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/codec"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -96,11 +97,20 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: "reset-" + id}
 	start := func(name string) *commonpb.WorkflowExecution {
-		resp, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+		request := &wf.StartWorkflowExecutionRequest{
 			Namespace: ns, WorkflowId: id, RequestId: uuid.NewString(), TaskQueue: queue,
 			WorkflowType: &commonpb.WorkflowType{Name: name}, WorkflowIdReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		}
+		var resp *wf.StartWorkflowExecutionResponse
+		wait("start "+name, func() bool {
+			var err error
+			resp, err = service.StartWorkflowExecution(ctx, request)
+			if status.Code(err) == codes.NotFound || status.Code(err) == codes.Unavailable {
+				return false
+			}
+			check(err)
+			return true
 		})
-		check(err)
 		return &commonpb.WorkflowExecution{WorkflowId: id, RunId: uuid.MustParse(resp.RunId).String()}
 	}
 	read := func(run *commonpb.WorkflowExecution) (*historypb.History, error) {
@@ -136,6 +146,7 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 		live     *historypb.History
 		evidence func() string
 		deleted  func() bool
+		branch   func() *pb.HistoryBranch
 		before   string
 		pages    []*historypb.History
 		tokens   [][]byte
@@ -163,8 +174,20 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 		check(err)
 		h, err := read(run)
 		check(err)
-		if len(h.Events) < 9 || h.Events[len(h.Events)-1].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != label {
+		if len(h.Events) != 10 || h.Events[9].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != label {
 			t.Fatal("incomplete closed history")
+		}
+		signals := 0
+		for _, event := range h.Events {
+			if sig := event.GetWorkflowExecutionSignaledEventAttributes(); sig != nil {
+				if sig.SignalName != fmt.Sprintf("%s-%d", label, signals) {
+					t.Fatal("wrong branch or signal order")
+				}
+				signals++
+			}
+		}
+		if signals != 4 {
+			t.Fatal("missing branch signals")
 		}
 		if i > 0 {
 			failure := h.Events[3].GetWorkflowTaskFailedEventAttributes()
@@ -185,7 +208,7 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 	check(err)
 	for i := range runs {
 		r := &runs[i]
-		r.evidence, r.deleted = serviceEvidence(ctx, t, backend, os.Getenv("DBNAME"), r.run.RunId, successor.RunId, len(r.live.Events))
+		r.evidence, r.deleted, r.branch = serviceEvidence(ctx, t, backend, os.Getenv("DBNAME"), r.run.RunId, successor.RunId, len(r.live.Events))
 		r.before = r.evidence()
 	}
 	store.mu.Lock()
@@ -197,6 +220,23 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 		return len(store.objects) == 9
 	})
 	check(servers.StopService("history"))
+	store.mu.Lock()
+	store.blocked = true
+	store.mu.Unlock()
+	root := runs[0].branch()
+	if root.TreeId != base.RunId || len(root.Ancestors) != 0 {
+		t.Fatal("unexpected root branch")
+	}
+	seen := map[string]bool{root.BranchId: true}
+	for _, r := range runs[1:] {
+		leaf := r.branch()
+		want := &pb.HistoryBranchRange{BranchId: root.BranchId, BeginNodeId: 1, EndNodeId: 4}
+		if leaf.TreeId != root.TreeId || seen[leaf.BranchId] || len(leaf.Ancestors) != 1 || !proto.Equal(leaf.Ancestors[0], want) {
+			t.Fatal("expected distinct sibling branches sharing [1,4)")
+		}
+		seen[leaf.BranchId] = true
+	}
+	t.Log("confirmed distinct persisted siblings sharing root events 1–3")
 	unchanged := func() {
 		t.Helper()
 		for _, r := range runs {
@@ -253,6 +293,7 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 	preflight("", runs[2].prefix+"1", "refused: event mismatch")
 	preflight("", "", "verified 3 runs, 9 parts")
 	store.mu.Lock()
+	store.blocked = false
 	store.hold = runs[2].prefix
 	store.mu.Unlock()
 	impl["history"] = second

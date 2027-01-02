@@ -147,7 +147,7 @@ func TestS3DirectRestart(t *testing.T) {
 					defer mu.Unlock()
 					var keys []string
 					for name := range objects {
-						if readFault == "omit-run" && name == companionKey || reset && name == forks.omit {
+						if (readFault == "omit-run" && name == companionKey) || (reset && name == forks.omit) {
 							continue
 						}
 						if strings.HasPrefix(name, prefix) {
@@ -660,7 +660,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if successor.RunId == run || successor.RunId == "" {
 			t.Fatal("missing distinct successor")
 		}
-		evidence, deleted = serviceEvidence(ctx, t, backend, db, run, successor.RunId, len(live.Events))
+		evidence, deleted, _ = serviceEvidence(ctx, t, backend, db, run, successor.RunId, len(live.Events))
 		task = evidence()
 	} else {
 		task = sql(pending)

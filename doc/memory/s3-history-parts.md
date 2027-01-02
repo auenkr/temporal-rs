@@ -854,3 +854,42 @@ synthetic or PostgreSQL-backed fixtures. This does not cover live MySQL
 resets or multi-cluster ownership moves. Timer checks are point observations,
 not a durable fence. Keep ownership and storage quiescent through handoff.
 Stock Go does not enforce the preflight. No real AWS resources are used.
+
+## Public reset siblings before planned archival handoff
+
+[Reset job 164924451036](https://github.com/auenkr/temporal-rs/actions/runs/53256168559/job/164924451036)
+passed at `8e71f16b7665a8ef98ca45f6c13bf168ca832a4d` with pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Go → Go, Go → Rust
+and Rust → Go ran on MySQL 8.4 and PostgreSQL 17.5. Each case uses new
+databases, a random local namespace, a private queue with one explicit
+base workflow task poll, and loopback fake S3. Matching and Worker stay Go.
+
+Complete the first workflow task at event 4. Signal and terminate the base.
+Twice call ResetWorkflowExecution on that same base UUID at event 4 with
+reapplication disabled, unique request IDs and separate reasons. Signal and
+terminate each fork before the next operation. The first three events match
+the base. Event 4 on each fork is a reset failure naming the base and new
+run. Each of the three runs has four distinct large signals, ten events and
+three objects. Start a separate live successor using the same workflow ID.
+On this shard all three category 5 tasks coexist. Filter by exact run before
+decoding and validating the task, since a shard join alone can pick a sibling.
+
+The fake denies object publication until the resets and reuse finish, stores
+each final PUT but denies its acknowledgement and subsequent final HEADs.
+Stop History gracefully. Compare all headers and events to exact SkipArchival
+reads. The Rust --live comparison refuses a missing middle key and the other
+sibling's middle body, then verifies three runs and nine parts on a fresh
+pass. Faults affect responses only. Check unchanged execution versions, task
+bytes, current successor and absence of delete-history timers on refusal.
+
+After handoff, keep denying the last sibling's final HEAD until SQL deletion
+and SkipArchival NotFound for the base and first fork. Require the pending
+sibling's full live history and task to survive before allowing it to finish.
+Only nine PUTs occurred per case. Both Frontends read all three archives and
+the live successor. Each resumed both raw version-zero cursor boundaries from
+the other reader for each archive, 72 transfers over six cases.
+
+No Rust service change was needed. This covers terminated one-level siblings
+in disposable local namespaces. It does not exercise concurrent reset and
+retention, scanner cleanup, real AWS, or a durable ownership fence. Keep
+writers quiescent during preflight. Stock Go does not enforce the result.

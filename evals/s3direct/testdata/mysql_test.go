@@ -74,7 +74,7 @@ func mysqlFixture(ctx context.Context, t *testing.T) (*sql.DB, func()) {
 }
 
 // Unlike mysqlFixture, these connections only inspect service-written rows.
-func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, successor string, eventCount int) (func() string, func() bool) {
+func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, successor string, eventCount int) (func() string, func() bool, func() *pb.HistoryBranch) {
 	t.Helper()
 	driver, dsn, bind := "pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+name+"?sslmode=disable", "$1"
 	if backend == "mysql" {
@@ -136,5 +136,26 @@ WHERE e.run_id=`+bind+" AND "+filter, id[:], run).Scan(&taskID, &data, &next, &v
 		}
 		return count == 0
 	}
-	return evidence, deleted
+	branch := func() *pb.HistoryBranch {
+		t.Helper()
+		var raw []byte
+		if err := db.QueryRowContext(ctx, "SELECT data FROM executions WHERE run_id="+bind, id[:]).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var info pb.WorkflowExecutionInfo
+		if err := proto.Unmarshal(raw, &info); err != nil {
+			t.Fatal(err)
+		}
+		v := info.GetVersionHistories()
+		index := v.GetCurrentVersionHistoryIndex()
+		if index < 0 || int(index) >= len(v.GetHistories()) {
+			t.Fatal("missing current version history")
+		}
+		var token pb.HistoryBranch
+		if err := proto.Unmarshal(v.Histories[index].BranchToken, &token); err != nil {
+			t.Fatal(err)
+		}
+		return &token
+	}
+	return evidence, deleted, branch
 }

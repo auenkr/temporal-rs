@@ -124,10 +124,13 @@ jobs:
                 bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
               fi
               echo "Planned service handoff $pair"
-              "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || true
+              if ! "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log"; then
+                touch "$RUNNER_TEMP/service-failed"
+              fi
+              grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || touch "$RUNNER_TEMP/service-failed"
             )
-            grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair${ARCHIVE_RESET:+_reset}.log" || failed=1
           done
+          if [[ -e "$RUNNER_TEMP/service-failed" ]]; then failed=1; fi
           if [[ "${ARCHIVE_RESET:-}" == true ]]; then
             gofmt -d "$reset" "$source" "$mysql"
             test -z "$(gofmt -l "$reset" "$source" "$mysql")"
