@@ -6,7 +6,7 @@ concurrency:
   group: persistence-${{ github.ref }}
   cancel-in-progress: false
 env:
-  CANDIDATE: 988ee9921c008bb1361a645402dec276fdb8cb1c
+  CANDIDATE: d37dedb8b482b7299f452d79d5c7cbf4d0742092
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 988ee9921c008bb1361a645402dec276fdb8cb1c
+          ref: d37dedb8b482b7299f452d79d5c7cbf4d0742092
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -105,7 +105,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 988ee9921c008bb1361a645402dec276fdb8cb1c
+          ref: d37dedb8b482b7299f452d79d5c7cbf4d0742092
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 988ee9921c008bb1361a645402dec276fdb8cb1c
+          ref: d37dedb8b482b7299f452d79d5c7cbf4d0742092
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -234,7 +234,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 988ee9921c008bb1361a645402dec276fdb8cb1c
+          ref: d37dedb8b482b7299f452d79d5c7cbf4d0742092
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -299,7 +299,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 988ee9921c008bb1361a645402dec276fdb8cb1c
+          ref: d37dedb8b482b7299f452d79d5c7cbf4d0742092
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -364,7 +364,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 988ee9921c008bb1361a645402dec276fdb8cb1c
+          ref: d37dedb8b482b7299f452d79d5c7cbf4d0742092
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
