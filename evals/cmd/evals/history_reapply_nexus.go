@@ -200,6 +200,7 @@ type nexusLoss struct {
 	recreate  string
 	outcome   string
 	conflict  string
+	recovery  bool
 	configure func() (context.Context, error)
 }
 
@@ -346,7 +347,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil {
 			return err
 		}
-		swap := resetSwap{target: owner, nextID: next}
+		swap := resetSwap{target: owner, nextID: next, crash: test.recovery && owner != target}
 		return swap.replace(suite, active, db, start, run.RunId, version)
 	}
 	emptyQueue := func(queue *wf.PollNexusTaskQueueRequest, duration time.Duration) error {
@@ -595,6 +596,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		req.Header.Set("Nexus-Operation-Token", "test-token")
 		req.Header.Set("Temporal-Callback-Token", callback)
 		local := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		if test.recovery && want == http.StatusOK {
+			return nexusDropResponse(&local, req)
+		}
 		resp, err := local.Do(req)
 		if err != nil {
 			return err

@@ -68,10 +68,13 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 		for _, phase := range phases {
 			for _, owner := range []string{"RUST_SERVER", "GO_SERVER"} {
 				test := nexusLoss{phase: "backoff", recreate: "default", outcome: state, conflict: phase}
+				test.recovery = os.Getenv("REAPPLY_NEXUS_RECOVERY") == "true"
 				if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, owner, false, false, test); err != nil {
 					return fmt.Errorf("backoff peers=%s target=%s outcome=%s phase=%s: %w", peers, owner, state, phase, err)
 				}
-				if phase == "" {
+				if test.recovery {
+					fmt.Printf("Nexus recovery verified peers=%s target=%s outcome=%s phase=%s\n", peers, owner, state, phase)
+				} else if phase == "" {
 					fmt.Printf("Nexus backoff verified peers=%s target=%s outcome=%s\n", peers, owner, state)
 				} else {
 					fmt.Printf("Nexus conflict verified peers=%s target=%s outcome=%s phase=%s\n", peers, owner, state, phase)
@@ -126,6 +129,14 @@ func nexusTerminalState(ctx context.Context, db *workerCluster, run string, next
 func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, owner string, test nexusLoss, before *history.History, due time.Time,
 	read func() (*history.History, error), post func(string, string, int) error, replace func(string, int) error, observe func(time.Duration) error) error {
 	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
+	var retry int64
+	if test.recovery {
+		id, err := nexusRetryRow(ctx, db, run, due)
+		if err != nil || id == 0 {
+			return fmt.Errorf("missing physical retry before completion: %v", err)
+		}
+		retry = id
+	}
 	if err := post(worker, test.outcome, http.StatusBadRequest); err != nil {
 		return err
 	}
@@ -177,9 +188,12 @@ func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, 
 	if owner == "GO_SERVER" {
 		previous = "RUST_SERVER"
 	}
-	for _, ns := range []string{"", source} {
-		if ns == source {
+	for i, ns := range []string{"", source} {
+		if (i == 0) == test.recovery {
 			if err := replace(previous, next); err != nil {
+				return err
+			}
+			if err := verify(); err != nil {
 				return err
 			}
 		}
@@ -192,11 +206,28 @@ func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, 
 			}
 		}
 	}
+	if test.recovery {
+		if id, err := nexusRetryRow(ctx, db, run, due); err != nil || id != retry {
+			return fmt.Errorf("stale retry after restart: got %d want %d: %v", id, retry, err)
+		}
+	}
 	if !time.Now().Before(due) {
 		return fmt.Errorf("conflict takeover missed retry deadline %s", due)
 	}
 	if err := observe(time.Until(due) + 2*time.Second); err != nil {
 		return err
+	}
+	if test.recovery {
+		label := fmt.Sprintf("Nexus stale retry removed owner=%s run=%s task=%d", previous, run, retry)
+		if err := awaitRestoreFor(ctx, 20*time.Second, label, func(call context.Context) error {
+			id, err := nexusRetryRow(call, db, run, due)
+			if err != nil || id != 0 {
+				return fmt.Errorf("retry still queued task=%d: %v", id, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	if err := verify(); err != nil {
 		return err

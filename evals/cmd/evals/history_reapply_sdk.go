@@ -85,7 +85,9 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1 AND e.next_event_id=%d AND e.db
 		if err := old.Wait(); err == nil || old.ProcessState == nil || old.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			return fmt.Errorf("expected History SIGKILL: %v", err)
 		}
-		if s.nextID == 11 || s.nextID == 12 {
+		if s.nextID == 9 || s.nextID == 13 {
+			fmt.Printf("Nexus SIGKILL source=%s pid=%d run=%s next=%d\n", source, old.Process.Pid, reset, nextID)
+		} else if s.nextID == 11 || s.nextID == 12 {
 			fmt.Printf("child SIGKILL source=%s pid=%d parent=%s\n", source, old.Process.Pid, reset)
 		} else {
 			fmt.Printf("reset SIGKILL source=%s pid=%d run=%s accepted=9\n", source, old.Process.Pid, reset)
