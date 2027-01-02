@@ -1,8 +1,6 @@
 name: Sequential isolated parent-close replacement
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/worker-parent-sequential, t3/worker-parent-routing]
 permissions:
   contents: read
 jobs:

@@ -1,8 +1,6 @@
 name: Worker registration and normal build audit
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/worker-registration-and-production]
 permissions:
   contents: read
 jobs:

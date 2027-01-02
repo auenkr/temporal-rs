@@ -1,8 +1,6 @@
 name: Standard Worker parent queue composition
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/worker-queue-composition]
 permissions:
   contents: read
 jobs:

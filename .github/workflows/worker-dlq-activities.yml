@@ -1,12 +1,6 @@
 name: Standard Worker DLQ activity comparison
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/worker-dlq-activities.yml
-      - evals/worker-dlq/**
-      - rust/crates/temporal-worker/src/dlq.rs
-      - rust/crates/temporal-worker/src/dlq/**
 permissions:
   contents: read
 jobs:
