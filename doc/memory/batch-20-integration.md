@@ -1,10 +1,10 @@
 # Batch 20 integration queue
 
-Status on 2027-01-02: the ten sources below are assembled on
-`wip/combined-58960e410`, which starts at the frozen batch 19 candidate
-`58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386`. The branch is not sealed, not
-promoted and not yet tested as a combination. Main is
-`5e5ea49fb3b8c963f22f9fffcfe6baee5c077484`.
+Status on 2027-01-02: frozen at `5050b94b52c88c47cab1587bbdea95cbb5fbada7` on
+`wip/combined-58960e410`, with the ten sources below. Not promoted. It starts at
+main `58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386` (batch 19, promoted). Later work
+goes to the next batch. Only fixes for failures found in verification may change
+this commit.
 
 ## Integration branch
 
@@ -27,13 +27,10 @@ promoted and not yet tested as a combination. Main is
 | 5050b94b5 | Parent-close routing with Rust History, `1108556bc..e9a0d69d7`, behind `eval-parent-routing` |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
-The preflight is run 53284578070 on `wip/preflight-f8a846138`, pinned to
-f8a846138. Two earlier preflights, 53284154460 and 53284426072, were cancelled
-when the branch moved on. In the second one the inventory audit had already
-passed at 59671c28e: `rpc.tsv` and the Worker tables need no refresh there.
-
-If batch 19 changes before promotion, build this branch again on the new
-candidate.
+The preflight is run 53285709616 on `wip/preflight-5050b94b5`, pinned to the
+frozen commit. Three earlier preflights (53284154460, 53284426072, 53284578070)
+were cancelled when the branch moved on. In the last one the audit and the feature
+Clippy jobs had already passed at f8a846138.
 
 ## Sources
 
