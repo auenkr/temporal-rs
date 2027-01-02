@@ -50,6 +50,10 @@ func terminalProbe(i int) string {
 			return "completed-timeouts"
 		case 20, 82:
 			return "failed-timeouts"
+		case 21, 83:
+			return "drained-completed"
+		case 22, 84:
+			return "drained-failed"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {

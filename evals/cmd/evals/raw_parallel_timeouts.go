@@ -14,9 +14,30 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func drainedTimeouts(kind string) bool {
+	return kind == "drained-completed" || kind == "drained-failed"
+}
+
+func bufferedTimeouts(kind string) bool {
+	return kind == "buffered-timeouts" || kind == "failed-timeouts" || kind == "drained-failed"
+}
+
+func heartbeatAttempts(kind string) int32 {
+	switch kind {
+	case "drained-completed":
+		return 4
+	case "drained-failed":
+		return 5
+	case "completed-timeouts", "failed-timeouts":
+		return 3
+	default:
+		return 2
+	}
+}
+
 // Each activity has its own private queue. Let the timers run concurrently,
 // including while a workflow task holds the buffered variant open.
-func parallelTimeoutAttempts(ctx context.Context, client wf.WorkflowServiceClient, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, schedules []*command.Command, tokens map[string][]byte) error {
+func parallelTimeoutAttempts(ctx context.Context, client wf.WorkflowServiceClient, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, schedules []*command.Command, tokens map[string][]byte, kind string) error {
 	ctx, cancel := context.WithTimeout(ctx, 16*time.Second)
 	defer cancel()
 	beat := func(token []byte, attempt int32) error {
@@ -53,20 +74,25 @@ func parallelTimeoutAttempts(ctx context.Context, client wf.WorkflowServiceClien
 				return err
 			}
 		}
-		if a.ActivityId == "heartbeat" && a.RetryPolicy.MaximumAttempts == 3 {
-			third, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: a.TaskQueue})
-			if err != nil || !proto.Equal(third.GetWorkflowExecution(), run) || third.GetActivityId() != a.ActivityId || third.GetAttempt() != 3 || !proto.Equal(third.GetHeartbeatDetails(), activityBeat(run, 2)) {
-				return fmt.Errorf("missing second heartbeat on third attempt: %v", err)
+		for attempt := int32(3); attempt <= a.RetryPolicy.MaximumAttempts; attempt++ {
+			next, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: a.TaskQueue})
+			if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) || next.GetActivityId() != a.ActivityId || next.GetAttempt() != attempt || !proto.Equal(next.GetHeartbeatDetails(), activityBeat(run, attempt-1)) {
+				return fmt.Errorf("missing previous heartbeat on attempt %d: %v", attempt, err)
 			}
-			if err := beat(third.TaskToken, 3); err != nil {
+			if err := beat(next.TaskToken, attempt); err != nil {
 				return err
 			}
 		}
 	}
 	return awaitRestoreFor(ctx, 8*time.Second, "parallel terminal timeouts", func(ctx context.Context) error {
 		desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: req.Namespace, Execution: run})
-		if err != nil || len(desc.GetPendingActivities()) != 1 || desc.PendingActivities[0].ActivityId != "queued" || desc.GetPendingWorkflowTask() == nil {
-			return fmt.Errorf("waiting for queued sibling only: %v", err)
+		pending := desc.GetPendingActivities()
+		ready := len(pending) == 1 && pending[0].ActivityId == "queued"
+		if drainedTimeouts(kind) {
+			ready = len(pending) == 0
+		}
+		if err != nil || !ready || desc.GetPendingWorkflowTask() == nil {
+			return fmt.Errorf("waiting for %s, pending activities=%d: %v", kind, len(pending), err)
 		}
 		return nil
 	})
@@ -86,7 +112,7 @@ func checkParallelTimeouts(h *history.History, run *common.WorkflowExecution, ki
 		}
 		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
 			starts[e.EventId] = a
-			if (kind == "buffered-timeouts" || kind == "failed-timeouts") && schedules[a.ScheduledEventId] != "trigger" && (flush == 0 || len(seen) != 0) {
+			if bufferedTimeouts(kind) && schedules[a.ScheduledEventId] != "trigger" && (flush == 0 || len(seen) != 0) {
 				return fmt.Errorf("expected all timeout starts after the task and before results")
 			}
 		}
@@ -98,8 +124,8 @@ func checkParallelTimeouts(h *history.History, run *common.WorkflowExecution, ki
 		s := starts[a.StartedEventId]
 		prior := a.Failure.GetCause()
 		attempt := int32(2)
-		if id == "heartbeat" && (kind == "completed-timeouts" || kind == "failed-timeouts") {
-			attempt = 3
+		if id == "heartbeat" {
+			attempt = heartbeatAttempts(kind)
 		}
 		if seen[id] || s == nil || s.ScheduledEventId != a.ScheduledEventId || s.Attempt != attempt || prior == nil || !proto.Equal(s.LastFailure, prior) || a.RetryState != api.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED {
 			return fmt.Errorf("invalid parallel timeout %s: %v start=%v", id, a, s)
@@ -124,12 +150,12 @@ func checkParallelTimeouts(h *history.History, run *common.WorkflowExecution, ki
 }
 
 func closeParallelTimeouts(ctx context.Context, client wf.WorkflowServiceClient, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, kind string, task func(bool, ...*command.Command) error) (*history.History, error) {
-	result := activityBeat(run, 3)
+	result := activityBeat(run, heartbeatAttempts(kind))
 	cause := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "RetriesExhausted"}}}
 	cmd := &command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
 		CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
 	}}
-	if kind == "failed-timeouts" {
+	if kind == "failed-timeouts" || kind == "drained-failed" {
 		cmd = &command.Command{CommandType: api.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
 			FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: cause},
 		}}
@@ -146,7 +172,7 @@ func closeParallelTimeouts(ctx context.Context, client wf.WorkflowServiceClient,
 	if done.GetWorkflowTaskCompletedEventAttributes() == nil {
 		return nil, fmt.Errorf("missing final workflow task")
 	}
-	if kind == "failed-timeouts" {
+	if kind == "failed-timeouts" || kind == "drained-failed" {
 		a := last.GetWorkflowExecutionFailedEventAttributes()
 		if a.GetWorkflowTaskCompletedEventId() != done.EventId || !proto.Equal(a.GetFailure(), cause) || a.GetRetryState() != api.RETRY_STATE_RETRY_POLICY_NOT_SET {
 			return nil, fmt.Errorf("wrong failure close: %v", a)
