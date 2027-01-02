@@ -236,3 +236,30 @@ history survived unchanged. No additional runtime fix was indicated.
 These are loopback results with permissive auth, a Go Worker, successful
 async operation callbacks and clean stops. They do not establish crash
 recovery, denied callbacks, TLS, or failure/cancellation callback parity.
+
+## Asynchronous failed and canceled callbacks
+
+[Actions 53266197016](https://github.com/auenkr/temporal-rs/actions/runs/53266197016)
+passed `delivery-backoff` at `b74eff68a15ffbe3629b2b3503e299304e4d4c66`
+from `70177dbc361f32562c5b5fff454fad6e00cfc61c` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Each Go/Rust Frontend and
+Matching pairing ran both handoff directions for failed, canceled and
+successful operations. The 24 cases made 72 sequential History replacements.
+All 48 start and cancellation retry responses arrived 9.14–63.59 ms after
+the persisted deadlines, with same-name endpoint recreation in each backoff.
+
+The plain failed callback preserves a message-only cause. The canceled
+callback carries a Nexus OperationError with `unwrap-error=true`. History
+uses its nested message and adds CanceledFailureInfo. Both results matched
+the complete expected event attributes, including the Nexus failure wrapper,
+original endpoint name, operation token and legacy ID, schedule 5 and request
+ID. ACK 11 triggered workflow task 12 before the single terminal event 13.
+The operation subtree, including cancellation retry state, was absent from
+SQL at next event 14 before and after takeover. Worker namespace returned
+400 and source returned 200. Unscoped duplicate before takeover and scoped
+duplicate after takeover returned 404 with identical full histories.
+
+No additional runtime divergence surfaced. This covers clean stops and
+delayed callbacks under permissive loopback auth. It does not exercise
+crash recovery, callbacks arriving during backoff, malformed failure data,
+conflicting duplicate outcomes, TLS or authorization denial.
