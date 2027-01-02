@@ -316,7 +316,8 @@ func (t *closedTarget) seed(ctx context.Context, c schedulerpb.SchedulerServiceC
 // settle waits for the retry under a new owner.
 func (t *closedTarget) settle(ctx context.Context, owner string) error {
 	want := closedTargetResult(t.kind, owner)
-	settled := func() error {
+	wait := max(0, time.Until(t.start.BackoffTime.AsTime())) + 60*time.Second
+	if err := eventually(ctx, wait, func() error {
 		if owner == cluster.Rust {
 			proven, refused, err := t.env.Cluster.SchedulerReconciled(t.start.RequestId)
 			if err != nil {
@@ -327,21 +328,8 @@ func (t *closedTarget) settle(ctx context.Context, owner string) error {
 			}
 		}
 		return t.check(ctx, want)
-	}
-	retryWait := func(start *schedulespb.BufferedStart) time.Duration {
-		return max(0, time.Until(start.BackoffTime.AsTime())) + 60*time.Second
-	}
-	if err := eventually(ctx, retryWait(t.start), settled); err != nil {
-		// An overdue start is sent as soon as Go History is up. Frontend may
-		// still be reconnecting to History then, which costs one attempt.
-		start, _, loadErr := t.load(ctx)
-		if loadErr != nil || owner != cluster.Go || start.GetRunId() != "" || start.GetAttempt() != t.start.Attempt+1 || start.BackoffTime == nil {
-			return err
-		}
-		fmt.Printf("scheduler closed target=%s owner=%s repeated attempt=%d\n", t.kind, owner, start.Attempt)
-		if err := eventually(ctx, retryWait(start), settled); err != nil {
-			return err
-		}
+	}); err != nil {
+		return err
 	}
 	if want != startRecreated {
 		return nil
@@ -385,6 +373,15 @@ func (t *closedTarget) describe(ctx context.Context, c schedulerpb.SchedulerServ
 	return nil
 }
 
+func restartFrontendWithoutHistory(ctx context.Context, env *Env) error {
+	for _, service := range []string{"history", "frontend"} {
+		if err := env.Cluster.StopService(service); err != nil {
+			return err
+		}
+	}
+	return env.Cluster.StartService(ctx, "frontend")
+}
+
 // checkClosedTargets hands five ambiguous starts from Go to the selected
 // owner, to a second process of it, and back to Go. Owners never overlap.
 func checkClosedTargets(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, request func(string) *schedulerpb.CreateFromMigrationStateRequest) error {
@@ -413,6 +410,15 @@ func checkClosedTargets(ctx context.Context, env *Env, original string, run func
 		return fmt.Errorf("seed: %w", err)
 	}
 	for phase, owner := range []string{original, original, cluster.Go} {
+		if phase == 2 {
+			// Every retry is overdue now, and Go sends it while History starts.
+			// It never repeats a failed one, because it arms no timer for a start
+			// that already has a result. A Frontend that saw the previous History
+			// stop is still waiting to reconnect and would fail it.
+			if err := restartFrontendWithoutHistory(ctx, env); err != nil {
+				return fmt.Errorf("phase %d: %w", phase, err)
+			}
+		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			for _, t := range targets {
 				if phase == 0 && !time.Now().Before(t.start.BackoffTime.AsTime()) {

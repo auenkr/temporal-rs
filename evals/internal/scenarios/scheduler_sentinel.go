@@ -60,8 +60,8 @@ func schedulerScenario(original, name string) Scenario {
 			}, &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)}, &schedulespb.InternalState{Namespace: env.Namespace, NamespaceId: namespaceID, ScheduleId: id, LastProcessedTime: timestamppb.New(now)}, nil, nil, now)
 		}
 		run := func(owner string, check func(schedulerpb.SchedulerServiceClient) error) error {
-			if name == "scheduler_handoff_ready" && env.Cluster.PIDs()["history"] == 0 {
-				// The scenario checks the stopped owner before the next one.
+			if (name == "scheduler_handoff_ready" || name == "scheduler_closed_target") && env.Cluster.PIDs()["history"] == 0 {
+				// The scenario stopped the previous owner itself.
 				if err := env.Cluster.StartStoppedHistory(ctx, owner); err != nil {
 					return err
 				}
