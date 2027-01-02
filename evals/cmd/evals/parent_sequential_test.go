@@ -84,7 +84,7 @@ func TestParentSequential(t *testing.T) {
 	impl := map[string]string{"matching": cluster.Go, "history": historyKind, "frontend": cluster.Go}
 	peerBins := map[string]string{cluster.Go: bins[cluster.Go], cluster.Rust: os.Getenv("RUST_HISTORY")}
 	ns := "evals-parent-" + uuid.NewString()
-	var gate parentGate
+	var gate recoveryGate
 	serviceEnv := map[string][]string{}
 	if routing {
 		serviceEnv["history"] = []string{"PARENT_GATE=" + gate.listen(t), "PARENT_NAMESPACE=" + ns}
@@ -184,10 +184,12 @@ func TestParentSequential(t *testing.T) {
 	first, second, _ := strings.Cut(pair, "_")
 	const a = "temporal-system@127.0.0.1:7239"
 	const b = "temporal-system@127.0.0.1:7249"
+	const recovered = "temporal-system@127.0.0.1:7259"
+	finalOwner:=b
 	var proc *common.WorkflowExecution
 	if routing {
 		start(first, "7239", "6939")
-		probe := func(owner string) {
+		probe := func(owner string) string {
 			canary, e := cli.SignalWithStartWorkflow(ctx, uuid.NewString(), signal, pcp.Request{}, client.StartWorkflowOptions{TaskQueue: queue}, processor)
 			require.NoError(t, e)
 			require.NoError(t, canary.Get(ctx, nil))
@@ -201,6 +203,7 @@ func TestParentSequential(t *testing.T) {
 				}
 			}
 			require.Equal(t, []string{owner, owner, owner}, identities)
+			return canary.GetRunID()
 		}
 		probe(a)
 		app.RegisterWorkflow(routedParent)
@@ -211,19 +214,42 @@ func TestParentSequential(t *testing.T) {
 			require.NoError(t, e)
 			require.NoError(t, parent.Get(ctx, &children))
 			require.Len(t, children, 3)
-			gate.bind(ns, id, parent, children, active.Process.Pid)
+			gate.bind(t,ns, id, parent, children, active.Process.Pid)
 		}()
 		gate.blocked(t, ctx, cli, "predecessor still running")
+		previousPID:=active.Process.Pid
 		stop()
-		gate.reaped()
+		gate.reaped(t,previousPID)
 		gate.blocked(t, ctx, cli, "no successor")
 		start(second, "7249", "6949")
-		gate.started(active.Process.Pid)
+		gate.started(t,active.Process.Pid)
 		gate.blocked(t, ctx, cli, "readiness unconfirmed")
-		probe(b)
+		gate.stage(t,probe(b))
+		stale:=gate.decision
+		gate.blocked(t,ctx,cli,"verified but uncommitted")
+		gate.restart(t,ctx,cli)
+		gate.blocked(t,ctx,cli,"replacement draining")
+		stop()
+		gate.reaped(t,stale.pid)
+		gate.blocked(t,ctx,cli,"replacement vacant")
+		start(second,"7259","6959")
+		finalOwner=recovered
+		gate.started(t,active.Process.Pid)
+		gate.blocked(t,ctx,cli,"replacement unverified")
+		gate.stage(t,probe(recovered))
+		current:=gate.decision
+		require.NotEqual(t,stale.pid,current.pid)
+		require.NotEqual(t,stale.proof,current.proof)
+		for _,bad:=range []routeDecision{stale,{stale.epoch,current.handoff,current.proof,current.pid},{current.epoch,stale.handoff,current.proof,current.pid},{current.epoch,current.handoff,stale.proof,current.pid},{current.epoch,current.handoff,current.proof,stale.pid}}{
+			require.False(t,gate.grant(t,bad))
+		}
+		gate.blocked(t,ctx,cli,"five stale grants rejected")
 		_, err = verifiedExecutable(active.Process.Pid, second)
 		require.NoError(t, err)
-		gate.authorize(t, ctx, cli, ns, id)
+		d,err:=cli.WorkflowService().DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns});require.NoError(t,err);require.False(t,d.IsGlobalNamespace);require.Equal(t,id,d.NamespaceInfo.Id)
+		require.True(t,gate.grant(t,current))
+		require.False(t,gate.grant(t,current))
+		t.Log("TRACE history released after fresh queue canary")
 		require.Eventually(t, func() bool {
 			d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
 			if e != nil {
@@ -253,7 +279,7 @@ func TestParentSequential(t *testing.T) {
 	}
 	require.NoError(t, run.Get(ctx, nil))
 	if routing {
-		gate.closeRoute()
+		gate.finish(t)
 	}
 	stop()
 	require.Equal(t, peers, c.PIDs())
@@ -265,7 +291,7 @@ func TestParentSequential(t *testing.T) {
 			owners = append(owners, x.Identity)
 		}
 		if x := e.GetActivityTaskStartedEventAttributes(); x != nil {
-			require.Equal(t, b, x.Identity)
+			require.Equal(t, finalOwner, x.Identity)
 			attempts = append(attempts, x.Attempt)
 		}
 		if x := e.GetActivityTaskScheduledEventAttributes(); x != nil {
@@ -275,7 +301,7 @@ func TestParentSequential(t *testing.T) {
 		}
 	}
 	if routing {
-		require.Equal(t, []string{b, b}, owners)
+		require.Equal(t, []string{recovered, recovered}, owners)
 		require.Equal(t, []int32{2}, attempts)
 	} else {
 		require.Equal(t, []string{a, b, b}, owners)
