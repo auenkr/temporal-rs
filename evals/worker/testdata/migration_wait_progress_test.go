@@ -31,6 +31,31 @@ import (
 
 type progressRoute struct{ Queue, Name string }
 
+func restartWaitStandby(ctx context.Context, b *restoreCluster) error {
+	// Pinned Go starts Frontend alone and looks back 20s for ringpop
+	// seeds across all roles. Its own address is reused, but History and
+	// Matching cannot answer until Frontend reports ready.
+	db := &workerCluster{restoreCluster: b}
+	started := time.Now()
+	err := awaitRestoreFor(ctx, 30*time.Second, "standby bootstrap peers expired", func(call context.Context) error {
+		remaining, err := db.sql(call, `SELECT count(*) FROM cluster_membership
+WHERE last_heartbeat > (clock_timestamp() AT TIME ZONE 'UTC') - interval '20 seconds'
+  AND NOT (rpc_address = '127.0.0.1' AND rpc_port = 7933)`)
+		if err != nil {
+			return err
+		}
+		if remaining != "0" {
+			return fmt.Errorf("%s standby peers still eligible for bootstrap", remaining)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("standby restart waited %s for ringpop seeds\n", time.Since(started))
+	return b.startWithPeers(ctx, 1000, "wait-progress")
+}
+
 func progressDriver(ctx workflow.Context, route progressRoute, ns string, minimum int64, attempts int32) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: route.Queue, WaitForCancellation: true, HeartbeatTimeout: 8 * time.Second, StartToCloseTimeout: 3 * time.Minute, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts}})
 	if route.Name == "WaitCatchup" || route.Name == "ShardedWaitCatchup" {
@@ -304,7 +329,7 @@ func TestMigrationWaitProgress(t *testing.T) {
 			}
 		}
 		require.Equal(t, 1, timed)
-		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, restartWaitStandby(ctx, b))
 		want, e := fullLocalHistory(local, a.workflow, ns, run)
 		require.NoError(t, e)
 		require.Len(t, want.Events, 2)
@@ -489,7 +514,7 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 	if queued != nil && queued.cancelPrimary {
 		finish()
 		require.NoError(t, awaitRestore(ctx, "cancellation cleared markers before reconnect", func(call context.Context) error { return check(call, "cleared") }))
-		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, restartWaitStandby(ctx, b))
 		require.NoError(t, awaitRestore(ctx, "post-cancellation cursor covered held task", func(call context.Context) error {
 			_, next, e := pollCheckpoint(call)
 			if e != nil || next <= markers[1] {
@@ -498,7 +523,7 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 			return nil
 		}))
 	} else {
-		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, restartWaitStandby(ctx, b))
 		require.NoError(t, awaitRestore(ctx, "all marker ACKs durable", func(call context.Context) error { return check(call, "covered") }))
 		finish()
 	}
