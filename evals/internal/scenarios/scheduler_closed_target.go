@@ -375,6 +375,9 @@ func (t *closedTarget) describe(ctx context.Context, c schedulerpb.SchedulerServ
 
 func restartFrontendWithoutHistory(ctx context.Context, env *Env) error {
 	for _, service := range []string{"history", "frontend"} {
+		if service == "history" && env.Cluster.PIDs()["history"] == 0 {
+			continue
+		}
 		if err := env.Cluster.StopService(service); err != nil {
 			return err
 		}
