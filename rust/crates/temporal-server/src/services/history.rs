@@ -214,7 +214,8 @@ async fn assemble(
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
     let executions = Arc::new(executions::ShardExecutions::default());
-    let (visibility, translator) = background::visibility(shared, target, executions.clone()).await?;
+    let (visibility, translator) =
+        background::visibility(shared, target, executions.clone()).await?;
     let search_attributes = translator.provider.clone();
     let search = Arc::new(temporal_history::engine::HistorySearchAttributes::new(
         dynamic,

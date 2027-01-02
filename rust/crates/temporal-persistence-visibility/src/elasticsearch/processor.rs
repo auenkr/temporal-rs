@@ -61,7 +61,7 @@ pub struct ProcessorConfig {
 }
 
 enum Command {
-    Add(BulkRequest, Note),
+    Add(BulkRequest, Box<Note>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -169,7 +169,7 @@ impl BulkProcessor {
         }
         let (request, waiter) = target.pending.lock().await.register(request);
         if let Some(request) = request {
-            permit.send(Command::Add(request, note));
+            permit.send(Command::Add(request, Box::new(note)));
         }
         Ok(waiter)
     }
@@ -320,9 +320,9 @@ async fn worker(
                         bytes -= batch.requests[i].ndjson().len();
                     }
                     batch.requests[i] = request;
-                    batch.notes[i] = note;
+                    batch.notes[i] = *note;
                 } else {
-                    batch.push(request, note);
+                    batch.push(request, *note);
                 }
                 if !config
                     .actions
