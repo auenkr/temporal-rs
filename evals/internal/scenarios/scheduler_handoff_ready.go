@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -426,6 +427,11 @@ func checkHandoffReady(ctx context.Context, env *Env, original string, run func(
 // checkUncheckedHandoff is the pinned Go control. Go takes over the same
 // starts, ignores the question, and repeats each of them.
 func checkUncheckedHandoff(ctx context.Context, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, targets []*closedTarget, beforeRetry func() error) error {
+	// Repeated runs share a task queue and retries have jitter. Settle them in
+	// the order in which Go creates them.
+	slices.SortFunc(targets, func(a, b *closedTarget) int {
+		return a.start.BackoffTime.AsTime().Compare(b.start.BackoffTime.AsTime())
+	})
 	for phase := range 2 {
 		if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
