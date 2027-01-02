@@ -450,11 +450,11 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 func (r *rawProcess) checkEarlyOwner(ctx context.Context, tail *rawBootstrap, capture bool) error {
 	id := uuid.MustParse(tail.run.RunId)
 	row, err := (&workerCluster{restoreCluster: tail.receiver}).sql(ctx, fmt.Sprintf(`SELECT xmin, ctid FROM current_executions WHERE run_id=decode('%x','hex')`, id[:]))
-	if err != nil || row == "" || (!capture && row != r.earlyOwner) {
-		return fmt.Errorf("successor-first owner changed %q -> %q: %v", r.earlyOwner, row, err)
+	if err != nil || row == "" || (!capture && row != r.ownerMark) {
+		return fmt.Errorf("successor-first owner changed %q -> %q: %v", r.ownerMark, row, err)
 	}
 	if capture {
-		r.earlyOwner = row
+		r.ownerMark = row
 	}
 	fmt.Printf("LOW successor-first current=%s predecessorHeld=%t owner=%s\n", tail.run.RunId, capture, row)
 	return nil
