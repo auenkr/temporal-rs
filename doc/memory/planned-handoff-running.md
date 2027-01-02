@@ -101,10 +101,10 @@ Branch `wip/jan02-handoff-running-activities` starts at 78439d5d0d514adc7310857f
 
 ## Limitations
 
-- The 4 minute backoff outlasts the recovery on purpose. A retry that falls due while its run is stranded or unbound is not covered. From source, one still bound to the retired worker could release the run naturally.
+- The 4 minute backoff outlasts the recovery on purpose. A retry that falls due while its run is stranded or unbound is covered in [the follow-up](planned-handoff-due.md).
 - Activity timeouts, pause, reset, a second failure, and failure of a started activity after the handoff are not covered.
-- Cancellation is requested before the shutdown. Requesting it during the handoff, or for a queued or backoff activity, is not covered.
-- For failed attempts, only heartbeats with the old token are checked, not completions.
-- No activity request is in flight while a service is being replaced. Heartbeats are sent before the shutdown, after both replacements and after the replay, not between the two replacements.
+- Cancellation is requested before the shutdown. Requesting it during the handoff, and for queued and backoff activities, is covered in [the follow-up](planned-handoff-due.md).
+- For failed attempts, only heartbeats with the old token are checked here. [The follow-up](planned-handoff-due.md) also tries completions, failures and cancellations.
+- No activity request is in flight while a service is being replaced. Heartbeats are sent before the shutdown, after both replacements and after the replay, not between the two replacements. [The follow-up](planned-handoff-due.md) adds heartbeats there.
 - Bindings were observed for about 5 seconds before the replay, and only with transfer tasks already deleted.
 - Each worker has one pinned version. Routing changes, Cassandra, single-session workers, multiple partitions or hosts, abrupt exits, overlapping owners and actual key reuse are not covered.
