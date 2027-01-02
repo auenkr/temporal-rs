@@ -61,8 +61,8 @@ func(g *parentGate)matches(batch pcp.Request)bool{
  return true
 }
 
-func(g *parentGate)permitted()bool{
- if !g.exited||!g.ready||g.previous<=0||g.next<=0||g.next==g.previous{return false}
+func(g *parentGate)exclusive()bool{
+ if !g.exited||g.previous<=0||g.next<=0||g.next==g.previous{return false}
  _,oldErr:=os.Stat("/proc/"+strconv.Itoa(g.previous))
  _,newErr:=os.Stat("/proc/"+strconv.Itoa(g.next)+"/exe")
  return os.IsNotExist(oldErr)&&newErr==nil
@@ -75,7 +75,7 @@ func(g *parentGate)listen(t *testing.T)string{
  if r.Method!=http.MethodPost||r.URL.Path!=path||json.NewDecoder(http.MaxBytesReader(w,r.Body,16384)).Decode(&batch)!=nil{w.WriteHeader(http.StatusBadRequest);return}
  g.mu.Lock();defer g.mu.Unlock()
  if !g.matches(batch){w.WriteHeader(http.StatusForbidden);return}
- if !g.permitted(){g.denied++;w.WriteHeader(http.StatusConflict);return}
+ if !g.ready||!g.exclusive(){g.denied++;w.WriteHeader(http.StatusConflict);return}
  w.WriteHeader(http.StatusNoContent)
  }))
  t.Cleanup(server.Close)
@@ -95,8 +95,8 @@ func(g *parentGate)started(pid int){g.mu.Lock();defer g.mu.Unlock();g.next=pid}
 func(g *parentGate)authorize(t *testing.T,ctx context.Context,cli client.Client,ns,id string){
  d,err:=cli.WorkflowService().DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns});require.NoError(t,err);require.False(t,d.IsGlobalNamespace);require.Equal(t,id,d.NamespaceInfo.Id)
  g.mu.Lock();defer g.mu.Unlock()
+ require.True(t,g.exclusive())
  g.ready=true
- require.True(t,g.permitted())
  t.Log("TRACE history released after queue canary")
 }
 func(g *parentGate)closeRoute(){g.mu.Lock();defer g.mu.Unlock();g.ready=false}

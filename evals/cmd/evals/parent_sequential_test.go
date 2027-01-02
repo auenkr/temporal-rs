@@ -172,7 +172,7 @@ func TestParentSequential(t *testing.T) {
 	probe:=func(owner string){
 	canary,e:=cli.SignalWithStartWorkflow(ctx,uuid.NewString(),signal,pcp.Request{},client.StartWorkflowOptions{TaskQueue:queue},processor);require.NoError(t,e);require.NoError(t,canary.Get(ctx,nil))
 	var identities []string
-	for _,event:=range read(&common.WorkflowExecution{WorkflowId:canary.GetID(),RunId:canary.GetRunID()},"canary-"+owner){
+	for _,event:=range read(&common.WorkflowExecution{WorkflowId:canary.GetID(),RunId:canary.GetRunID()},"canary-"+strings.ReplaceAll(owner,":","-")){
 	if x:=event.GetWorkflowTaskCompletedEventAttributes();x!=nil{identities=append(identities,x.Identity)}
 	if x:=event.GetActivityTaskCompletedEventAttributes();x!=nil{identities=append(identities,x.Identity)}
 	}

@@ -3,11 +3,14 @@ on:
   workflow_dispatch:
   push:
     branches: [t3/worker-parent-sequential, t3/worker-parent-routing]
-  # Manual runs default to the original pending-activity handoff.
 permissions:
   contents: read
 jobs:
   compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [parent_sequential, parent_routing]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -27,7 +30,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       RESULTS: ${{ github.workspace }}/results
-      EVALS_SCENARIO: ${{ github.ref_name == 't3/worker-parent-routing' && 'parent_routing' || 'parent_sequential' }}
+      EVALS_SCENARIO: ${{ matrix.scenario }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
