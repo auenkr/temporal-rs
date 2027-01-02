@@ -1803,3 +1803,41 @@ At 57/57 under 4194336, wire/durable were Go 4194336/4194316 and Rust
 reconnect and 4194395 after. Evidence covers sequential owners, three
 heartbeat attempts and a queued sibling. Fully drained roots, concurrent
 owners and arbitrary retry depths are outside this comparison.
+
+## Fully drained parallel roots with varied heartbeat retry depths
+
+From 9b108d8241eb3ce3bb6fa43033ce40368098b33c the fixture at
+befaf4da0bcacfb9f2b8aa7ae231c47b7dd943b2 passed pinned Go
+6f1263af4e13f70502187053004d4680d582e043 in Actions 53283140567.
+Mixed control 53283143799 rejected the close as `unsupported remote
+snapshot close` and stalled at 0/18 with both ACKs held at 3150459.
+With no pending rows the old selector skipped terminal replay. The
+receiver now selects delayed replay using activity and fired timer
+counts, then validates event links, ancestry, resolved schedules and
+empty pending state. Actions 53283396931 passed at
+1876f604da11dc924c7c7ffa45989d2b04df1129 including eight selected Rust
+checks. The drained replay test rejects missing results, count mismatch
+and residual pending work.
+
+The n64wavedlshapeworkp fixture retains queued controls. Drained probes
+21/83 closed successfully after four heartbeat attempts in 25 events.
+Probes 22/84 failed after five attempts with transient starts 22–24
+flushed ahead of results 25–27 in 31 events. Each retry received the
+previous payload on its private queue. The heartbeat backoff was capped
+at one second. Both had a worker failure followed by heartbeat expiry
+and a start-to-close retry alongside the longer heartbeat sequence.
+The source waited for zero activities before closing. Duplicate checks
+before and after reconnect verified exact ordered histories, current
+ownership, unchanged SQL versions, no buffered events, no outstanding
+workflow task and empty activity and timer maps. Insert triggers saw no
+activity transfer, retry, activity timeout or user timer for these runs.
+
+At 6/6, 12/12 and 18/18 wire and durable LOW held at Go 3150501 or Rust
+3150440. At 57/57 under 4194336, Go wire/durable were 4194336/4194313
+and Rust 4194329/3150441. Both reached 87/87 at durable next 4194391
+before reconnect and 4194395 after. This covers sequential ownership
+and forced delayed standalone completed or failed roots with a fired
+user timer. It does not establish timer-free parallel timeout recovery,
+linked runs, arbitrary retry depths, payload-free heartbeat expiry or
+concurrent owners. Raw history retains only the prior failure, so the
+source fixture separately checks each transient attempt.

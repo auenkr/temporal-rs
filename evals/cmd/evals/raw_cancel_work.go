@@ -24,7 +24,7 @@ import (
 
 func cancelWorkKind(kind string) bool {
 	switch kind {
-	case "parallel-timeouts", "buffered-timeouts", "completed-timeouts", "failed-timeouts":
+	case "parallel-timeouts", "buffered-timeouts", "completed-timeouts", "failed-timeouts", "drained-completed", "drained-failed":
 		return true
 	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered", "commands", "no-beat", "timeout", "exhausted", "cutoff", "expired":
 		return true
@@ -65,11 +65,14 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
 	ids := []string{"complete"}
-	multiRetry := kind == "completed-timeouts" || kind == "failed-timeouts"
+	multiRetry := heartbeatAttempts(kind) > 2
 	parallelTimeout := kind == "parallel-timeouts" || kind == "buffered-timeouts" || multiRetry
 	if parallelTimeout {
-		ids = []string{"mixed", "heartbeat", "deadline", "queued"}
-		if kind == "buffered-timeouts" || kind == "failed-timeouts" {
+		ids = []string{"mixed", "heartbeat", "deadline"}
+		if !drainedTimeouts(kind) {
+			ids = append(ids, "queued")
+		}
+		if bufferedTimeouts(kind) {
 			ids = append(ids, "trigger")
 		}
 	}
@@ -98,8 +101,11 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		if parallelTimeout && id != "queued" && id != "trigger" {
 			a := cmd.GetScheduleActivityTaskCommandAttributes()
 			a.RetryPolicy.MaximumAttempts = 2
-			if multiRetry && id == "heartbeat" {
-				a.RetryPolicy.MaximumAttempts = 3
+			if id == "heartbeat" {
+				a.RetryPolicy.MaximumAttempts = heartbeatAttempts(kind)
+				if drainedTimeouts(kind) {
+					a.RetryPolicy.MaximumInterval = durationpb.New(time.Second)
+				}
 			}
 			if id == "deadline" {
 				a.StartToCloseTimeout = durationpb.New(2 * time.Second)
@@ -199,7 +205,7 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		}
 	}
 	if parallelTimeout {
-		if err := parallelTimeoutAttempts(ctx, client, req, run, schedules, tokens); err != nil {
+		if err := parallelTimeoutAttempts(ctx, client, req, run, schedules, tokens, kind); err != nil {
 			return nil, err
 		}
 	}
@@ -342,9 +348,12 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 	info := got.GetExecutionInfo()
 	n, timers, completed := 0, 0, 1
 	switch kind {
-	case "parallel-timeouts", "buffered-timeouts", "completed-timeouts", "failed-timeouts":
+	case "parallel-timeouts", "buffered-timeouts", "completed-timeouts", "failed-timeouts", "drained-completed", "drained-failed":
 		n, completed = 1, 3
-		if kind == "buffered-timeouts" || kind == "failed-timeouts" {
+		if drainedTimeouts(kind) {
+			n = 0
+		}
+		if bufferedTimeouts(kind) {
 			completed++
 		}
 		for id, row := range want.ActivityInfos {
@@ -376,9 +385,9 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 		return &pb.WorkflowMutableState{ActivityInfos: s.GetActivityInfos(), TimerInfos: s.GetTimerInfos()}
 	}
 	status := api.WORKFLOW_EXECUTION_STATUS_CANCELED
-	if kind == "completed-timeouts" {
+	if kind == "completed-timeouts" || kind == "drained-completed" {
 		status = api.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	} else if kind == "failed-timeouts" {
+	} else if kind == "failed-timeouts" || kind == "drained-failed" {
 		status = api.WORKFLOW_EXECUTION_STATUS_FAILED
 	}
 	if err != nil || got.GetExecutionState().GetStatus() != status || want.GetExecutionState().GetStatus() != status ||
