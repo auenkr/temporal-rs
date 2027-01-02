@@ -1220,10 +1220,12 @@ def recovery_case(first, second):
     db = f'recovery_{first}_{second}'
     indexes, config, settings = lifecycle_setup(db)
     settings.write({'worker.ESProcessorNumOfWorkers': 1, 'worker.ESProcessorBulkActions': 5000,
-                    'worker.ESProcessorBulkSize': 20000, 'worker.ESProcessorFlushInterval': '1s',
+                    'worker.ESProcessorBulkSize': 20000, 'worker.ESProcessorFlushInterval': '5s',
                     'worker.ESProcessorAckTimeout': '10s', 'history.visibilityProcessorSchedulerWorkerCount': 2000})
     trace = []
     deleted = set()
+    # What the secondary had when it was lost.
+    earlier = set()
 
     def settled():
         return state(db)[1:] == (0, 0)
@@ -1241,18 +1243,27 @@ def recovery_case(first, second):
 
     def rejected(prefix, until):
         """Fills the worker. Then starts runs that it does not take, and ends the writes to that store."""
-        lost = Cut(status=503)
-        route['holds'] = {SECONDARY: lost}
         total = 0
-        started = time.monotonic()
-        # The worker takes writes only between two bulks, and retries each for about 10 s. About 40 fill it.
-        while not any(length >= 20000 for _, length in lost.bulks):
-            assert time.monotonic() - started < 240, [(len(items), length) for items, length in lost.bulks]
-            if total < 80:
-                helper('burst', f'{prefix}-kept', total, total + 5)
-                total += 5
-            time.sleep(1)
-        print(db, prefix, 'full after', f'{time.monotonic() - started:.0f} s', 'started', total, flush=True)
+        for _ in range(6):
+            until(settled)
+            earlier.clear()
+            earlier.update(copies()[1])
+            lost = Cut(status=503)
+            route['holds'] = {SECONDARY: lost}
+            # About 40 fill the worker. A flush in between leaves it busy with the first ones, and it
+            # takes hardly any more then.
+            helper('burst', f'{prefix}-kept', total, total + 80)
+            total += 80
+            started = time.monotonic()
+            while time.monotonic() - started < 30 and not any(length >= 20000 for _, length in lost.bulks):
+                time.sleep(1)
+            sizes = [(len(items), length) for items, length in lost.bulks]
+            print(db, prefix, 'started', total, 'bulks', sorted(set(sizes)), flush=True)
+            if any(length >= 20000 for _, length in sizes):
+                break
+            lost.restored.set()
+        else:
+            raise AssertionError('the worker was never full')
         helper('burst', f'{prefix}-live', 0, 20)
         docs = {role: helper('start', f'{prefix}-{role}', 'started', 1) for role in ('closed', 'gone', 'reused')}
         until(lambda: documents(indexes, docs['reused'])[0], 30)
@@ -1309,7 +1320,7 @@ def recovery_case(first, second):
             return lost, docs, {other, twin}
 
         def copies_of(prefix):
-            return sorted(doc for doc in copies()[1] if doc.startswith(prefix))
+            return sorted(doc for doc in copies()[1] if doc.startswith(prefix) and doc not in earlier)
 
         def absent():
             """Rust never records a deleted run. Go may, from the write that was waiting."""
@@ -1389,7 +1400,7 @@ def recovery_case(first, second):
                 raise
             show('killed')
         if not n:
-            assert not lost.restored.is_set() and not [doc for doc in copies()[1] if doc.startswith('second')]
+            assert not lost.restored.is_set() and not [doc for doc in copies()[1] if doc.startswith('second') and doc not in earlier]
     route['holds'] = {}
     return trace
 
