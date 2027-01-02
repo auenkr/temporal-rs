@@ -83,11 +83,11 @@ func nexusCancelCommands(ctx context.Context, phase, target string, scheduled *h
 	}); err != nil {
 		return err
 	}
-	checkSwap := func(h *history.History) error {
+	checkSwap := func(h *history.History, next int) error {
 		if err := system(); err != nil {
 			return err
 		}
-		if err := replace(target, len(h.Events)+1); err != nil {
+		if err := replace(target, next); err != nil {
 			return err
 		}
 		if err := system(); err != nil {
@@ -138,7 +138,7 @@ func nexusCancelCommands(ctx context.Context, phase, target string, scheduled *h
 		if err := nexusTerminalFailure(before.Events[count-1], scheduled, "canceled"); err != nil {
 			return err
 		}
-	} else if err := checkSwap(before); err != nil {
+	} else if err := checkSwap(before, count+1); err != nil {
 		return err
 	}
 	err = sendCancel()
@@ -150,8 +150,10 @@ func nexusCancelCommands(ctx context.Context, phase, target string, scheduled *h
 		return fmt.Errorf("cancel rejection history %v: %v", h, err)
 	}
 	fmt.Printf("Nexus cancel rejected phase=%s message=%s\n", phase, message)
+	// The retry schedule is exposed in public history but is transient.
+	// Its ID is still the next durable ID and can be used by the callback.
 	if phase == "command-late" {
-		if err := checkSwap(h); err != nil {
+		if err := checkSwap(h, count+3); err != nil {
 			return err
 		}
 	} else {
@@ -159,10 +161,10 @@ func nexusCancelCommands(ctx context.Context, phase, target string, scheduled *h
 			return err
 		}
 		final, err := read()
-		if err != nil || len(final.GetEvents()) != count+4 {
+		if err != nil || len(final.GetEvents()) != count+3 || !proto.Equal(final.Events[count+1], h.Events[count+1]) {
 			return fmt.Errorf("terminal history %v: %v", final, err)
 		}
-		if err := nexusTerminalFailure(final.Events[count+3], scheduled, "canceled"); err != nil {
+		if err := nexusTerminalFailure(final.Events[count+2], scheduled, "canceled"); err != nil {
 			return err
 		}
 	}
