@@ -69,3 +69,35 @@ does, and the V1 sentinel was deleted. The SDK reported success while the schedu
 - With `eval-scheduler-chain` a start on record still prevents closing, since the grants rely
   on a live owner.
 - After deleting, always check with Describe. The answer of `DeleteSchedule` proves nothing.
+
+## Runs
+
+`81560d0cc` merges main at `58960e410`. `1019ba850` is the same code before the merge.
+
+| Run | Commit | Result |
+| --- | --- | --- |
+| [53294231451](https://github.com/auenkr/temporal-rs/actions/runs/53294231451) | `81560d0cc` | `cassandra-worker-ring.yml`: checks and all 32 combinations |
+| [53294222886](https://github.com/auenkr/temporal-rs/actions/runs/53294222886), [53294225644](https://github.com/auenkr/temporal-rs/actions/runs/53294225644), [53294228541](https://github.com/auenkr/temporal-rs/actions/runs/53294228541) | `81560d0cc` | CI, CHASM interop, schedule compatibility |
+| 53294234815, 53294237475, 53294240066, 53294245013, 53294247648, 53294250696 | `81560d0cc` | `scheduler_` sentinel, create, delete_guards, reverse, patch and handoff_ready passed |
+| [53294242487](https://github.com/auenkr/temporal-rs/actions/runs/53294242487) | `81560d0cc` | `scheduler_public` failed in `scheduler_collision`, see "shard closed" below. It passed on `3b06545ac` |
+| [53271576669](https://github.com/auenkr/temporal-rs/actions/runs/53271576669) | `1019ba850` | `cassandra-worker-ring.yml`: checks and all 32 combinations, 8 of them with PostgreSQL |
+| [53259305762](https://github.com/auenkr/temporal-rs/actions/runs/53259305762) | `3b06545ac` | The same 32 passed; only formatting failed |
+| [53254984596](https://github.com/auenkr/temporal-rs/actions/runs/53254984596) | `e75b0c1a2` | Before the fix: `Schedule go, rust` still described the deleted schedule |
+| [53271567261](https://github.com/auenkr/temporal-rs/actions/runs/53271567261), [53271570261](https://github.com/auenkr/temporal-rs/actions/runs/53271570261), [53271573614](https://github.com/auenkr/temporal-rs/actions/runs/53271573614) | `1019ba850` | CI, CHASM interop, schedule compatibility |
+
+## Two evals that fail now and then
+
+Neither comes from this work.
+
+- **`unexpected stale rejection ... shard closed`** in `buffer_one`, `patch`, `mixed`
+  and `public`.
+  A paused Rust History continues after its replacement took the shard. Its late write is
+  refused, but the shard sometimes already closed by itself, and `cluster.go` only accepts
+  the error that names both range IDs. It also failed on `7ac41276f`
+  ([53284745846](https://github.com/auenkr/temporal-rs/actions/runs/53284745846)): 1 of 139
+  handovers from Rust there and on main, 4 of about 169 with these changes before
+  main was merged, too few to tell the rates apart. The cause of the early closing is not proven.
+- **`connection refused` on port 7234** in `scheduler_unlimited_replay`
+  ([53284022948](https://github.com/auenkr/temporal-rs/actions/runs/53284022948)): Go's
+  Frontend returns the error of its last dial after History was away for 31 s. It happened
+  with a Go and with a Rust replacement.
