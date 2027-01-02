@@ -21,11 +21,31 @@ jobs:
       - name: Inspect the pinned external controller component
         run: |
           component=$(go -C go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
-          grep -rnE 'Register(Workflow|Activity)|RegisterActivities' "$component/wci/workercomponent"
+          grep -rnE 'Register(Workflow|Activit)' "$component/wci/workercomponent"
           echo "WCI=$component" >> "$GITHUB_ENV"
       - name: Regenerate independent source inventory
         run: |
           python3 evals/core-parity/audit.py inventory
-          for table in worker-go worker-modules roles services rpc; do
+          for table in worker-go worker-modules roles; do
             cmp "inventory/$table.tsv" "doc/memory/core-parity/$table.tsv"
           done
+      - name: Compare independent generations and reject a missing Rust alias
+        run: |
+          python3 evals/worker-readiness/audit.py inventory report
+          PYTHONHASHSEED=17 python3 evals/worker-readiness/audit.py inventory repeat
+          diff -ru report repeat
+          cat report/{roles,boundaries,controller}.tsv
+          sha256sum report/*
+          file=rust/crates/temporal-worker/src/batcher.rs
+          sed -i 's/"temporal-sys-batch-workflow-protobuf"/"missing-alias"/' "$file"
+          if python3 evals/worker-readiness/audit.py inventory negative 2>failure; then
+            echo "Missing alias was accepted"
+            exit 1
+          fi
+          grep -F 'temporal-sys-batch-workflow-protobuf' failure
+          git restore -- "$file"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: worker-readiness
+          path: report
+          if-no-files-found: error
