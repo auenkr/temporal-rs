@@ -923,7 +923,9 @@ def unseen_case(kind, first, second):
                     if not apart[0]:
                         continue
                     # Another run of that workflow ID. Its record is there before the old write.
-                    await_free_worker(cut, doc)
+                    # Rust has dropped the old write by now, and its workers do not wait for each other.
+                    if language == 'go':
+                        await_free_worker(cut, doc)
                     other = helper('start', doc.split('~')[0], 'reused', 2)
                     assert other != doc
                     until(lambda: secondary(other) or cut.restored.is_set(), 60)
