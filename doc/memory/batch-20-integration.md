@@ -16,15 +16,32 @@ formatting.
 | Replication retries, contains da4209919 and 51e15683c | 5e5ea49fb | 9939759bc1364a74eb7ab240870f58f55ff270fa | c262263f5 | 53261392996 |
 | Nexus endpoint fallback and callbacks, contains a0224fe8c and 70177dbc3 | 5e5ea49fb | bf3384c279d3addae84750df02a15f21e25b875f | b74eff68a | 53266197016 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
-| History rebuild | 5e5ea49fb | 52594c3d9af5e5c83aa77f7e8257585e9e3049b9 | 9532704e4 | 53257879337 |
+| History rebuild and live child clocks, contains 52594c3d9 | 5e5ea49fb | f0fb49a462f92e0a9b820aa16e0f8422347e14a1 | 1fe523270 | 53263906326 |
+| Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
 | Worker registration and parent close, contains ba63d0b2b and 6029d87b7 | 5e5ea49fb | 9e418d0628fbe6a5cf7a56f656701f2847d60179 | 65e79148c | 53264764637 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
 | Worker DLQ activities, apply after the Worker source | 6029d87b7 | cd488186fc9f8507a804e8962f561ac30b10ad71 | cd488186f | 53275485458 |
 
-A trial merge of all seven on the batch 19 candidate has one conflict: the push
+A trial merge of all eight on the batch 19 candidate has one conflict: the push
 filter in `elasticsearch-keys.yml`. Keep the `branches` line of main and take
 everything else from the source. `services/history/background.rs` is changed by
 both the Nexus and the Elasticsearch source, in separate places.
+
+## History clocks and callback signals
+
+Both sources start at main and share no file with each other, with batch 19 or
+with any other source here.
+
+- Child clocks: Rust now passes a parent's skipped time to a local child, which
+  it did not do before. Still refused as not ported: retry policies, cron and
+  delayed starts on such children, unbounded enabled clocks, and children in
+  another namespace. A parent with a skipped clock therefore fails those
+  commands. Lost transfer replies and forced duplicate delivery are not tested.
+- Callback signals: Rust accepted no signal on a running workflow with completion
+  callbacks (`Unimplemented`). It now validates the callbacks and leaves them on
+  standby until the workflow closes. The source changed the fixture that
+  `callback_retry`, `callback_multi`, `callback_timer` and `callback_start`
+  share, but ran only `callback_handoff`.
 
 ## Worker DLQ activities
 
@@ -87,7 +104,11 @@ Multi-node clusters with lagging replicas are not tested. See
   run was at 3f5f4bb4f, before later commits changed helpers that it shares
 - `s3-direct-restart`: nested, reset (sibling control) and restart. Push trigger
   only, so it needs a pinned driver
-- `history-time` by default and with `rebuild=true`
+- `history-time` with `rebuild=true`: 96 repairs, 44 per writer and 8 for options.
+  Also by default, which the source did not rerun after its fixture changes
+- Evals with `iterations=1 frontend=go history=rust matching=go worker=go` for
+  `callback_handoff` (nine selections, 18 workflow runs), `callback_retry`,
+  `callback_multi`, `callback_timer` and `callback_start`
 - `worker-readiness`, `worker-parent-composition` and `worker-parent-sequential`.
   Not on main, so they need pinned drivers
 - `worker-dlq-activities`: pinned Go trace against the Rust trace, all Rust DLQ
