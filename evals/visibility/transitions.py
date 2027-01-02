@@ -1,14 +1,17 @@
 """Changes under running History owners: writing modes during held bulk writes, search attribute
-registrations, internal errors with a DLQ, and workflow tasks through the public Frontend. Also the
-concurrent first start of two services, without History.
+registrations, internal errors with a DLQ, workflow tasks through the public Frontend, closed and
+deleted workflows, lost connections, refused bulks, the limits of undelivered writes, and writes that
+outlive a deletion. Also the concurrent first start of two services, without History.
 
 Every case runs for pinned Go alone, both mixed orders and Rust alone. One owner follows the other on
 the same rows, and the traces must be equal."""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import http.server
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -17,11 +20,12 @@ import traceback
 from pathlib import Path
 
 import single_history as base
-from single_history import Hold, clone, documents, es, failures, field_types, helper, mapping, neighbor, sql, state
+from single_history import Cut, Hold, clone, documents, es, failures, field_types, helper, mapping, neighbor, sql, state
 
 PAIRS = [('go', 'go'), ('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]
 PRIMARY, SECONDARY = 19214, 19215
 MODE = 'system.secondaryVisibilityWritingMode'
+READ = 'system.enableReadFromSecondaryVisibility'
 route = None
 
 
@@ -68,6 +72,11 @@ def owner(db, config, n, language):
             yield until
 
 
+def listening(port):
+    with socket.socket() as client:
+        return client.connect_ex(('127.0.0.1', port)) == 0
+
+
 @contextmanager
 def companions(db, config, n, language):
     """Matching and Frontend, which stay while History is replaced."""
@@ -75,9 +84,10 @@ def companions(db, config, n, language):
     path.write_text(config.read_text().replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
     with (base.results / f'{db}-companions-{n}-{language}.log').open('w') as log:
         with base.services(path, log, 'matching', 'frontend', rust=language == 'rust') as proc:
-            # Of two servers that create the first metadata row at once, in Go too, one exits.
+            # Of two servers that create or update the metadata row at once, in Go too, one exits.
+            # These two listen once they are done with it.
             deadline = time.monotonic() + 45
-            while not metadata_row(db):
+            while not (metadata_row(db) and listening(7233) and listening(7235)):
                 assert time.monotonic() < deadline and proc.poll() is None, log.name
                 time.sleep(.2)
             yield
@@ -321,6 +331,538 @@ def public_case(edge, first, second):
     return trace
 
 
+def lifecycle_setup(db):
+    """Two stores that know both attributes, and checkpoints that do not delay a deletion."""
+    indexes, config = prepare(db, EvalRoute={'type': 'keyword'}, EvalCount={'type': 'long'})
+    base.register(db, config, dict.fromkeys(indexes, 'EvalRoute=Keyword,EvalCount=Int'))
+    settings = Settings(**{MODE: 'dual', READ: False, 'history.transferProcessorUpdateAckInterval': '100ms',
+                           'system.forceSearchAttributesCacheRefreshOnRead': True,
+                           'history.TaskDLQInternalErrors': True})
+    return indexes, config, settings
+
+
+def equal(indexes, doc):
+    """Both stores have the same version and contents."""
+    copies = documents(indexes, doc)
+    return all(copies) and all(copies[0][key] == copies[1][key] for key in ('_version', '_source'))
+
+
+def closed_case(first, second):
+    """Backfill closed workflows after a mode change and from the DLQ. Deleted ones must stay away."""
+    db = f'closed_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    docs, trace = {}, []
+
+    def note(*line):
+        print(db, *line, flush=True)
+        trace.append(line)
+
+    def start(*roles):
+        for role in roles:
+            docs[role] = helper('start', role, 'started', 1)
+
+    def statuses(role):
+        return values(indexes, docs[role], 'ExecutionStatus')
+
+    def look():
+        """Public answers from the primary, then from the secondary."""
+        answers = []
+        for secondary in (False, True):
+            settings.change({READ: secondary})
+            for i, index in enumerate(indexes):
+                es(f'/{index}/_refresh', port=19200 + 2*i)
+            answers.append(helper('listed', *docs))
+        settings.write({READ: False})
+        return answers
+
+    for n, language in enumerate((first, second)):
+        off, on, missed, orphan, stray = roles = [f'{role}-{n}' for role in ('off', 'on', 'missed', 'orphan', 'stray')]
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            def reaches(role, *expected, dead=0):
+                until(lambda: statuses(role) == list(expected) and state(db)[1:] == (0, dead))
+
+            if n:
+                # Left by the other owner: two closes and two upserts that the secondary refused.
+                time.sleep(3)
+                assert state(db)[1:] == (0, 4), state(db)
+                retype(db, indexes[1], 'EvalCount=Int')
+                time.sleep(5)
+                helper('finish', docs['newer'])
+                reaches('newer', *['Terminated'] * 2, dead=4)
+                newer = documents(indexes, docs['newer'])
+                helper('delete', docs['gone'])
+                reaches('gone', None, None, dead=4)
+                assert statuses('dead') == ['Terminated', 'Running'], statuses('dead')
+                note('DLQ', helper('redrive'))
+                reaches('dead', *['Terminated'] * 2)
+                time.sleep(3)
+                assert equal(indexes, docs['dead']) and values(indexes, docs['dead'], 'EvalCount') == [5, 5]
+                assert documents(indexes, docs['newer']) == newer, 'a stale task changed a closed record'
+                assert statuses('gone') == [None, None], 'a DLQ task brought a deleted record back'
+                note('redriven', helper('refreshed', docs['gone']))
+            start(off, on, orphan, stray)
+            for role in (off, on, orphan, stray):
+                reaches(role, 'Running', 'Running')
+            settings.change({MODE: 'off'})
+            start(missed)
+            for role in (off, missed):
+                helper('finish', docs[role])
+            reaches(off, 'Terminated', 'Running')
+            reaches(missed, 'Terminated', None)
+            helper('delete', docs[orphan])
+            reaches(orphan, None, 'Running')
+            settings.change({MODE: 'on'})
+            helper('finish', docs[on])
+            reaches(on, 'Running', 'Terminated')
+            helper('delete', docs[stray])
+            reaches(stray, 'Running', None)
+            settings.change({MODE: 'dual'})
+            time.sleep(3)
+            note(n, 'dual without backfill', [statuses(role) for role in roles], look())
+            for role in roles:
+                note(n, helper('refreshed', docs[role]))
+            for role in (off, on, missed):
+                reaches(role, *['Terminated'] * 2)
+                assert equal(indexes, docs[role]), documents(indexes, docs[role])
+            time.sleep(3)
+            # A refresh needs the workflow, so it cannot remove these.
+            assert statuses(orphan) == [None, 'Running'] and statuses(stray) == ['Running', None]
+            for role in (orphan, stray):
+                note(n, helper('purge', docs[role]))
+                reaches(role, None, None)
+            time.sleep(3)
+            answers = look()
+            assert answers[0] == answers[1], answers
+            assert all(statuses(role) == [None, None] for role in (orphan, stray))
+            note(n, 'converged', answers[0])
+            if not n:
+                start('dead', 'gone', 'newer')
+                for role in ('dead', 'gone', 'newer'):
+                    reaches(role, 'Running', 'Running')
+                retype(db, indexes[1], 'EvalCount=Keyword')
+                helper('route', docs['dead'], 'dead', 5)
+                reaches('dead', 'Running', 'Running', dead=1)
+                helper('finish', docs['dead'])
+                reaches('dead', 'Terminated', 'Running', dead=2)
+                helper('finish', docs['gone'])
+                reaches('gone', 'Terminated', 'Running', dead=3)
+                helper('route', docs['newer'], 'newer', 6)
+                until(lambda: state(db)[1:] == (0, 4))
+                assert values(indexes, docs['newer'], 'EvalCount') == [6, 1]
+    return trace
+
+
+def connections_case(first, second):
+    """Lose the bulk connections of one store until its tasks have finished in another mode."""
+    db = f'connections_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    moving, _ = sorted(failures)
+    trace = []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def gone(doc):
+        return documents(indexes, doc) == [None, None]
+
+    for n, language in enumerate((first, second)):
+        def note(*line):
+            print(db, language, *line, flush=True)
+            trace.append((n, *line))
+
+        def cut(port, deliver=False):
+            lost = Cut(deliver)
+            route['holds'] = {port: lost}
+            return lost
+
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            def finished(lost):
+                """The tasks end while the connections are still lost."""
+                until(settled, 200)
+                assert lost.count and not lost.restored.is_set()
+
+            def start(role):
+                doc = helper('start', f'{role}-{n}', 'started', 1)
+                until(lambda: equal(indexes, doc) and settled())
+                return doc
+
+            if n:
+                # The bulk that the other owner still kept ended with it.
+                time.sleep(5)
+                assert values(indexes, moving) == ['last', stale], values(indexes, moving)
+                settings.change({MODE: 'dual'})
+                helper('refresh', moving)
+            until(lambda: equal(indexes, moving) and settled())
+            note('both stores are equal')
+
+            removed, late = start('removed'), start('late')
+            lost = cut(SECONDARY)
+            old = documents(indexes, moving)[1]
+            helper('route', moving, f'kept-{n}', 2)
+            until(lambda: lost.count and values(indexes, moving)[0] == f'kept-{n}')
+            helper('route', late, 'late', 2)
+            until(lambda: values(indexes, late)[0] == 'late')
+            helper('delete', removed)
+            until(lambda: documents(indexes, removed)[0] is None)
+            settings.change({MODE: 'off'})
+            finished(lost)
+            helper('delete', late)
+            until(lambda: documents(indexes, late)[0] is None and settled())
+            assert documents(indexes, moving)[1] == old and all(documents(indexes, doc)[1] for doc in (removed, late))
+            lost.restored.set()
+            until(lambda: equal(indexes, moving))
+            note('dual to off, the kept write reaches the secondary')
+            until(lambda: gone(removed))
+            note('dual to off, the kept deletion reaches the secondary')
+            until(lambda: values(indexes, late) == [None, 'late'])
+            note('deleted in off, the kept write leaves a record in the secondary')
+
+            lost = cut(PRIMARY)
+            helper('route', moving, f'retried-{n}', 3)
+            until(lambda: lost.count)
+            settings.change({MODE: 'dual'})
+            until(lambda: values(indexes, moving)[1] == f'retried-{n}', 200)
+            assert values(indexes, moving)[0] == f'kept-{n}'
+            lost.restored.set()
+            until(lambda: equal(indexes, moving) and settled())
+            note('off to dual, the retry uses both stores')
+            note(helper('purge', late))
+            until(lambda: gone(late))
+
+            removed = start('unanswered')
+            lost = cut(SECONDARY, deliver=True)
+            helper('route', moving, f'unanswered-{n}', 4)
+            helper('delete', removed)
+            until(lambda: lost.count and equal(indexes, moving) and gone(removed))
+            settings.change({MODE: 'off'})
+            finished(lost)
+            lost.restored.set()
+            time.sleep(20)
+            assert equal(indexes, moving) and gone(removed), (documents(indexes, moving), documents(indexes, removed))
+            note('dual to off without responses, repeated requests change nothing')
+
+            settings.change({MODE: 'dual'})
+            lost = cut(PRIMARY)
+            helper('route', moving, f'primary-{n}', 5)
+            until(lambda: lost.count and values(indexes, moving)[1] == f'primary-{n}')
+            settings.change({MODE: 'on'})
+            finished(lost)
+            assert values(indexes, moving)[0] == f'unanswered-{n}'
+            lost.restored.set()
+            until(lambda: equal(indexes, moving))
+            note('dual to on, the kept write reaches the primary')
+            assert gone(removed) and gone(late), 'a deleted record came back'
+
+            settings.change({MODE: 'dual'})
+            if not n:
+                stale = f'primary-{n}'
+                lost = cut(SECONDARY)
+                helper('route', moving, 'last', 6)
+                until(lambda: lost.count and values(indexes, moving)[0] == 'last')
+                settings.change({MODE: 'off'})
+                finished(lost)
+        route['holds'] = {}
+    return trace
+
+
+def tombstone_case(first, second):
+    """A bulk worker keeps a write while another one deletes its workflow, which the store forgets."""
+    db = f'tombstone_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    settings.write({'worker.ESProcessorNumOfWorkers': 3, 'worker.ESProcessorBulkActions': 1})
+    trace = []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def gone(doc):
+        return documents(indexes, doc) == [None, None]
+
+    for n, language in enumerate((first, second)):
+        def note(*line):
+            print(db, language, *line, flush=True)
+            trace.append((n, *line))
+
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            def closed(role):
+                doc = helper('start', role, 'started', 1)
+                until(lambda: equal(indexes, doc) and settled())
+                helper('finish', doc)
+                until(lambda: equal(indexes, doc) and settled()
+                      and values(indexes, doc, 'ExecutionStatus') == ['Terminated'] * 2)
+                return doc
+
+            def retain(doc):
+                """One worker keeps a repeated close record. Its task ends in another mode."""
+                kept = []
+
+                def match(actions):
+                    found = [target['version'] for operation, target in actions
+                             if operation == 'index' and target['_id'] == doc]
+                    kept.extend(found[:not kept])
+                    return bool(found) and kept[0] in found
+                lost = Cut(status=503, match=match)
+                route['holds'] = {SECONDARY: lost}
+                helper('refresh', doc)
+                until(lambda: lost.count)
+                settings.change({MODE: 'off'})
+                until(settled, 200)
+                settings.change({MODE: 'dual'})
+                assert documents(indexes, doc)[1]['_version'] < kept[0]
+                return lost, kept[0]
+
+            def delete(doc, lost):
+                """False if the worker with the kept write took the deletion as well."""
+                seen = lost.count
+                until(lambda: lost.count > seen)
+                helper('delete', doc)
+                until(lambda: gone(doc) and settled(), 150)
+                return not any(operation == 'delete' for actions, _ in lost.bulks for operation, _ in actions)
+
+            def outlived(role, wait):
+                """The kept write arrives `wait` seconds after the deletion. Returns the document ID."""
+                for attempt in range(4):
+                    doc = closed(f'{role}-{n}-{attempt}')
+                    lost, version = retain(doc)
+                    apart = delete(doc, lost)
+                    print(db, language, role, 'attempt', attempt, 'deletion by another worker', apart, flush=True)
+                    if apart:
+                        time.sleep(wait)
+                        assert gone(doc) and not lost.passed.is_set()
+                    lost.restored.set()
+                    until(lost.passed.is_set, 60)
+                    time.sleep(3)
+                    if apart:
+                        return doc, version
+                    assert gone(doc), documents(indexes, doc)
+                raise AssertionError('the deletion always joined the kept write')
+
+            if n:
+                # The other owner ended with the kept write.
+                lost.restored.set()
+                route['holds'] = {}
+                settings.change({MODE: 'dual'})
+                helper('delete', handed)
+                until(lambda: gone(handed) and settled())
+            else:
+                doc, _ = outlived('fresh', 0)
+                assert gone(doc), documents(indexes, doc)
+                note('within a minute, the deletion still wins')
+            doc, version = outlived('expired', 75)
+            primary, secondary = documents(indexes, doc)
+            assert primary is None and secondary and secondary['_version'] == version, (primary, secondary, version)
+            note('after a minute, the kept write recreates the record', secondary['_source']['ExecutionStatus'])
+            settings.change({READ: True})
+            es(f'/{indexes[1]}/_refresh', port=19202)
+            role = doc.split('~')[0].rsplit('-', 1)[0]
+            note('read from the secondary', helper('listed', doc.split('~')[0]).replace(doc.split('~')[0], role))
+            settings.change({READ: False})
+            note(helper('refreshed', doc).replace(doc.split('~')[0], role))
+            note(helper('purge', doc).replace(doc.split('~')[0], role))
+            until(lambda: gone(doc))
+            if n:
+                assert gone(handed), documents(indexes, handed)
+                note('a replaced owner does not bring a record back')
+                es(f'/{indexes[1]}/_settings', {'index': {'gc_deletes': '10m'}}, port=19202)
+                doc, _ = outlived('protected', 75)
+                assert gone(doc), documents(indexes, doc)
+                note('with a longer index.gc_deletes, the deletion wins')
+            else:
+                handed = closed('handed')
+                lost, _ = retain(handed)
+        route['holds'] = {} if n else {SECONDARY: lost}
+    return trace
+
+
+def refused_case(status, first, second):
+    """The secondary answers bulks with 400, if one document is in them, or 413, if they have several actions."""
+    db = f'refused_{status}_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    settings.write({'worker.ESProcessorNumOfWorkers': 1, 'worker.ESProcessorBulkActions': 50,
+                    'worker.ESProcessorFlushInterval': '3s'})
+    trace, docs = [], []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def converged(some):
+        return all(equal(indexes, doc) for doc in some)
+
+    def refused(actions):
+        if status == 413:
+            return len(actions) > 1
+        return any(target['_id'] == docs[0] for _, target in actions)
+
+    def write():
+        """Update all workflows at once, until one refused bulk has several of them."""
+        lost = Cut(status=status, match=refused)
+        route['holds'] = {SECONDARY: lost}
+        for _ in range(6):
+            write.count += 1
+            value = f'value-{write.count}'
+            with ThreadPoolExecutor(len(docs)) as pool:
+                list(pool.map(lambda doc: helper('route', doc, value, write.count), docs))
+            until(lambda: all(found[0] == value for found in (values(indexes, doc) for doc in docs)), 60)
+            time.sleep(4)
+            if any(len({target['_id'] for _, target in actions}) > 1 for actions, _ in lost.bulks):
+                return lost
+        raise AssertionError('no refused bulk has several documents')
+    write.count = 1
+
+    def observe(language):
+        """What the store takes while it goes on refusing."""
+        old = [documents(indexes, doc)[1] for doc in docs]
+        start = time.monotonic()
+        if language == 'go':
+            time.sleep(45)
+            assert [documents(indexes, doc)[1] for doc in docs] == old and state(db)[1], state(db)
+            print(db, language, 'valid neighbors blocked', flush=True)
+        else:
+            until(lambda: converged(docs[1:] if status == 400 else docs), 90)
+            print(db, language, 'valid neighbors delivered', f'{time.monotonic() - start:.0f} s', flush=True)
+            if status == 400:
+                assert not equal(indexes, docs[0]) and state(db)[1], state(db)
+
+    for n, language in enumerate((first, second)):
+        with companions(db, config, n, language), owner(db, config, n, language) as until:
+            if not n:
+                for role in ('bad', 'valid-1', 'valid-2', 'valid-3'):
+                    docs.append(helper('start', role, 'started', 1))
+                until(lambda: converged(docs) and settled())
+                lost = write()
+                observe(language)
+                settings.change({MODE: 'off'})
+                until(settled, 200)
+                assert not lost.restored.is_set()
+                lost.restored.set()
+                if language == 'go':
+                    until(lambda: converged(docs))
+                time.sleep(8)
+                print(db, language, 'equal without a refresh', [equal(indexes, doc) for doc in docs], flush=True)
+                assert converged(docs[1:] if status == 400 else docs)
+                settings.change({MODE: 'dual'})
+                helper('refresh', *docs)
+                until(lambda: converged(docs) and settled())
+                trace.append((n, 'all documents converge'))
+                lost = write()
+            else:
+                observe(language) if state(db)[1] and language == 'rust' else time.sleep(20)
+                lost.restored.set()
+                until(lambda: converged(docs) and settled(), 200)
+                trace.append((n, 'all documents converge after a restart'))
+    route['holds'] = {}
+    return trace
+
+
+def limits_case(kind, first, second):
+    """Fill the only bulk worker of the secondary while that store answers 503, then replace its owner."""
+    db = f'limit_{kind}_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    actions, size = (1000, 1 << 24) if kind == 'count' else (5000, 20000)
+    settings.write({'worker.ESProcessorNumOfWorkers': 1, 'worker.ESProcessorBulkActions': actions,
+                    'worker.ESProcessorBulkSize': size, 'worker.ESProcessorFlushInterval': '30s',
+                    'worker.ESProcessorAckTimeout': '60s', 'history.visibilityProcessorSchedulerWorkerCount': 2000})
+    trace = []
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def copies():
+        found = []
+        for i, index in enumerate(indexes):
+            es(f'/{index}/_refresh', port=19200 + 2*i)
+            hits = es(f'/{index}/_search?size=9000&version=true&q=WorkflowId:{kind}*', port=19200 + 2*i)['hits']['hits']
+            found.append({hit['_id']: (hit['_version'], hit['_source']) for hit in hits})
+        return found
+
+    def matching():
+        primary, secondary = copies()
+        return primary == secondary
+
+    def full(lost):
+        return [(len(items), length) for items, length in lost.bulks if len(items) >= actions or length >= size]
+
+    def fill(prefix, language):
+        """More writes than the limit. Returns how many were started."""
+        lost = Cut(status=503)
+        route['holds'] = {SECONDARY: lost}
+        total = 0
+        start = time.monotonic()
+        while not full(lost):
+            assert time.monotonic() - start < 240, lost.bulks[-1:]
+            step = 5 if kind == 'bytes' else 1000 - total
+            if step:
+                helper('burst', prefix, total, total + step, timeout=200)
+                total += step
+            time.sleep(1)
+        helper('burst', prefix, total, total + 6)
+        total += 6
+        seen = len(full(lost))
+        if language == 'go':
+            until(lambda: full(lost)[-1][0] > full(lost)[0][0], 200)
+        else:
+            until(lambda: len(full(lost)) > seen + 12, 200)
+            assert len(set(full(lost))) == 1, full(lost)
+            count, length = full(lost)[0]
+            assert count == 1000 if kind == 'count' else size <= length < size + 2000, (count, length)
+        print(db, language, prefix, 'started', total, 'bulks', sorted(set(full(lost))), flush=True)
+        return lost, total
+
+    for n, language in enumerate((first, second)):
+        stopping = False
+        start = time.monotonic()
+        try:
+            with companions(db, config, n, language), owner(db, config, n, language) as until:
+                if not n:
+                    until(settled, 150)
+                    lost, total = fill(f'{kind}-first', language)
+                    assert state(db)[1]
+                    settings.change({MODE: 'off'})
+                    start = time.monotonic()
+                    if language == 'go':
+                        # Every retry before the change waits for the full worker, which takes one per bulk.
+                        time.sleep(90)
+                        assert state(db)[1], state(db)
+                        print(db, language, 'tasks remain in off during the outage', state(db), flush=True)
+                    else:
+                        until(settled, 400)
+                        print(db, language, 'tasks end in off after', f'{time.monotonic() - start:.0f} s', flush=True)
+                    assert not lost.restored.is_set()
+                    kept = {target['_id'] for _, target in lost.bulks[-1][0]}
+                    lost.restored.set()
+                    until(lambda: kept <= set(copies()[1]) and settled(), 300)
+                    primary, secondary = copies()
+                    missing = sorted(set(primary) - set(secondary))
+                    print(db, language, 'kept', len(kept), 'missing in the secondary', len(missing), flush=True)
+                    assert len(primary) == total and (language == 'go' or missing), (len(primary), total)
+                    settings.change({MODE: 'dual'})
+                    if missing:
+                        helper('refresh', *missing)
+                    until(lambda: settled() and matching(), 150)
+                    trace.append((n, 'kept writes and a refresh fill the secondary'))
+                    lost, more = fill(f'{kind}-second', language)
+                    total += more
+                else:
+                    seen = lost.count
+                    until(lambda: lost.count > seen)
+                    lost.restored.set()
+                    until(settled, 300)
+                    primary, secondary = copies()
+                    assert len(primary) == total and primary == secondary, (len(primary), len(secondary), total)
+                    trace.append((n, 'the next owner delivers every pending write'))
+                stopping, start = True, time.monotonic()
+        except subprocess.TimeoutExpired:
+            # Go does not end while a task waits for the full worker. The fixture killed it.
+            if n or language != 'go' or not stopping:
+                raise
+        print(db, language, 'stopped after', f'{time.monotonic() - start:.0f} s', flush=True)
+        if not n:
+            assert state(db)[1]
+            settings.write({'worker.ESProcessorFlushInterval': '250ms'})
+    route['holds'] = {}
+    return trace
+
+
 @contextmanager
 def metadata_locked(db):
     """Servers can read the metadata table, but wait before they write it. Yields the release."""
@@ -416,6 +958,13 @@ def main():
         'inflight': [(inflight_case, pair) for pair in PAIRS],
         'registration': [(registration_case, pair) for pair in PAIRS],
         'bootstrap': [(bootstrap_case, pair) for pair in PAIRS],
+        'closed': [(closed_case, pair) for pair in PAIRS],
+        'connections': [(connections_case, pair) for pair in PAIRS],
+        'tombstone': [(tombstone_case, pair) for pair in PAIRS],
+        'refused-400': [(refused_case, (400, *pair)) for pair in PAIRS],
+        'refused-413': [(refused_case, (413, *pair)) for pair in PAIRS],
+        'count': [(limits_case, ('count', *pair)) for pair in PAIRS],
+        'bytes': [(limits_case, ('bytes', *pair)) for pair in PAIRS],
         'public': [(public_case, (edge, *pair)) for pair in PAIRS for edge in ('go', 'rust')],
     }[sys.argv[1]]
     answers, broken = {}, []

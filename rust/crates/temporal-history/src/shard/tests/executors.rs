@@ -769,9 +769,11 @@ async fn a_rejected_update_leaves_no_trace() {
     // Takes `matching` along, so that the worker does not wait for a task after an error.
     let api = &run.api;
     let caller = async move {
-        api.update_workflow_execution(update, &matching)
-            .await
-            .unwrap()
+        let client = crate::engine::Matching {
+            client: &matching,
+            deadline: None,
+        };
+        api.update_workflow_execution(update, client).await.unwrap()
     };
     let (updated, answer) = tokio::join!(Box::pin(caller), Box::pin(worker));
     let outcome = updated.response.unwrap().outcome.unwrap();
@@ -790,9 +792,13 @@ async fn an_update_leaves_a_dead_session_worker() {
 
     let (sender, mut tasks) = tokio::sync::mpsc::unbounded_channel();
     let matching = Matching(sender);
+    let client = crate::engine::Matching {
+        client: &matching,
+        deadline: None,
+    };
     let update = Box::pin(
         run.api
-            .update_workflow_execution(update_request(&run), &matching),
+            .update_workflow_execution(update_request(&run), client),
     );
     let worker = async {
         let refused = tasks.recv().await.unwrap();

@@ -92,7 +92,7 @@ async fn dispatch(
         rpc.set_timeout(timeout);
         tokio::time::timeout(timeout, client.query_workflow(rpc))
             .await
-            .map_err(|_| ServiceError::deadline_exceeded("sticky query timed out"))?
+            .map_err(|_| ServiceError::deadline_exceeded("query timed out"))?
     } else {
         client.query_workflow(rpc).await
     };
@@ -161,9 +161,12 @@ impl StickyDispatch {
 }
 
 impl WorkflowApi {
+    /// `sticky_client` must not repeat requests, because the normal queue follows a sticky one that
+    /// fails. `client` may, as long as the caller waits.
     pub async fn query_workflow(
         &self,
         input: api::QueryWorkflowRequest,
+        sticky_client: &Arc<dyn MatchingService>,
         client: &Arc<dyn MatchingService>,
         config: &Arc<Collection>,
         deadline: Option<crate::time::Time>,
@@ -308,8 +311,9 @@ impl WorkflowApi {
             let started = info.last_completed_workflow_task_started_event_id;
             let queue = info.sticky_task_queue.clone();
             lease.release()?;
+            let left = || super::query_deadline::remaining(deadline, chrono::Utc::now());
             if sticky && let Some(bound) = session {
-                match dispatch(client, dispatch_request.clone(), None).await {
+                match dispatch(sticky_client, dispatch_request.clone(), left()).await {
                     Ok(result) => return Ok(response(namespace, &key, result)),
                     Err(e)
                         if !bound.exclusive_worker
@@ -327,7 +331,7 @@ impl WorkflowApi {
                     timeout,
                     running,
                 };
-                let task = attempt.send(Arc::clone(client), dispatch_request.clone());
+                let task = attempt.send(Arc::clone(sticky_client), dispatch_request.clone());
                 let reply = tokio::spawn(temporal_common::headers::scope::scope(
                     temporal_common::headers::scope::current(),
                     task,
@@ -343,7 +347,7 @@ impl WorkflowApi {
             return Ok(response(
                 namespace,
                 &key,
-                dispatch(client, dispatch_request, None).await?,
+                dispatch(client, dispatch_request, left()).await?,
             ));
         }
     }

@@ -48,6 +48,8 @@ mod worker_group;
 mod workflow_options;
 mod workflow_task_completion;
 
+pub use updates::Matching;
+
 use std::sync::{Arc, Weak};
 
 use temporal_common::error::ServiceError;

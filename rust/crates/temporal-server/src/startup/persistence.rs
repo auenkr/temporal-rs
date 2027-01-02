@@ -20,6 +20,8 @@ use temporal_persistence::sql::db::{Db, Dialect};
 use temporal_persistence::sql::{DbKind, SqlFactory, connect};
 use temporal_persistence::store::DataStoreFactory;
 
+use crate::services::worker;
+
 const XDC_CACHE_TTL: Duration = Duration::from_secs(20);
 
 /// Set once the membership knows the members of the service.
@@ -59,9 +61,14 @@ fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
 }
 
 /// Fails if Cassandra is configured in a way that was never compared with Go. Matching stands on its
-/// own evidence and has no more restrictions than the driver. For History and Frontend see
+/// own evidence and has no more restrictions than the driver. For the others see
 /// `doc/memory/cassandra-startup.md`.
 pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Result<(), String> {
+    let env = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+    reject(config, names, worker::is_batch_only(env))
+}
+
+fn reject(config: &Config, names: &[ServiceName], batch_only: bool) -> Result<(), String> {
     let MainStore::Cassandra(settings) = main_store(&config.persistence)? else {
         return Ok(());
     };
@@ -74,8 +81,22 @@ pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Resul
     let consistency = consistency.and_then(|store| store.default.as_ref());
     let is = |value: &str, default: &str| value.is_empty() || value.eq_ignore_ascii_case(default);
     let global = config.cluster_metadata.as_ref();
-    let gap = if !matches!(names, [ServiceName::History] | [ServiceName::Frontend]) {
-        "services other than one of Matching, History or Frontend in a process"
+    let has = |name| names.contains(&name);
+    let known = [
+        ServiceName::Frontend,
+        ServiceName::History,
+        ServiceName::Matching,
+    ];
+    // Services in one process share nothing but the process. See `cassandra_combined_test.go`.
+    let verified = !names.is_empty()
+        && names.iter().all(|name| known.contains(name))
+        && (names.len() == 1 || has(ServiceName::History) && has(ServiceName::Matching));
+    let worker = names == [ServiceName::Worker];
+    let gap = if worker && !batch_only {
+        "parts of the Worker other than the batcher and the scheduler of a namespace"
+    } else if !worker && !verified {
+        "services other than Frontend, History, Matching, or History and Matching with or without \
+         Frontend in a process"
     } else if !visibility
         .sql
         .is_some_and(|sql| matches!(sql.plugin_name.as_str(), "postgres12" | "postgres12_pgx"))
@@ -357,14 +378,30 @@ mod tests {
         set_visibility(&mut good, "postgres12_pgx");
         assert_eq!(reject_unverified(&good, &[History]), Ok(()));
         for names in [
-            &[Worker][..],
-            &[InternalFrontend],
+            &[Matching, History][..],
             &[History, Matching],
+            &[Matching, History, Frontend],
+            &[Frontend, History, Matching],
+        ] {
+            assert_eq!(reject_unverified(&good, names), Ok(()));
+        }
+        for names in [
+            &[][..],
+            &[InternalFrontend],
+            &[Frontend, History],
+            &[Matching, Frontend],
+            &[Matching, History, Worker],
+            &[Matching, History, InternalFrontend, Frontend],
             &[Frontend, History, Matching, Worker],
         ] {
             let error = reject_unverified(&good, names).unwrap_err();
             assert!(error.contains("services other than"), "{error}");
+            // The parts of a Worker do not matter to the others.
+            assert!(reject(&good, names, true).is_err());
         }
+        let error = reject(&good, &[Worker], false).unwrap_err();
+        assert!(error.contains("parts of the Worker"), "{error}");
+        assert_eq!(reject(&good, &[Worker], true), Ok(()));
 
         type Change = fn(&mut Config);
         let changes: [(&str, Change); 8] = [
@@ -397,10 +434,17 @@ mod tests {
         for (reason, change) in changes {
             let mut config = config();
             change(&mut config);
-            for names in [[History], [Frontend]] {
-                let error = reject_unverified(&config, &names).unwrap_err();
+            for names in [
+                &[History][..],
+                &[Frontend],
+                &[Matching, History],
+                &[Matching, History, Frontend],
+            ] {
+                let error = reject_unverified(&config, names).unwrap_err();
                 assert!(error.contains(reason), "{error}");
             }
+            let error = reject(&config, &[Worker], true).unwrap_err();
+            assert!(error.contains(reason), "{error}");
             // Matching was verified apart from the other services.
             assert_eq!(reject_unverified(&config, &[Matching]), Ok(()));
         }

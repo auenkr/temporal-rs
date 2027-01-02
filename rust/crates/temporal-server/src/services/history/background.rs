@@ -142,6 +142,8 @@ pub(super) async fn visibility(
 struct Background {
     authorizer: Arc<dyn temporal_common::authorization::Authorizer>,
     shard: Weak<dyn ShardContext>,
+    /// For activity retries, which the queue repeats. The outbound queue and CHASM use the other one.
+    raw_matching: Arc<dyn MatchingClient>,
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
     config: Arc<Collection>,
@@ -248,7 +250,7 @@ impl Background {
             | TaskKind::WorkflowBackoff { .. } => api.process_timer(task).await?,
             TaskKind::ActivityRetry { .. } => {
                 if let Some(request) = api.prepare_activity_retry(task).await? {
-                    dispatch::activity_task(api, self.matching.as_ref(), request).await?;
+                    dispatch::activity_task(api, self.raw_matching.as_ref(), request).await?;
                 }
             }
             #[cfg(feature = "eval-scheduler-chain")]
@@ -349,10 +351,12 @@ impl Executor for Background {
 
 /// All queues of the shard. Each category that the shard persists needs one, even if it has no
 /// executor yet: a task without a queue would be lost without a word.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn queues(
     host: &Host,
     shard: &Arc<dyn ShardContext>,
     transfer: Arc<dyn Executor>,
+    raw_matching: Arc<dyn MatchingClient>,
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
     callbacks: Arc<super::callback::Delivery>,
@@ -361,6 +365,7 @@ pub(super) fn queues(
     let background: Arc<dyn Executor> = Arc::new(Background {
         authorizer: host.authorizer.clone(),
         shard: Arc::downgrade(shard),
+        raw_matching,
         matching,
         visibility,
         config: host.config.clone(),
