@@ -661,7 +661,7 @@ impl WorkflowApi {
             .buffered_starts
             .iter()
             .find(|start| start.request_id == request.request_id)
-            .and_then(|start| start.completed.clone());
+            .and_then(|start| start.completed);
         let bound = state
             .resolve_scheduler_transfer(&shard.services().metrics)?
             .and_then(|transfer| transfer.bind(key, queued, request));

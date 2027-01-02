@@ -40,7 +40,9 @@ pub(in crate::engine) fn generation(queued: &crate::tasks::Chasm, transfer: i64)
     let (version, count) = info
         .task_versioned_transition
         .as_ref()
-        .map_or((0, 0), |at| (at.namespace_failover_version, at.transition_count));
+        .map_or((0, 0), |at| {
+            (at.namespace_failover_version, at.transition_count)
+        });
     let offset = info.task_versioned_transition_offset;
     format!("{version}-{count}-{offset}-{transfer}")
 }
@@ -377,9 +379,8 @@ fn blockers(
                 })
         })
         .count();
-    (unrecorded != 0 || mismatched != 0 || unresolved != 0).then(|| {
-        format!("unrecorded={unrecorded} unresolved={unresolved} mismatched={mismatched}")
-    })
+    (unrecorded != 0 || mismatched != 0 || unresolved != 0)
+        .then(|| format!("unrecorded={unrecorded} unresolved={unresolved} mismatched={mismatched}"))
 }
 
 /// Why a handoff has to wait. Unresolved records of every schedule count, as
@@ -526,8 +527,7 @@ mod tests {
         let request = request();
         let good = history(&request);
         assert_eq!(verdict(&request, RUN, &good), RUN);
-        let proof = exported(&request, RUN, &good.encode_to_vec())
-            .expect("valid export");
+        let proof = exported(&request, RUN, &good.encode_to_vec()).expect("valid export");
         let recorded = |status: WorkflowExecutionStatus, close_time| CompletedResult {
             status: status as i32,
             close_time,
@@ -557,14 +557,13 @@ mod tests {
             ("incomplete", |h| h.events[2].version = 9),
             ("unfinished", |h| h.events[2].attributes = None),
             ("unfinished", |h| {
-                h.events[2].attributes =
-                    Some(Attributes::WorkflowExecutionFailedEventAttributes(
-                        WorkflowExecutionFailedEventAttributes {
-                            failure: Some(Default::default()),
-                            new_execution_run_id: "next".into(),
-                            ..Default::default()
-                        },
-                    ));
+                h.events[2].attributes = Some(Attributes::WorkflowExecutionFailedEventAttributes(
+                    WorkflowExecutionFailedEventAttributes {
+                        failure: Some(Default::default()),
+                        new_execution_run_id: "next".into(),
+                        ..Default::default()
+                    },
+                ));
             }),
             ("chained", |h| {
                 started(h).continued_execution_run_id = "previous".into();
@@ -589,18 +588,44 @@ mod tests {
         };
         let record = |run: Option<&str>| vec![("a".to_owned(), run.map(str::to_owned))];
         assert_eq!(blockers(&[], &[], 0), None);
-        assert_eq!(blockers(&[start("a", "run")], &record(Some("run")), 0), None);
+        assert_eq!(
+            blockers(&[start("a", "run")], &record(Some("run")), 0),
+            None
+        );
         for (starts, records, unresolved, want) in [
             // Blocked before the retry is due, when no record exists yet.
-            (vec![start("a", "")], vec![], 0, "unrecorded=1 unresolved=0 mismatched=0"),
+            (
+                vec![start("a", "")],
+                vec![],
+                0,
+                "unrecorded=1 unresolved=0 mismatched=0",
+            ),
             // Resolved, but the run is not recorded yet.
-            (vec![start("a", "")], record(Some("run")), 0, "unrecorded=1 unresolved=0 mismatched=0"),
-            (vec![start("a", "other")], record(Some("run")), 0, "unrecorded=0 unresolved=0 mismatched=1"),
-            (vec![start("a", "run")], record(None), 1, "unrecorded=0 unresolved=1 mismatched=1"),
+            (
+                vec![start("a", "")],
+                record(Some("run")),
+                0,
+                "unrecorded=1 unresolved=0 mismatched=0",
+            ),
+            (
+                vec![start("a", "other")],
+                record(Some("run")),
+                0,
+                "unrecorded=0 unresolved=0 mismatched=1",
+            ),
+            (
+                vec![start("a", "run")],
+                record(None),
+                1,
+                "unrecorded=0 unresolved=1 mismatched=1",
+            ),
             // A record of another schedule.
             (vec![], vec![], 2, "unrecorded=0 unresolved=2 mismatched=0"),
         ] {
-            assert_eq!(blockers(&starts, &records, unresolved).as_deref(), Some(want));
+            assert_eq!(
+                blockers(&starts, &records, unresolved).as_deref(),
+                Some(want)
+            );
         }
     }
 }

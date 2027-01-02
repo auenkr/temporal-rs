@@ -61,6 +61,7 @@ type closedTarget struct {
 	start                         *schedulespb.BufferedStart
 	result                        *schedulerpb.LastCompletionResult
 	callback                      *callbackpb.CallbackState
+
 	// keep exports the history of the closed run before it can be deleted.
 	keep   bool
 	export *historypb.History
