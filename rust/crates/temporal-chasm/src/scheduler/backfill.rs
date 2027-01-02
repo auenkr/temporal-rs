@@ -93,11 +93,7 @@ impl PureTaskHandler for Resume {
         let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
         let policy = manual::check_policy(
             range.overlap_policy,
-            schedule
-                .policies
-                .as_ref()
-                .ok_or_else(invalid)?
-                .overlap_policy,
+            active::overlap_policy(schedule).ok_or_else(invalid)?,
             schedule.state.as_ref().is_some_and(|v| v.paused),
         )?;
         let now = ctx.now();
@@ -116,15 +112,16 @@ impl PureTaskHandler for Resume {
                 end_time: range.end_time,
                 ..Default::default()
             };
-            let mut times = operator::matches(s, &query, limit + 1)?;
+            let mut times = operator::pairs(s, &query, limit + 1)?;
             let complete = times.len() <= limit;
             times.truncate(limit);
             let mut starts = Vec::with_capacity(times.len());
-            for time in &times {
+            for (nominal, fire) in &times {
                 let mut action = active::buffered_start(
                     s,
                     s.conflict_token,
-                    from_proto_timestamp(Some(time)),
+                    *nominal,
+                    *fire,
                     Some(uuid),
                 )?;
                 action.overlap_policy = policy;
@@ -154,7 +151,8 @@ impl PureTaskHandler for Resume {
                     GeneratorTask::default(),
                 );
             }
-            ctx.data_mut(h)?.last_processed_time = times.last().copied();
+            let last = times.last().map(|(_, fire)| to_proto_timestamp(*fire));
+            ctx.data_mut(h)?.last_processed_time = last;
         }
         // Capacity stalls only advance the retry stamp, never the cursor.
         let b = ctx.data_mut(h)?;

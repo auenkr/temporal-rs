@@ -13,6 +13,7 @@ import (
 
 	"github.com/gocql/gocql"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -65,6 +66,12 @@ func startCombined(t *testing.T, ctx context.Context) *cassandraCombined {
 			t.Error(err)
 		}
 	})
+	if os.Getenv("MAIN_STORE") == "postgres" {
+		r.pg, err = pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/"+os.Getenv("DBNAME")+"?sslmode=disable")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = r.pg.Close(context.Background()) })
+		return r
+	}
 	cluster := gocql.NewCluster("127.0.0.1")
 	cluster.Keyspace = getenv("CASSANDRA_KEYSPACE", "global_active")
 	cluster.NumConns = 1

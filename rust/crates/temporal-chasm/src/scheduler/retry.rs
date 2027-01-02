@@ -277,10 +277,12 @@ mod tests {
     use temporal_common::error::RpcStatus;
     use temporal_persistence::manager::execution::ChasmNode;
     use temporal_proto::temporal::{
-        api::{common::v1::WorkflowType, enums::v1::ScheduleOverlapPolicy},
+        api::{
+            common::v1::WorkflowType, enums::v1::ScheduleOverlapPolicy, schedule::v1::ScheduleInfo,
+        },
         server::{
             api::persistence::v1::{ChasmComponentAttributes, chasm_node_metadata},
-            chasm::lib::scheduler::proto::v1::SchedulerMigrationState,
+            chasm::lib::scheduler::proto::v1::{GeneratorState, SchedulerMigrationState},
         },
     };
 
@@ -425,6 +427,101 @@ mod tests {
         let state = first(|b| b.request_id = "other".into());
         let root = state.scheduler_state.as_ref().unwrap();
         assert!(active::request(root, &starts(&state)[0]).is_err(), "{row}");
+    }
+
+    /// Go's generator with a jitter, or without one in the persisted spec. Each row continues from
+    /// the mark that Go left. Starts that wait for each other are only compared by their first one.
+    #[test]
+    #[ignore = "requires Go scheduler jitter fixtures"]
+    fn jittered_actions_as_in_go() {
+        let data = fs::read(format!("{}.jitter", std::env::var("CHASM_IDS").unwrap())).unwrap();
+        let mut data = data.as_slice();
+        let mut registry = Registry::default();
+        registry.register(library()).unwrap();
+        let registry = Arc::new(registry);
+        let mut backend = Backend::new(false);
+        let (mut rows, mut moved, mut missed, mut early) = (0, 0, 0, 0);
+        while !data.is_empty() {
+            backend.scheduler = active::tests::tweakables(&mut data);
+            backend.scheduler.generator_jitter_fix =
+                take::<prost_types::Duration>(&mut data).seconds == 1;
+            let before = take::<SchedulerMigrationState>(&mut data);
+            let now = from_proto_timestamp(Some(&take(&mut data)));
+            let go_starts = take::<InvokerState>(&mut data).buffered_starts;
+            let info = take::<ScheduleInfo>(&mut data);
+            let go_generator = take::<GeneratorState>(&mut data);
+            let wakeup = from_proto_timestamp(Some(&take(&mut data)));
+            let fix = backend.scheduler.generator_jitter_fix;
+            let row = format!("row {rows}, {fix}: {before:?} at {now}");
+            rows += 1;
+
+            backend.now = now;
+            let mut tree = load(&registry, &mut backend, &before);
+            let mut nodes = tree.close(&mut backend, None).unwrap().updated;
+            backend.commit();
+            let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+            tree.update::<Scheduler, _>(
+                &mut backend,
+                &ComponentRef::default(),
+                Intent::Progress,
+                |ctx, root| {
+                    let inv = ctx.component(root, INVOKER)?.unwrap();
+                    let generator = ctx.component(root, GENERATOR)?.unwrap();
+                    active::generate(ctx, root, generator, inv)
+                },
+            )
+            .expect(&row);
+            nodes.extend(tree.close(&mut backend, None).unwrap().updated);
+            backend.commit();
+            let tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+            let (after, _) = state(&tree, &backend);
+
+            let policy = before.scheduler_state.as_ref().unwrap().schedule.as_ref();
+            let all = policy.unwrap().policies.unwrap().overlap_policy != 0;
+            let mut actual = starts(&after).to_vec();
+            for b in &mut actual {
+                b.attempt = 0;
+                b.desired_time = None;
+            }
+            let compared = if all {
+                go_starts.len()
+            } else {
+                go_starts.len().min(1)
+            };
+            assert_eq!(actual[..compared], go_starts[..compared], "{row}");
+            assert!(actual.iter().all(|b| go_starts.contains(b)), "{row}");
+            let counts = after.scheduler_state.as_ref().unwrap().info.as_ref();
+            let count = counts.unwrap().missed_catchup_window;
+            assert_eq!(count, info.missed_catchup_window, "{row}");
+            let generator = after.generator_state.as_ref().unwrap();
+            assert_eq!(
+                generator.last_processed_time, go_generator.last_processed_time,
+                "{row}"
+            );
+            assert_eq!(
+                generator.future_action_times, go_generator.future_action_times,
+                "{row}"
+            );
+            let timer = tasks(attributes(&nodes["Generator"]), now).1;
+            assert_eq!(timer, (wakeup > now).then_some(wakeup), "{row}");
+
+            let requests = tree
+                .read::<Scheduler, _>(&backend, &ComponentRef::default(), active::requests)
+                .expect(&row);
+            assert_eq!(requests.len(), compared.min(5), "{row}");
+            for (request, start) in requests.iter().zip(&go_starts) {
+                assert_eq!(request.request_id, start.request_id, "{row}");
+                assert_eq!(request.workflow_id, start.workflow_id, "{row}");
+            }
+            let differs = |b: &&BufferedStart| b.nominal_time != b.actual_time;
+            moved += go_starts.iter().filter(differs).count();
+            missed += count;
+            // The boundary is over, but not the jitter.
+            let boundary = wakeup.timestamp() - wakeup.timestamp().rem_euclid(7);
+            early += usize::from(wakeup > now && boundary <= now.timestamp());
+        }
+        assert_eq!(rows, 7 * 2 * 2 * 2 * 2 * 39);
+        assert!(moved > 0 && missed > 0 && early > 0);
     }
 
     /// What Go's generator, `ProcessBuffer` and `Execute` make of schedules whose starts fail, with

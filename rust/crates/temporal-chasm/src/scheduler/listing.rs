@@ -211,7 +211,8 @@ pub fn describe_hourly(
     }
     if let Some(period) = period {
         if fresh && info.future_action_times.is_empty() {
-            info.future_action_times = active::upcoming(s, period, ctx.now())?;
+            info.future_action_times =
+                active::upcoming(s, period, ctx.now(), generator.last_processed_time)?;
         }
     } else if updated && info.future_action_times.is_empty() {
         let state = schedule.state.as_ref().unwrap();

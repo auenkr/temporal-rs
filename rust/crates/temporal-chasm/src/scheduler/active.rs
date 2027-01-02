@@ -20,6 +20,7 @@ use temporal_proto::temporal::{
         chasm::lib::scheduler::proto::v1::{GeneratorTask, InvokerExecuteTask},
     },
 };
+use temporal_schedule::with_jitter;
 use uuid::Uuid;
 
 pub(super) struct Execute;
@@ -59,7 +60,7 @@ impl SideEffectTaskHandler for Execute {
 
 pub fn period(schedule: &Schedule) -> Option<i64> {
     let state = schedule.state.as_ref()?;
-    let policy = schedule.policies.as_ref()?.overlap_policy;
+    let policy = overlap_policy(schedule)?;
     if state.paused
         || (policy != ScheduleOverlapPolicy::AllowAll as i32
             && (state.limited_actions
@@ -69,6 +70,14 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
         return None;
     }
     fixed_period(schedule)
+}
+
+/// The policy of a schedule, where an unspecified one means Skip. Starts are persisted with it.
+pub(super) fn overlap_policy(schedule: &Schedule) -> Option<i32> {
+    Some(match schedule.policies.as_ref()?.overlap_policy {
+        0 => ScheduleOverlapPolicy::Skip as i32,
+        policy => policy,
+    })
 }
 
 pub(super) fn fixed_period(schedule: &Schedule) -> Option<i64> {
@@ -89,6 +98,8 @@ pub(super) fn fixed_period(schedule: &Schedule) -> Option<i64> {
             != (ScheduleSpec {
                 interval: spec.interval.clone(),
                 end_time: spec.end_time,
+                // SDKs always send one, also if it is zero.
+                jitter: spec.jitter,
                 ..Default::default()
             })
         || window.is_some_and(|w| w.nanos != 0 || w.seconds < 0)
@@ -166,6 +177,42 @@ fn updated(info: &ScheduleInfo) -> Option<prost_types::Timestamp> {
     info.update_time.filter(|t| t.seconds > 0)
 }
 
+/// When the action of a boundary runs. Go derives the jitter from the schedule and the boundary
+/// alone, so that every owner finds the same time again.
+pub(super) fn jittered(
+    s: &SchedulerState,
+    nominal: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
+    let spec = s.schedule.as_ref().and_then(|v| v.spec.as_ref());
+    let spec = spec.ok_or_else(invalid)?;
+    if from_proto_duration(spec.jitter.as_ref()) <= Duration::ZERO {
+        return Ok(nominal);
+    }
+    let [interval] = spec.interval.as_slice() else {
+        return Err(invalid());
+    };
+    let seconds = nominal.timestamp();
+    let period = interval.interval.ok_or_else(invalid)?.seconds;
+    let following = seconds.checked_add(period).ok_or_else(invalid)?;
+    let seed = format!("{}-{}", s.namespace_id, s.schedule_id);
+    with_jitter(&seed, seconds, spec.jitter.as_ref(), Some(following)).ok_or_else(invalid)
+}
+
+/// The boundary and time of an automatic start, if the schedule can have such a start.
+fn automatic_times(
+    s: &SchedulerState,
+    b: &BufferedStart,
+    period: i64,
+) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+    let nominal = b.nominal_time?;
+    if nominal.nanos != 0 || nominal.seconds.rem_euclid(period) != 0 {
+        return None;
+    }
+    let nominal = from_proto_timestamp(Some(&nominal));
+    let fire = jittered(s, nominal).ok()?;
+    (b.actual_time == Some(to_proto_timestamp(fire))).then_some((nominal, fire))
+}
+
 // The first boundary for a generator without a mark. The action count advances
 // only after a durable start acknowledgement, and never for a dropped start.
 fn next_fire(
@@ -174,17 +221,6 @@ fn next_fire(
 ) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let created = info.create_time.ok_or_else(invalid)?;
-    if let Some(updated) = updated(info) {
-        // Counts include earlier specs. Use the update and most recent scheduled
-        // action as the lower bound for the current spec.
-        let after = info
-            .recent_actions
-            .iter()
-            .filter_map(|a| a.schedule_time)
-            .map(|t| t.seconds)
-            .fold(updated.seconds, i64::max);
-        return boundary(after, period);
-    }
     if info.missed_catchup_window < 0 {
         return Err(invalid());
     }
@@ -203,17 +239,21 @@ pub(super) fn upcoming(
     s: &SchedulerState,
     period: i64,
     now: chrono::DateTime<chrono::Utc>,
+    mark: Option<prost_types::Timestamp>,
 ) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
     let state = s
         .schedule
         .as_ref()
         .and_then(|v| v.state.as_ref())
         .ok_or_else(invalid)?;
-    // A pending transfer has consumed its slot but is not in action_count yet.
-    let first = next_fire(s, period)?.max(
-        chrono::DateTime::from_timestamp((now.timestamp().div_euclid(period) + 1) * period, 0)
-            .ok_or_else(invalid)?,
-    );
+    // As in Go, an action whose boundary is over but whose jitter is not is no longer shown.
+    let info = s.info.as_ref().ok_or_else(invalid)?;
+    let after = [updated(info), mark]
+        .into_iter()
+        .flatten()
+        .map(|t| t.seconds)
+        .fold(now.timestamp(), i64::max);
+    let first = boundary(after, period)?;
     let count = if state.limited_actions {
         state.remaining_actions.min(10)
     } else {
@@ -224,23 +264,25 @@ pub(super) fn upcoming(
         .as_ref()
         .and_then(|sch| sch.spec.as_ref())
         .and_then(|spec| spec.end_time);
-    Ok((0..count)
-        .map(|n| to_proto_timestamp(first + chrono::Duration::seconds(n * period)))
-        .take_while(|time| end.is_none_or(|e| time.seconds <= e.seconds))
-        .collect())
+    (0..count)
+        .map(|n| first + chrono::Duration::seconds(n * period))
+        .take_while(|time| end.is_none_or(|e| time.timestamp() <= e.seconds))
+        .map(|time| jittered(s, time).map(to_proto_timestamp))
+        .collect()
 }
 
 pub(super) fn start(
     s: &SchedulerState,
     start_token: i64,
-    fire: chrono::DateTime<chrono::Utc>,
+    nominal: chrono::DateTime<chrono::Utc>,
 ) -> Result<BufferedStart, ServiceError> {
-    buffered_start(s, start_token, fire, None)
+    buffered_start(s, start_token, nominal, jittered(s, nominal)?, None)
 }
 
 pub(super) fn buffered_start(
     s: &SchedulerState,
     start_token: i64,
+    nominal: chrono::DateTime<chrono::Utc>,
     fire: chrono::DateTime<chrono::Utc>,
     backfill_id: Option<Uuid>,
 ) -> Result<BufferedStart, ServiceError> {
@@ -251,16 +293,17 @@ pub(super) fn buffered_start(
         .and_then(|v| v.action.as_ref())
         .and_then(|v| v.action.as_ref())
         .ok_or_else(invalid)?;
-    let ms = fire.timestamp_millis();
     let key = format!(
-        "{}-{}-{}-{ms}-{ms}",
+        "{}-{}-{}-{}-{}",
         strconv::quote(&s.namespace_id),
         strconv::quote(&s.schedule_id),
-        start_token
+        start_token,
+        nominal.timestamp_millis(),
+        fire.timestamp_millis()
     );
     let at = Some(to_proto_timestamp(fire));
     Ok(BufferedStart {
-        nominal_time: at,
+        nominal_time: Some(to_proto_timestamp(nominal)),
         actual_time: at,
         desired_time: at,
         manual: backfill_id.is_some(),
@@ -271,7 +314,7 @@ pub(super) fn buffered_start(
         workflow_id: format!(
             "{}-{}",
             target.workflow_id,
-            fire.format("%Y-%m-%dT%H:%M:%SZ")
+            nominal.format("%Y-%m-%dT%H:%M:%SZ")
         ),
         overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
         attempt: 1,
@@ -315,12 +358,16 @@ pub(super) fn catchup_window(policy: &SchedulePolicies, tweakables: Tweakables) 
     }
 }
 
-/// The first whole second that is not missed. Go drops what is due and older than the window. The
-/// configured default and minimum can have fractions or be negative.
+const SECOND: i128 = 1_000_000_000;
+
+fn nanos(t: chrono::DateTime<chrono::Utc>) -> i128 {
+    i128::from(t.timestamp()) * SECOND + i128::from(t.timestamp_subsec_nanos())
+}
+
+/// The first whole second that is not missed, without a jitter. Go drops what is due and older
+/// than the window. The configured default and minimum can have fractions or be negative.
 fn cutoff(now: chrono::DateTime<chrono::Utc>, window: Duration) -> i64 {
-    const SECOND: i128 = 1_000_000_000;
-    let nanos = i128::from(now.timestamp()) * SECOND + i128::from(now.timestamp_subsec_nanos());
-    let oldest = nanos - i128::from(window.as_nanos());
+    let oldest = nanos(now) - i128::from(window.as_nanos());
     let seconds = -(-oldest).div_euclid(SECOND);
     seconds.min(i128::from(now.timestamp()) + 1) as i64
 }
@@ -348,12 +395,12 @@ pub(super) fn generate(
     let waiting = pending(&ctx.as_context(), root)?.len() as i64;
     // All starts of one run have the same token, as in Go.
     let token = token(s, false)?;
-    let updated = updated(s.info.as_ref().ok_or_else(invalid)?).is_some();
-    let first = match ctx.data(g)?.last_processed_time {
-        Some(mark) if updated => boundary(mark.seconds, period)?.max(next_fire(s, period)?),
-        Some(mark) => boundary(mark.seconds, period)?,
-        None if updated => return Err(invalid()),
-        None => next_fire(s, period)?,
+    let updated = updated(s.info.as_ref().ok_or_else(invalid)?);
+    let first = match (ctx.data(g)?.last_processed_time, updated) {
+        (Some(mark), Some(updated)) => boundary(mark.seconds.max(updated.seconds), period)?,
+        (Some(mark), None) => boundary(mark.seconds, period)?,
+        (None, Some(_)) => return Err(invalid()),
+        (None, None) => next_fire(s, period)?,
     }
     .timestamp();
     // This path only supports integral UTC boundaries. The number of them before a second:
@@ -370,15 +417,26 @@ pub(super) fn generate(
             .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
             .ok_or_else(invalid)
     };
+    // The jitter never reaches the following boundary, so the actions keep their order.
+    let fires = |n: i64| jittered(s, at(n)?);
     let policy = schedule.policies.as_ref().ok_or_else(invalid)?;
+    let overlap = overlap_policy(schedule).ok_or_else(invalid)?;
     let tweakables = ctx.scheduler_tweakables();
     let end = schedule
         .spec
         .as_ref()
         .and_then(|spec| spec.end_time)
         .map_or(i64::MAX, |t| t.seconds);
-    let due = before(now.timestamp().min(end).saturating_add(1));
-    let missed = before(cutoff(now, catchup_window(policy, tweakables))).min(due);
+    let mut due = before(now.timestamp().min(end).saturating_add(1));
+    if due > 0 && fires(due - 1)? > now {
+        due -= 1;
+    }
+    let window = catchup_window(policy, tweakables);
+    let mut missed = before(cutoff(now, window)).min(due);
+    // The jitter can have brought the last one back into the window.
+    if missed > 0 && nanos(now) - nanos(fires(missed - 1)?) <= i128::from(window.as_nanos()) {
+        missed -= 1;
+    }
     // Go buffers what is due while earlier starts wait for their next attempt, so that their
     // delay does not use up the catch-up window. What does not fit is dropped.
     let room = match tweakables.max_buffer_size {
@@ -397,8 +455,8 @@ pub(super) fn generate(
     let starts = (missed..missed + taken)
         .map(|n| {
             let mut b = start(s, token, at(n)?)?;
-            if manual::tracked(policy.overlap_policy) {
-                b.overlap_policy = policy.overlap_policy;
+            if manual::tracked(overlap) {
+                b.overlap_policy = overlap;
                 b.attempt = 0;
                 b.desired_time = None;
             }
@@ -406,8 +464,13 @@ pub(super) fn generate(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let next = at(due)?;
-    let mark = if due > 0 {
-        Some(to_proto_timestamp(at(due - 1)?))
+    let wakeup = jittered(s, next)?;
+    let mark = if !tweakables.generator_jitter_fix {
+        // Go then loses an action if this runs between its boundary and its time.
+        let mark = from_proto_timestamp(ctx.data(g)?.last_processed_time.as_ref());
+        Some(to_proto_timestamp(now.max(mark)))
+    } else if due > 0 {
+        Some(to_proto_timestamp(fires(due - 1)?))
     } else if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
         s.info.as_ref().ok_or_else(invalid)?.create_time
     } else {
@@ -428,7 +491,7 @@ pub(super) fn generate(
             .remaining_actions -= taken;
     }
     let more = next.timestamp() <= end && s.schedule.as_ref().is_some_and(fresh);
-    let future = upcoming(ctx.data(root)?, period, now)?;
+    let future = upcoming(ctx.data(root)?, period, now, mark)?;
     let generator = ctx.data_mut(g)?;
     generator.last_processed_time = mark;
     generator.future_action_times = future;
@@ -440,7 +503,7 @@ pub(super) fn generate(
         retry::add_tasks(ctx, inv)?;
     }
     if more {
-        ctx.add_task::<Generate>(g, TaskAttributes::at(next), GeneratorTask::default())?;
+        ctx.add_task::<Generate>(g, TaskAttributes::at(wakeup), GeneratorTask::default())?;
     }
     Ok(())
 }
@@ -488,20 +551,18 @@ pub(super) fn pending<'a>(
         if b.manual {
             return waiting(b) && manual::valid(s, b);
         }
-        let (Some(time), Some(created)) = (b.actual_time, info.create_time) else {
+        let (Some((nominal, fire)), Some(created)) =
+            (automatic_times(s, b, interval), info.create_time)
+        else {
             return false;
         };
-        let fire = from_proto_timestamp(Some(&time));
         // Go leaves the desired time empty.
         automatic
             && waiting(b)
-            && time.nanos == 0
-            && time.seconds.rem_euclid(interval) == 0
-            && fire > from_proto_timestamp(Some(&created))
-            && updated(info).is_none_or(|t| fire > from_proto_timestamp(Some(&t)))
+            && nominal > from_proto_timestamp(Some(&created))
+            && updated(info).is_none_or(|t| nominal > from_proto_timestamp(Some(&t)))
             && fire <= from_proto_timestamp(generator.last_processed_time.as_ref())
-            && b.nominal_time == b.actual_time
-            && b.desired_time.is_none_or(|t| t == time)
+            && b.desired_time.is_none_or(|t| b.actual_time == Some(t))
     };
     if s.closed
         || s.sentinel
@@ -561,26 +622,19 @@ fn tracked_identity(s: &SchedulerState, b: &BufferedStart) -> bool {
     if b.manual {
         return schedule.state.as_ref().is_some_and(|v| v.paused) && manual::valid(s, b);
     }
-    let (Some(time), Some(interval), Some(created)) = (
-        b.actual_time,
-        fixed_period(schedule),
+    let (Some((nominal, _)), Some(created)) = (
+        fixed_period(schedule).and_then(|period| automatic_times(s, b, period)),
         s.info.as_ref().and_then(|v| v.create_time),
     ) else {
         return false;
     };
-    if time.nanos != 0
-        || time.seconds.rem_euclid(interval) != 0
-        || time.seconds <= created.seconds
+    if nominal.timestamp() <= created.seconds
         || schedule
             .spec
             .as_ref()
             .and_then(|spec| spec.end_time)
-            .is_some_and(|end| time.seconds > end.seconds)
-        || b.nominal_time != Some(time)
-        || !schedule
-            .policies
-            .as_ref()
-            .is_some_and(|p| p.overlap_policy == b.overlap_policy)
+            .is_some_and(|end| nominal.timestamp() > end.seconds)
+        || overlap_policy(schedule) != Some(b.overlap_policy)
         || schedule.state.as_ref().is_none_or(|v| v.limited_actions)
     {
         return false;
@@ -589,8 +643,7 @@ fn tracked_identity(s: &SchedulerState, b: &BufferedStart) -> bool {
     b.request_id
         .strip_prefix("sched-auto-")
         .is_some_and(|v| Uuid::parse_str(v).is_ok())
-        && start(s, s.conflict_token, from_proto_timestamp(Some(&time)))
-            .is_ok_and(|v| v.workflow_id == b.workflow_id)
+        && start(s, s.conflict_token, nominal).is_ok_and(|v| v.workflow_id == b.workflow_id)
 }
 
 pub fn tracked_request(
@@ -653,13 +706,13 @@ pub(super) fn request(
     let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
     let latest = token(s, true)?;
     let others = if limited { OTHERS } else { 0 };
-    let fire = from_proto_timestamp(b.actual_time.as_ref());
+    let nominal = from_proto_timestamp(b.nominal_time.as_ref());
     for token in ((latest - others).max(1)..=latest).rev() {
         let expected = BufferedStart {
             desired_time: b.desired_time,
             attempt: b.attempt,
             backoff_time: b.backoff_time,
-            ..start(s, token, fire)?
+            ..start(s, token, nominal)?
         };
         if *b == expected {
             return start_request(s, b, Vec::new())

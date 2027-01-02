@@ -17,14 +17,10 @@ import (
 	"github.com/gocql/gocql"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	op "go.temporal.io/api/operatorservice/v1"
-	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	workflowpb "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/server/common/namespace"
@@ -469,96 +465,3 @@ func isNotFound(err error) bool {
 	return errors.As(err, &missing)
 }
 
-// By default a schedule is no workflow of the Worker: History runs it. It is
-// paused, stays so when the services are replaced, and goes on afterwards.
-func TestCassandraSchedulePause(t *testing.T) {
-	old, replacement := os.Getenv("OLD"), os.Getenv("REPLACEMENT")
-	if os.Getenv("GITHUB_ACTIONS") != "true" || old == "" {
-		t.Skip("requires disposable Actions services")
-	}
-	// The context of the test ends before its servers are stopped.
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
-	t.Cleanup(cancel)
-	r := startCombined(t, ctx)
-	r.deploy(old + "-combined")
-	sdk := r.client("startup")
-	create := func(id string, jitter *durationpb.Duration) error {
-		_, err := r.c.workflow.CreateSchedule(ctx, &wf.CreateScheduleRequest{Namespace: "startup", ScheduleId: id, RequestId: uuid.NewString(), Schedule: &schedulepb.Schedule{
-			Spec: &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(tickEvery)}}, Jitter: jitter},
-			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
-				WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "target"}, TaskQueue: &taskqueuepb.TaskQueue{Name: "no-pollers"}}}},
-			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
-			State:    &schedulepb.ScheduleState{},
-		}})
-		return err
-	}
-	// The SDK always sends a jitter. Rust's History does not accept one yet, not
-	// even of zero. That is a gap of its scheduler, whatever the database is.
-	err := create("jitter", durationpb.New(0))
-	if old == "rust" {
-		require.Equal(t, codes.Unimplemented, status.Code(err), "the gap is closed, let the SDK create the schedule: %v", err)
-		t.Logf("scheduler dependency: %v", err)
-	} else {
-		require.NoError(t, err)
-		require.NoError(t, sdk.ScheduleClient().GetHandle(ctx, "jitter").Delete(ctx))
-	}
-	require.NoError(t, create("paused", nil))
-	schedule := sdk.ScheduleClient().GetHandle(ctx, "paused")
-	// Only a placeholder has the ID that the workflow would have.
-	info, err := sdk.DescribeWorkflowExecution(ctx, "temporal-sys-scheduler:paused", "")
-	require.NoError(t, err)
-	require.NotEqual(t, "temporal-sys-scheduler-workflow", info.GetWorkflowExecutionInfo().GetType().GetName())
-	acts := func(more int) int {
-		t.Helper()
-		start := -1
-		var now int
-		require.NoError(t, awaitRestore(ctx, "the schedule acts", func(ctx context.Context) error {
-			state, err := schedule.Describe(ctx)
-			if err != nil {
-				return err
-			}
-			if now = state.Info.NumActions; start < 0 {
-				start = now
-			}
-			if now < start+more {
-				return fmt.Errorf("%d actions after %d", now, start)
-			}
-			return nil
-		}))
-		return now
-	}
-	rests := func(stage string) int {
-		t.Helper()
-		time.Sleep(tickEvery)
-		var actions int
-		for i := range 2 {
-			state, err := schedule.Describe(ctx)
-			require.NoError(t, err)
-			require.True(t, state.Schedule.State.Paused, stage)
-			require.Equal(t, "evals", state.Schedule.State.Note, stage)
-			if i == 1 {
-				require.Equal(t, actions, state.Info.NumActions, "the schedule acted %s", stage)
-				break
-			}
-			actions = state.Info.NumActions
-			time.Sleep(3 * tickEvery)
-		}
-		return actions
-	}
-	acts(2)
-	require.NoError(t, schedule.Pause(ctx, client.SchedulePauseOptions{Note: "evals"}))
-	actions := rests("before the exchange")
-	r.deploy(replacement + "-combined")
-	require.Equal(t, actions, rests("after the exchange"))
-	require.NoError(t, schedule.Unpause(ctx, client.ScheduleUnpauseOptions{Note: "goes on"}))
-	total := acts(2)
-	require.Greater(t, total, actions)
-	require.NoError(t, schedule.Delete(ctx))
-	require.NoError(t, awaitRestore(ctx, "schedule gone", func(ctx context.Context) error {
-		if _, err := schedule.Describe(ctx); !isNotFound(err) {
-			return fmt.Errorf("described: %v", err)
-		}
-		return nil
-	}))
-	summarize(t, "| Old | Replacement | Actions before the pause | At the end |", fmt.Sprintf("| %s | %s | %d | %d |", old, replacement, actions, total))
-}

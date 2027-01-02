@@ -170,14 +170,9 @@ impl CompiledSpec {
             }
         };
 
-        let mut max_jitter = from_proto_duration(self.spec.jitter.as_ref()).as_millis();
-        // The jitter must not reach the time after this one.
-        if let Some(following) = self.raw_next_time(nominal) {
-            max_jitter = max_jitter.min((following - nominal).saturating_mul(1_000));
-        }
-        let jitter = jitter(jitter_seed, nominal, max_jitter);
-        result.times = DateTime::from_timestamp(nominal, 0)
-            .map(|nominal| (nominal, nominal + TimeDelta::milliseconds(jitter)));
+        let following = self.raw_next_time(nominal);
+        let time = with_jitter(jitter_seed, nominal, self.spec.jitter.as_ref(), following);
+        result.times = DateTime::from_timestamp(nominal, 0).zip(time);
         Ok(result)
     }
 
@@ -204,6 +199,21 @@ fn next_interval(spec: &IntervalSpec, after: i64) -> i64 {
     let phase = seconds(&spec.phase).max(0);
     // Rounds toward zero, as Go does, also before the phase.
     ((after - phase) / interval + 1) * interval + phase
+}
+
+/// A matching time, in seconds, with the jitter of a spec. It does not reach the following one.
+pub fn with_jitter(
+    seed: &str,
+    nominal: i64,
+    max: Option<&prost_types::Duration>,
+    following: Option<i64>,
+) -> Option<DateTime<Utc>> {
+    let mut max = from_proto_duration(max).as_millis();
+    if let Some(following) = following {
+        max = max.min((following - nominal).saturating_mul(1_000));
+    }
+    DateTime::from_timestamp(nominal, 0)?
+        .checked_add_signed(TimeDelta::milliseconds(jitter(seed, nominal, max)))
 }
 
 /// Milliseconds to add to a time.

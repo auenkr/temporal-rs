@@ -343,6 +343,7 @@ async fn assemble(
                     schedule_min_catchup_window: tweakables.min_catchup_window,
                     schedule_max_buffer_size: tweakables.max_buffer_size,
                     schedule_max_actions_per_execution: tweakables.max_actions_per_execution,
+                    schedule_generator_jitter_fix: tweakables.enable_generator_jitter_fix,
                     schedule_retry_initial_interval: schedule_retry_initial.get(),
                     schedule_retry_maximum_interval: schedule_retry_maximum.get(),
                     enable_transition_history: transitions.value(name),

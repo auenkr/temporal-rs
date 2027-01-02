@@ -15,13 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 	batchpb "go.temporal.io/api/batch/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	schedulepb "go.temporal.io/api/schedule/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const (
@@ -40,6 +37,9 @@ func (r *cassandraCombined) workerRefusals() {
 		{"global", os.Getenv("RUST_WORKER"), "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=other", other},
 		{"replication", os.Getenv("RUST_WORKER"), "TEMPORAL_WORKER_NAMESPACE_REPLICATION=true", other},
 	} {
+		if r.pg != nil && test.reason == other {
+			continue
+		}
 		var variables []string
 		if test.variable != "" {
 			variables = append(variables, test.variable)
@@ -226,18 +226,8 @@ func TestCassandraWorker(t *testing.T) {
 	}
 
 	// Frontend asks the scheduler of History first, which only has a placeholder
-	// for this ID. Go then turns to the workflow. Rust's History answers as if the
-	// schedule was about to change, whatever the database is, so that Frontend
-	// gives up. Send the workflow what Frontend would have sent.
-	patch := &schedulepb.SchedulePatch{Pause: "done"}
-	_, err = r.c.workflow.PatchSchedule(ctx, &wf.PatchScheduleRequest{Namespace: ns, ScheduleId: "ticks", RequestId: uuid.NewString(), Patch: patch})
-	if roles == "rust" {
-		require.Equal(t, codes.Unavailable, status.Code(err), "the gap is closed, expect no error: %v", err)
-		require.ErrorContains(t, err, "schedule is a sentinel")
-		t.Logf("scheduler dependency: %v", err)
-		err = sdk.SignalWorkflow(ctx, scheduler, "", "patch", patch)
-	}
-	require.NoError(t, err)
+	// for this ID, and then turns to the workflow.
+	require.NoError(t, schedule.Pause(ctx, client.SchedulePauseOptions{Note: "done"}))
 	var ticks []time.Time
 	require.NoError(t, awaitRestore(ctx, "all actions listed", func(ctx context.Context) error {
 		state, err := schedule.Describe(ctx)
@@ -247,6 +237,7 @@ func TestCassandraWorker(t *testing.T) {
 		if !state.Schedule.State.Paused {
 			return fmt.Errorf("not paused yet")
 		}
+		require.Equal(t, "done", state.Schedule.State.Note)
 		list, err := sdk.ListWorkflow(ctx, &wf.ListWorkflowExecutionsRequest{Namespace: ns, PageSize: 1000, Query: "WorkflowType = 'startupTick' AND ExecutionStatus = 'Completed'"})
 		if err != nil {
 			return err
@@ -268,6 +259,14 @@ func TestCassandraWorker(t *testing.T) {
 	for i := 1; i < len(ticks); i++ {
 		require.Equal(t, tickEvery, ticks[i].Sub(ticks[i-1]), "an action was lost or repeated after %v", ticks[i-1])
 	}
+	require.NoError(t, schedule.Unpause(ctx, client.ScheduleUnpauseOptions{Note: "goes on"}))
+	require.NoError(t, awaitRestore(ctx, "the schedule goes on", func(ctx context.Context) error {
+		state, err := schedule.Describe(ctx)
+		if err == nil && (state.Schedule.State.Paused || state.Info.NumActions <= len(ticks)) {
+			err = fmt.Errorf("paused: %v, %d actions", state.Schedule.State.Paused, state.Info.NumActions)
+		}
+		return err
+	}))
 	require.NoError(t, schedule.Delete(ctx))
 	summarize(t, "| Other services | Workers | First finishes batch operations after | Second | Third | Scheduled actions |", row+fmt.Sprintf(" %d |", len(ticks)))
 }

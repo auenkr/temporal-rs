@@ -19,6 +19,18 @@ pub(super) fn matches(
     request: &ListScheduleMatchingTimesRequest,
     count: usize,
 ) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
+    let pairs = pairs(s, request, count)?.into_iter();
+    Ok(pairs.map(|(_, fire)| to_proto_timestamp(fire)).collect())
+}
+
+/// The matching times, without and with the jitter.
+type Times = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
+
+pub(super) fn pairs(
+    s: &SchedulerState,
+    request: &ListScheduleMatchingTimesRequest,
+    count: usize,
+) -> Result<Vec<Times>, ServiceError> {
     let (Some(start), Some(end)) = (request.start_time, request.end_time) else {
         return Err(ServiceError::invalid_argument("missing or invalid query"));
     };
@@ -35,7 +47,7 @@ pub(super) fn matches(
     let end = from_proto_timestamp(Some(&end));
     let mut times = Vec::new();
     for _ in 0..count {
-        let Some((_, next)) = compiled
+        let Some((nominal, next)) = compiled
             .next_time(&seed, after)
             .map_err(|_| ServiceError::invalid_argument(SPEC_LIMIT_HIT))?
             .times
@@ -45,7 +57,7 @@ pub(super) fn matches(
         if next > end {
             break;
         }
-        times.push(to_proto_timestamp(next));
+        times.push((nominal, next));
         after = next;
     }
     Ok(times)

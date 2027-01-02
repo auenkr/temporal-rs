@@ -22,7 +22,8 @@ import (
 )
 
 // cassandraCluster has the configuration of a cluster with its stores in the
-// keyspace CASSANDRA_KEYSPACE. It does not start servers.
+// keyspace CASSANDRA_KEYSPACE, or in PostgreSQL's DBNAME if MAIN_STORE says so.
+// It does not start servers.
 func cassandraCluster(t *testing.T) *restoreCluster {
 	t.Helper()
 	check := func(err error) {
@@ -40,13 +41,17 @@ func cassandraCluster(t *testing.T) *restoreCluster {
 	if !ok || !found {
 		t.Fatal("missing postgres template")
 	}
-	check(os.WriteFile(c.config, []byte(prefix+`{{- else if eq $db "postgres12" "postgres12_pgx" }}
+	config := string(template)
+	if os.Getenv("MAIN_STORE") != "postgres" {
+		config = prefix + `{{- else if eq $db "postgres12" "postgres12_pgx" }}
         default:
             cassandra:
                 hosts: 127.0.0.1
                 port: 9042
-                keyspace: `+getenv("CASSANDRA_KEYSPACE", "global_active")+`
-        visibility:`+visibility), 0600))
+                keyspace: ` + getenv("CASSANDRA_KEYSPACE", "global_active") + `
+        visibility:` + visibility
+	}
+	check(os.WriteFile(c.config, []byte(config), 0600))
 	c.env, err = serverEnvironment()
 	check(err)
 	c.env = append(c.env, "VISIBILITY_DBNAME="+getenv("CASSANDRA_VISIBILITY", "visibility_active"), "GOMAXPROCS=2")

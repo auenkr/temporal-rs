@@ -123,13 +123,7 @@ impl WorkflowApi {
                     return pointer.release();
                 }
                 if let Operation::Update(request) = op {
-                    if sentinel
-                        && matches!(request, temporal_chasm::scheduler::Change::Patch { .. })
-                    {
-                        return Err(Error::unavailable(
-                            "schedule is a sentinel; please retry after sentinel expires",
-                        ));
-                    }
+                    // Frontend only asks the workflow of the schedule after NotFound.
                     if sentinel {
                         return Err(Error::not_found(format!(
                             "scheduler not found for ID: {id}"
@@ -244,6 +238,10 @@ impl WorkflowApi {
                     pointer.release()?;
                     return match op {
                         Operation::Create(..) if repeated && !sentinel => Ok(()),
+                        // Frontend tells this apart from a schedule that exists.
+                        Operation::Create(..) if sentinel => {
+                            Err(Error::not_found("schedule is a sentinel"))
+                        }
                         Operation::Reserve(_) if sentinel || repeated => Ok(()),
                         Operation::Migrate(_) if sentinel => Err(Error::unavailable(
                             "schedule is a sentinel; please retry after sentinel expires",

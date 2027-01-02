@@ -50,11 +50,7 @@ pub(super) fn enqueue(
     let s = ctx.data(root)?;
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
     active::fixed_period(schedule).ok_or_else(invalid)?;
-    let default = schedule
-        .policies
-        .as_ref()
-        .ok_or_else(invalid)?
-        .overlap_policy;
+    let default = active::overlap_policy(schedule).ok_or_else(invalid)?;
     active::pending(&ctx.as_context(), root)?;
     let paused = schedule.state.as_ref().is_some_and(|v| v.paused);
     for range in &patch.backfill_request {
@@ -65,7 +61,7 @@ pub(super) fn enqueue(
     }
     if let Some(trigger) = &patch.trigger_immediately {
         let policy = check_policy(trigger.overlap_policy, default, paused)?;
-        let mut b = active::buffered_start(s, s.conflict_token, now, Some(Uuid::new_v4()))?;
+        let mut b = active::buffered_start(s, s.conflict_token, now, now, Some(Uuid::new_v4()))?;
         b.overlap_policy = policy;
         if tracked(policy) {
             b.attempt = 0;
@@ -88,14 +84,16 @@ pub(super) fn valid(s: &SchedulerState, b: &BufferedStart) -> bool {
     if !manual_request_id(&b.request_id) {
         return false;
     }
-    let Some(time) = b.actual_time else {
+    let (Some(nominal), Some(time)) = (b.nominal_time, b.actual_time) else {
         return false;
     };
+    let at = from_proto_timestamp(Some(&nominal));
     b.manual
         && (b.overlap_policy == ALLOW_ALL || tracked(b.overlap_policy))
-        && b.nominal_time == Some(time)
+        // Only a backfill has the jitter of the schedule.
+        && (time == nominal || active::jittered(s, at).is_ok_and(|v| to_proto_timestamp(v) == time))
         && (tracked(b.overlap_policy) || b.desired_time.is_none_or(|v| v == time))
-        && active::start(s, s.conflict_token, from_proto_timestamp(Some(&time)))
+        && active::start(s, s.conflict_token, at)
             .is_ok_and(|expected| expected.workflow_id == b.workflow_id)
 }
 

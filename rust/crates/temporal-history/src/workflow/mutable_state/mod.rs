@@ -175,6 +175,7 @@ pub struct Settings {
     pub schedule_min_catchup_window: Duration,
     pub schedule_max_buffer_size: i64,
     pub schedule_max_actions_per_execution: i64,
+    pub schedule_generator_jitter_fix: bool,
     pub schedule_retry_initial_interval: Duration,
     pub schedule_retry_maximum_interval: Duration,
 }
@@ -227,6 +228,7 @@ impl Default for Settings {
             schedule_min_catchup_window: Duration::from_secs(10),
             schedule_max_buffer_size: 1000,
             schedule_max_actions_per_execution: 5,
+            schedule_generator_jitter_fix: true,
             schedule_retry_initial_interval: Duration::from_secs(1),
             schedule_retry_maximum_interval: Duration::from_mins(1),
         }

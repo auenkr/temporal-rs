@@ -28,7 +28,7 @@ jobs:
           cache-on-failure: true
       - working-directory: rust
         run: |
-          cargo fmt -p temporal-server --check
+          cargo fmt -p temporal-server -p temporal-chasm -p temporal-schedule -p temporal-history --check
           gofmt -d ../evals/cmd/evals/cassandra_*_test.go
           test -z "$(gofmt -l ../evals/cmd/evals/cassandra_*_test.go)"
       # Ordinary builds are checked by cassandra-combined.yml.
@@ -101,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [Ring, LostReply, Worker, Schedule, DeletionGo, DeletionRust]
+        test: [Ring, LostReply, Worker, WorkerPostgres, Schedule, SchedulePostgres, DeletionGo, DeletionRust]
         first: [go, rust]
         second: [go, rust]
     runs-on: ubuntu-24.04
@@ -126,7 +126,10 @@ jobs:
       SQL_PORT: "5432"
       SQL_USER: temporal
       SQL_PASSWORD: temporal
-      DYNAMIC_CONFIG: ${{ matrix.test == 'Worker' && 'config/cassandra-worker.yaml' || 'config/global-restore.yaml' }}
+      # The controls are the same tests with PostgreSQL as the main store.
+      MAIN_STORE: ${{ endsWith(matrix.test, 'Postgres') && 'postgres' || 'cassandra' }}
+      DBNAME: temporal
+      DYNAMIC_CONFIG: ${{ startsWith(matrix.test, 'Worker') && 'config/cassandra-worker.yaml' || 'config/global-restore.yaml' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -141,6 +144,11 @@ jobs:
           bin/sql --db "$CASSANDRA_VISIBILITY" create
           bin/sql --db "$CASSANDRA_VISIBILITY" setup-schema -v 0.0
           bin/sql --db "$CASSANDRA_VISIBILITY" update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+          if [ "$MAIN_STORE" = postgres ]; then
+            # The service container has already created the database of its user.
+            bin/sql --db "$DBNAME" setup-schema -v 0.0
+            bin/sql --db "$DBNAME" update-schema -d "$PWD/go/schema/postgresql/v12/temporal/versioned"
+          fi
       - name: Start three Cassandra nodes
         if: matrix.test == 'Ring' || startsWith(matrix.test, 'Deletion')
         env:
@@ -156,7 +164,7 @@ jobs:
           echo "NODE=m1-db1" >> "$GITHUB_ENV"
           echo "REPLICATION={'class':'SimpleStrategy','replication_factor':3}" >> "$GITHUB_ENV"
       - name: Start one Cassandra node
-        if: matrix.test != 'Ring' && !startsWith(matrix.test, 'Deletion')
+        if: matrix.test != 'Ring' && !startsWith(matrix.test, 'Deletion') && env.MAIN_STORE == 'cassandra'
         run: |
           docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
             -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:4.1
@@ -167,6 +175,7 @@ jobs:
           echo "NODE=cassandra" >> "$GITHUB_ENV"
           echo "REPLICATION={'class':'NetworkTopologyStrategy','datacenter1':1}" >> "$GITHUB_ENV"
       - name: Create the schema
+        if: env.MAIN_STORE == 'cassandra'
         run: |
           docker exec "$NODE" cqlsh -e "CREATE KEYSPACE $CASSANDRA_KEYSPACE WITH replication = $REPLICATION;"
           docker exec -i "$NODE" cqlsh -k "$CASSANDRA_KEYSPACE" < go/schema/cassandra/temporal/schema.cql
@@ -187,14 +196,14 @@ jobs:
           MATCHING: ${{ matrix.second }}
         run: ../../../bin/evals.test -test.count=1 -test.timeout 15m -test.v -test.run '^TestCassandraLostMatchingReply$'
       - name: Replace the Worker
-        if: matrix.test == 'Worker'
+        if: startsWith(matrix.test, 'Worker')
         working-directory: evals/cmd/evals
         env:
           ROLES: ${{ matrix.first }}
           WORKERS: ${{ matrix.first }} ${{ matrix.second }} ${{ matrix.first }}
         run: ../../../bin/evals.test -test.count=1 -test.timeout 23m -test.v -test.run '^TestCassandraWorker$'
       - name: Pause a schedule of History
-        if: matrix.test == 'Schedule'
+        if: startsWith(matrix.test, 'Schedule')
         working-directory: evals/cmd/evals
         env:
           OLD: ${{ matrix.first }}

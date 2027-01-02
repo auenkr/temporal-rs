@@ -101,9 +101,10 @@ impl SchedulerService for HistoryHandler {
             && temporal_chasm::scheduler::isolated_hourly(&schedule);
         if !(paused_fixture || temporal_chasm::scheduler::active::fresh(&schedule))
             || f.request_id.is_empty()
-            || f.initial_patch.is_some()
-            || f.memo.is_some()
-            || f.search_attributes.is_some()
+            || f.initial_patch.is_some_and(|v| v != Default::default())
+            || f.memo.is_some_and(|v| !v.fields.is_empty())
+            || f.search_attributes
+                .is_some_and(|v| !v.indexed_fields.is_empty())
         {
             return Err(Status::unimplemented(
                 "unsupported scheduler creation options",

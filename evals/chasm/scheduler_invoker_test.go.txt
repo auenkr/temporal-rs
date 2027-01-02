@@ -100,6 +100,7 @@ func TestRustInvoker(t *testing.T) {
 	recordCatchup(t)
 	recordDeadline(t)
 	recordRetries(t)
+	recordJitter(t)
 }
 
 // The configured default and minimum. The fractions and signs are what a dynamic setting can have.
@@ -220,6 +221,75 @@ func recordCatchup(t *testing.T) {
 					}
 					s.Info.FutureActionTimes = []*timestamppb.Timestamp{next}
 					writeRow(t, file, windows, s.Schedule.Policies, timestamppb.New(now), s.Info)
+				}
+			}
+		}
+	}
+}
+
+// What Go's generator makes of jitters, for the test in retry.rs: the state before, the time, and
+// afterwards the starts, the counts, the mark with the listed times, and the next wakeup.
+func recordJitter(t *testing.T) {
+	file, err := os.Create(os.Getenv("CHASM_IDS") + ".jitter")
+	require.NoError(t, err)
+	defer file.Close()
+	env := newTestEnv(t)
+	s := env.Scheduler
+	s.NamespaceId, s.ScheduleId = "namespace", "business"
+	s.Schedule.Action.GetStartWorkflow().WorkflowId = "target"
+	s.Schedule.Action.GetStartWorkflow().TaskQueue = &taskqueuepb.TaskQueue{Name: "queue"}
+	s.Schedule.State = &schedulepb.ScheduleState{}
+	builder := newLegacySpecBuilder(0, 0)
+	start := time.Unix(1700000001, 0).UTC()
+	steps := []time.Duration{0, 400, 1700, 50, 3100, 900, 9000, 6999, 1, 300, 20000, 2500, 700}
+	for _, jitter := range []*durationpb.Duration{nil, {}, {Seconds: -1}, {Nanos: 1000000}, {Seconds: 2, Nanos: 500000000}, {Seconds: 7}, {Seconds: 3600}} {
+		for _, fix := range []bool{true, false} {
+			flag := &durationpb.Duration{}
+			if fix {
+				flag.Seconds = 1
+			}
+			config := defaultConfig()
+			config.Tweakables = func(string) scheduler.Tweakables {
+				tweakables := withCatchup(catchupTweakables[0])
+				tweakables.EnableGeneratorJitterFix = fix
+				return tweakables
+			}
+			processor := scheduler.NewSpecProcessor(config, metrics.NoopMetricsHandler, log.NewNoopLogger(), builder)
+			for _, overlap := range []enumspb.ScheduleOverlapPolicy{0, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL} {
+				for _, window := range []*durationpb.Duration{nil, {Seconds: 12}} {
+					for _, end := range []*timestamppb.Timestamp{nil, {Seconds: 1700000076}} {
+						s.Schedule.Spec = &schedulepb.ScheduleSpec{
+							Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(7 * time.Second)}}, EndTime: end, Jitter: jitter,
+						}
+						s.Schedule.Policies = &schedulepb.SchedulePolicies{OverlapPolicy: overlap, CatchupWindow: window}
+						s.ConflictToken = 2
+						_, err := processor.NextTime(s, start)
+						require.NoError(t, err)
+						s.ConflictToken = 1 // Drops the compiled spec.
+						s.Info = &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(start)}
+						now, mark := start, start
+						for n := range 3 * len(steps) {
+							now = now.Add(steps[n%len(steps)] * time.Millisecond)
+							env.TimeSource.Update(now)
+							ctx := env.MutableContext()
+							g := s.Generator.Get(ctx)
+							g.LastProcessedTime, g.FutureActionTimes = timestamppb.New(mark), nil
+							before := proto.Clone(&schedulerpb.SchedulerMigrationState{
+								SchedulerState: s.SchedulerState,
+								GeneratorState: &schedulerpb.GeneratorState{LastProcessedTime: timestamppb.New(mark)},
+								InvokerState:   &schedulerpb.InvokerState{},
+							})
+							result, err := processor.ProcessTimeRange(s, mark, now, overlap, "target", "", false, nil)
+							require.NoError(t, err)
+							mark = result.LastActionTime
+							g.LastProcessedTime = timestamppb.New(mark)
+							g.UpdateFutureActionTimes(ctx, builder)
+							writeRow(t, file, catchupTweakables[0], flag, before, timestamppb.New(now),
+								&schedulerpb.InvokerState{BufferedStarts: result.BufferedStarts}, s.Info,
+								&schedulerpb.GeneratorState{LastProcessedTime: g.LastProcessedTime, FutureActionTimes: g.FutureActionTimes},
+								timestamppb.New(result.NextWakeupTime))
+						}
+					}
 				}
 			}
 		}

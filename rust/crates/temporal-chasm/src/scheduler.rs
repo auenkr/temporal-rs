@@ -49,6 +49,8 @@ pub struct Tweakables {
     pub max_buffer_size: i64,
     /// The default unless positive.
     pub max_actions_per_execution: i64,
+    /// `EnableGeneratorJitterFix`
+    pub generator_jitter_fix: bool,
 }
 
 impl Default for Tweakables {
@@ -58,6 +60,7 @@ impl Default for Tweakables {
             min_catchup_window: Duration::from_secs(10),
             max_buffer_size: 1000,
             max_actions_per_execution: 5,
+            generator_jitter_fix: true,
         }
     }
 }

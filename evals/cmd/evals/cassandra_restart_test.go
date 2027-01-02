@@ -13,6 +13,7 @@ import (
 
 	"github.com/gocql/gocql"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -38,6 +39,7 @@ type cassandraRestart struct {
 	ctx    context.Context
 	c      *restoreCluster
 	db     *gocql.Session
+	pg     *pgx.Conn // instead of db if PostgreSQL is the main store
 	health health.HealthClient
 	starts int
 }
@@ -47,6 +49,19 @@ func (r *cassandraRestart) heartbeats(consistency gocql.Consistency) (map[int]ti
 	attempt, cancel := context.WithTimeout(r.ctx, 2*time.Second)
 	defer cancel()
 	latest := map[int]time.Time{}
+	if r.pg != nil {
+		rows, err := r.pg.Query(attempt, `SELECT rpc_port,max(last_heartbeat) FROM cluster_membership GROUP BY rpc_port`)
+		if err != nil {
+			return nil, err
+		}
+		var port int
+		var at time.Time
+		_, err = pgx.ForEachRow(rows, []any{&port, &at}, func() error {
+			latest[port] = at
+			return nil
+		})
+		return latest, err
+	}
 	rows := r.db.Query(`SELECT rpc_port,last_heartbeat FROM cluster_membership WHERE membership_partition=0`).Consistency(consistency).WithContext(attempt).Iter()
 	var port int
 	var at time.Time

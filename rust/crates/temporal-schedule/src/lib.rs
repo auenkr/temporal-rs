@@ -9,7 +9,7 @@ mod zone;
 pub use calendar::{MAX_CALENDAR_YEAR, MIN_CALENDAR_YEAR};
 pub use spec::{
     COMPUTE_LIMIT_EXCEEDED, CompiledSpec, ComputeLimitExceeded, DEFAULT_WARN_ITERATIONS, NextTime,
-    SPEC_LIMIT_HIT, SpecBuilder, clean_spec, validate_structured_calendar,
+    SPEC_LIMIT_HIT, SpecBuilder, clean_spec, validate_structured_calendar, with_jitter,
 };
 pub use zone::Location;
 
