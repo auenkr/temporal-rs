@@ -300,38 +300,81 @@ async fn sql_replacement() {
     .unwrap();
 }
 
-/// Cold workflow task from the isolated server. The supervisor removes the
-/// local progress probe before relaying the actual completion to Frontend.
+/// The supervisor withholds activity delivery until this process has drained.
+/// No workflow task, token or command crosses the process boundary via files.
 #[tokio::test]
-#[ignore = "one process per server workflow task"]
-async fn server_task() {
-    let bytes = fs::read(env_var("DLQ_TASK")).unwrap();
-    let mut response = PollWorkflowTaskQueueResponse::decode(&bytes[..]).unwrap();
-    assert!(response.next_page_token.is_empty());
-    assert_eq!(response.history.as_ref().unwrap().events[0].event_id, 1);
-    assert!(response.queries.is_empty());
-    response.queries.insert(
-        "probe".into(),
-        WorkflowQuery {
-            query_type: PROGRESS_QUERY.into(),
-            ..Default::default()
-        },
-    );
-    let mut task = WorkflowTask {
-        response,
-        pages: Box::new(Offline),
+#[ignore = "isolated Actions workflow poller"]
+async fn server_poll() {
+    use temporal_proto::temporal::api::{
+        common::v1::WorkflowExecution,
+        enums::v1::WorkflowExecutionStatus,
+        workflowservice::v1::{DescribeWorkflowExecutionRequest, QueryWorkflowRequest},
     };
+    use temporal_rpc::client::{Connection, Options, Target};
+    use temporal_workflow::worker::{self, Frontend, WorkerConfig, WorkflowCache};
+    use tokio::time::{sleep, timeout, Duration as WallTime};
+
+    assert_eq!(env_var("GITHUB_ACTIONS"), "true");
+    assert!(env::var_os("DLQ_TASK").is_none());
+    let addr = env_var("DLQ_ADDR").parse::<std::net::SocketAddrV4>().unwrap();
+    assert_eq!(*addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(addr.port(), 0);
+    let ns = env_var("DLQ_NS");
+    assert!(ns.strip_prefix("temporaltest-").unwrap().parse::<u32>().unwrap() < 1_000_000);
+    let queue = env_var("DLQ_QUEUE");
+    let engine = env_var("DLQ_ENGINE");
+    let mode = env_var("DLQ_MODE");
+    let owner = env_var("DLQ_OWNER");
+    assert!(matches!(engine.as_str(), "postgres" | "mysql"));
+    assert!(matches!(mode.as_str(), "merge" | "purge"));
+    assert!(matches!(owner.as_str(), "sgr" | "srg"));
+    assert_eq!(queue, format!("evals-dlq-{engine}-{}-{mode}", &owner[1..]));
+    let execution = WorkflowExecution { workflow_id: env_var("DLQ_ID"), run_id: env_var("DLQ_RUN") };
+    assert_eq!(execution.workflow_id, queue);
+    uuid::Uuid::parse_str(&execution.run_id).unwrap();
+    let mut frontend = Frontend::new(Connection::new(Target::Host(addr.to_string()), Options::default()).unwrap());
+    let describe = DescribeWorkflowExecutionRequest {
+        namespace: ns.clone(),
+        execution: Some(execution.clone()),
+        ..Default::default()
+    };
+    let before = timeout(WallTime::from_secs(10), frontend.describe_workflow_execution(describe.clone())).await.unwrap().unwrap().into_inner();
+    let info = before.workflow_execution_info.unwrap();
+    assert_eq!(info.execution.as_ref(), Some(&execution));
+    assert_eq!(info.r#type.unwrap().name, WORKFLOW_TYPE);
+    assert_eq!(info.task_queue, queue);
+    let mut config = WorkerConfig::new(&ns, &queue, "dlq-rust");
+    config.cache = WorkflowCache::new(0);
+    config.workflow_pollers = 1;
+    config.concurrent_workflow_tasks = 1;
+    config.activity_pollers = 0;
     let mut reg = Registry::new();
     register_workflow(&mut reg);
-    let mut opts = temporal_workflow::WorkerOptions::default();
-    opts.namespace = env_var("DLQ_NS");
-    opts.identity = "dlq-rust".into();
-    opts.supports_sdk_metadata = true;
-    let mut run = Run::new(Arc::new(reg), Arc::new(opts));
-    let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
-        panic!("missing workflow completion")
+    assert_eq!(reg.activity_names().count(), 0);
+    let stop = CancellationToken::new();
+    let running = worker::run(frontend.clone(), config, Arc::new(reg), stop.clone());
+    tokio::pin!(running);
+    let observe = async {
+        loop {
+            let d = frontend.describe_workflow_execution(describe.clone()).await.unwrap().into_inner();
+            let status = d.workflow_execution_info.unwrap().status();
+            if status == WorkflowExecutionStatus::Completed || !d.pending_activities.is_empty() {break;}
+            assert_eq!(status, WorkflowExecutionStatus::Running);
+            sleep(WallTime::from_millis(25)).await;
+        }
+        let response = frontend.query_workflow(QueryWorkflowRequest {
+            namespace: ns,
+            execution: Some(execution),
+            query: Some(WorkflowQuery { query_type: PROGRESS_QUERY.into(), ..Default::default() }),
+            ..Default::default()
+        }).await.unwrap().into_inner();
+        value::from_json::<Progress>(value::first(response.query_result.as_ref())).unwrap()
     };
-    assert_eq!(reply.commands.len(), 1);
-    assert!(!reply.force_create_new_workflow_task);
-    fs::write(env_var("DLQ_REPLY"), reply.encode_to_vec()).unwrap();
+    let progress = tokio::select! {
+        ended = &mut running => panic!("poller stopped before query: {ended:?}"),
+        progress = timeout(WallTime::from_secs(30), observe) => progress.unwrap(),
+    };
+    stop.cancel();
+    timeout(WallTime::from_secs(15), running).await.unwrap().unwrap();
+    fs::write(env_var("DLQ_REPLY"), serde_json::to_vec(&progress).unwrap()).unwrap();
 }

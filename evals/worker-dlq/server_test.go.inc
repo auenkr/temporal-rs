@@ -73,11 +73,14 @@ func TestDLQServer(t *testing.T) {
 						} else {
 							name := "sql_child"
 							if workflow {
-								name = "server_task"
+								name = "server_poll"
 							}
 							cmd = exec.CommandContext(ctx, string(rust), "--ignored", "--exact", "dlq::tests::comparison::replacement::"+name)
 						}
-						cmd.Env = append(os.Environ(), "DLQ_TASK="+input, "DLQ_REPLY="+output, "DLQ_NS="+ns, "DLQ_QUEUE="+id, "DLQ_ID="+id, "DLQ_RUN="+rid, "DLQ_ADDR="+ts.GetFrontendHostPort(), "DLQ_MODE="+mode, "DLQ_OWNER=s"+order, "DLQ_ENGINE="+engine)
+						cmd.Env = append(os.Environ(), "DLQ_REPLY="+output, "DLQ_NS="+ns, "DLQ_QUEUE="+id, "DLQ_ID="+id, "DLQ_RUN="+rid, "DLQ_ADDR="+ts.GetFrontendHostPort(), "DLQ_MODE="+mode, "DLQ_OWNER=s"+order, "DLQ_ENGINE="+engine)
+						if !workflow {
+							cmd.Env = append(cmd.Env, "DLQ_TASK="+input)
+						}
 						cmd.Env = append(cmd.Env, extra...)
 						logs, err := cmd.CombinedOutput()
 						require.NoError(t, err, "%s", logs)
@@ -90,31 +93,7 @@ func TestDLQServer(t *testing.T) {
 					for step := 0; step <= len(activities); step++ {
 						kind := order[step%2]
 						var progress dlq.ProgressQueryResponse
-						if kind == 'g' {
-							require.NoError(t, json.Unmarshal(invoke(kind, true, nil), &progress))
-						} else {
-							task, err := svc.PollWorkflowTaskQueue(ctx, &ws.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: id}, Identity: "dlq-rust"})
-							require.NoError(t, err)
-							require.Equal(t, rid, task.GetWorkflowExecution().GetRunId())
-							require.Equal(t, int32(1), task.Attempt)
-							var reply ws.RespondWorkflowTaskCompletedRequest
-							require.NoError(t, proto.Unmarshal(invoke(kind, true, task), &reply))
-							require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(reply.QueryResults["probe"].GetAnswer(), &progress))
-							reply.QueryResults = nil
-							reply.ReturnNewWorkflowTask = false
-							// Run emits the activity preference. A workflow-only transport has
-							// no activity slots, just like worker/eager.rs with no reservation.
-							for _, command := range reply.Commands {
-								if schedule := command.GetScheduleActivityTaskCommandAttributes(); schedule != nil {
-									require.Equal(t, primitives.DLQActivityTQ, schedule.TaskQueue.Name)
-									schedule.RequestEagerExecution = false
-								}
-							}
-							accepted, err := svc.RespondWorkflowTaskCompleted(ctx, &reply)
-							require.NoError(t, err)
-							require.Empty(t, accepted.ActivityTasks)
-							require.Nil(t, accepted.WorkflowTask)
-						}
+						require.NoError(t, json.Unmarshal(invoke(kind, true, nil), &progress))
 						last, count := int64(0), int64(0)
 						if mode == "merge" && step >= 3 {
 							last, count = 2, 3
@@ -188,6 +167,10 @@ func TestDLQServer(t *testing.T) {
 					require.Len(t, expectedAttempts, len(activities))
 					var cold dlq.ProgressQueryResponse
 					require.NoError(t, json.Unmarshal(invoke('g', true, nil), &cold))
+					var rustCold dlq.ProgressQueryResponse
+					require.NoError(t, json.Unmarshal(invoke('r', true, nil), &rustCold))
+					require.Equal(t, cold, rustCold)
+					t.Logf("cold queries match last=%d count=%d", cold.LastProcessedMessageID, cold.NumberOfMessagesProcessed)
 					require.Equal(t, key, cold.DlqKey)
 					if mode == "merge" {
 						require.Equal(t, int64(4), cold.NumberOfMessagesProcessed)
