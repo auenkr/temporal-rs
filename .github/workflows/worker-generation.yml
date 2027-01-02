@@ -38,6 +38,7 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global/{isolation,migration}/generation.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
+          test ! -s "$RESULTS/format.patch"
       - name: Pinned Go SDK dispatch
         id: oracle
         working-directory: go
