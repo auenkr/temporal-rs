@@ -291,7 +291,9 @@ async fn workflow_attempts() {
                 assert_eq!(data["ActivityType"], name);
                 assert_eq!(
                     data["Attempt"],
-                    if (i == 0 && mode == "generate-retry") || (i == 1 && matches!(mode, "retry" | "exhausted")) {
+                    if (i == 0 && mode == "generate-retry")
+                        || (i == 1 && matches!(mode, "retry" | "exhausted"))
+                    {
                         2
                     } else {
                         1
