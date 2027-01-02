@@ -2,18 +2,20 @@ package scenarios
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
-	"go.temporal.io/sdk/worker"
-	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
@@ -85,9 +87,46 @@ type missingTarget struct {
 	recorded      *schedulespb.BufferedStart
 }
 
-func holdWorkflow(ctx workflow.Context, input string) (string, error) {
-	workflow.GetSignalChannel(ctx, finishSignal).Receive(ctx, nil)
-	return "finished:" + input, nil
+// finish closes one run through its first workflow task. Rust cannot signal a
+// workflow with a completion callback. Other runs in the queue are left open.
+func (t *missingTarget) finish(ctx context.Context, queue, workflowID, run string) error {
+	result, err := converter.GetDefaultDataConverter().ToPayloads("finished:" + workflowID)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	api := t.env.Client.WorkflowService()
+	for {
+		task, err := api.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: t.env.Namespace, Identity: "missing-target",
+			TaskQueue: &taskqueuepb.TaskQueue{Name: queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		})
+		if err != nil {
+			return fmt.Errorf("%s: poll %s for %s: %w", t.kind, queue, run, err)
+		}
+		if len(task.GetTaskToken()) == 0 {
+			continue
+		}
+		found := task.GetWorkflowExecution().GetRunId() == run
+		var commands []*commandpb.Command
+		if found {
+			commands = []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{Result: result},
+				},
+			}}
+		}
+		if _, err := api.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: t.env.Namespace, Identity: "missing-target", TaskToken: task.TaskToken, Commands: commands,
+		}); err != nil {
+			return fmt.Errorf("%s: complete %s: %w", t.kind, task.GetWorkflowExecution(), err)
+		}
+		if found {
+			return nil
+		}
+	}
 }
 
 func (t *missingTarget) want(owner string) string {
@@ -125,6 +164,9 @@ func (t *missingTarget) seed(ctx context.Context, c schedulerpb.SchedulerService
 	s.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
 	action := s.Action.GetStartWorkflow()
 	action.WorkflowType.Name = "completeWorkflow"
+	// Each leader has its own queue, so one of them can be closed at a time.
+	queue := action.TaskQueue.Name
+	action.TaskQueue.Name = "leader-" + t.id
 	input, err := converter.GetDefaultDataConverter().ToPayloads(t.id)
 	if err != nil {
 		return err
@@ -135,14 +177,33 @@ func (t *missingTarget) seed(ctx context.Context, c schedulerpb.SchedulerService
 	if _, err := c.CreateFromMigrationState(ctx, req); err != nil {
 		return err
 	}
-	return eventually(ctx, 30*time.Second, func() error {
+	if err := eventually(ctx, 30*time.Second, func() error {
 		leader, start, _, err := t.load(ctx)
 		if err != nil || leader.GetRunId() == "" || start.GetAttempt() != -1 {
 			return fmt.Errorf("waiting for the leader: %v %v %v", leader, start, err)
 		}
-		t.leader = leader
+		t.leader, t.start = leader, start
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	_, root, err := schedulerRoot(ctx, t.ns, t.id, true)
+	if err != nil {
+		return err
+	}
+	replacement := proto.Clone(root.Schedule).(*schedulepb.Schedule)
+	replacement.Action.GetStartWorkflow().TaskQueue.Name = queue
+	if _, err := c.UpdateSchedule(ctx, &schedulerpb.UpdateScheduleRequest{NamespaceId: t.ns, FrontendRequest: &workflowservice.UpdateScheduleRequest{
+		Namespace: t.env.Namespace, ScheduleId: t.id, RequestId: uuid.NewString(), Schedule: replacement,
+		ConflictToken: binary.LittleEndian.AppendUint64(nil, uint64(root.ConflictToken)),
+	}}); err != nil {
+		return err
+	}
+	leader, start, _, err := t.load(ctx)
+	if err != nil || !proto.Equal(leader, t.leader) || !proto.Equal(start, t.start) {
+		return fmt.Errorf("update changed the starts: %v %v %v", leader, start, err)
+	}
+	return nil
 }
 
 func (t *missingTarget) load(ctx context.Context) (leader, start *schedulespb.BufferedStart, actions int64, err error) {
@@ -178,12 +239,7 @@ func (t *missingTarget) current(ctx context.Context) (string, error) {
 
 // ready closes the leader, which makes the waiting start sendable.
 func (t *missingTarget) ready(ctx context.Context) error {
-	if err := eventually(ctx, 30*time.Second, func() error {
-		return t.env.Client.SignalWorkflow(ctx, t.leader.WorkflowId, t.leader.RunId, finishSignal, nil)
-	}); err != nil {
-		return fmt.Errorf("%s: %w", t.kind, err)
-	}
-	return nil
+	return t.finish(ctx, "leader-"+t.id, t.leader.WorkflowId, t.leader.RunId)
 }
 
 // readyBlocked also waits until the owner has refused to send the start.
@@ -334,12 +390,13 @@ func (t *missingTarget) forceDelete(ctx context.Context) error {
 	return schedulerTargetCount(ctx, t.ns, t.id, 1)
 }
 
-// expire closes the target under a short retention and waits for its deletion.
+// expire closes the target under a short retention. The run has to outlive this
+// owner, because Go would send the start again as soon as it is gone.
 func (t *missingTarget) expire(ctx context.Context, retention *durationpb.Duration) error {
-	if err := setRetention(ctx, t.env, durationpb.New(5*time.Second)); err != nil {
+	if err := setRetention(ctx, t.env, durationpb.New(45*time.Second)); err != nil {
 		return err
 	}
-	if err := t.env.Client.SignalWorkflow(ctx, t.start.WorkflowId, t.first, finishSignal, nil); err != nil {
+	if err := t.finish(ctx, "sentinel-test", t.start.WorkflowId, t.first); err != nil {
 		return err
 	}
 	if err := eventually(ctx, 45*time.Second, func() error {
@@ -408,7 +465,7 @@ func checkMissingTargets(ctx context.Context, env *Env, original string, run fun
 		cl.SchedulerPermit = true
 	}
 	first := true
-	// phase runs one owner with at most one fault, and its own target worker.
+	// phase runs one owner with at most one fault.
 	phase := func(name, owner string, fault *bool, check func(schedulerpb.SchedulerServiceClient) error) error {
 		if fault != nil {
 			*fault = true
@@ -429,12 +486,6 @@ func checkMissingTargets(ctx context.Context, env *Env, original string, run fun
 			}); err != nil {
 				return err
 			}
-			w := worker.New(env.Client, "sentinel-test", worker.Options{})
-			w.RegisterWorkflowWithOptions(holdWorkflow, workflow.RegisterOptions{Name: "completeWorkflow"})
-			if err := w.Start(); err != nil {
-				return err
-			}
-			defer w.Stop()
 			return check(c)
 		}); err != nil {
 			return fmt.Errorf("%s (%s): %w", name, owner, err)
@@ -467,7 +518,18 @@ func checkMissingTargets(ctx context.Context, env *Env, original string, run fun
 		return err
 	}
 	if err := phase("lose", original, &cl.DropSchedulerReply, func(schedulerpb.SchedulerServiceClient) error {
-		lost := []string{"lost", "deleted", "reuse", "expired"}
+		// Its target is the first one in the queue for a Rust owner.
+		expired := targets["expired"]
+		if err := expired.ready(ctx); err != nil {
+			return err
+		}
+		if err := expired.dropped(ctx); err != nil {
+			return err
+		}
+		if err := expired.expire(ctx, retention); err != nil {
+			return err
+		}
+		lost := []string{"lost", "deleted", "reuse"}
 		if err := each(ready, lost...); err != nil {
 			return err
 		}
@@ -491,13 +553,10 @@ func checkMissingTargets(ctx context.Context, env *Env, original string, run fun
 		if err := targets["reuse"].occupy(ctx); err != nil {
 			return err
 		}
-		if err := each(func(t *missingTarget) error { return t.expire(ctx, retention) }, "expired"); err != nil {
-			return err
-		}
 		if err := each(blocked, "blocked", "issued"); err != nil {
 			return err
 		}
-		return eventually(ctx, 90*time.Second, func() error {
+		return eventually(ctx, 2*time.Minute, func() error {
 			return each(func(t *missingTarget) error {
 				t.state = startPending
 				return t.check(ctx, startPending)
