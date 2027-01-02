@@ -1640,3 +1640,49 @@ The fixture covers heartbeat-backed application failure backoff and a
 command-free flush followed by cancellation. It does not establish retry
 timeout, missing heartbeat, mixed signal/command flush, overlapping owner
 or general task queue behavior.
+
+## Retry without heartbeats, start-to-close timeout and commands during flush
+
+Use both n64wavedlshapeworkp options with the same sequential 2→4 loopback
+handoffs and Go pin `6f1263af4e13f70502187053004d4680d582e043`.
+The [Go control](https://github.com/auenkr/temporal-rs/actions/runs/53258425033)
+passed at `9f12ec4bc7284ac466bd027679ee6e33303ddbda`. The
+[mixed baseline](https://github.com/auenkr/temporal-rs/actions/runs/53258422212)
+at that commit stalled at 15/25 with wire and durable LOW at 3148567.
+Rust expected an activity start at event 25, the timer command. That
+failure masked the individual retry cases in the baseline. The
+[changed mixed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53258634354)
+passed at `f71f45c639630e5754dd5163f28ebea050316d99` including all four
+focused delayed_cancel_ tests.
+
+Probes 11/73 completed the running workflow task with a timer and activity
+command before flushing two starts and two completions. Check command links
+and pending rows separately from the outstanding schedules eligible for
+buffered results. Both lanes saw 35 events, four pending activities and two
+pending timers. Probes 12/74 failed without a heartbeat. Probes 13/75 let
+the first attempt time out and waited for Describe to show attempt two
+with a start-to-close failure. Each retry variant yielded 27 events.
+
+In pinned Go, respondactivitytaskfailed/api.go records completion before
+RetryActivity reads its clock. timer_queue_active_task_executor.go calls
+RetryActivity directly. On first-attempt timeout there is no completion
+timestamp. Bound the decision time (scheduled retry minus policy delay)
+between completion and workflow close for application failures, or between
+original schedule plus start-to-close and close for this timeout. Require a
+retry after close within the activity expiration, worker identity, cleared
+start state and consistent heartbeat fields. A late receiver can see an
+already elapsed deadline. Compare the entire pending protobuf to preserve it.
+
+Both lanes saw 6/6, 12/12 and 18/18 with wire and durable LOW at the held
+task (Go 3148575, Rust 3148571). At 57/57 the ceiling was 4194336, wire
+4194336 Go and 4194329 Rust, durable 4194305 on both. Peak failed reads
+were 13 and 8. Both reached 87/87 with durable next 4194391 then 4194395
+after reconnect. Duplicate delivery preserved ownership, SQL row versions,
+exact ordered histories and pending maps. No activity transfer, activity
+timeout, retry timer or user timer was inserted for these closed probes.
+The separate 11/5/5 retry chain passed replay, reuse and drain.
+
+These cases cover standalone forced LOW delayed canceled roots. Timeout
+support is limited to start-to-close on attempt one. Heartbeat timeouts,
+later timeouts, mixed signal flushes, newly started command activities,
+other command kinds and concurrent owners remain outside the comparison.
