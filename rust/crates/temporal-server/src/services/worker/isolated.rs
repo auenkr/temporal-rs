@@ -1,4 +1,5 @@
-//! The standard binary only accepts the isolated per-namespace evaluation profile.
+//! The standard binary accepts mutually exclusive isolated Worker profiles.
+mod parent;
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
@@ -47,6 +48,9 @@ fn scopes(env: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
 }
 
 pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
+    if parent::selected(&env) {
+        return parent::scope(env).is_some();
+    }
     scopes(env).is_some()
 }
 
@@ -60,11 +64,7 @@ fn allowed(key: &str, value: &str) -> bool {
 }
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
-    let names = scopes(|key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()))
-        .ok_or("expected distinct isolated evals-UUID namespaces and one selector")?;
-    if std::env::vars_os().any(|(k, v)| !allowed(&k.to_string_lossy(), &v.to_string_lossy())) {
-        return Err("expected only an isolated evals-UUID batch Worker scope".into());
-    }
+    let env = |key: &str| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
     let stores = &shared.config.persistence;
     let local = shared
         .host
@@ -79,6 +79,14 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             .is_some_and(scanner_target::isolated_endpoint)
     {
         return Err("isolated Worker requires loopback membership and SQL".into());
+    }
+    if parent::selected(env) {
+        return parent::build(shared, env).await;
+    }
+    let names =
+        scopes(env).ok_or("expected distinct isolated evals-UUID namespaces and one selector")?;
+    if std::env::vars_os().any(|(k, v)| !allowed(&k.to_string_lossy(), &v.to_string_lossy())) {
+        return Err("expected only an isolated evals-UUID batch Worker scope".into());
     }
     let limiter = batch_limiter(shared)?;
     let mut runtimes = BTreeMap::new();

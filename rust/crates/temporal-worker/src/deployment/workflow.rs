@@ -11,6 +11,8 @@ pub use controller::{
     register_test_controller_resize, register_test_controller_timers,
 };
 mod creation;
+#[cfg(any(test, feature = "legacy-ramp-eval"))]
+pub mod legacy_ramp;
 mod parent;
 mod provision;
 pub use provision::register_test_provisioning;
