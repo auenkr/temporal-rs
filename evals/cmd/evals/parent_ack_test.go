@@ -95,7 +95,7 @@ func (g *parentGate) receipt(run string, events []*history.HistoryEvent) int64 {
 			continue
 		}
 		var batch pcp.Request
-		if found != 0 || x.SignalName != "ParentClosePolicyProcessorChannelName" || len(x.GetInput().GetPayloads()) != 1 || converter.GetDefaultDataConverter().FromPayloads(x.Input, &batch) != nil || !g.matches(batch) {
+		if found != 0 || g.requestID=="" || x.RequestId!=g.requestID || x.SignalName != "ParentClosePolicyProcessorChannelName" || len(x.GetInput().GetPayloads()) != 1 || converter.GetDefaultDataConverter().FromPayloads(x.Input, &batch) != nil || !g.matches(batch) {
 			return 0
 		}
 		found = e.EventId
@@ -108,7 +108,7 @@ func (g *recoveryGate) receiptEvent(t *testing.T) int64 {
 	return event
 }
 func (g *recoveryGate) afterCommit(t *testing.T, ctx context.Context, cli client.Client, proc *common.WorkflowExecution, ns, id string) {
-	g.waitState(t, "phase='issued' AND issued=1 AND claims=1")
+	g.waitState(t, "phase='issued' AND issued=1 AND claims=1 AND replays=1")
 	g.checkpoint(t, "issued-without-ack")
 	g.replaceController(t)
 	// A new denied gate request proves History retried this transfer.
@@ -117,7 +117,8 @@ func (g *recoveryGate) afterCommit(t *testing.T, ctx context.Context, cli client
 	verifyAckNamespace(t, ctx, cli, ns, id)
 	var expected parentGate
 	var raw []byte
-	require.NoError(t, g.db.QueryRow(`SELECT parent_id,run_id,expected FROM eval_parent_handoff WHERE handoff=$1 AND epoch=4`, g.decision.handoff).Scan(&expected.parent, &expected.run, &raw))
+	require.NoError(t, g.db.QueryRow(`SELECT parent_id,run_id,expected FROM eval_parent_handoff WHERE handoff=$1 AND epoch=5 AND replays=1`, g.decision.handoff).Scan(&expected.parent, &expected.run, &raw))
+	expected.requestID=g.decision.handoff
 	require.NoError(t, json.Unmarshal(raw, &expected.expected))
 	require.Equal(t, routeID, proc.WorkflowId)
 	for _, child := range expected.expected {
@@ -138,6 +139,9 @@ func (g *recoveryGate) afterCommit(t *testing.T, ctx context.Context, cli client
 	require.Zero(t, expected.receipt(proc.RunId, nil))
 	require.Zero(t, expected.receipt(uuid.NewString(), h.Events))
 	wrong := expected
+	wrong.requestID=uuid.NewString()
+	require.Zero(t,wrong.receipt(proc.RunId,h.Events))
+	wrong=expected
 	wrong.run = uuid.NewString()
 	require.Zero(t, wrong.receipt(proc.RunId, h.Events))
 	duplicate := proto.Clone(h.Events[1]).(*history.HistoryEvent)
@@ -147,6 +151,7 @@ func (g *recoveryGate) afterCommit(t *testing.T, ctx context.Context, cli client
 	t.Log("TRACE issued claim held on missing wrong-run mismatched-parent and duplicate evidence")
 	event := expected.receipt(proc.RunId, h.Events)
 	require.EqualValues(t, 2, event)
+	require.False(t,g.retry(ctx,g.decision,uuid.NewString(),os.Getenv("PARENT_REPLAY_PROOF")))
 	g.change(t, `UPDATE eval_parent_handoff SET phase='receipted',receipt_run=$1,receipt_event=$2 WHERE epoch=$3 AND handoff=$4 AND phase='uncertain' AND claims=1 AND issued=1 AND receipt_run=''`, proc.RunId, event, g.decision.epoch, g.decision.handoff)
 	g.waitState(t, "phase='receipted' AND acknowledgements>0 AND issued=1 AND claims=1")
 	t.Log("TRACE exact committed signal acknowledged without resending")

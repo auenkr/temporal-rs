@@ -71,6 +71,7 @@ func TestParentSequential(t *testing.T) {
 	settings := "worker.perNamespaceWorkerCount:\n  - value: 1\nsystem.enableParentClosePolicyWorker:\n  - value: true\nsystem.enableActivityEagerExecution:\n  - value: false\n"
 	routing := os.Getenv("EVALS_SCENARIO") == "parent_routing"
 	if routing {
+		settings += "history.enableSignalWithStartRequestIdDeduplication:\n  - value: true\n"
 		settings += "history.parentClosePolicyThreshold:\n  - value: 1\nhistory.numParentClosePolicySystemWorkflows:\n  - value: 1\n"
 	}
 	require.NoError(t, os.WriteFile(cfg, []byte(settings), 0600))
@@ -253,6 +254,7 @@ func TestParentSequential(t *testing.T) {
 		require.True(t, gate.grant(t, current))
 		require.False(t, gate.grant(t, current))
 		gate.beforeSend(t, ctx, cli, func() string { return probe(recovered) }, ns, id)
+		gate.retryMissing(t,ctx,cli,func()string{return probe(recovered)},ns,id)
 		require.Eventually(t, func() bool {
 			d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
 			if e != nil {
@@ -295,6 +297,7 @@ func TestParentSequential(t *testing.T) {
 		require.Len(t, after, 12)
 		require.Equal(t, gate.receiptEvent(t), after[1].EventId)
 		require.NotNil(t, after[1].GetWorkflowExecutionSignaledEventAttributes())
+		gate.checkDuplicate(t,ctx,cli,ns,proc,after)
 	}
 	for _, e := range after {
 		t.Logf("TRACE processor %s", e.EventType)

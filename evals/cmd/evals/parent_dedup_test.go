@@ -2,6 +2,8 @@ package main
 
 import (
  "context"
+ "encoding/hex"
+ "errors"
  "os"
  "path/filepath"
  "strings"
@@ -14,6 +16,7 @@ import (
  common "go.temporal.io/api/common/v1"
  enums "go.temporal.io/api/enums/v1"
  history "go.temporal.io/api/history/v1"
+ "go.temporal.io/api/serviceerror"
  tq "go.temporal.io/api/taskqueue/v1"
  ws "go.temporal.io/api/workflowservice/v1"
  "go.temporal.io/sdk/client"
@@ -38,6 +41,7 @@ func TestParentRequestReplay(t *testing.T){
  ns:="evals-parent-"+uuid.NewString()
  cli,e:=client.DialContext(ctx,client.Options{HostPort:cluster.FrontendAddress,Namespace:ns});require.NoError(t,e);defer cli.Close()
  api:=cli.WorkflowService();_,e=api.RegisterNamespace(ctx,&ws.RegisterNamespaceRequest{Namespace:ns,WorkflowExecutionRetentionPeriod:durationpb.New(24*time.Hour)});require.NoError(t,e)
+ require.Eventually(t,func()bool{d,e:=api.DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns});return e==nil && !d.IsGlobalNamespace && d.NamespaceInfo.Id!=""},30*time.Second,250*time.Millisecond)
  type sample struct{ request *ws.SignalWithStartWorkflowExecutionRequest; run string; before *history.History; started bool }
  var cases []sample
  read:=func(id string)*history.History{h,e:=fullLocalHistory(ctx,api,ns,&common.WorkflowExecution{WorkflowId:id});require.NoError(t,e);return h}
@@ -60,6 +64,8 @@ func TestParentRequestReplay(t *testing.T){
  replay("before")
  before:=c.PIDs();_,e=verifyBinary(before["history"],bins[first]);require.NoError(t,e)
  require.NoError(t,c.SwapHistory(ctx,second));after:=c.PIDs();require.NotEqual(t,before["history"],after["history"]);require.Equal(t,before["frontend"],after["frontend"]);require.Equal(t,before["matching"],after["matching"])
+ _,e=verifyBinary(after["history"],bins[second]);require.NoError(t,e)
+ t.Logf("History replacement %s -> %s pids %v -> %v",first,second,before,after)
  replay("after")
  // A new current run is a hard boundary. Do not replay a prior ID into it.
  old:=cases[2];other:=proto.Clone(old.request).(*ws.SignalWithStartWorkflowExecutionRequest);other.RequestId=uuid.NewString()
@@ -68,3 +74,56 @@ func TestParentRequestReplay(t *testing.T){
 }
 
 func sameParentSlot(expected,current string)bool{return expected==current && (current=="" || uuid.Validate(current)==nil)}
+
+// The preceding Actions step exports this revision only after all four
+// unmodified History combinations pass with identical traces.
+func replayVerified(revision string) bool {
+ _,e:=hex.DecodeString(revision)
+ return e==nil && len(revision)==40 && revision==os.Getenv("GITHUB_SHA") && os.Getenv("GITHUB_ACTIONS")=="true"
+}
+func (g *recoveryGate) retry(ctx context.Context,d routeDecision,fresh,revision string)bool{
+ if !replayVerified(revision)||uuid.Validate(fresh)!=nil || fresh==d.proof{return false}
+ return updateOne(ctx,g.db,`UPDATE eval_parent_handoff SET phase='retrying',proof=$4,revision=$5 WHERE epoch=$1 AND handoff=$2 AND next_pid=$3 AND claims=1 AND issued=1 AND replays=0 AND phase='uncertain' AND proof='' AND receipt_run='' AND revision='' AND denied>0`,d.epoch,d.handoff,d.pid,fresh,revision)
+}
+func(g *recoveryGate) retryMissing(t *testing.T,ctx context.Context,cli client.Client,probe func()string,ns,id string){
+ g.waitState(t,"phase='issued' AND issued=1 AND replays=0 AND denied>0")
+ g.checkpoint(t,"issued-before-send")
+ old:=g.decision
+ g.replaceController(t)
+ g.waitState(t,"phase='uncertain' AND denied>0 AND issued=1 AND replays=0")
+ verifyAckNamespace(t,ctx,cli,ns,id)
+ fresh:=probe()
+ require.NotEqual(t,old.proof,fresh)
+ revision:=os.Getenv("PARENT_REPLAY_PROOF")
+ require.True(t,replayVerified(revision))
+ require.False(t,g.resume(ctx,g.decision,fresh))
+ require.False(t,g.retry(ctx,old,fresh,revision))
+ require.False(t,g.retry(ctx,g.decision,fresh,""))
+ require.False(t,g.retry(ctx,g.decision,g.decision.proof,revision))
+ // The slot started empty and has exactly one synthetic producer. Even a
+ // closed current execution is ambiguous here and must go to reconciliation.
+ d,e:=cli.DescribeWorkflowExecution(ctx,routeID,"")
+ var missing *serviceerror.NotFound
+ require.True(t,errors.As(e,&missing) && d==nil,"expected absent processor, got %v %v",d,e)
+ require.True(t,g.retry(ctx,g.decision,fresh,revision))
+ require.False(t,g.retry(ctx,g.decision,fresh,revision))
+ g.decision.proof=fresh
+ t.Log("TRACE issued permit recovered once with durable request ID after absent processor and fresh canary")
+}
+
+// An independent duplicate probe after the Worker has stopped. Keep the
+// precise payload from the recorded delivery and check the current execution.
+func(g *recoveryGate) checkDuplicate(t *testing.T,ctx context.Context,cli client.Client,ns string,proc *common.WorkflowExecution,events []*history.HistoryEvent){
+ d,e:=cli.DescribeWorkflowExecution(ctx,routeID,"");require.NoError(t,e)
+ require.True(t,sameParentSlot(proc.RunId,d.WorkflowExecutionInfo.Execution.RunId))
+ require.Equal(t,enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,d.WorkflowExecutionInfo.Status)
+ start:=events[0].GetWorkflowExecutionStartedEventAttributes()
+ x:=events[1].GetWorkflowExecutionSignaledEventAttributes()
+ require.Equal(t,g.decision.handoff,x.RequestId)
+ api:=cli.WorkflowService()
+ out,e:=api.SignalWithStartWorkflowExecution(ctx,&ws.SignalWithStartWorkflowExecutionRequest{Namespace:ns,WorkflowId:routeID,RequestId:x.RequestId,WorkflowType:start.WorkflowType,TaskQueue:start.TaskQueue,Input:start.Input,WorkflowTaskTimeout:start.WorkflowTaskTimeout,WorkflowIdReusePolicy:enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,SignalName:x.SignalName,SignalInput:x.Input,Identity:"history-service"})
+ require.NoError(t,e);require.True(t,out.Started);require.Equal(t,proc.RunId,out.RunId)
+ current,e:=fullLocalHistory(ctx,api,ns,&common.WorkflowExecution{WorkflowId:routeID});require.NoError(t,e)
+ require.True(t,proto.Equal(&history.History{Events:events},current))
+ t.Log("TRACE completed processor duplicate returned original run with unchanged history")
+}

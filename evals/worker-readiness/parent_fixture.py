@@ -55,10 +55,17 @@ if os.getenv('EVALS_SCENARIO') == 'parent_routing':
         "net/http"
         "os"
         "strings"
+        "github.com/google/uuid"
+        commonpb "go.temporal.io/api/common/v1"
+        taskqueuepb "go.temporal.io/api/taskqueue/v1"
+        ws "go.temporal.io/api/workflowservice/v1"
+        "go.temporal.io/sdk/converter"
+        "google.golang.org/protobuf/types/known/durationpb"
         "go.temporal.io/api/serviceerror"''')
     replace(client, 'signalCtx, cancel := context.WithTimeout(ctx, signalTimeout)', '''
     endpoint := os.Getenv("PARENT_GATE")
-    if !strings.HasPrefix(endpoint,"http://127.0.0.1:") || len(request.Executions)==0 {
+    var requestID string
+    if !strings.HasPrefix(endpoint,"http://127.0.0.1:") || len(request.Executions)==0 || c.numWorkflows!=1 {
         return serviceerror.NewUnavailable("missing isolated parent gate")
     }
     payload, err := json.Marshal(request)
@@ -71,7 +78,19 @@ if os.getenv('EVALS_SCENARIO') == 'parent_routing':
         if err != nil { return serviceerror.NewUnavailable("parent gate offline") }
         response.Body.Close()
         if response.StatusCode==http.StatusAlreadyReported { return nil }
-        if response.StatusCode==http.StatusNoContent { break }
+        if response.StatusCode==http.StatusNoContent {
+            requestID=response.Header.Get("X-Parent-Request-Id")
+            id,e:=uuid.Parse(requestID)
+            if e!=nil || id==uuid.Nil || id.String()!=requestID {return serviceerror.NewUnavailable("invalid parent request ID")}
+            switch response.Header.Get("X-Parent-Attempt") {
+            case "1":
+                fmt.Println("synthetic issued parent permit lost before send")
+                return serviceerror.NewUnavailable("permit lost")
+            case "2":
+            default: return serviceerror.NewUnavailable("invalid parent attempt")
+            }
+            break
+        }
         select {
         case <-ctx.Done():return serviceerror.NewUnavailable("parent handoff pending")
         case <-time.After(100*time.Millisecond):
@@ -81,9 +100,16 @@ if os.getenv('EVALS_SCENARIO') == 'parent_routing':
     defer sdkClient.Close()
     signalCtx, cancel := context.WithTimeout(ctx, signalTimeout)''')
     replace(client, '''sdkClient := c.sdkClientFactory.GetSystemClient()
-	_, err := sdkClient.SignalWithStartWorkflow''', '''_, err = sdkClient.SignalWithStartWorkflow''')
-    replace(client, '''processorWFTypeName, nil)
-	return err''', '''processorWFTypeName, nil)
+	_, err := sdkClient.SignalWithStartWorkflow(signalCtx, workflowID, processorChannelName, request, workflowOptions, processorWFTypeName, nil)
+	return err''', '''dc:=converter.GetDefaultDataConverter()
+    input,err:=dc.ToPayloads(nil); if err!=nil{return err}
+    signal,err:=dc.ToPayloads(request); if err!=nil{return err}
+    _,err=sdkClient.WorkflowService().SignalWithStartWorkflowExecution(signalCtx,&ws.SignalWithStartWorkflowExecutionRequest{
+        Namespace:request.Executions[0].Namespace,WorkflowId:workflowID,RequestId:requestID,
+        WorkflowType:&commonpb.WorkflowType{Name:processorWFTypeName},TaskQueue:&taskqueuepb.TaskQueue{Name:workflowOptions.TaskQueue},
+        WorkflowTaskTimeout:durationpb.New(workflowOptions.WorkflowTaskTimeout),WorkflowIdReusePolicy:workflowOptions.WorkflowIDReusePolicy,
+        Input:input,SignalName:processorChannelName,SignalInput:signal,Identity:"history-service",
+    })
     if err == nil && os.Getenv("PARENT_DROP_ACK")=="1" {
         fmt.Println("synthetic lost parent signal acknowledgement")
         return serviceerror.NewUnavailable("synthetic lost parent signal acknowledgement")

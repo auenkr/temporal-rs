@@ -90,7 +90,7 @@ func TestParentController(t *testing.T) {
 				return
 			}
 		}
-		g.exited = phase == "authorized" || phase == "resuming"
+		g.exited = phase == "authorized" || phase == "resuming" || phase == "retrying"
 		if g.exclusive() {
 			// The first controller dies after claim commit, before a send permit
 			// can leave the process. Only the new epoch can resume this claim.
@@ -98,7 +98,15 @@ func TestParentController(t *testing.T) {
 				<-ctx.Done()
 				return
 			}
-			if phase == "resuming" && updateOne(ctx, db, `UPDATE eval_parent_handoff SET phase='issued',issued=1 WHERE epoch=$1 AND handoff=$2 AND phase='resuming' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=0`, epoch, handoff, g.next) {
+			if phase == "resuming" && updateOne(ctx, db, `UPDATE eval_parent_handoff SET phase='issued',issued=1,denied=0 WHERE epoch=$1 AND handoff=$2 AND phase='resuming' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=0`, epoch, handoff, g.next) {
+				w.Header().Set("X-Parent-Request-Id",handoff)
+				w.Header().Set("X-Parent-Attempt","1")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if phase=="retrying" && replayVerified(os.Getenv("PARENT_REPLAY_PROOF")) && updateOne(ctx,db,`UPDATE eval_parent_handoff SET phase='issued',replays=1 WHERE epoch=$1 AND handoff=$2 AND phase='retrying' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=1 AND replays=0 AND receipt_run='' AND revision=$4`,epoch,handoff,g.next,os.Getenv("GITHUB_SHA")) {
+				w.Header().Set("X-Parent-Request-Id",handoff)
+				w.Header().Set("X-Parent-Attempt","2")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -117,6 +125,7 @@ func (g *recoveryGate) listen(t *testing.T) string {
  previous_pid int NOT NULL DEFAULT 0,next_pid int NOT NULL DEFAULT 0,phase text NOT NULL DEFAULT 'uncertain',
  proof text NOT NULL DEFAULT '',denied int NOT NULL DEFAULT 0,claims int NOT NULL DEFAULT 0 CHECK(claims BETWEEN 0 AND 1),
  issued int NOT NULL DEFAULT 0 CHECK(issued BETWEEN 0 AND claims), receipt_run text NOT NULL DEFAULT '',
+ replays int NOT NULL DEFAULT 0 CHECK(replays BETWEEN 0 AND issued), revision text NOT NULL DEFAULT '',
  receipt_event bigint NOT NULL DEFAULT 0, acknowledgements int NOT NULL DEFAULT 0)`)
 	require.NoError(t, err)
 	_, err = g.db.Exec(`INSERT INTO eval_parent_handoff(singleton) VALUES(true)`)
@@ -224,7 +233,7 @@ func (g *recoveryGate) blocked(t *testing.T, ctx context.Context, cli client.Cli
 	t.Logf("TRACE history held %s", phase)
 }
 func (g *recoveryGate) finish(t *testing.T) {
-	g.change(t, `UPDATE eval_parent_handoff SET phase='closed' WHERE phase='receipted' AND claims=1 AND issued=1 AND epoch=4 AND acknowledgements>0`)
+	g.change(t, `UPDATE eval_parent_handoff SET phase='closed' WHERE phase='receipted' AND claims=1 AND issued=1 AND replays=1 AND epoch=5 AND acknowledgements>0`)
 	var raw string
 	require.NoError(t, g.db.QueryRow(`SELECT row_to_json(h)::text FROM eval_parent_handoff h`).Scan(&raw))
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "handoff.json"), []byte(raw), 0600))

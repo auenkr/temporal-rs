@@ -110,6 +110,7 @@ jobs:
             ../bin/hosts.test -test.v -test.timeout=6m -test.run '^TestParentSequential$' 2>&1 | tee "$RESULTS/live.log"
             grep -F -- '--- PASS: TestParentSequential' "$RESULTS/live.log"
             if [[ "$EVALS_SCENARIO" == parent_routing ]]; then
+              test "$(grep -hxF 'synthetic issued parent permit lost before send' "$RESULTS"/*-history-*.log | wc -l)" = 1
               test "$(grep -hxF 'synthetic lost parent signal acknowledgement' "$RESULTS"/*-history-*.log | wc -l)" = 1
             fi
             sed -n 's/^.*TRACE /TRACE /p' "$RESULTS/live.log" > "$RESULTS/trace"

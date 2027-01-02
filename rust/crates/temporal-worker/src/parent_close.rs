@@ -109,14 +109,20 @@ async fn send(
         executions: Some(executions),
     };
     let namespace = temporal_common::primitives::SYSTEM_LOCAL_NAMESPACE.to_owned();
+    let request_id = Uuid::new_v4().to_string();
     #[cfg(feature = "eval-parent-routing")]
-    let namespace = if remote_from.is_none() {
+    let (namespace, request_id) = if remote_from.is_none() {
         match routing::authorize(&batch, count).await? {
-            routing::Decision::Send(name) => name,
+            routing::Decision::Send(name, id) => {
+                if !keys::ENABLE_SIGNAL_WITH_START_REQUEST_ID_DEDUPLICATION.get(config).value(&name) {
+                    return Err(ServiceError::unavailable("parent signal deduplication disabled"));
+                }
+                (name, id)
+            },
             routing::Decision::Committed => return Ok(()),
         }
     } else {
-        namespace
+        (namespace, request_id)
     };
     let request = public::SignalWithStartWorkflowExecutionRequest {
         namespace,
@@ -138,7 +144,7 @@ async fn send(
             || "history-service".to_owned(),
             |cluster| format!("{cluster}-worker-service"),
         ),
-        request_id: Uuid::new_v4().to_string(),
+        request_id,
         signal_name: SIGNAL.into(),
         signal_input: Some(value::single(value::json(&batch))),
         ..Default::default()
