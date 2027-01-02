@@ -382,8 +382,14 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
             ));
             if let Some(mode) = sql {
                 assert_eq!(progress.dlq_key, scope_key);
-                assert_eq!(progress.last_processed_message_id, if two_pages {3} else {2});
-                if let Some(j)=journal { j.finish(&progress,true); return timings; }
+                assert_eq!(
+                    progress.last_processed_message_id,
+                    if two_pages { 3 } else { 2 }
+                );
+                if let Some(j) = journal {
+                    j.finish(&progress, true);
+                    return timings;
+                }
                 timings.push(format!(
                     "{mode} last={} count={}",
                     progress.last_processed_message_id, progress.number_of_messages_processed
@@ -411,7 +417,7 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
         }
         .into();
         let result = if let Some(mode) = sql {
-            let Some(output)=replacement::dispatch(
+            let Some(output) = replacement::dispatch(
                 mode,
                 &mut ctx,
                 a.input.as_ref().unwrap(),
@@ -419,7 +425,7 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
                 &mut timings,
                 &mut journal,
             ) else {
-                journal.unwrap().finish(&progress,false);
+                journal.unwrap().finish(&progress, false);
                 return timings;
             };
             Ok(output)

@@ -34,10 +34,22 @@ def drive(engine, owner, mode, sql, db):
             env = dict(os.environ, DLQ_ENGINE=engine, DLQ_OWNER=owner, DLQ_CASE=mode,
                        DLQ_HISTORY=json.dumps(prior), DLQ_CHECKPOINT=str(output))
             with subprocess.Popen(commands[driver], env=env) as process:
-                assert process.wait(timeout=45) == 0
+                try:
+                    status = process.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+                assert status == 0
             assert process.pid not in [row[0] for row in rows]
             result = json.loads(output.read_text())
         op, attempt, delay, payload, last, count, done = result
+        if prior:
+            prev_op, prev_attempt, prev_delay, _, prev_last, prev_count, prev_done = prior[-1]
+            if prev_delay:
+                assert (op, attempt) == (prev_op, prev_attempt + 1)
+            if op != 'delete' or delay:
+                assert (last, count) == (prev_last, prev_count)
+            assert prev_done == (op == 'replay')
         if seq < len(expected):
             assert (op, attempt, delay) == expected[seq], result
             assert (payload == 'lost') == bool(delay)
