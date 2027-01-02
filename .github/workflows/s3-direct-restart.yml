@@ -8,6 +8,10 @@ permissions:
   contents: read
 jobs:
   restart:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [reset, restart]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -87,16 +91,23 @@ jobs:
           inventory="$PWD/s3direct/testdata/inventory_test.go"
           fork="$PWD/s3direct/testdata/fork_test.go"
           mysql="$PWD/s3direct/testdata/mysql_test.go"
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" "$PWD/cmd/evals/s3_fork_test.go" "$fork" "$PWD/cmd/evals/s3_mysql_test.go" "$mysql" > "$RUNNER_TEMP/overlay.json"
+          reset="$PWD/s3direct/testdata/reset_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" "$PWD/cmd/evals/s3_fork_test.go" "$fork" "$PWD/cmd/evals/s3_mysql_test.go" "$mysql" "$PWD/cmd/evals/s3_reset_test.go" "$reset" > "$RUNNER_TEMP/overlay.json"
           go test -mod=mod -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
           # Service-owned databases are separate from the mirrored inventory.
-          for pair in go_rust_mysql rust_go_mysql go_rust_postgres rust_go_postgres; do
+          pairs=(go_rust_mysql rust_go_mysql go_rust_postgres rust_go_postgres)
+          if [[ "${{ matrix.suite }}" == reset ]]; then
+            export ARCHIVE_RESET=true
+            pairs=(go_go_mysql go_rust_mysql rust_go_mysql go_go_postgres go_rust_postgres rust_go_postgres)
+          fi
+          for pair in "${pairs[@]}"; do
             (
               cp archival/restart.yaml "$DYNAMIC_CONFIG"
               writers=${pair%_*}
               export FIRST=${writers%_*} SECOND=${writers#*_} ARCHIVE_MODE=${pair##*_}
+              if [[ "${ARCHIVE_RESET:-}" == true ]]; then pair+=_reset; fi
               export DBNAME="archive_restart_$pair" VISIBILITY_DBNAME="archive_restart_visibility_$pair"
               export RESULTS="$GITHUB_WORKSPACE/logs/$pair"
               if [[ "$ARCHIVE_MODE" == mysql ]]; then
@@ -113,10 +124,15 @@ jobs:
                 bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
               fi
               echo "Planned service handoff $pair"
-              "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log"
-              grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log"
+              "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || true
             )
+            grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair${ARCHIVE_RESET:+_reset}.log" || failed=1
           done
+          if [[ "${ARCHIVE_RESET:-}" == true ]]; then
+            gofmt -d "$reset" "$source" "$mysql"
+            test -z "$(gofmt -l "$reset" "$source" "$mysql")"
+            exit "$failed"
+          fi
           for pair in rust_go_inventory go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go \
                       go_rust_failback rust_go_failback rust_rust_failback go_go_final go_rust_final rust_go_final \
                       go_go_outage go_rust_outage rust_go_outage rust_rust_outage \
@@ -159,6 +175,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: direct-s3-history
+          name: direct-s3-history-${{ matrix.suite }}
           path: logs
           retention-days: 3

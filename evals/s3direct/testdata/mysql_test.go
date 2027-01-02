@@ -74,7 +74,7 @@ func mysqlFixture(ctx context.Context, t *testing.T) (*sql.DB, func()) {
 }
 
 // Unlike mysqlFixture, these connections only inspect service-written rows.
-func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, successor string) (func() string, func() bool) {
+func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, successor string, eventCount int) (func() string, func() bool) {
 	t.Helper()
 	driver, dsn, bind := "pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+name+"?sslmode=disable", "$1"
 	if backend == "mysql" {
@@ -86,6 +86,10 @@ func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, succ
 	}
 	t.Cleanup(func() { db.Close() })
 	id := uuid.MustParse(run)
+	filter := "position(convert_to($2,'UTF8') in t.data)>0"
+	if backend == "mysql" {
+		filter = "locate(?,t.data)>0"
+	}
 	evidence := func() string {
 		t.Helper()
 		var taskID, next, version int64
@@ -93,12 +97,12 @@ func serviceEvidence(ctx context.Context, t *testing.T, backend, name, run, succ
 		err := db.QueryRowContext(ctx, `SELECT t.task_id,t.data,e.next_event_id,e.db_record_version,c.run_id
 FROM executions e JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
 JOIN current_executions c ON c.shard_id=e.shard_id AND c.namespace_id=e.namespace_id AND c.workflow_id=e.workflow_id
-WHERE e.run_id=`+bind, id[:]).Scan(&taskID, &data, &next, &version, &current)
+WHERE e.run_id=`+bind+" AND "+filter, id[:], run).Scan(&taskID, &data, &next, &version, &current)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var task pb.ArchivalTaskInfo
-		if proto.Unmarshal(data, &task) != nil || task.RunId != run || task.TaskId != taskID || next != 8 {
+		if proto.Unmarshal(data, &task) != nil || task.RunId != run || task.TaskId != taskID || next != int64(eventCount+1) {
 			t.Fatal("inconsistent service-created archive task")
 		}
 		if actual, err := uuid.FromBytes(current); err != nil || actual.String() != successor {

@@ -49,6 +49,7 @@ func TestS3DirectRestart(t *testing.T) {
 	conflict := os.Getenv("ARCHIVE_MODE") == "conflict" || handoff
 	backend := os.Getenv("ARCHIVE_MODE")
 	planned := backend == "mysql" || backend == "postgres"
+	reset := planned && os.Getenv("ARCHIVE_RESET") == "true"
 	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict || planned
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || (final && !planned)
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
@@ -61,6 +62,9 @@ func TestS3DirectRestart(t *testing.T) {
 		db += "_failback"
 	} else if global {
 		db += "_global"
+	}
+	if reset {
+		db += "_reset"
 	}
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != db || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
@@ -131,6 +135,7 @@ func TestS3DirectRestart(t *testing.T) {
 	payloads := map[string][]byte{}
 	started := make(chan time.Time, 1)
 	held := make(chan struct{})
+	forks := &resetStore{objects: objects, mu: &mu, blocked: true}
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/fixture/")
 		if strings.TrimRight(r.URL.Path, "/") == "/fixture" {
@@ -142,7 +147,7 @@ func TestS3DirectRestart(t *testing.T) {
 					defer mu.Unlock()
 					var keys []string
 					for name := range objects {
-						if readFault == "omit-run" && name == companionKey {
+						if readFault == "omit-run" && name == companionKey || reset && name == forks.omit {
 							continue
 						}
 						if strings.HasPrefix(name, prefix) {
@@ -175,6 +180,10 @@ func TestS3DirectRestart(t *testing.T) {
 				mu.Unlock()
 				fmt.Fprint(w, "</ListBucketResult>")
 			}
+			return
+		}
+		if reset {
+			forks.serve(w, r, key)
 			return
 		}
 		index := filepath.Base(key)
@@ -417,6 +426,10 @@ func TestS3DirectRestart(t *testing.T) {
 		t.Logf("registered global namespace %s version %d", ns, version)
 	}
 	id := uuid.NewString()
+	if reset {
+		testResetArchive(ctx, t, servers, impl, service, ns, namespaceID, backend, second, store.URL, forks, wait)
+		return
+	}
 	if inventory {
 		id = "later-" + id
 	}
@@ -647,7 +660,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if successor.RunId == run || successor.RunId == "" {
 			t.Fatal("missing distinct successor")
 		}
-		evidence, deleted = serviceEvidence(ctx, t, backend, db, run, successor.RunId)
+		evidence, deleted = serviceEvidence(ctx, t, backend, db, run, successor.RunId, len(live.Events))
 		task = evidence()
 	} else {
 		task = sql(pending)
