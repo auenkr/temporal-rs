@@ -69,10 +69,13 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 			for _, owner := range []string{"RUST_SERVER", "GO_SERVER"} {
 				test := nexusLoss{phase: "backoff", recreate: "default", outcome: state, conflict: phase}
 				test.recovery = os.Getenv("REAPPLY_NEXUS_RECOVERY") == "true"
+				test.concurrent = os.Getenv("REAPPLY_NEXUS_CONCURRENT") == "true"
 				if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, owner, false, false, test); err != nil {
 					return fmt.Errorf("backoff peers=%s target=%s outcome=%s phase=%s: %w", peers, owner, state, phase, err)
 				}
-				if test.recovery {
+				if test.concurrent {
+					fmt.Printf("Nexus concurrent verified peers=%s target=%s duplicate=%s phase=%s\n", peers, owner, state, phase)
+				} else if test.recovery {
 					fmt.Printf("Nexus recovery verified peers=%s target=%s outcome=%s phase=%s\n", peers, owner, state, phase)
 				} else if phase == "" {
 					fmt.Printf("Nexus backoff verified peers=%s target=%s outcome=%s\n", peers, owner, state)
@@ -127,7 +130,7 @@ func nexusTerminalState(ctx context.Context, db *workerCluster, run string, next
 }
 
 func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, owner string, test nexusLoss, before *history.History, due time.Time,
-	read func() (*history.History, error), post func(string, string, int) error, replace func(string, int) error, observe func(time.Duration) error) error {
+	read func() (*history.History, error), request func(string, string) (*http.Request, error), post func(string, string, int) error, replace func(string, int) error, observe func(time.Duration) error) error {
 	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
 	var retry int64
 	if test.recovery {
@@ -140,7 +143,13 @@ func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, 
 	if err := post(worker, test.outcome, http.StatusBadRequest); err != nil {
 		return err
 	}
-	if err := post(source, test.outcome, http.StatusOK); err != nil {
+	if test.concurrent {
+		winner, err := nexusConcurrent(ctx, source, test.outcome, due, request)
+		if err != nil {
+			return err
+		}
+		test.outcome = winner
+	} else if err := post(source, test.outcome, http.StatusOK); err != nil {
 		return err
 	}
 	if !time.Now().Before(due) {
@@ -156,6 +165,18 @@ func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, 
 		return fmt.Errorf("unexpected conflict history: %v %v", final, err)
 	}
 	started := final.Events[5].GetNexusOperationStartedEventAttributes()
+	if test.concurrent {
+		terminals := 0
+		for _, e := range final.Events {
+			switch e.EventType {
+			case enums.EVENT_TYPE_NEXUS_OPERATION_COMPLETED, enums.EVENT_TYPE_NEXUS_OPERATION_FAILED, enums.EVENT_TYPE_NEXUS_OPERATION_CANCELED, enums.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT:
+				terminals++
+			}
+		}
+		if terminals != 1 {
+			return fmt.Errorf("concurrent callback terminal count %d", terminals)
+		}
+	}
 	if started.GetScheduledEventId() != 5 || started.GetRequestId() != scheduled.RequestId || started.GetOperationToken() != "test-token" {
 		return fmt.Errorf("unexpected start %v", started)
 	}

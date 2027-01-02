@@ -196,12 +196,13 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 }
 
 type nexusLoss struct {
-	phase     string
-	recreate  string
-	outcome   string
-	conflict  string
-	recovery  bool
-	configure func() (context.Context, error)
+	phase      string
+	recreate   string
+	outcome    string
+	conflict   string
+	recovery   bool
+	concurrent bool
+	configure  func() (context.Context, error)
 }
 
 func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *workerCluster, name, sourceID, workerName, target string, buffered, synchronous bool, test nexusLoss) error {
@@ -575,7 +576,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	if err != nil || ref.GetNamespaceId() != sourceID || ref.GetWorkflowId() != run.WorkflowId || ref.GetRequestId() != scheduled.RequestId || ref.GetRunId() != run.RunId {
 		return fmt.Errorf("invalid callback reference: %v", err)
 	}
-	post := func(namespace, outcome string, want int) error {
+	request := func(namespace, outcome string) (*http.Request, error) {
 		path := "/nexus/callback"
 		if namespace != "" {
 			path = "/namespaces/" + url.PathEscape(namespace) + path
@@ -589,12 +590,19 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", active.httpPort, path), bytes.NewReader(body))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		req.Header.Set("Content-Type", content)
 		req.Header.Set("Nexus-Operation-State", state)
 		req.Header.Set("Nexus-Operation-Token", "test-token")
 		req.Header.Set("Temporal-Callback-Token", callback)
+		return req, nil
+	}
+	post := func(namespace, outcome string, want int) error {
+		req, err := request(namespace, outcome)
+		if err != nil {
+			return err
+		}
 		local := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		if test.recovery && want == http.StatusOK {
 			return nexusDropResponse(&local, req)
@@ -605,13 +613,13 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != want {
-			return fmt.Errorf("callback %s %s: HTTP %d, want %d", path, outcome, resp.StatusCode, want)
+			return fmt.Errorf("callback %s %s: HTTP %d, want %d", req.URL.Path, outcome, resp.StatusCode, want)
 		}
 		return nil
 	}
 	conflict := func() error {
 		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
-		if err := nexusConflict(ctx, db, run.RunId, name, cross, target, test, before, due, read, post, replace, observe); err != nil {
+		if err := nexusConflict(ctx, db, run.RunId, name, cross, target, test, before, due, read, request, post, replace, observe); err != nil {
 			return err
 		}
 		if err := empty(); err != nil {
