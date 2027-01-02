@@ -58,6 +58,13 @@ func terminalProbe(i int) string {
 			return "timer-free-completed"
 		case 24, 86:
 			return "timer-free-failed"
+		case 25, 26:
+			if lowBlockCount() == 64 {
+				if i == 25 {
+					return "continue"
+				}
+				return "continued"
+			}
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {
@@ -131,6 +138,13 @@ func closeTerminalProbe(ctx context.Context, source *restoreCluster, req *wf.Sta
 	return want, nil
 }
 
+func (b *rawBootstrap) lookupProbe() *common.WorkflowExecution {
+	if b.next != nil {
+		return b.run
+	}
+	return &common.WorkflowExecution{WorkflowId: b.run.WorkflowId}
+}
+
 func (r *rawProcess) replayTerminalProbes(ctx context.Context) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -161,19 +175,23 @@ func (r *rawProcess) replayTerminalProbes(ctx context.Context) error {
 			return fmt.Errorf("duplicate %s changed storage: %v", kind, err)
 		}
 		rows, err := probe.rows(ctx)
-		if err != nil || rows != "1|1|1" {
+		ownership := "1|1|1"
+		if probe.next != nil {
+			ownership = "1|0|1"
+		}
+		if err != nil || rows != ownership {
 			return fmt.Errorf("unexpected %s ownership %s: %v", kind, rows, err)
 		}
-		got, err := fullLocalHistory(ctx, probe.receiver.workflow, probe.name, &common.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
+		got, err := fullLocalHistory(ctx, probe.receiver.workflow, probe.name, probe.lookupProbe())
 		if err != nil || !proto.Equal(got, probe.want) {
 			return fmt.Errorf("wrong %s current history: %v", kind, err)
 		}
-		if cancelWorkKind(kind) {
+		if cancelWorkKind(kind) || kind == "continue" || kind == "continued" {
 			if err := checkCancelWork(ctx, client, probe, req.WorkflowState, kind); err != nil {
 				return err
 			}
 		}
-		fmt.Printf("terminal LOW probe=%d kind=%s events=%d duplicate unchanged current=true\n", i, kind, len(got.Events))
+		fmt.Printf("terminal LOW probe=%d kind=%s events=%d duplicate unchanged current=%t\n", i, kind, len(got.Events), probe.next == nil)
 	}
 	return nil
 }

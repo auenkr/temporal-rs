@@ -38,6 +38,12 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		return nil, err
 	}
 	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	return finishActivityRoot(ctx, source, receiver, ns, req, run, false)
+}
+
+func finishActivityRoot(ctx context.Context, source, receiver *restoreCluster, ns string, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, continueRun bool) (*rawBootstrap, error) {
+	client, name := source.workflow, req.Namespace
+	workflowRetry := !continueRun && os.Getenv("RAW_WORKFLOW_RETRY") == "true"
 	payload := func(tag byte) *common.Payloads {
 		return &common.Payloads{Payloads: []*common.Payload{{
 			Metadata: map[string][]byte{"encoding": []byte("binary/plain")},
@@ -46,7 +52,7 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	}
 	input, result, output := payload(1), payload(2), payload(3)
 	var terminal *failure.Failure
-	propagate := os.Getenv("RAW_ACTIVITY_PROPAGATE") == "true"
+	propagate := !continueRun && os.Getenv("RAW_ACTIVITY_PROPAGATE") == "true"
 	var propagated *failure.Failure
 	respond := func(cmd ...*command.Command) error {
 		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
@@ -87,11 +93,11 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		ActivityId: "bootstrap", ActivityType: &common.ActivityType{Name: "binary"}, TaskQueue: req.TaskQueue,
 		Input: input, StartToCloseTimeout: durationpb.New(time.Minute),
 	}
-	if os.Getenv("RAW_ACTIVITY_PARALLEL") == "true" {
+	if !continueRun && os.Getenv("RAW_ACTIVITY_PARALLEL") == "true" {
 		return parallelActivityRoot(ctx, source, receiver, name, ns, run, req, respond, payload)
 	}
-	retry := os.Getenv("RAW_ACTIVITY_RETRY") == "true"
-	exhausted := os.Getenv("RAW_ACTIVITY_EXHAUSTED") == "true"
+	retry := continueRun || os.Getenv("RAW_ACTIVITY_RETRY") == "true"
+	exhausted := !continueRun && os.Getenv("RAW_ACTIVITY_EXHAUSTED") == "true"
 	if retry {
 		a.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, BackoffCoefficient: 1}
 	}
@@ -132,7 +138,14 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 		return nil, err
 	}
 	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: output}
-	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}); err != nil {
+	finish := &command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}
+	outcome := finish
+	if continueRun {
+		outcome = &command.Command{CommandType: api.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+			ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: result, WorkflowTaskTimeout: req.WorkflowTaskTimeout},
+		}}
+	}
+	if err := respond(outcome); err != nil {
 		return nil, err
 	}
 	want, err := fullLocalHistory(ctx, client, name, run)
@@ -196,6 +209,28 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 	last := want.Events[len(want.Events)-1]
 	if completed == 0 || taskSchedule <= completed {
 		return nil, fmt.Errorf("missing activity outcome or follow-up task")
+	}
+	if continueRun {
+		end := last.GetWorkflowExecutionContinuedAsNewEventAttributes()
+		if end.GetWorkflowTaskCompletedEventId() != taskDone || end.GetNewExecutionRunId() == "" || end.NewExecutionRunId == run.RunId || !proto.Equal(end.Input, result) {
+			return nil, fmt.Errorf("invalid continuation after activity retry %v", end)
+		}
+		head := &rawBootstrap{name, ns, run, want, receiver, nil, nil}
+		run = &common.WorkflowExecution{WorkflowId: run.WorkflowId, RunId: end.NewExecutionRunId}
+		if err := respond(finish); err != nil {
+			return nil, err
+		}
+		tail, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || len(tail.GetEvents()) != 5 {
+			return nil, fmt.Errorf("continuation history: %v", err)
+		}
+		start := tail.Events[0].GetWorkflowExecutionStartedEventAttributes()
+		done := tail.Events[4].GetWorkflowExecutionCompletedEventAttributes()
+		if start.GetContinuedExecutionRunId() != head.run.RunId || start.FirstExecutionRunId != head.run.RunId || start.OriginalExecutionRunId != run.RunId || start.Attempt != 1 || !proto.Equal(start.Input, result) || done.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(done.Result, output) {
+			return nil, fmt.Errorf("invalid continuation links or output %v", start)
+		}
+		head.next = &rawBootstrap{name, ns, run, tail, receiver, nil, nil}
+		return head, nil
 	}
 	if propagate {
 		end := last.GetWorkflowExecutionFailedEventAttributes()

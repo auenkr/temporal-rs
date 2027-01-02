@@ -274,6 +274,9 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 		}
 	}
 	for i := range r.probes {
+		if r.probes[i] != nil {
+			continue
+		}
 		req := smokeStartRequest(b.name)
 		for {
 			req.WorkflowId = fmt.Sprintf("outage-progress-%d-%s", i, uuid.NewString())
@@ -286,6 +289,14 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 			return err
 		}
 		run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		if terminalProbe(i) == "continue" {
+			head, err := finishActivityRoot(ctx, source, b.receiver, b.ns, req, run, true)
+			if err != nil {
+				return err
+			}
+			r.probes[i], r.probes[i+1] = head, head.next
+			continue
+		}
 		if kind := terminalProbe(i); kind != "" {
 			want, err := closeTerminalProbe(ctx, source, req, run, kind)
 			if err != nil {
@@ -406,7 +417,7 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 				visible = rows != "0|0|0"
 			}
 			if visible {
-				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
+				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, probe.lookupProbe())
 				if err != nil || !proto.Equal(got, probe.want) || id == 0 {
 					return fmt.Errorf("independent current history pair=%d id=%d: %v", lane+1, id, err)
 				}
@@ -475,7 +486,7 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 						continue
 					}
 				}
-				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
+				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, probe.lookupProbe())
 				if err == nil && proto.Equal(got, probe.want) {
 					if i == 1 && !samples[1].ready(event.ID) {
 						return fmt.Errorf("control pair not covered")

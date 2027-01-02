@@ -413,6 +413,22 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 	if !timerFreeTimeouts(kind) {
 		totalTimers++
 	}
+	if kind == "continue" || kind == "continued" {
+		totalTimers = 0
+		first, next := probe.run.RunId, ""
+		if probe.next != nil {
+			status, next = api.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, probe.next.run.RunId
+		} else {
+			completed, status = 0, api.WORKFLOW_EXECUTION_STATUS_COMPLETED
+			first = probe.want.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId()
+		}
+		for _, state := range []*pb.WorkflowMutableState{want, got} {
+			link := state.GetExecutionInfo()
+			if link.GetFirstExecutionRunId() != first || link.GetNewExecutionRunId() != next || link.GetAttempt() != 1 {
+				return fmt.Errorf("wrong %s run links first=%s next=%s attempt=%d", kind, link.GetFirstExecutionRunId(), link.GetNewExecutionRunId(), link.GetAttempt())
+			}
+		}
+	}
 	if err != nil || got.GetExecutionState().GetStatus() != status || want.GetExecutionState().GetStatus() != status ||
 		got.GetExecutionState().GetRunId() != probe.run.RunId || info.GetCancelRequested() != (status == api.WORKFLOW_EXECUTION_STATUS_CANCELED) || info.GetWorkflowTaskScheduledEventId() != 0 ||
 		info.GetActivityCount() != int64(n+completed) || info.GetUserTimerCount() != int64(totalTimers) || got.GetNextEventId() != int64(len(probe.want.Events)+1) ||
