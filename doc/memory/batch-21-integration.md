@@ -13,6 +13,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 | Nexus lost responses and concurrent callbacks, `t3/nexus-concurrent-callbacks`, evals only, needs batch 20, contains 1b8e30deb (run [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) at 6cf0c2dfc) | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 10225779cac645ee8ae6ce87d90b66c8b4da328c | 452324168 | [53287413732](https://github.com/auenkr/temporal-rs/actions/runs/53287413732) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
 | Parent-close controller loss, `t3/worker-parent-recovery`, evals only, needs batch 20 | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 680f10177e2d03002cfbf7a48745fa9cdbd6fdf7 | 083727029 | [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) |
+| Scheduler permits in the planned handoff, `wip/scheduler-permit-handoff`, evals only with opt-in server code, needs batch 20 | df3cebcb0fe763d4fe90b1bf38b550256f807065 | 0db7f6a679df2ac0840790184f0c9eeb55ea6ac5 | 23ad8de8a | [53286226652](https://github.com/auenkr/temporal-rs/actions/runs/53286226652), [53286229544](https://github.com/auenkr/temporal-rs/actions/runs/53286229544), [53286232354](https://github.com/auenkr/temporal-rs/actions/runs/53286232354), [53286235158](https://github.com/auenkr/temporal-rs/actions/runs/53286235158), [53286281240](https://github.com/auenkr/temporal-rs/actions/runs/53286281240), [53286227267](https://github.com/auenkr/temporal-rs/actions/runs/53286227267) |
 
 The child clock base is the History tip in batch 20. Apply one delta from there, which
 includes the earlier retry delivery tip. Up to 421122b95 it changes only evals. The cron
@@ -31,7 +32,7 @@ keeps its manual trigger only.
 
 The Nexus base is the Nexus tip in batch 20. That source changes evals, one
 workflow and a note, and only the note changed after the tested commit. It merges
-into the frozen commit without conflicts. No two of the five sources share a file.
+into the frozen commit without conflicts. No two of the six sources share a file.
 
 The timer-free base is the replication tip in batch 20. Only its note changed after
 the tested commit. It also changes production Rust, in other files than the child
@@ -56,7 +57,35 @@ conflict is the push trigger in `worker-parent-sequential.yml`, which batch 20
 removed. Keep `workflow_dispatch` only and take the `gofmt` line that adds
 `recovery`.
 
+The scheduler base is the scheduler tip in batch 20. Only its note changed after the
+tested commit. Batch 20 has not touched its eleven files since the base, so it merges
+into the frozen commit without conflicts. It changes Rust files in
+`temporal-history/src/engine`, but the new behavior needs the feature
+`eval-scheduler-chain` and both `EVALS_SCHEDULER_PERMIT=1` and the handoff opt-in.
+Production registration stays disabled. The preflight run 53286227267 is a driver on
+`wip/scheduler-go-target-proof` (3eeae0e4f) that checks out 23ad8de8a.
+
 ## Checks for the combined candidate
+
+Evals with `iterations=1`, all with the Go baseline and the Rust candidate:
+
+- `scheduler_permit_handoff`, new, seven cases: `plain`, `occupied`, `lost`, `goready`,
+  `restart`, `issued` and `issued-reuse`. In the Rust side of the log:
+  - 14 `permit handoff blocked` lines, which also prove that the handoff was refused and
+    History kept running. Every one needs the exact counts the scenario asks for
+  - three `operator target` lines: `restart` altered, then `restart` and `issued` exact
+  - after the handoff, Go verifies all seven cases twice, 15 seconds apart. Six are
+    `recorded` with the run unchanged, `occupied` is `dropped` without a run
+  - `scheduler-permit.txt` in the artifact is checked by `production-matrix.sh`, per
+    request ID: six fresh, five issued (one ID twice, for the reused schedule), three
+    calls, one dropped, seven settled outcomes, and two refused (`gap`, `unwitnessed`)
+- `scheduler_missing_target`, `scheduler_handoff_ready`, `scheduler_closed_target` and
+  both `scheduler_claim_go_target` jobs (`retry_success-go-rust` and
+  `retry_failure-rust-go`). They replace the batch 20 runs of the same four scenarios,
+  because the permit table, the gate and a shared restart helper changed
+- Scheduler preflight, all eight jobs: format, go vet, Clippy and server check with and
+  without `eval-scheduler-chain`, fixture tests (48 in the source run) and History tests
+  (534 passed and 10 ignored in the source run, other sources add more)
 
 `history-time` with `rebuild=true`, and once by default:
 
@@ -252,6 +281,22 @@ Scope is forced delayed standalone roots with sequential owners. Linked runs,
 concurrent owners, arbitrary failure chains and explicitly empty payload lists are
 not covered. Raw history keeps only the last failure, so the source fixture checks
 the earlier attempts.
+
+## What the scheduler permit handoff shows
+
+A planned return from Rust to Go is refused until every start has a known outcome.
+Starts without a run, open records, mismatched runs and unsettled permits must all be
+zero. Rows of a deleted schedule do not count.
+
+- It is a check before a planned handoff, not a fence. Go ignores it, and an unplanned
+  takeover is as unsafe as before.
+- A refused start needs an operator to send the exact request. There is no tool, so the
+  scenario builds the request itself. Rust History accepted an altered request here,
+  because this build turns off its start admission. Only the later proof caught it, and
+  the gate stayed shut until that run was deleted.
+- Deleted or expired targets of this prefix cannot be resolved, and a permit whose
+  schedule commit failed blocks the gate until that start is readied again.
+- Owners ran one after another on one host and one database.
 
 ## What the Nexus recovery shows
 
