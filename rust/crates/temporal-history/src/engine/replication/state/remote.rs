@@ -10,7 +10,8 @@ use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskCompletedEventAttributes,
     ActivityTaskFailedEventAttributes, ActivityTaskScheduledEventAttributes,
-    ActivityTaskStartedEventAttributes, ChildWorkflowExecutionStartedEventAttributes,
+    ActivityTaskStartedEventAttributes, ActivityTaskTimedOutEventAttributes,
+    ChildWorkflowExecutionStartedEventAttributes,
     ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
     SignalExternalWorkflowExecutionInitiatedEventAttributes,
@@ -1622,6 +1623,95 @@ struct CancelReplay {
 }
 
 impl CancelReplay {
+    // Earlier transient starts disappear on retry. Only the final claimed
+    // attempt has a start in history. An unclaimed retry expires without one.
+    fn terminal_timeout(
+        schedule: &HistoryEvent,
+        start: Option<&HistoryEvent>,
+        end: &HistoryEvent,
+    ) -> Result<()> {
+        use crate::time::{Duration, add, from_proto_duration, from_proto_timestamp};
+        use crate::workflow::retry::next_backoff;
+
+        let invalid = || Error::invalid_argument("invalid delayed activity timeout");
+        let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+        let policy = attrs.retry_policy.as_ref().ok_or_else(invalid)?;
+        let result = ActivityTaskTimedOutEventAttributes::of(end)?;
+        let failure = result.failure.as_ref().ok_or_else(invalid)?;
+        let prior = failure.cause.as_deref().ok_or_else(invalid)?;
+        let timeout = |failure: &Failure| match failure.failure_info.as_ref() {
+            Some(FailureInfo::TimeoutFailureInfo(info)) if info.last_heartbeat_details.is_none() => {
+                Ok(info.timeout_type())
+            }
+            _ => Err(invalid()),
+        };
+        let time = |event: &HistoryEvent| {
+            event
+                .event_time
+                .as_ref()
+                .map(|t| from_proto_timestamp(Some(t)))
+                .ok_or_else(invalid)
+        };
+        let scheduled = time(schedule)?;
+        let ended = time(end)?;
+        let limit = from_proto_duration(attrs.start_to_close_timeout.as_ref());
+        let budget = from_proto_duration(attrs.schedule_to_close_timeout.as_ref());
+        let expires = add(scheduled, budget);
+        if result.scheduled_event_id != schedule.event_id
+            || result.started_event_id != start.map_or(0, |event| event.event_id)
+            || limit <= Duration::ZERO
+            || budget <= Duration::ZERO
+            || timeout(prior)? != TimeoutType::StartToClose
+            || prior.cause.is_some()
+            || !is_retryable(Some(prior), &policy.non_retryable_error_types)
+        {
+            return Err(invalid());
+        }
+        let first = add(scheduled, limit);
+        let delay = next_backoff(first, 1, policy, Some(expires), None).map_err(|_| invalid())?;
+        if delay <= Duration::ZERO {
+            return Err(invalid());
+        }
+        let kind = timeout(failure)?;
+        let Some(start) = start else {
+            if kind != TimeoutType::ScheduleToClose
+                || result.retry_state() != RetryState::Timeout
+                || ended < expires
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        };
+        let picked = ActivityTaskStartedEventAttributes::of(start)?;
+        let started = time(start)?;
+        if picked.scheduled_event_id != schedule.event_id
+            || picked.attempt < 2
+            || (policy.maximum_attempts > 0 && picked.attempt > policy.maximum_attempts)
+            || picked.last_failure.as_ref() != Some(prior)
+            || started < add(first, delay)
+            || ended < add(started, limit)
+            || ended >= expires
+        {
+            return Err(invalid());
+        }
+        match (kind, result.retry_state()) {
+            (TimeoutType::StartToClose, RetryState::MaximumAttemptsReached)
+                if picked.attempt == policy.maximum_attempts =>
+            {
+                Ok(())
+            }
+            (TimeoutType::ScheduleToClose, RetryState::Timeout) => {
+                let next = next_backoff(ended, picked.attempt, policy, None, None)
+                    .map_err(|_| invalid())?;
+                if add(ended, next) <= expires {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
+            _ => Err(invalid()),
+        }
+    }
+
     // Go records worker failures before computing the retry. The timeout
     // executor calls RetryActivity directly and leaves completion time unset.
     fn check_backoff(
@@ -1956,6 +2046,24 @@ impl CancelReplay {
                 }
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(TaskStart)
+            }
+            (ActivityStart(id), [starts @ .., end, next])
+                if end.event_type() == EventType::ActivityTaskTimedOut
+                    && next.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let schedule = previous
+                    .filter(|event| event.event_id == id)
+                    .ok_or_else(invalid)?;
+                let start = match starts {
+                    [] => None,
+                    [event] if event.event_type() == EventType::ActivityTaskStarted => {
+                        Some(&**event)
+                    }
+                    _ => return Err(invalid()),
+                };
+                Self::terminal_timeout(schedule, start, end)?;
+                WorkflowTaskScheduledEventAttributes::of(next)?;
+                Ok(InputReceived(next.event_id))
             }
             // A pending workflow task can start before all results arrive.
             // Reuse the schedule map through the task and its buffered flush.
@@ -4530,6 +4638,79 @@ mod tests {
         info.root_run_id = info.parent_run_id.clone();
         nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
         assert!(!valid_child_parent(&info, &nested));
+    }
+
+    #[test]
+    fn delayed_cancel_timeout_requires_retry_cause_links_and_budget() {
+        use temporal_proto::temporal::api::failure::v1::TimeoutFailureInfo;
+
+        let stamp = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let seconds = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+        let mut schedule = event(
+            5,
+            ActivityTaskScheduledEventAttributes {
+                start_to_close_timeout: seconds(1),
+                schedule_to_close_timeout: seconds(10),
+                retry_policy: Some(RetryPolicy {
+                    maximum_attempts: 3,
+                    initial_interval: seconds(1),
+                    backoff_coefficient: 2.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        schedule.event_time = stamp(1);
+        let failure = |kind: TimeoutType| Failure {
+            failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                timeout_type: kind as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let check = |attempt, link, at, kind: TimeoutType, state: RetryState, cause| {
+            let prior = failure(TimeoutType::StartToClose);
+            let mut start = event(
+                6,
+                ActivityTaskStartedEventAttributes {
+                    scheduled_event_id: 5,
+                    attempt,
+                    last_failure: Some(prior.clone()),
+                    ..Default::default()
+                },
+            );
+            start.event_time = stamp(7);
+            let mut terminal = failure(kind);
+            if cause {
+                terminal.cause = Some(Box::new(prior));
+            }
+            let mut end = event(
+                7,
+                ActivityTaskTimedOutEventAttributes {
+                    scheduled_event_id: 5,
+                    started_event_id: link,
+                    failure: Some(terminal),
+                    retry_state: state as i32,
+                    ..Default::default()
+                },
+            );
+            end.event_time = stamp(at);
+            let picked = (attempt > 0).then_some(&*start);
+            CancelReplay::terminal_timeout(&schedule, picked, &end).is_ok()
+        };
+        let exhausted = RetryState::MaximumAttemptsReached;
+        let limit = TimeoutType::StartToClose;
+        let expiry = TimeoutType::ScheduleToClose;
+        let timeout = RetryState::Timeout;
+        assert!(check(3, 6, 8, limit, exhausted, true));
+        assert!(!check(2, 6, 8, limit, exhausted, true));
+        assert!(!check(3, 0, 8, limit, exhausted, true));
+        assert!(!check(3, 6, 8, limit, exhausted, false));
+        assert!(check(2, 6, 10, expiry, timeout, true));
+        assert!(!check(2, 6, 9, expiry, timeout, true));
+        assert!(check(0, 0, 11, expiry, timeout, true));
+        assert!(!check(0, 0, 10, expiry, timeout, true));
+        assert!(!check(0, 6, 11, expiry, timeout, true));
     }
 
     #[test]
