@@ -138,11 +138,11 @@ pub(super) fn enabled() -> bool {
     std::env::var("EVALS_CLAIM_POSTGRES").as_deref() == Ok("1")
 }
 
-fn unavailable(_: sqlx::Error) -> Error {
+pub(super) fn unavailable(_: sqlx::Error) -> Error {
     Error::unavailable("scheduler fixture database unavailable")
 }
 
-async fn connect() -> Result<PgConnection> {
+pub(super) async fn connect() -> Result<PgConnection> {
     let env = |name| std::env::var(name).unwrap_or_default();
     if env("DBNAME") != "temporal_rust_history"
         || env("POSTGRES_SEEDS") != "127.0.0.1"
@@ -163,7 +163,7 @@ async fn connect() -> Result<PgConnection> {
         .map_err(unavailable)
 }
 
-async fn lock_source(
+pub(super) async fn lock_source(
     db: &mut PgConnection,
     key: &WorkflowKey,
     shard: i32,

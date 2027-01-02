@@ -1,4 +1,5 @@
 //! One irreversible dispatch decision per isolated History fixture.
+pub(crate) mod handoff;
 mod history;
 pub(super) use history::{Proof, adopt, reconcile, reject_unmatched};
 pub(crate) mod owner;

@@ -11,6 +11,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -45,7 +46,7 @@ func closedTargetResult(kind, owner string) string {
 		return startRecorded
 	case owner == cluster.Rust:
 		return startPending
-	case kind == "deletion":
+	case kind == "deletion" || kind == "retention":
 		return startRecreated
 	default:
 		return startDropped
@@ -60,6 +61,10 @@ type closedTarget struct {
 	start                         *schedulespb.BufferedStart
 	result                        *schedulerpb.LastCompletionResult
 	callback                      *callbackpb.CallbackState
+
+	// keep exports the history of the closed run before it can be deleted.
+	keep   bool
+	export *historypb.History
 }
 
 func (t *closedTarget) target(queue string) resetWorkflow {
@@ -119,13 +124,14 @@ func (t *closedTarget) check(ctx context.Context, want string) error {
 	if t.kind == "retries" || t.kind == "reuse" {
 		targets = 2
 	}
+	// Recording the original run does not bring its execution back.
+	if (t.kind == "deletion" || t.kind == "retention") && want != startRecreated {
+		targets = 0
+	}
 	switch want {
 	case startPending:
 		if !proto.Equal(t.start, start) {
 			return fmt.Errorf("pending start changed from %v to %v", t.start, start)
-		}
-		if t.kind == "deletion" {
-			targets = 0
 		}
 	case startDropped:
 		if start != nil {
@@ -285,6 +291,11 @@ func (t *closedTarget) seed(ctx context.Context, c schedulerpb.SchedulerServiceC
 	if t.result.GetSuccess() == nil && t.result.GetFailure() == nil {
 		return fmt.Errorf("missing result of %s", t.workflow)
 	}
+	if t.keep {
+		if t.export, err = exportTarget(ctx, t.env, w.execution(t.first)); err != nil {
+			return err
+		}
+	}
 	switch t.kind {
 	case "deletion":
 		_, err = t.env.Client.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{
@@ -362,6 +373,15 @@ func (t *closedTarget) describe(ctx context.Context, c schedulerpb.SchedulerServ
 	return nil
 }
 
+func restartFrontendWithoutHistory(ctx context.Context, env *Env) error {
+	for _, service := range []string{"history", "frontend"} {
+		if err := env.Cluster.StopService(service); err != nil {
+			return err
+		}
+	}
+	return env.Cluster.StartService(ctx, "frontend")
+}
+
 // checkClosedTargets hands five ambiguous starts from Go to the selected
 // owner, to a second process of it, and back to Go. Owners never overlap.
 func checkClosedTargets(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, request func(string) *schedulerpb.CreateFromMigrationStateRequest) error {
@@ -390,6 +410,15 @@ func checkClosedTargets(ctx context.Context, env *Env, original string, run func
 		return fmt.Errorf("seed: %w", err)
 	}
 	for phase, owner := range []string{original, original, cluster.Go} {
+		if phase == 2 {
+			// Every retry is overdue now, and Go sends it while History starts.
+			// It never repeats a failed one, because it arms no timer for a start
+			// that already has a result. A Frontend that saw the previous History
+			// stop is still waiting to reconnect and would fail it.
+			if err := restartFrontendWithoutHistory(ctx, env); err != nil {
+				return fmt.Errorf("phase %d: %w", phase, err)
+			}
+		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			for _, t := range targets {
 				if phase == 0 && !time.Now().Before(t.start.BackoffTime.AsTime()) {

@@ -10,7 +10,9 @@ use temporal_proto::temporal::api::enums::v1::{
 use temporal_proto::temporal::api::failure::v1::{
     CanceledFailureInfo, Failure, failure::FailureInfo,
 };
-use temporal_proto::temporal::api::history::v1::history_event::Attributes;
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowExecutionStartedEventAttributes, history_event::Attributes,
+};
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmNexusCompletion, chasm_nexus_completion::Outcome,
 };
@@ -50,7 +52,7 @@ impl Proof {
     }
 }
 
-fn target_lookup(
+pub(super) fn target_lookup(
     shard: &dyn ShardContext,
     namespace: &str,
     request: &StartWorkflowExecutionRequest,
@@ -134,9 +136,8 @@ pub(in crate::engine) async fn adopt(
     Ok(lookup.run_id)
 }
 
-// Match the first run of a chain to the scheduler's request, and replace the
-// expected callback by the stored one.
-async fn registration(
+// Match the first run of a chain to the scheduler's request.
+pub(super) async fn registration(
     shard: &dyn ShardContext,
     lookup: &WorkflowKeyRequest,
     request: &mut StartWorkflowExecutionRequest,
@@ -181,8 +182,22 @@ async fn registration(
     if page.size > 8 * 1024 * 1024
         || event.event_id != 1
         || event.version != version_history::event_version(branch, 1)?
-        || start.original_execution_run_id != lookup.run_id
-        || start.first_execution_run_id != lookup.run_id
+    {
+        return Err(invalid());
+    }
+    registered_start(start, &lookup.run_id, request)
+}
+
+/// Match the first event of a run to the scheduler's request, and replace the
+/// expected callback by the stored one.
+pub(super) fn registered_start(
+    start: &WorkflowExecutionStartedEventAttributes,
+    run: &str,
+    request: &mut StartWorkflowExecutionRequest,
+) -> Result<ComponentRef> {
+    let invalid = unmatched;
+    if start.original_execution_run_id != run
+        || start.first_execution_run_id != run
         || start.workflow_id != request.workflow_id
         || start.workflow_type != request.workflow_type
         || start.task_queue != request.task_queue
@@ -286,6 +301,70 @@ pub(in crate::engine) async fn reject_unmatched(
         }
     }
     Ok(edits.len() + 1)
+}
+
+/// What the scheduler is told about a run that ends its chain. None for any
+/// other event, and for a run with a successor.
+pub(super) fn terminal_outcome(
+    start: &WorkflowExecutionStartedEventAttributes,
+    close: Attributes,
+) -> Option<(Status, Outcome)> {
+    // A retried run only ends the chain once its attempts are used up.
+    let last_attempt = |state: RetryState| {
+        start.initiator() != ContinueAsNewInitiator::Retry
+            || (state == RetryState::MaximumAttemptsReached
+                && start
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.maximum_attempts == start.attempt))
+    };
+    let failure = |message: &str, info| {
+        Outcome::Failure(Failure {
+            message: message.into(),
+            failure_info: Some(info),
+            ..Default::default()
+        })
+    };
+    Some(match close {
+        Attributes::WorkflowExecutionCompletedEventAttributes(done)
+            if done.new_execution_run_id.is_empty() =>
+        {
+            let payload = done
+                .result
+                .and_then(|result| result.payloads.into_iter().next());
+            (
+                Status::Completed,
+                Outcome::Success(payload.unwrap_or_default()),
+            )
+        }
+        Attributes::WorkflowExecutionFailedEventAttributes(failed)
+            if failed.new_execution_run_id.is_empty() && last_attempt(failed.retry_state()) =>
+        {
+            (Status::Failed, Outcome::Failure(failed.failure?))
+        }
+        Attributes::WorkflowExecutionCanceledEventAttributes(canceled) => (
+            Status::Canceled,
+            failure(
+                "operation canceled",
+                FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
+                    details: canceled.details,
+                    ..Default::default()
+                }),
+            ),
+        ),
+        Attributes::WorkflowExecutionTimedOutEventAttributes(timeout)
+            if timeout.new_execution_run_id.is_empty() && last_attempt(timeout.retry_state()) =>
+        {
+            (
+                Status::TimedOut,
+                failure(
+                    "operation exceeded internal timeout",
+                    FailureInfo::TimeoutFailureInfo(Default::default()),
+                ),
+            )
+        }
+        _ => return None,
+    })
 }
 
 pub(super) async fn receipt(
@@ -495,51 +574,13 @@ pub(super) async fn receipt(
         if !info.new_execution_run_id.is_empty() {
             return Err(invalid());
         }
-        let outcome = match (execution.status(), close.attributes.ok_or_else(invalid)?) {
-            (Status::Completed, Attributes::WorkflowExecutionCompletedEventAttributes(done))
-                if done.new_execution_run_id.is_empty() =>
-            {
-                let payload = done
-                    .result
-                    .and_then(|result| result.payloads.into_iter().next());
-                Outcome::Success(payload.unwrap_or_default())
-            }
-            (Status::Failed, Attributes::WorkflowExecutionFailedEventAttributes(failed))
-                if failed.new_execution_run_id.is_empty()
-                    && (start.initiator() != ContinueAsNewInitiator::Retry
-                        || (failed.retry_state() == RetryState::MaximumAttemptsReached
-                            && start.retry_policy.as_ref().is_some_and(|policy| {
-                                policy.maximum_attempts == start.attempt
-                            }))) =>
-            {
-                Outcome::Failure(failed.failure.ok_or_else(invalid)?)
-            }
-            (Status::Canceled, Attributes::WorkflowExecutionCanceledEventAttributes(canceled)) => {
-                Outcome::Failure(Failure {
-                    message: "operation canceled".into(),
-                    failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
-                        details: canceled.details,
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                })
-            }
-            (Status::TimedOut, Attributes::WorkflowExecutionTimedOutEventAttributes(timeout))
-                if timeout.new_execution_run_id.is_empty()
-                    && (start.initiator() != ContinueAsNewInitiator::Retry
-                        || (timeout.retry_state() == RetryState::MaximumAttemptsReached
-                            && start.retry_policy.as_ref().is_some_and(|policy| {
-                                policy.maximum_attempts == start.attempt
-                            }))) =>
-            {
-                Outcome::Failure(Failure {
-                    message: "operation exceeded internal timeout".into(),
-                    failure_info: Some(FailureInfo::TimeoutFailureInfo(Default::default())),
-                    ..Default::default()
-                })
-            }
-            _ => return Err(invalid()),
-        };
+        let (status, outcome) = close
+            .attributes
+            .and_then(|event| terminal_outcome(&start, event))
+            .ok_or_else(invalid)?;
+        if status != execution.status() {
+            return Err(invalid());
+        }
         eprintln!(
             "scheduler history receipt {action} {} {shard_id} {total} {pages}",
             target.run_id

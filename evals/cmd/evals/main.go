@@ -795,6 +795,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_closed_target" {
 		selected = []scenarios.Scenario{scenarios.SchedulerClosedTarget(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_handoff_ready" {
+		selected = []scenarios.Scenario{scenarios.SchedulerHandoffReady(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTransferRetry(impl["history"])}
 	}
@@ -1187,7 +1190,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 			timeout = 7 * time.Minute
 		}
 	}
-	if scenario.Name == "scheduler_closed_target" {
+	if scenario.Name == "scheduler_closed_target" || scenario.Name == "scheduler_handoff_ready" {
 		timeout = 12 * time.Minute
 	}
 	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {
