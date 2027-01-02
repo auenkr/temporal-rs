@@ -143,6 +143,16 @@ history the start already has a disabled config, event 2 completes the
 fast-forward, event 3 schedules the task and event 6 starts the timer.
 Leaving the child queue unpolled does not block that initial skip.
 
+[Run 53257879337](https://github.com/auenkr/temporal-rs/actions/runs/53257879337/job/164929848870)
+passed at `9532704e4e607b1089a51ed782f11004974bc1cc`. Five Rust tests
+and 84 repairs passed, including 12 child repairs. Both owners reported
+next event IDs 7, 6 and 4 for overdue, offset-only and queued children,
+respectively. Each overdue and offset-only repair regenerated one user
+timer at the expected physical deadline. No child regenerated a forward
+timer. The queued and overdue children retained one skip and the offset-only
+child retained zero. Both service replacement sequences verified executable
+and PID changes.
+
 ## Other boundaries
 
 * ActivityPropertiesModifiedExternally and WorkflowPropertiesModifiedExternally
