@@ -80,6 +80,10 @@ type Cluster struct {
 	// starts that an earlier owner may have sent.
 	ReconcileSchedulerHandoff bool
 
+	// SchedulerPermit makes Rust History ask for a permit before it sends the
+	// starts of the opted-in schedules.
+	SchedulerPermit bool
+
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply      bool
 	LoseStartResponse       bool
@@ -266,6 +270,12 @@ func (c *Cluster) launch(service string) error {
 			return fmt.Errorf("scheduler reconciliation requires a clean Actions candidate")
 		}
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_RECONCILE=1")
+	}
+	if service == "history" && impl == Rust && c.SchedulerPermit {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" {
+			return fmt.Errorf("scheduler permits require a clean Actions candidate")
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_PERMIT=1")
 	}
 	if service == "history" && c.HoldSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_HOLD_SCHEDULER_REPLY="+logPath+".release")
@@ -776,6 +786,13 @@ func (c *Cluster) SchedulerReconciled(request string) (proven, refused int, err 
 	}
 	log := string(data)
 	return strings.Count(log, "scheduler reconcile proven "+request+" "), strings.Count(log, "scheduler reconcile refused "+request+" "), nil
+}
+
+// SchedulerPermitRefused checks whether the current History process refused to
+// send a start, because it may have been sent before.
+func (c *Cluster) SchedulerPermitRefused(request, reason string) bool {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	return err == nil && strings.Contains(string(data), "scheduler permit refused "+request+" "+reason+" ")
 }
 
 func (c *Cluster) HeldSchedulerTask(run string) (int64, error) {

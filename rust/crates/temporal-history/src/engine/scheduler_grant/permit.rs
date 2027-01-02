@@ -1,0 +1,438 @@
+//! Durable permission to send a start that no owner can have sent before.
+//!
+//! Every owner commits attempt 1 before it sends a start. A record that still
+//! has attempt 0 or -1 therefore proves that the start was never sent. The
+//! owner that readies such a start records this before its own commit, and uses
+//! the permit up in a transaction before the only call. Once it is used, or if
+//! another owner may have held the shard in between, the start is ambiguous
+//! again: history can still prove its run, but nothing may send it.
+use super::postgres::{connect, lock_source, unavailable};
+use super::*;
+use crate::engine::scheduler::write_marker;
+use ring::digest;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+use temporal_proto::temporal::server::api::schedule::v1::BufferedStart;
+
+/// Schedules that need a permit for every start.
+const PREFIX: &str = "chain-buffer-fresh-";
+/// Their process is lost after the permit is used and before the call.
+const LOST_PREFIX: &str = "chain-buffer-fresh-issued-";
+
+/// Opt-in. Without it these schedules send their starts unchecked.
+pub(in crate::engine) fn required(key: &WorkflowKey) -> bool {
+    key.workflow_id.starts_with(PREFIX)
+        && std::env::var("EVALS_SCHEDULER_PERMIT").as_deref() == Ok("1")
+}
+
+pub(in crate::engine) fn lost_before_call(key: &WorkflowKey) -> bool {
+    required(key) && key.workflow_id.starts_with(LOST_PREFIX)
+}
+
+fn sendable(start: &BufferedStart) -> bool {
+    start.attempt > 0 && start.run_id.is_empty() && start.completed.is_none()
+}
+
+/// The starts that this transaction makes sendable for the first time. A start
+/// that is new to the record must be manual, because only those have a random
+/// request ID. The ID of an automatic start could have been used before.
+fn readied<'a>(before: &[BufferedStart], after: &'a [BufferedStart]) -> Vec<&'a BufferedStart> {
+    let never_sent = |start: &BufferedStart| {
+        let mut same = before.iter().filter(|b| b.request_id == start.request_id);
+        match (same.next(), same.next()) {
+            (None, _) => start.manual,
+            (Some(b), None) => {
+                b.attempt <= 0
+                    && b.run_id.is_empty()
+                    && b.completed.is_none()
+                    && b.workflow_id == start.workflow_id
+            }
+            _ => false,
+        }
+    };
+    after
+        .iter()
+        .filter(|start| {
+            start.attempt == 1
+                && !start.request_id.is_empty()
+                && sendable(start)
+                && never_sent(start)
+        })
+        .collect()
+}
+
+/// The persisted starts of a schedule, as loaded for a transaction.
+pub(in crate::engine) struct Before {
+    key: WorkflowKey,
+    shard: i32,
+    range: i64,
+    version: i64,
+    starts: Vec<BufferedStart>,
+}
+
+impl Before {
+    /// Call this before the transaction changes the state.
+    pub(in crate::engine) fn load(
+        state: &MutableState,
+        shard: &dyn ShardContext,
+    ) -> Result<Option<Self>> {
+        let key = state.workflow_key();
+        if !required(&key) {
+            return Ok(None);
+        }
+        let invoker = state.scheduler_invoker_state()?;
+        Ok(Some(Self {
+            shard: shard.shard_id(),
+            range: shard.range_id(),
+            version: state.update_condition().1,
+            starts: invoker.buffered_starts.clone(),
+            key,
+        }))
+    }
+
+    /// Call this after the change and before it is persisted.
+    pub(in crate::engine) fn compare(mut self, state: &MutableState) -> Result<Self> {
+        let invoker = state.scheduler_invoker_state()?;
+        self.starts = readied(&self.starts, &invoker.buffered_starts)
+            .into_iter()
+            .cloned()
+            .collect();
+        Ok(self)
+    }
+
+    /// Records the permits. If the commit fails afterwards, the record still
+    /// has the old attempt, and only an owner that follows directly can use
+    /// the permit without readying the start again.
+    pub(in crate::engine) async fn witness(self) -> Result<()> {
+        if self.starts.is_empty() {
+            return Ok(());
+        }
+        let mut db = connect().await?;
+        let mut tx = db.begin().await.map_err(unavailable)?;
+        let run = self.key.run_id.as_str();
+        if !lock_source(
+            &mut tx,
+            &self.key,
+            self.shard,
+            self.range,
+            self.version,
+            run,
+        )
+        .await?
+        {
+            return Err(Error::unavailable("scheduler source changed"));
+        }
+        for start in &self.starts {
+            let written = sqlx::query(
+                "INSERT INTO eval_scheduler_permit AS p
+                 (namespace_id, schedule_id, schedule_run, request_id, target_id,
+                  source_shard, source_range, source_version, state)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'fresh')
+                 ON CONFLICT (namespace_id, schedule_id, schedule_run, request_id) DO UPDATE
+                 SET source_range=EXCLUDED.source_range, source_version=EXCLUDED.source_version
+                 WHERE p.state='fresh' AND p.target_id=EXCLUDED.target_id
+                     AND p.source_shard=EXCLUDED.source_shard
+                     AND p.source_range<=EXCLUDED.source_range
+                     AND p.source_version<=EXCLUDED.source_version",
+            )
+            .bind(&self.key.namespace_id)
+            .bind(&self.key.workflow_id)
+            .bind(&self.key.run_id)
+            .bind(&start.request_id)
+            .bind(&start.workflow_id)
+            .bind(self.shard)
+            .bind(self.range)
+            .bind(self.version)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            // A used permit is never renewed.
+            if written.rows_affected() != 1 {
+                return Err(Error::unavailable("scheduler permit was already used"));
+            }
+        }
+        tx.commit().await.map_err(unavailable)?;
+        for start in &self.starts {
+            write_marker(
+                std::io::stderr(),
+                format_args!(
+                    "scheduler permit fresh {} {} {}",
+                    start.request_id, self.range, self.version
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::engine) enum Decision {
+    /// Exactly this caller may send the start, once.
+    Send,
+    /// The start may have been sent. Only history can tell.
+    Reconcile,
+    /// Nothing shows that the start was never sent.
+    Refuse(&'static str),
+}
+
+/// The persisted source of one start, as read for this delivery.
+pub(in crate::engine) struct Source<'a> {
+    pub shard: i32,
+    pub key: &'a WorkflowKey,
+    pub range: i64,
+    pub version: i64,
+    pub generation: String,
+    pub request: &'a StartWorkflowExecutionRequest,
+}
+
+#[derive(Clone)]
+struct Permit {
+    target_id: String,
+    source_shard: i32,
+    source_range: i64,
+    source_version: i64,
+    state: String,
+    request_digest: Option<Vec<u8>>,
+}
+
+type Row = (String, i32, i64, i64, String, Option<Vec<u8>>);
+
+impl From<Row> for Permit {
+    fn from(row: Row) -> Self {
+        let (target_id, source_shard, source_range, source_version, state, request_digest) = row;
+        Self {
+            target_id,
+            source_shard,
+            source_range,
+            source_version,
+            state,
+            request_digest,
+        }
+    }
+}
+
+fn decide(permit: Option<&Permit>, source: &Source<'_>, digest: &[u8]) -> Decision {
+    let Some(permit) = permit else {
+        return Decision::Refuse("unwitnessed");
+    };
+    if permit.target_id != source.request.workflow_id
+        || permit.source_shard != source.shard
+        // The commit that readied the start made a later version.
+        || permit.source_version >= source.version
+    {
+        return Decision::Refuse("changed");
+    }
+    match permit.state.as_str() {
+        "issued" if permit.request_digest.as_deref() == Some(digest) => Decision::Reconcile,
+        // Each owner raises the range. With none skipped, the witness was this
+        // owner or the one before it, and neither sends without the permit.
+        "fresh" if source.range - permit.source_range > 1 => Decision::Refuse("gap"),
+        "fresh" if source.range >= permit.source_range => Decision::Send,
+        _ => Decision::Refuse("changed"),
+    }
+}
+
+impl Source<'_> {
+    async fn lock(&self, db: &mut PgConnection) -> Result<bool> {
+        let run = self.key.run_id.as_str();
+        // Neither an older owner nor an older record may use the permit.
+        let other = uuid::Uuid::new_v4().to_string();
+        for (range, version, run) in [
+            (self.range - 1, self.version, run),
+            (self.range, self.version - 1, run),
+            (self.range, self.version, other.as_str()),
+        ] {
+            if lock_source(db, self.key, self.shard, range, version, run).await? {
+                return Err(Error::internal("stale scheduler source accepted"));
+            }
+        }
+        lock_source(db, self.key, self.shard, self.range, self.version, run).await
+    }
+
+    async fn use_up(&self, db: &mut PgConnection, digest: &[u8]) -> Result<u64> {
+        Ok(sqlx::query(
+            "UPDATE eval_scheduler_permit
+             SET state='issued', issued_range=$5, issued_version=$6, generation=$7,
+                 request_digest=$8
+             WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
+                 AND state='fresh'",
+        )
+        .bind(&self.key.namespace_id)
+        .bind(&self.key.workflow_id)
+        .bind(&self.key.run_id)
+        .bind(&self.request.request_id)
+        .bind(self.range)
+        .bind(self.version)
+        .bind(&self.generation)
+        .bind(digest)
+        .execute(db)
+        .await
+        .map_err(unavailable)?
+        .rows_affected())
+    }
+
+    /// Uses the permit up, if there is one. This is durable before the call, so
+    /// a process lost in between leaves an ambiguous start and not a second call.
+    pub(in crate::engine) async fn issue(&self) -> Result<Decision> {
+        let digest = digest::digest(&digest::SHA256, &self.request.encode_to_vec());
+        let digest = digest.as_ref();
+        let mut db = connect().await?;
+        let mut tx = db.begin().await.map_err(unavailable)?;
+        if !self.lock(&mut tx).await? {
+            return Err(Error::unavailable("scheduler source changed"));
+        }
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT target_id, source_shard, source_range, source_version, state, request_digest
+             FROM eval_scheduler_permit
+             WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
+             FOR UPDATE",
+        )
+        .bind(&self.key.namespace_id)
+        .bind(&self.key.workflow_id)
+        .bind(&self.key.run_id)
+        .bind(&self.request.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let decision = decide(row.map(Permit::from).as_ref(), self, digest);
+        if decision == Decision::Send {
+            // The second update is the control for a repeated delivery.
+            let first = self.use_up(&mut tx, digest).await?;
+            if first != 1 || self.use_up(&mut tx, digest).await? != 0 {
+                return Err(Error::internal("scheduler permit used twice"));
+            }
+        }
+        tx.commit().await.map_err(unavailable)?;
+        match decision {
+            Decision::Send => self.report("issued", &self.generation),
+            Decision::Reconcile => {}
+            Decision::Refuse(reason) => self.report("refused", reason),
+        }
+        Ok(decision)
+    }
+
+    fn report(&self, event: &str, detail: &str) {
+        write_marker(
+            std::io::stderr(),
+            format_args!(
+                "scheduler permit {event} {} {detail} {}",
+                self.request.request_id, self.range
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_proto::temporal::server::api::schedule::v1::CompletedResult;
+
+    fn start(request: &str, attempt: i64) -> BufferedStart {
+        BufferedStart {
+            request_id: request.into(),
+            workflow_id: format!("target-{request}"),
+            manual: true,
+            attempt,
+            ..Default::default()
+        }
+    }
+
+    fn ids(before: &[BufferedStart], after: &[BufferedStart]) -> Vec<String> {
+        readied(before, after)
+            .into_iter()
+            .map(|start| start.request_id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn only_a_start_without_an_attempt_was_never_sent() {
+        let after = [start("a", 1)];
+        for attempt in [-1, 0] {
+            assert_eq!(ids(&[start("a", attempt)], &after), ["a"]);
+        }
+        // Committed by an earlier owner, which may have sent it.
+        for attempt in [1, 2] {
+            assert!(ids(&[start("a", attempt)], &after).is_empty());
+        }
+        // Still waiting, already retried, or already known.
+        assert!(ids(&[start("a", 0)], &[start("a", -1)]).is_empty());
+        assert!(ids(&[start("a", 0)], &[start("a", 2)]).is_empty());
+        let mut recorded = start("a", 1);
+        recorded.run_id = "run".into();
+        assert!(ids(&[start("a", 0)], &[recorded]).is_empty());
+        let mut closed = start("a", 1);
+        closed.completed = Some(CompletedResult::default());
+        assert!(ids(&[start("a", 0)], &[closed]).is_empty());
+        // The record belongs to another target, or is not unique.
+        let mut moved = start("a", 0);
+        moved.workflow_id = "other".into();
+        assert!(ids(&[moved], &after).is_empty());
+        assert!(ids(&[start("a", 0), start("a", 0)], &after).is_empty());
+    }
+
+    #[test]
+    fn a_new_start_needs_a_random_request_id() {
+        assert_eq!(
+            ids(&[start("a", 1)], &[start("a", 1), start("b", 1)]),
+            ["b"]
+        );
+        let mut automatic = start("b", 1);
+        automatic.manual = false;
+        assert!(ids(&[], &[automatic]).is_empty());
+        assert!(ids(&[], &[start("", 1)]).is_empty());
+    }
+
+    #[test]
+    fn a_permit_is_used_once_by_its_own_or_the_next_owner() {
+        let key = WorkflowKey::new("namespace", "schedule", "run");
+        let request = StartWorkflowExecutionRequest {
+            workflow_id: "target".into(),
+            ..Default::default()
+        };
+        let source = |range, version| Source {
+            shard: 3,
+            key: &key,
+            range,
+            version,
+            generation: "0-1-1-9".into(),
+            request: &request,
+        };
+        let fresh = Permit {
+            target_id: "target".into(),
+            source_shard: 3,
+            source_range: 7,
+            source_version: 4,
+            state: "fresh".into(),
+            request_digest: None,
+        };
+        let ask = |permit: &Permit, range, version| {
+            decide(Some(permit), &source(range, version), b"digest")
+        };
+        assert_eq!(
+            decide(None, &source(7, 5), b"digest"),
+            Decision::Refuse("unwitnessed")
+        );
+        assert_eq!(ask(&fresh, 7, 5), Decision::Send);
+        assert_eq!(ask(&fresh, 8, 9), Decision::Send);
+        // Another owner may have sent it, or this one is not the newest.
+        assert_eq!(ask(&fresh, 9, 9), Decision::Refuse("gap"));
+        assert_eq!(ask(&fresh, 6, 5), Decision::Refuse("changed"));
+        // The transaction that readied the start was not committed.
+        assert_eq!(ask(&fresh, 7, 4), Decision::Refuse("changed"));
+        let edits: [fn(&mut Permit); 2] = [|p| p.target_id.push('x'), |p| p.source_shard = 4];
+        for edit in edits {
+            let mut other = fresh.clone();
+            edit(&mut other);
+            assert_eq!(ask(&other, 7, 5), Decision::Refuse("changed"));
+        }
+
+        let mut issued = fresh.clone();
+        issued.state = "issued".into();
+        issued.request_digest = Some(b"digest".to_vec());
+        for range in [7, 8, 20] {
+            assert_eq!(ask(&issued, range, 5), Decision::Reconcile);
+        }
+        issued.request_digest = Some(b"other".to_vec());
+        assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
+    }
+}

@@ -188,7 +188,12 @@ impl WorkflowApi {
                         )));
                     }
                     super::child::require_active(state, shard.as_ref())?;
+                    let before =
+                        super::scheduler_grant::permit::Before::load(state, shard.as_ref())?;
                     if state.trigger_schedule(request_id, policy, &shard.services().metrics)? {
+                        if let Some(before) = before {
+                            before.compare(state)?.witness().await?;
+                        }
                         lease
                             .persist(
                                 shard.as_ref(),
@@ -361,8 +366,14 @@ impl WorkflowApi {
                 task.workflow_key.run_id
             );
         }
+        #[cfg(feature = "eval-scheduler-chain")]
+        let before = super::scheduler_grant::permit::Before::load(state, shard.as_ref())?;
         if !state.process_scheduler_timer(task.visibility_time, &shard.services().metrics)? {
             return lease.release();
+        }
+        #[cfg(feature = "eval-scheduler-chain")]
+        if let Some(before) = before {
+            before.compare(state)?.witness().await?;
         }
         lease
             .persist(
@@ -773,6 +784,118 @@ impl WorkflowApi {
         Ok((started, proof))
     }
 
+    // Sends a start only with a permit that shows it was never sent. Anything
+    // else is left to history, and stays pending if history cannot prove it.
+    // None means that the start was dropped.
+    #[cfg(feature = "eval-scheduler-chain")]
+    async fn send_permitted_start(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: &WorkflowKey,
+        queued: &crate::tasks::Chasm,
+        transfer: i64,
+        request: &public::StartWorkflowExecutionRequest,
+        frontend: &dyn WorkflowService,
+    ) -> Result<Option<(BufferedStart, Option<super::scheduler_grant::Proof>)>> {
+        use super::scheduler_grant::{handoff, permit};
+        if !temporal_chasm::scheduler::isolated_target(request) {
+            return Err(Error::NotPorted("tracked start outside scheduler fixture"));
+        }
+        let range = shard.range_id();
+        // A later attempt would mean that an owner has already sent it.
+        let (version, bound, _) = self
+            .persisted_scheduler_start(shard, key, queued, request, 1)
+            .await?;
+        let bound =
+            bound.ok_or_else(|| Error::unavailable("scheduler transfer no longer bound"))?;
+        let source = permit::Source {
+            shard: shard.shard_id(),
+            key,
+            range,
+            version,
+            generation: handoff::generation(queued, transfer),
+            request: &bound,
+        };
+        match source.issue().await? {
+            permit::Decision::Send => {}
+            permit::Decision::Reconcile => {
+                let (started, proof) = self
+                    .reconcile_scheduler_start(shard, key, queued, transfer, request, 1)
+                    .await?;
+                return Ok(Some((started, Some(proof))));
+            }
+            permit::Decision::Refuse(reason) => {
+                return Err(Error::unavailable(format!(
+                    "scheduler start may have been sent: {reason}"
+                )));
+            }
+        }
+        if permit::lost_before_call(key) {
+            Self::block_scheduler_dispatch(request)?;
+        }
+        shard.assert_ownership().await?;
+        let err = match Self::send_scheduler_start(shard, &bound, frontend).await {
+            Ok(started) => return Ok(Some((started, None))),
+            Err(err) => err,
+        };
+        // Only this answer proves that the call created nothing. After any
+        // other error the start is ambiguous, and the permit is gone.
+        if !matches!(err.kind(), ErrorKind::WorkflowExecutionAlreadyStarted(other)
+            if !other.start_request_id.is_empty()
+                && other.start_request_id != request.request_id)
+        {
+            return Err(Error::unavailable(err.to_string()));
+        }
+        shard.assert_ownership().await?;
+        let mut lease = self.any_run(shard, key, archetype()).await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        let metrics = &shard.services().metrics;
+        let before = permit::Before::load(state, shard.as_ref())?;
+        let dropped = Outcome {
+            request: request.clone(),
+            attempt: 1,
+            result: Err(None),
+        };
+        if state.scheduler_requests(queued, metrics)?.as_slice() != std::slice::from_ref(request)
+            || !state.record_scheduler_outcomes(vec![dropped], metrics)?
+        {
+            lease.release()?;
+            return Err(Error::unavailable("scheduler request changed"));
+        }
+        if let Some(before) = before {
+            before.compare(state)?.witness().await?;
+        }
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()?;
+        scheduler_marker!(
+            "scheduler permit dropped {} occupied {range}",
+            request.request_id
+        );
+        Ok(None)
+    }
+
+    #[cfg(feature = "eval-scheduler-chain")]
+    fn block_scheduler_dispatch(request: &public::StartWorkflowExecutionRequest) -> Result<()> {
+        if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        scheduler_marker!(
+            "scheduler blocked dispatch {} {}",
+            request.request_id,
+            request.workflow_id
+        );
+        Err(Error::unavailable("injected scheduler dispatch barrier"))
+    }
+
     /// Whether a planned handoff of this schedule to Go is safe, as the run,
     /// range and record version it was checked at. The caller has to compare
     /// them again after this process has stopped.
@@ -847,13 +970,8 @@ impl WorkflowApi {
                 "scheduler callback does not match owning task",
             ));
         }
-        if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
-            scheduler_marker!(
-                "scheduler blocked dispatch {} {}",
-                request.request_id,
-                request.workflow_id
-            );
-            return Err(Error::unavailable("injected scheduler dispatch barrier"));
+        if !super::scheduler_grant::permit::lost_before_call(key) {
+            Self::block_scheduler_dispatch(&request)?;
         }
         // The lease is released across the RPC. Check the current owner on
         // each side, retaining the range-conditional write as the final fence.
@@ -868,6 +986,32 @@ impl WorkflowApi {
                 .reconcile_scheduler_start(shard, key, c, task.task_id, &request, attempt.number)
                 .await?;
             proof = Some(proven);
+            started
+        } else if super::scheduler_grant::permit::required(key) {
+            if !c.destination.is_empty() {
+                return Err(Error::NotPorted(
+                    "permitted start outside the transfer queue",
+                ));
+            }
+            let frontend =
+                frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
+            let Some((started, proven)) = self
+                .send_permitted_start(shard, key, c, task.task_id, &request, frontend)
+                .await?
+            else {
+                return Ok(());
+            };
+            if started.run_id.is_empty() {
+                return Err(Error::unavailable("empty scheduler start run"));
+            }
+            if proven.is_none() {
+                scheduler_marker!(
+                    "scheduler configured Frontend start {} {}",
+                    started.request_id,
+                    started.run_id
+                );
+            }
+            proof = proven;
             started
         } else if c.destination.is_empty() {
             let frontend =

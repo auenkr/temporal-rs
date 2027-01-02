@@ -117,12 +117,19 @@ impl WorkflowApi {
                 ));
             }
             *invoked = true;
+            #[cfg(feature = "eval-scheduler-chain")]
+            let before = super::scheduler_grant::permit::Before::load(state, shard.as_ref())?;
             if !state.complete_scheduler_action(
                 &reference,
                 completion.clone(),
                 &shard.services().metrics,
             )? {
                 return lease.release();
+            }
+            // The next waiting start may have become sendable.
+            #[cfg(feature = "eval-scheduler-chain")]
+            if let Some(before) = before {
+                before.compare(state)?.witness().await?;
             }
         } else {
             state.complete_chasm_operation(

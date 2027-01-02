@@ -3,6 +3,7 @@ pub(crate) mod handoff;
 mod history;
 pub(super) use history::{Proof, adopt, reconcile, reject_unmatched};
 pub(crate) mod owner;
+pub(super) mod permit;
 mod postgres;
 use super::*;
 pub(super) use postgres::{routed_target, validate_callback_task};

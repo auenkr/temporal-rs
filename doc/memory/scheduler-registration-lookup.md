@@ -492,11 +492,104 @@ with one marker removed is still rejected.
 These two checks in `evals/scripts/production-matrix.sh` are the only code
 changes after `114250e54`, so the other results at that commit still apply.
 
+### Sending a start that has no target yet
+
+`scheduler_missing_target` asks when a start without a target may be sent. A
+missing target alone does not answer that: the start may never have been sent,
+or its target may have been deleted or expired.
+
+**Evidence.** Every owner commits attempt 1 before it sends a start. A stored
+attempt of 0 or -1 therefore proves that nobody has sent it. Attempt 1 written
+by Go proves nothing, because Go does not store whether the call followed.
+
+**Permit.** Rust records one `eval_scheduler_permit` row per start
+(`scheduler_grant/permit.rs`, feature `eval-scheduler-chain`, opt-in
+`EVALS_SCHEDULER_PERMIT=1`, schedules `chain-buffer-fresh-*`):
+
+1. The transaction that raises the attempt from 0 or -1 to 1 first writes a
+   `fresh` row with the schedule run, request, target, shard, range and record
+   version. A start new to the record qualifies only if it is manual, because
+   only those have a random request ID.
+2. Before the call, one transaction locks the current source and changes the row
+   to `issued`, with the task generation and request digest. An older range,
+   version or run cannot do this, and a second use changes no row.
+3. An `issued` start is never sent again. Only target history can prove its run.
+
+A `fresh` row is usable at the range that wrote it or the next one. Each new
+owner raises the range, so a larger gap means that another owner, possibly Go,
+may have sent the start.
+
+**Result.** "Pending" means kept without a run ID. All cases ran with pinned Go
+alone, and with Rust followed by a return to Go.
+
+| Case | Rust | Go |
+|---|---|---|
+| Never sent | sent once | sent once |
+| Process stopped before using the permit | sent once by the next owner | sent once |
+| Response lost, then restarted | original run recorded | original run recorded |
+| Paused owner resumes after its successor | original run recorded, late write rejected | same |
+| Another workflow already has the ID | dropped | dropped |
+| Process stopped after using the permit, before the call | pending | sent |
+| Go owned the shard in between | pending, `gap` | sent |
+| Made sendable by Go | pending, `unwitnessed` | sent |
+| Response lost, target deleted | pending | second run created |
+| Response lost, target closed and expired | pending | second run created |
+| Response lost, ID reused by another workflow | pending | dropped |
+
+Rust wrote 10 `fresh` rows, used 9 and made 7 successful calls, one per
+request. The other two used permits are the process lost before the call and
+the ID that was already taken. The two starts without a usable permit were
+refused on every delivery by each later Rust owner, and never sent by Rust.
+
+**Protocol boundary.** Stock Go cannot give the same guarantee:
+
+* It neither writes nor reads permits, and sends every start that has no run
+  ID. After the return it sent the three never-created starts that Rust had
+  refused, and created second runs for the deleted and expired targets.
+* Request IDs only deduplicate against a run that still exists.
+* A start that Go made sendable stays ambiguous for Rust, even if Go never
+  sent it.
+
+Rust may take over from Go, but a return to Go is only safe once no start is
+pending. The handoff gate above enforces that for its own fixture; it is not
+connected to permits. Registration stays disabled.
+
+**Limits**
+
+* Safety costs progress. After any error except "already started" by another
+  request, the start is ambiguous and stays pending. That includes a short
+  Frontend outage, and there is no tool to resolve it in this fixture.
+* Two quick restarts, or a range renewal in between, also end in `gap`.
+* A start that is already sendable when a schedule is created or imported by
+  Rust gets no permit.
+* An expired target delivers its result before its run ID is recorded. The
+  dispatcher then rejects the start before it reaches the permit, so that case
+  is covered by the missing call, not by a refusal marker.
+* The permit and the schedule are separate commits. A failed schedule commit
+  leaves an unused row, which needs a later record version before it is usable.
+* Owners ran on one host and one database. Only the paused owner overlapped.
+  Reuse of a schedule ID is separated by run ID in the key, but not tested.
+* The table has no cleanup or access control.
+
+**Found on the way.** Rust History rejects a signal to a workflow that has a
+completion callback (`a write requiring the CHASM runtime`), while Go accepts
+it. The scenario closes workflows through workflow tasks instead. This gap is
+not fixed here.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53261048746](https://github.com/auenkr/temporal-rs/actions/runs/53261048746) | `6e5b9eddc` | Go passed; Rust stopped at the signal described above |
+| [Evals 53264866937](https://github.com/auenkr/temporal-rs/actions/runs/53264866937) | `400a2a52d` | `scheduler_missing_target` passed |
+| [Evals 53275172206](https://github.com/auenkr/temporal-rs/actions/runs/53275172206) | `400a2a52d` | `scheduler_claim_go_target` passed, both jobs |
+| [Evals 53275175126](https://github.com/auenkr/temporal-rs/actions/runs/53275175126) | `400a2a52d` | `scheduler_closed_target` passed, checks unchanged |
+| [Evals 53275177808](https://github.com/auenkr/temporal-rs/actions/runs/53275177808) | `400a2a52d` | `scheduler_handoff_ready` passed, checks unchanged |
+| [Checks 53264867948](https://github.com/auenkr/temporal-rs/actions/runs/53264867948) | `400a2a52d` | Format, go vet, default and fixture Clippy and server checks, 48 fixture tests and 534 History tests passed (10 ignored) |
+
 ### What still blocks registration
 
-* **Missing targets.** A missing target is refused, not created. Only the
-  opt-in fixture record can resolve it, and only with evidence that the run
-  existed. Creation is still not atomic with the decision.
+* **Missing targets.** Rust sends a start without a target only if its own
+  permit shows that it was never sent. All other missing targets are refused,
+  and only evidence that the run existed can resolve them. Go has no such rule.
   Closed targets are resolved only on the grantless fixture path above; the
   grant path still adopts running first runs only.
 * **Shared protocol.** Go only creates targets and reads decisions. It issues

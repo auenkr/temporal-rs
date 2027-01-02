@@ -169,7 +169,7 @@ if [[ ${EVALS_SCENARIO:-} == history_eager_lost_combined ]]; then
   done
   exit 0
 fi
-if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == scheduler_closed_target || ${EVALS_SCENARIO:-} == scheduler_handoff_ready || ${EVALS_SCENARIO:-} == scheduler_transfer_retry || ${EVALS_SCENARIO:-} == scheduler_predispatch || ${EVALS_SCENARIO:-} == scheduler_pending_patch || ${EVALS_SCENARIO:-} == scheduler_timer_cancel_restart || ${EVALS_SCENARIO:-} == scheduler_timer_cancel_pending || ${EVALS_SCENARIO:-} == scheduler_timer_terminate || ${EVALS_SCENARIO:-} == scheduler_timer_terminate_restart || ${EVALS_SCENARIO:-} == scheduler_timer_skip || ${EVALS_SCENARIO:-} == scheduler_delivery_retry || ${EVALS_SCENARIO:-} == scheduler_delivery_lost_ack || ${EVALS_SCENARIO:-} == scheduler_delivery_terminal || ${EVALS_SCENARIO:-} == scheduler_delivery_repeated || ${EVALS_SCENARIO:-} == scheduler_timer_allow_all || ${EVALS_SCENARIO:-} == scheduler_timer_cancel || ${EVALS_SCENARIO:-} == scheduler_timer_all_mixed || ${EVALS_SCENARIO:-} == scheduler_timer_all_limited || ${EVALS_SCENARIO:-} == scheduler_timer_all || ${EVALS_SCENARIO:-} == scheduler_timer_queued || ${EVALS_SCENARIO:-} == scheduler_timer_full || ${EVALS_SCENARIO:-} == scheduler_timer_overlap || ${EVALS_SCENARIO:-} == scheduler_timer_restart || ${EVALS_SCENARIO:-} == scheduler_pending_timers || ${EVALS_SCENARIO:-} == scheduler_pending_hourly || ${EVALS_SCENARIO:-} == scheduler_pending_due || ${EVALS_SCENARIO:-} == scheduler_pending_budget || ${EVALS_SCENARIO:-} == history_eager_lost || ${EVALS_SCENARIO:-} == history_eager_lost_swap || ${EVALS_SCENARIO:-} == history_eager_lost_cancel || ${EVALS_SCENARIO:-} == history_eager_completion_loss || ${EVALS_SCENARIO:-} == history_eager_failure_loss || ${EVALS_SCENARIO:-} == history_eager_cancel || ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == history_activity_force || ${EVALS_SCENARIO:-} == history_activity_start || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending || ${EVALS_SCENARIO:-} == nexus_cancel_swap ]]; then
+if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == scheduler_closed_target || ${EVALS_SCENARIO:-} == scheduler_handoff_ready || ${EVALS_SCENARIO:-} == scheduler_missing_target || ${EVALS_SCENARIO:-} == scheduler_transfer_retry || ${EVALS_SCENARIO:-} == scheduler_predispatch || ${EVALS_SCENARIO:-} == scheduler_pending_patch || ${EVALS_SCENARIO:-} == scheduler_timer_cancel_restart || ${EVALS_SCENARIO:-} == scheduler_timer_cancel_pending || ${EVALS_SCENARIO:-} == scheduler_timer_terminate || ${EVALS_SCENARIO:-} == scheduler_timer_terminate_restart || ${EVALS_SCENARIO:-} == scheduler_timer_skip || ${EVALS_SCENARIO:-} == scheduler_delivery_retry || ${EVALS_SCENARIO:-} == scheduler_delivery_lost_ack || ${EVALS_SCENARIO:-} == scheduler_delivery_terminal || ${EVALS_SCENARIO:-} == scheduler_delivery_repeated || ${EVALS_SCENARIO:-} == scheduler_timer_allow_all || ${EVALS_SCENARIO:-} == scheduler_timer_cancel || ${EVALS_SCENARIO:-} == scheduler_timer_all_mixed || ${EVALS_SCENARIO:-} == scheduler_timer_all_limited || ${EVALS_SCENARIO:-} == scheduler_timer_all || ${EVALS_SCENARIO:-} == scheduler_timer_queued || ${EVALS_SCENARIO:-} == scheduler_timer_full || ${EVALS_SCENARIO:-} == scheduler_timer_overlap || ${EVALS_SCENARIO:-} == scheduler_timer_restart || ${EVALS_SCENARIO:-} == scheduler_pending_timers || ${EVALS_SCENARIO:-} == scheduler_pending_hourly || ${EVALS_SCENARIO:-} == scheduler_pending_due || ${EVALS_SCENARIO:-} == scheduler_pending_budget || ${EVALS_SCENARIO:-} == history_eager_lost || ${EVALS_SCENARIO:-} == history_eager_lost_swap || ${EVALS_SCENARIO:-} == history_eager_lost_cancel || ${EVALS_SCENARIO:-} == history_eager_completion_loss || ${EVALS_SCENARIO:-} == history_eager_failure_loss || ${EVALS_SCENARIO:-} == history_eager_cancel || ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == history_activity_force || ${EVALS_SCENARIO:-} == history_activity_start || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending || ${EVALS_SCENARIO:-} == nexus_cancel_swap ]]; then
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_retry ]]; then
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
@@ -266,6 +266,27 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
                        origins["live"] != 1 || length(unresolved) != 3 || length(rejected) != 3 ||
                        why["disagrees"] != 1 || why["unmatched"] != 1 || why["running"] != 1) }'
     if grep -rh '^scheduler configured Frontend start ' "$RESULTS/rust_history-logs"; then exit 1; fi
+  fi
+  if [[ ${EVALS_SCENARIO:-} == scheduler_missing_target ]]; then
+    # Rust makes ten starts sendable and uses nine permits, each of them once.
+    # The tenth was overtaken by Go. One permit is lost before the call and one
+    # call finds another workflow, which leaves seven targets made by Rust. No
+    # start is sent without a permit, and none is sent twice.
+    grep -rhE '^scheduler (permit|configured Frontend start) ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-permit.txt" |
+      awk '$2 == "configured" { if (NF != 6) bad=1; sent[$5]++; next }
+           NF != 6 { bad=1 }
+           $3 == "fresh" { fresh[$4]++ }
+           $3 == "issued" { issued[$4]++ }
+           $3 == "refused" { refused[$4]=$5 }
+           $3 == "dropped" { dropped[$4]++ }
+           END { for (id in issued) if (issued[id] != 1 || !(id in fresh) || (id in refused)) bad=1
+                 for (id in sent) if (sent[id] != 1 || !(id in issued) || (id in dropped)) bad=1
+                 for (id in dropped) if (!(id in issued)) bad=1
+                 for (id in refused) { reasons[refused[id]]++
+                   if ((refused[id] == "gap") != (id in fresh)) bad=1 }
+                 exit (bad || length(fresh) != 10 || length(issued) != 9 || length(sent) != 7 ||
+                       length(dropped) != 1 || length(refused) != 2 ||
+                       reasons["gap"] != 1 || reasons["unwitnessed"] != 1) }'
   fi
   if [[ ${EVALS_SCENARIO:-} == scheduler_timer_queued ]]; then
     # One Rust leader and one Rust replacement across the two owner pairs.
