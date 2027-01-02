@@ -1732,3 +1732,33 @@ no activity transfer, activity retry/timeout or user timer. The separate
 forced delayed standalone canceled roots with a single activity in the
 timeout batch. Parallel timeout results, heartbeat timeouts, mixed failure
 causes and concurrent owners are outside this evidence.
+
+## Parallel heartbeat and start-to-close expiry during delayed LOW import
+
+From 9939759bc1364a74eb7ab240870f58f55ff270fa, fixture
+b653b3e4cc4ecb845f43178859c2ab69ab647882 passed pinned Go in Actions
+53264118115. Mixed sequential replacement passed in 53264597851 at
+2266226688990b339c422bc9cdba836193b7598b, including six selected Rust
+checks. Both used Go 6f1263af4e13f70502187053004d4680d582e043 and the
+n64wavedlshapeworkp 2-to-4 isolated outage fixture.
+
+Probes 17/79 kept a task scheduled. Their second starts and terminals
+were 17/18, 20/21 and 22/23 in 27 events. In 18/80 a running workflow
+task buffered all three results. Go flushed starts 23–25 before ends
+26–28 in 33 events. The cause pairs were worker failure then heartbeat,
+heartbeat twice and start-to-close twice. Retry pickup retained the first
+heartbeat. The terminal failure carried the second payload while its
+prior timeout omitted details. A queued sibling remained until closure.
+Replay pairs by schedule and start ID, checks cause, policy, timing and
+heartbeat evidence and preserves the pending task across batches.
+
+At 6/6, 12/12 and 18/18 both wire and durable LOW stayed at the held
+ID (Go 3149439, Rust 3149431). At 57/57 under 4194336, wire/durable were
+4194315/4194315 and 4194329/3149432 respectively. Both reached 87/87
+with durable next 4194391 before reconnect and 4194395 after. Exact
+ordered histories, current ownership, empty terminal pending state and
+unchanged SQL versions survived duplicate delivery on both sides. The
+11/5/5 retry chain drained through reuse. Scope is standalone canceled
+roots, two attempts, payload-bearing heartbeat expiry and bounded
+schedule budgets. This does not establish arbitrary retry depth,
+heartbeat expiry without details or simultaneous ownership.
