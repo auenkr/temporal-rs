@@ -18,7 +18,8 @@ merges into the frozen batch 20 commit without conflicts.
 
 The DLQ base is the DLQ tip in batch 20. That source changes Rust test modules,
 evals, one workflow and a note, no production code. It also merges into the frozen
-commit without conflicts, and the workflow keeps its manual trigger only. 
+commit without conflicts, and the workflow keeps its manual trigger only.
+
 The Nexus base is the Nexus tip in batch 20. That source changes evals, one
 workflow and a note, and only the note changed after the tested commit. It merges
 into the frozen commit without conflicts. No two of the three sources share a file.
