@@ -369,3 +369,48 @@ ordering or force simultaneous entry into History. Counts describe this
 run only. The dedicated polls are bounded, the timer checkpoint interval
 is 1s, and this mode receives all responses before the crash. Use the
 separate `delivery-recovery` mode for a dropped HTTP response.
+
+## Normal-build workflow cancellation and the system registry
+
+[Actions 53291399854](https://github.com/auenkr/temporal-rs/actions/runs/53291399854)
+passed `delivery-cancel` on `149aaf36daf864f4720015d676f5027accb77fcc`
+from `10225779cac645ee8ae6ce87d90b66c8b4da328c`. Normal server builds
+used Go `6f1263af4e13f70502187053004d4680d582e043` and Rust without
+lookup overlays. Go Frontend and Matching served dedicated loopback queues.
+
+The readiness audit's `HistoryService.CancelNexusOperation` goes to the
+system registry. Pinned Go registers only `SignalWithStartWorkflowExecution`
+via `NewSyncOperation` in `go/chasm/lib/workflow/nexus_service.go`. Rust's
+validated `Unknown` response matches that production surface. With the
+worker token, the fixture probes the worker service, an unknown operation
+on the system service and the registered synchronous operation twice each,
+before and after each of six sequential History replacements. All 72 calls
+matched the exact Go `NOT_FOUND` or `NOT_IMPLEMENTED` handler messages.
+Each group preserved SQL execution bytes, record version and next event ID.
+There is no positive asynchronous system registration in this pin. Standalone
+operation cancellation uses a separate RPC and is outside this comparison.
+
+Workflow command cancellation goes through `Commands::cancel_nexus` and
+classic HSM delivery in the normal build. The previous guard returned
+`NotPorted` when an older scheduled ID had no operation. Follow Go's
+`HandleCancelCommand` by checking the operation and matching buffered
+terminal event. Missing or already closed operations now fail the workflow
+task with `BadRequestCancelNexusOperationAttributes`. Other HSM read errors
+propagate. The retained closed-node branch follows source behavior and the
+fixture exercises the ordinary removed-node case.
+
+* Both owners accepted cancellation with scheduling in one workflow task
+  (request 6 before async start 7, ACK 9), and after start (request 10,
+  ACK 11). The worker received the accepted token. The successor rejected
+  the duplicate command with `InvalidArgument` and the exact Go message.
+  A public canceled callback still terminated the operation once.
+* Both owners rejected a fresh command after a terminal callback for ID 5.
+  The failure history survived replacement. All six cases checked for
+  extra delivery with a bounded two-second poll on their own queue.
+* [Initial fixture 53290396876](https://github.com/auenkr/temporal-rs/actions/runs/53290396876)
+  counted the retry schedule after a failed workflow task as durable. Public
+  history exposes this transient schedule. Its ID is the next durable ID,
+  reused by a later terminal callback. The passing fixture checks both.
+* [Delivery regression 53290441316](https://github.com/auenkr/temporal-rs/actions/runs/53290441316)
+  passed `fefab3a7725911ebfb573524d78cb75659aadc0d` with the same Rust
+  change, including matching buffered completion and cancellation retry.
