@@ -1,7 +1,10 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use temporal_client::Retryable;
 use temporal_common::authorization::{Authorizer, ClaimMapper, InternalClaimMapper};
+use temporal_common::backoff::policies;
+use temporal_common::error::ServiceError;
 use temporal_common::metrics::{Handler, tags};
 use temporal_config::{Config, FORCE_TLS_CONFIG_FRONTEND, FORCE_TLS_CONFIG_INTERNODE, Rpc};
 use temporal_dynamicconfig::{Collection, keys};
@@ -136,6 +139,30 @@ impl Shared {
                 .map(|ns| ns.name().to_owned())
                 .ok_or_else(|| temporal_common::error::ServiceError::namespace_not_found(id))
         }))
+    }
+
+    /// [`Self::matching`] that repeats failed requests, like the client that Go's handlers get.
+    /// Polls go on for up to a minute, so that workers need not notice that a host is replaced.
+    pub fn retrying_matching(
+        &self,
+    ) -> Result<Arc<dyn temporal_client::MatchingClient>, temporal_common::error::ServiceError>
+    {
+        let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&self.dynamic_config);
+        Ok(Arc::new(Retryable::new(
+            self.matching()?,
+            policies::matching_client(move || extended.get()),
+            ServiceError::is_client_transient,
+        )))
+    }
+
+    /// The history client that repeats failed requests, like the one that Go's handlers get.
+    pub fn retrying_history(&self) -> Arc<dyn temporal_client::HistoryClient> {
+        let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&self.dynamic_config);
+        Arc::new(Retryable::new(
+            self.clients.history(),
+            policies::history_client(move || extended.get()),
+            ServiceError::is_client_transient,
+        ))
     }
 
     /// The `services.<name>.rpc` section.

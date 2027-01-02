@@ -68,7 +68,7 @@ pub async fn workflow_service(
             .with_remote_clusters(shared.cluster.clone(), shared.clients.clone())
             .with_namespace_queue(queue)
             .with_namespace_executor(executor)
-            .with_replication_streams(shared.clients.history())
+            .with_replication_streams(shared.retrying_history())
             .with_namespaces(namespaces),
     );
     let database = admin.database();

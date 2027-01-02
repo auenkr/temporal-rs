@@ -335,6 +335,29 @@ async fn no_hosts() {
 }
 
 #[tokio::test]
+async fn polls_outlast_a_replacement() {
+    let cluster = Cluster::start(1).await;
+    let client = Retryable::new(
+        Arc::new(cluster.client),
+        temporal_common::backoff::policies::matching_client(|| false),
+        ServiceError::is_client_transient,
+    );
+    cluster.hosts.set(&[]);
+    let (polled, added, ()) = tokio::join!(
+        client.poll_workflow_task_queue(Request::new(poll())),
+        client.add_workflow_task(Request::new(add("q"))),
+        async {
+            // Later than the second attempt, which is the last one of other requests.
+            tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+            cluster.hosts.set(&[&cluster.servers[0].address]);
+        },
+    );
+    polled.unwrap();
+    assert_eq!(added.unwrap_err().code(), Code::Unavailable);
+    assert_eq!(cluster.servers[0].take().len(), 1);
+}
+
+#[tokio::test]
 async fn wrappers() {
     // A retry can choose another partition. Inject one failure per two-attempt budget.
     let cluster = Cluster::start(1).await;
