@@ -316,8 +316,7 @@ func (t *closedTarget) seed(ctx context.Context, c schedulerpb.SchedulerServiceC
 // settle waits for the retry under a new owner.
 func (t *closedTarget) settle(ctx context.Context, owner string) error {
 	want := closedTargetResult(t.kind, owner)
-	wait := max(0, time.Until(t.start.BackoffTime.AsTime())) + 60*time.Second
-	if err := eventually(ctx, wait, func() error {
+	settled := func() error {
 		if owner == cluster.Rust {
 			proven, refused, err := t.env.Cluster.SchedulerReconciled(t.start.RequestId)
 			if err != nil {
@@ -328,8 +327,21 @@ func (t *closedTarget) settle(ctx context.Context, owner string) error {
 			}
 		}
 		return t.check(ctx, want)
-	}); err != nil {
-		return err
+	}
+	retryWait := func(start *schedulespb.BufferedStart) time.Duration {
+		return max(0, time.Until(start.BackoffTime.AsTime())) + 60*time.Second
+	}
+	if err := eventually(ctx, retryWait(t.start), settled); err != nil {
+		// An overdue start is sent as soon as Go History is up. Frontend may
+		// still be reconnecting to History then, which costs one attempt.
+		start, _, loadErr := t.load(ctx)
+		if loadErr != nil || owner != cluster.Go || start.GetRunId() != "" || start.GetAttempt() != t.start.Attempt+1 || start.BackoffTime == nil {
+			return err
+		}
+		fmt.Printf("scheduler closed target=%s owner=%s repeated attempt=%d\n", t.kind, owner, start.Attempt)
+		if err := eventually(ctx, retryWait(start), settled); err != nil {
+			return err
+		}
 	}
 	if want != startRecreated {
 		return nil
