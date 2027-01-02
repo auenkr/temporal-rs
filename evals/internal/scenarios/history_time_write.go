@@ -19,8 +19,9 @@ import (
 )
 
 type HistoryTimeWrites struct {
-	rows map[string]string
-	runs map[string]string
+	rows     map[string]string
+	runs     map[string]string
+	delivery []*retryDelivery
 }
 
 func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
@@ -72,9 +73,11 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 			return err
 		}
 		if os.Getenv("HISTORY_IMPL") == "go" {
-			return w.writeClockOptions(ctx, e)
+			if err := w.writeClockOptions(ctx, e); err != nil {
+				return err
+			}
 		}
-		return nil
+		return w.startRetryDelivery(ctx, e)
 	}
 	return w.chains(ctx, e, true)
 }

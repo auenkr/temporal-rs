@@ -90,6 +90,9 @@ jobs:
               bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
               ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
               jq -e '.status=="passed"' "$RESULTS/$side.json"
+              grep '^TIME_DELIVERY ' "$RESULTS/$side.log" > "$RESULTS/$side.delivery"
+              test "$(wc -l < "$RESULTS/$side.delivery")" = 4
+              diff -u <(head -2 "$RESULTS/$side.delivery") <(tail -2 "$RESULTS/$side.delivery")
               grep '^TIME_REBUILD ' "$RESULTS/$side.log" | grep -Ev '^TIME_REBUILD clock(Replace|Clear) ' > "$RESULTS/$side.txt"
               test "$(wc -l < "$RESULTS/$side.txt")" = 64
               diff -u <(head -32 "$RESULTS/$side.txt") <(tail -32 "$RESULTS/$side.txt")
@@ -100,6 +103,7 @@ jobs:
               fi
             done
             diff -u "$RESULTS/"{go,rust}.txt
+            diff -u "$RESULTS/"{go,rust}.delivery
             exit 0
           fi
           rpc=/temporal.server.api.historyservice.v1.HistoryService/PollWorkflowExecutionTimeSkipping

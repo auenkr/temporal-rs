@@ -190,6 +190,9 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 	}
 	defer conn.Close()
 	id := ns.NamespaceInfo.Id
+	if err := w.verifyRetryDelivery(ctx, e, id, h.NewHistoryServiceClient(conn)); err != nil {
+		return err
+	}
 	cases := []string{"waitWorkflow", "timerWorkflow", "pendingTimer", "pendingForward", "continue", "continue-next", "retry", "retry-next"}
 	cases = append(cases, "clockOverdue", "clockOffset", "clockQueued")
 	cases = append(cases, "clockRetryPending", "clockRetryPending-next", "clockRetryElapsed", "clockRetryElapsed-next", "clockRetryExpires")
