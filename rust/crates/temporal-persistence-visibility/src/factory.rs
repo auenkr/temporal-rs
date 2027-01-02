@@ -12,6 +12,7 @@ use temporal_persistence_visibility_manager::VisibilityManager;
 
 use crate::{
     DualManager, Manager,
+    elasticsearch::Debts,
     sql::SqlStore,
     store::{ChasmRegistry, Namespaces, SearchAttributeSources, Store},
 };
@@ -67,24 +68,30 @@ pub async fn new_manager_with_dynamic_config(
     dynamic: &Arc<Collection>,
 ) -> Result<Arc<dyn VisibilityManager>> {
     let primary_store = persistence.visibility_store_config();
-    let Some(primary) = manager_for(&primary_store, params, config, dynamic).await? else {
+    let Some(primary) = manager_for(&primary_store, params, config, dynamic, None).await? else {
         return Err(PersistenceError::Internal(
             "invalid config: visibility store must be configured".into(),
         ));
     };
     let secondary = persistence.secondary_visibility_store_config();
-    Ok(
-        match manager_for(&secondary, params, config, dynamic).await? {
-            Some(secondary) => Arc::new(DualManager::new(
-                primary,
-                secondary,
-                config.read_from_secondary.clone(),
-                config.secondary_writing_mode.clone(),
-                config.shadow_read.clone(),
-            )),
-            None => primary,
-        },
-    )
+    let executions = params.executions.clone();
+    let executions = executions.filter(|_| secondary.elasticsearch.is_some());
+    let debts = executions.as_ref().map(|_| Arc::<Debts>::default());
+    let secondary = manager_for(&secondary, params, config, dynamic, debts.clone()).await?;
+    let Some(secondary) = secondary else {
+        return Ok(primary);
+    };
+    let dual = DualManager::new(
+        primary,
+        secondary,
+        config.read_from_secondary.clone(),
+        config.secondary_writing_mode.clone(),
+        config.shadow_read.clone(),
+    );
+    Ok(Arc::new(match debts.zip(executions) {
+        Some((debts, executions)) => dual.with_recovery(debts, executions),
+        None => dual,
+    }))
 }
 
 // Reject unsupported transport settings before opening connections.
@@ -93,10 +100,42 @@ async fn elasticsearch_manager(
     config: &Arc<temporal_dynamicconfig::Collection>,
     params: &ManagerParams,
     limits: &ManagerConfig,
+    debts: Option<Arc<Debts>>,
 ) -> std::result::Result<Arc<dyn VisibilityManager>, String> {
-    use crate::elasticsearch::{
-        BulkProcessor, HttpBulkTransport, ProcessorConfig, new_workflow_manager,
-    };
+    use crate::elasticsearch::{BulkProcessor, ProcessorConfig, new_workflow_manager};
+    let http = elasticsearch_transport(es)?;
+    let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
+    let processor = BulkProcessor::new(
+        ProcessorConfig {
+            workers: positive(keys::WORKER_ES_PROCESSOR_NUM_OF_WORKERS.get(config).get())
+                .ok_or("Elasticsearch worker count must be positive")?,
+            actions: positive(keys::WORKER_ES_PROCESSOR_BULK_ACTIONS.get(config).get()),
+            bytes: positive(keys::WORKER_ES_PROCESSOR_BULK_SIZE.get(config).get()),
+            interval: keys::WORKER_ES_PROCESSOR_FLUSH_INTERVAL
+                .get(config)
+                .get()
+                .to_std(),
+        },
+        Arc::new(http.clone()),
+    )
+    .with_executions(params.executions.clone())
+    .with_debts(debts);
+    Ok(new_workflow_manager(
+        es.visibility_index().into(),
+        processor,
+        keys::WORKER_ES_PROCESSOR_ACK_TIMEOUT.get(config).get(),
+        http,
+        params,
+        limits,
+    )
+    .await)
+}
+
+/// The client for the endpoints, credentials and certificates in the configuration.
+pub fn elasticsearch_transport(
+    es: &temporal_config::elasticsearch::Config,
+) -> std::result::Result<crate::elasticsearch::HttpBulkTransport, String> {
+    use crate::elasticsearch::HttpBulkTransport;
     es.validate().map_err(|e| e.to_string())?;
     if es.aws_request_signing.enabled || es.enable_sniff || es.enable_healthcheck {
         return Err("unsupported Elasticsearch transport settings".into());
@@ -215,32 +254,10 @@ async fn elasticsearch_manager(
         .iter()
         .map(transport)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let http = HttpBulkTransport::with_clients(endpoint, others, !es.disable_gzip)
-        .basic_auth(es.username.clone(), es.password.clone());
-    let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
-    let processor = BulkProcessor::new(
-        ProcessorConfig {
-            workers: positive(keys::WORKER_ES_PROCESSOR_NUM_OF_WORKERS.get(config).get())
-                .ok_or("Elasticsearch worker count must be positive")?,
-            actions: positive(keys::WORKER_ES_PROCESSOR_BULK_ACTIONS.get(config).get()),
-            bytes: positive(keys::WORKER_ES_PROCESSOR_BULK_SIZE.get(config).get()),
-            interval: keys::WORKER_ES_PROCESSOR_FLUSH_INTERVAL
-                .get(config)
-                .get()
-                .to_std(),
-        },
-        Arc::new(http.clone()),
+    Ok(
+        HttpBulkTransport::with_clients(endpoint, others, !es.disable_gzip)
+            .basic_auth(es.username.clone(), es.password.clone()),
     )
-    .with_executions(params.executions.clone());
-    Ok(new_workflow_manager(
-        es.visibility_index().into(),
-        processor,
-        keys::WORKER_ES_PROCESSOR_ACK_TIMEOUT.get(config).get(),
-        http,
-        params,
-        limits,
-    )
-    .await)
 }
 
 async fn manager_for(
@@ -248,6 +265,7 @@ async fn manager_for(
     params: &ManagerParams,
     config: &ManagerConfig,
     dynamic: &Arc<Collection>,
+    debts: Option<Arc<Debts>>,
 ) -> Result<Option<Arc<dyn VisibilityManager>>> {
     if let Some(es) = &store.elasticsearch {
         if store.sql.is_some()
@@ -258,7 +276,7 @@ async fn manager_for(
                 "ambiguous Elasticsearch visibility datastore".into(),
             ));
         }
-        return elasticsearch_manager(es, dynamic, params, config)
+        return elasticsearch_manager(es, dynamic, params, config, debts)
             .await
             .map(Some)
             .map_err(PersistenceError::Internal);

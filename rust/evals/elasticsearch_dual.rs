@@ -20,7 +20,7 @@ async fn joined_write_errors() {
                 let request = DeleteWorkflowExecutionRequest::default();
                 let err = m
                     .dual
-                    .write(|store| {
+                    .write(Write::Deletion(&request), |store| {
                         let first = (store.read_store_name("ns") == "primary") == primary_first;
                         let ready = &ready;
                         let request = &request;

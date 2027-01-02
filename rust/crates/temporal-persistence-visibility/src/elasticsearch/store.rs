@@ -58,9 +58,11 @@ impl WriteStore {
     async fn submit(&self, request: BulkRequest) -> Result<()> {
         // A bulk worker full of undelivered writes takes no others. The task must not wait for that
         // store forever: its next attempt may find it excluded by the writing mode.
+        let (id, version) = (request.id.clone(), request.version);
         let waiter = tokio::time::timeout(self.ack_timeout.to_std(), self.processor.add(request))
             .await
             .map_err(|_| {
+                self.processor.reject(&id, version);
                 PersistenceError::Timeout(format!(
                     "visibility task timed out waiting for a bulk worker after {}",
                     self.ack_timeout

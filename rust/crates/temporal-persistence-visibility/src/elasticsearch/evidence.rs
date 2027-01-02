@@ -7,10 +7,12 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::Value;
+use temporal_persistence::Result;
+use temporal_persistence_visibility_manager::VisibilityManager;
 use temporal_searchattribute::sadefs as field;
 use tokio::time::Instant;
 
-use super::BulkRequest;
+use super::{BulkRequest, Debt, Rewrite};
 
 /// The exact run that a write is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,11 +65,16 @@ pub trait Executions: Send + Sync + 'static {
 
     /// One answer for each run, before the deadline.
     async fn existence(&self, runs: &[Run], deadline: Instant) -> Vec<Existence>;
+
+    /// Reads the run and writes its current record to this store, with the version of the debt.
+    async fn rewrite(&self, debt: &Debt, store: &dyn VisibilityManager) -> Result<Rewrite>;
 }
 
 #[derive(Default)]
 struct Outstanding {
     writes: usize,
+    /// The version of the newest of these writes.
+    newest: i64,
     /// The latest deletion since the first of these writes.
     deleted: i64,
 }
@@ -85,6 +92,11 @@ impl Deletions {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
+    }
+
+    /// The newest write of this document that the processor has.
+    pub fn outstanding(&self, id: &str) -> Option<i64> {
+        self.lock().get(id).map(|entry| entry.newest)
     }
 
     fn record(&self, id: &str, version: i64) {
@@ -139,7 +151,11 @@ impl Note {
     ) -> Self {
         let claim = if request.document.is_some() {
             let id = request.id.clone();
-            deletions.lock().entry(id.clone()).or_default().writes += 1;
+            let mut outstanding = deletions.lock();
+            let entry = outstanding.entry(id.clone()).or_default();
+            entry.writes += 1;
+            entry.newest = entry.newest.max(request.version);
+            drop(outstanding);
             Some(Claim {
                 deletions: deletions.clone(),
                 id,

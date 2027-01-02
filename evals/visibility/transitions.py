@@ -1168,19 +1168,17 @@ def limits_case(kind, first, second):
                     assert not lost.restored.is_set()
                     kept = {target['_id'] for _, target in lost.bulks[-1][0]}
                     lost.restored.set()
-                    # Rust reads the workflows first, because the store has no record of them.
-                    until(lambda: kept <= set(copies()[1]) and settled(), 300)
-                    primary, secondary = copies()
-                    missing = sorted(set(primary) - set(secondary))
-                    print(db, language, 'kept', len(kept), 'missing in the secondary', len(missing), flush=True)
-                    # Only writes that the full worker never took need a refresh.
-                    assert len(primary) == total and not kept & set(missing), (len(primary), total)
-                    assert len(missing) <= total - len(kept), (len(missing), total, len(kept))
+                    assert len(kept) < total, (len(kept), total)
+                    start = time.monotonic()
+                    # Rust reads the workflows first, because the store has no record of them. That
+                    # includes those of the writes that the full worker never took.
+                    until(lambda: kept <= set(copies()[1]), 300)
+                    print(db, language, 'kept', len(kept), 'delivered after', f'{time.monotonic() - start:.0f} s', flush=True)
+                    until(lambda: settled() and matching(), 300)
+                    assert len(copies()[0]) == total, (len(copies()[0]), total)
+                    print(db, language, 'rejected', total - len(kept), 'delivered after', f'{time.monotonic() - start:.0f} s', flush=True)
+                    trace.append((n, 'every write reaches the secondary without a refresh, still in off'))
                     settings.change({MODE: 'dual'})
-                    if missing:
-                        helper('refresh', *missing, timeout=160)
-                    until(lambda: settled() and matching(), 200)
-                    trace.append((n, 'kept writes and a refresh fill the secondary'))
                     lost, more = fill(f'{kind}-second', language)
                     total += more
                 else:
@@ -1200,6 +1198,193 @@ def limits_case(kind, first, second):
         if not n:
             assert state(db)[1]
             settings.write({'worker.ESProcessorFlushInterval': '250ms'})
+    route['holds'] = {}
+    return trace
+
+
+def reconcile(config, *args):
+    """Runs the tool. Returns its exit status, the document IDs that it found missing and its summary."""
+    done = subprocess.run(['rust/target/debug/examples/reconcile_visibility', '--config', config, '--namespace', 'local', *args],
+                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=200)
+    print('reconcile', *args, done.returncode, done.stdout[-300:], done.stderr[-600:], flush=True)
+    lines = done.stdout.splitlines()
+    return done.returncode, {line.split()[1] for line in lines if line.startswith('missing ')}, (lines or [''])[-1]
+
+
+def recovery_case(first, second):
+    """Runs that the full worker of the secondary never took, in `off` from then on.
+
+    The process that saw them recovers them in both languages. Once it is gone, nobody does, and the
+    tool has to. Runs that were deleted in the meantime stay away: in Go only after a purge."""
+    db = f'recovery_{first}_{second}'
+    indexes, config, settings = lifecycle_setup(db)
+    settings.write({'worker.ESProcessorNumOfWorkers': 1, 'worker.ESProcessorBulkActions': 5000,
+                    'worker.ESProcessorBulkSize': 20000, 'worker.ESProcessorFlushInterval': '1s',
+                    'worker.ESProcessorAckTimeout': '10s', 'history.visibilityProcessorSchedulerWorkerCount': 2000})
+    trace = []
+    deleted = set()
+
+    def settled():
+        return state(db)[1:] == (0, 0)
+
+    def secondary(doc):
+        return documents(indexes, doc)[1]
+
+    def copies():
+        found = []
+        for i, index in enumerate(indexes):
+            es(f'/{index}/_refresh', port=19200 + 2*i)
+            hits = es(f'/{index}/_search?size=9000&version=true', port=19200 + 2*i)['hits']['hits']
+            found.append({hit['_id']: (hit['_version'], hit['_source']) for hit in hits})
+        return found
+
+    def rejected(prefix, until):
+        """Fills the worker. Then starts runs that it does not take, and ends the writes to that store."""
+        lost = Cut(status=503)
+        route['holds'] = {SECONDARY: lost}
+        total = 0
+        while not any(length >= 20000 for _, length in lost.bulks):
+            assert total < 200, lost.bulks[-1:]
+            helper('burst', f'{prefix}-kept', total, total + 5)
+            total += 5
+            time.sleep(1)
+        helper('burst', f'{prefix}-live', 0, 20)
+        docs = {role: helper('start', f'{prefix}-{role}', 'started', 1) for role in ('closed', 'gone', 'reused')}
+        until(lambda: documents(indexes, docs['reused'])[0], 30)
+        # Every task has tried once more than the worker could take.
+        time.sleep(25)
+        settings.change({MODE: 'off'})
+        return lost, docs
+
+    for n, language in enumerate((first, second)):
+        def note(*line):
+            print(db, language, *line, flush=True)
+            trace.append((n, *line))
+
+        def show(*line):
+            print(db, language, *line, flush=True)
+
+        def erased():
+            return not any(documents(indexes, doc)[0] for doc in deleted)
+
+        def outage(prefix, until):
+            """Returns the lost bulks, the runs by role and the one that took over a workflow ID."""
+            lost, docs = rejected(prefix, until)
+            # Everything else goes on.
+            started = time.monotonic()
+            other = helper('start', f'{prefix}-unrelated', 'started', 1)
+            until(lambda: documents(indexes, other)[0], 30)
+            show('a write of another run took', f'{time.monotonic() - started:.1f} s', 'pending', state(db)[1])
+            if language == 'rust':
+                until(settled, 100)
+                show('tasks end in off', state(db))
+            else:
+                time.sleep(45)
+                assert state(db)[1], state(db)
+                show('tasks remain in off', state(db))
+            helper('finish', docs['closed'])
+            until(lambda: values(indexes, docs['closed'], 'ExecutionStatus')[0] == 'Terminated', 30)
+            for role in ('gone', 'reused'):
+                deleted.add(docs[role])
+                helper('finish', docs[role])
+                helper('delete', docs[role])
+            started = time.monotonic()
+            while not erased() and time.monotonic() - started < 60:
+                time.sleep(1)
+            show('deleted during the outage', erased(), f'{time.monotonic() - started:.0f} s')
+            assert erased() or language == 'go'
+            twin = helper('start', f'{prefix}-reused', 'again', 2)
+            assert twin != docs['reused']
+            until(lambda: documents(indexes, twin)[0], 30)
+            assert not lost.restored.is_set() and not copies_of(prefix), copies_of(prefix)
+            kept = {target['_id'] for _, target in lost.bulks[-1][0]}
+            show('kept', len(kept), 'of', sum(doc.startswith(prefix) for doc in copies()[0]))
+            # Go's worker goes on taking one write per retry.
+            assert language == 'go' or not kept & {*docs.values()} and not any('-live-' in doc for doc in kept), kept
+            return lost, docs, {other, twin}
+
+        def copies_of(prefix):
+            return sorted(doc for doc in copies()[1] if doc.startswith(prefix))
+
+        def absent():
+            """Rust never records a deleted run. Go may, from the write that was waiting."""
+            back = sorted(doc for doc in deleted if secondary(doc))
+            show('records of deleted runs', back)
+            assert language == 'go' or not back, back
+            for doc in back:
+                show(helper('purge', doc))
+            until(lambda: not any(secondary(doc) for doc in deleted))
+
+        stopping = False
+        try:
+            with companions(db, config, n, language), owner(db, config, n, language) as until:
+                if n:
+                    # Its predecessor knew what the store lacks. This owner does not, in any language.
+                    lost.restored.set()
+                    until(lambda: settled() and erased(), 200)
+                    time.sleep(70)
+                    primary, other = copies()
+                    missing = set(primary) - set(other)
+                    assert {doc for doc in missing if doc.startswith('second-live')} and len(
+                        [doc for doc in primary if doc.startswith('second-live')]) == 20, missing
+                    show('missing after the restart', len(missing))
+                    note('a new owner does not recover the runs', len([doc for doc in missing if doc.startswith('second-live')]))
+                    code, found, _ = reconcile(config)
+                    assert code == 1 and found == missing, found ^ missing
+                    assert copies() == [primary, other]
+                    note('the dry run finds them and writes nothing')
+                    code, *_ = reconcile(config, '--apply', '--wait', '5')
+                    assert code == 2 and copies()[1] == other
+                    note('in off, the tool stops after a page')
+                    until(settled)
+                    settings.change({MODE: 'dual'})
+                    code, found, summary = reconcile(config, '--apply')
+                    assert code == 0 and found == missing and f'recovered {len(missing)} deleted 0' in summary, summary
+                    until(settled)
+                    primary, other = copies()
+                    assert set(primary) == set(other), set(primary) ^ set(other)
+                    stale = sorted(doc for doc in primary if primary[doc] != other[doc])
+                    show('stale', stale)
+                    if stale:
+                        # Their first record was written, and the next ones were not meant to be.
+                        helper('refresh', *stale)
+                    until(lambda: settled() and len({json.dumps(copy, sort_keys=True) for copy in copies()}) == 1)
+                    assert not deleted & set(copies()[1])
+                    code, found, _ = reconcile(config)
+                    assert code == 0 and not found
+                    note('then both stores are equal, without the deleted runs')
+                else:
+                    until(settled, 150)
+                    lost, docs, skipped = outage('first', until)
+                    lost.restored.set()
+                    started = time.monotonic()
+
+                    def live():
+                        primary, other = copies()
+                        names = {doc for doc in primary if doc.startswith(('first-live', 'first-kept'))}
+                        return names and all(other.get(doc) == primary[doc] for doc in names)
+                    until(lambda: live() and settled(), 200)
+                    show('recovered after', f'{time.monotonic() - started:.0f} s')
+                    note('the owner recovers the runs without a refresh, still in off')
+                    until(lambda: secondary(docs['closed']), 100)
+                    show('closed run is equal', equal(indexes, docs['closed']))
+                    assert language == 'go' or equal(indexes, docs['closed'])
+                    # Longer than any retry, and than the store remembers deletions.
+                    time.sleep(70)
+                    assert not any(secondary(doc) for doc in skipped), skipped
+                    note('runs that only ever had writes in off stay out')
+                    until(erased)
+                    settings.change({MODE: 'dual'})
+                    absent()
+                    lost, *_ = outage('second', until)
+                stopping = True
+        except subprocess.TimeoutExpired:
+            # Go does not end while a task waits for the full worker. The fixture killed it.
+            if n or language != 'go' or not stopping:
+                raise
+            show('killed')
+        if not n:
+            assert not lost.restored.is_set() and not [doc for doc in copies()[1] if doc.startswith('second')]
     route['holds'] = {}
     return trace
 
@@ -1310,6 +1495,7 @@ def main():
         'refused-413': [(refused_case, (413, *pair)) for pair in PAIRS],
         'count': [(limits_case, ('count', *pair)) for pair in PAIRS],
         'bytes': [(limits_case, ('bytes', *pair)) for pair in PAIRS],
+        'recovery': [(recovery_case, pair) for pair in PAIRS],
         'public': [(public_case, (edge, *pair)) for pair in PAIRS for edge in ('go', 'rust')],
     }[sys.argv[1]]
     answers, broken = {}, []

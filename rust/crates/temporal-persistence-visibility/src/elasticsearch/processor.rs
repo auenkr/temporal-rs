@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use super::{
-    Acknowledgement, BulkRequest, BulkResponse, Executions, Existence, PendingWrites,
+    Acknowledgement, BulkRequest, BulkResponse, Debts, Executions, Existence, PendingWrites,
     evidence::{Deletions, Note},
 };
 
@@ -84,6 +84,7 @@ struct Target {
     executions: Option<Arc<dyn Executions>>,
     pending: Arc<Mutex<PendingWrites>>,
     deletions: Arc<Deletions>,
+    debts: Option<Arc<Debts>>,
 }
 
 pub struct BulkProcessor {
@@ -107,6 +108,7 @@ impl BulkProcessor {
                 executions: None,
                 pending: Arc::default(),
                 deletions: Arc::default(),
+                debts: None,
             },
             state: Mutex::new(State::Initialized),
         }
@@ -116,6 +118,22 @@ impl BulkProcessor {
     pub fn with_executions(mut self, executions: Option<Arc<dyn Executions>>) -> Self {
         self.target.executions = executions;
         self
+    }
+
+    /// Keeps account of the writes that did not reach the store.
+    pub fn with_debts(mut self, debts: Option<Arc<Debts>>) -> Self {
+        if let Some(debts) = &debts {
+            self.target.deletions = debts.deletions.clone();
+        }
+        self.target.debts = debts;
+        self
+    }
+
+    /// The caller of `add` has given up.
+    pub(super) fn reject(&self, id: &str, version: i64) {
+        if let Some(debts) = &self.target.debts {
+            debts.rejected(id, version);
+        }
     }
 
     pub async fn start(&self) {
@@ -338,7 +356,7 @@ async fn worker(config: ProcessorConfig, target: Target, mut rx: mpsc::Receiver<
             let (ready, mut waiting) = confirm(&target, live, unconfirmed_after).await;
             let ready = drop_superseded(&target.pending, ready).await;
             let limit = unconfirmed_after + DELIVERY;
-            waiting.append(deliver(target.transport.as_ref(), &target.pending, ready, limit).await);
+            waiting.append(deliver(&target, ready, limit).await);
             batch = waiting;
             kept = batch.requests.len();
             bytes = config
@@ -436,12 +454,8 @@ async fn confirm(target: &Target, batch: Batch, after: Duration) -> (Batch, Batc
 
 /// Sends a bulk, in halves as long as the store refuses it, and returns the undelivered writes.
 /// No request goes on for longer than `limit` after the confirmation of its oldest write.
-async fn deliver(
-    transport: &dyn BulkTransport,
-    pending: &Mutex<PendingWrites>,
-    batch: Batch,
-    limit: Duration,
-) -> Batch {
+async fn deliver(target: &Target, batch: Batch, limit: Duration) -> Batch {
+    let transport = target.transport.as_ref();
     let mut kept = Batch::default();
     if batch.requests.is_empty() {
         return kept;
@@ -465,10 +479,17 @@ async fn deliver(
             parts.extend([rest, part]);
             continue;
         }
-        pending
-            .lock()
-            .await
-            .complete(&part.requests, response.as_ref().ok());
+        if let (Some(debts), Ok(response)) = (&target.debts, &response) {
+            let outcomes = response.outcomes();
+            for request in &part.requests {
+                if outcomes.get(request.id.as_str()) == Some(&true) {
+                    debts.delivered(&request.id, request.version);
+                }
+            }
+        }
+        let mut pending = target.pending.lock().await;
+        pending.complete(&part.requests, response.as_ref().ok());
+        drop(pending);
         if matches!(response, Err(BulkFailure::Undelivered)) {
             kept.append(part);
         }
@@ -596,15 +617,21 @@ mod tests {
 
     /// The calls, the writes that are still kept, and the acknowledged ones.
     async fn split(away: usize) -> (Vec<String>, Vec<String>, Vec<&'static str>) {
-        let picky = Picky {
+        let picky = Arc::new(Picky {
             away,
             calls: Mutex::default(),
+        });
+        let target = Target {
+            transport: picky.clone(),
+            executions: None,
+            pending: Arc::default(),
+            deletions: Arc::default(),
+            debts: None,
         };
-        let pending = Mutex::new(PendingWrites::default());
         let mut batch = Batch::default();
         let mut waiters = Vec::new();
         for id in ["a", "b", "c", "d"] {
-            let (request, waiter) = pending.lock().await.register(BulkRequest {
+            let (request, waiter) = target.pending.lock().await.register(BulkRequest {
                 index: "index".into(),
                 id: id.into(),
                 version: 1,
@@ -616,7 +643,7 @@ mod tests {
             batch.push(request, note);
             waiters.push((id, waiter));
         }
-        let kept = deliver(&picky, &pending, batch, UNCONFIRMED_AFTER + DELIVERY).await;
+        let kept = deliver(&target, batch, UNCONFIRMED_AFTER + DELIVERY).await;
         let mut done = Vec::new();
         for (id, waiter) in waiters {
             if waiter.wait(Duration::from_secs(1).into()).await.is_ok() {
@@ -624,7 +651,8 @@ mod tests {
             }
         }
         let kept = kept.requests.into_iter().map(|r| r.id).collect();
-        (picky.calls.into_inner(), kept, done)
+        let calls = picky.calls.lock().await.clone();
+        (calls, kept, done)
     }
 
     #[tokio::test]
@@ -905,6 +933,14 @@ mod tests {
                 }
             };
             runs.iter().map(answer).collect()
+        }
+
+        async fn rewrite(
+            &self,
+            _: &super::super::Debt,
+            _: &dyn temporal_persistence_visibility_manager::VisibilityManager,
+        ) -> Result<super::super::Rewrite> {
+            unreachable!("the processor does not do this")
         }
     }
 

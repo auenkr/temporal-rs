@@ -806,6 +806,10 @@ pub(crate) mod testing {
             self.state.lock().unwrap().error = Some(error);
         }
 
+        pub fn succeed(&self) {
+            self.state.lock().unwrap().error = None;
+        }
+
         pub fn set_executions(&self, executions: Vec<ExecutionInfo>) {
             self.state.lock().unwrap().executions = executions;
         }

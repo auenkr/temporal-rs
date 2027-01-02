@@ -108,9 +108,11 @@ pub(super) async fn visibility(
         } else {
             None
         };
+        let debts = Arc::<temporal_persistence_visibility::elasticsearch::Debts>::default();
+        let processor = target.processor.with_executions(Some(executions.clone()));
         let search = temporal_persistence_visibility::elasticsearch::new_workflow_manager(
             index.into(),
-            target.processor.with_executions(Some(executions)),
+            processor.with_debts(primary.as_ref().map(|_| debts.clone())),
             target.ack_timeout,
             target.http,
             &params,
@@ -118,13 +120,14 @@ pub(super) async fn visibility(
         )
         .await;
         if let Some(primary) = primary {
-            Arc::new(temporal_persistence_visibility::DualManager::new(
+            let dual = temporal_persistence_visibility::DualManager::new(
                 primary,
                 search,
                 limits.read_from_secondary.clone(),
                 limits.secondary_writing_mode.clone(),
                 limits.shadow_read.clone(),
-            )) as Arc<dyn VisibilityManager>
+            );
+            Arc::new(dual.with_recovery(debts, executions)) as Arc<dyn VisibilityManager>
         } else {
             search
         }

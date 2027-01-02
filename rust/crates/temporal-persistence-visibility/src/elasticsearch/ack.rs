@@ -30,6 +30,22 @@ struct ErrorDetail {
     kind: String,
 }
 
+impl BulkResponse {
+    /// Whether each document was written. Go resolves duplicate document IDs by greatest numeric
+    /// status, first on ties.
+    pub(super) fn outcomes(&self) -> HashMap<&str, bool> {
+        let mut items = HashMap::<&str, &Item>::new();
+        for item in self.items.iter().flat_map(|op| op.values()) {
+            let current = items.entry(&item.id).or_insert(item);
+            if item.status > current.status {
+                *current = item;
+            }
+        }
+        let outcomes = items.into_iter();
+        outcomes.map(|(id, item)| (id, item.success())).collect()
+    }
+}
+
 impl Item {
     fn success(&self) -> bool {
         match self.status {
@@ -103,22 +119,11 @@ impl PendingWrites {
     }
 
     /// Complete exactly the submitted batch. Pass None on a failed bulk call.
-    /// Go resolves duplicate document IDs by greatest numeric status, first on ties.
     pub fn complete(&mut self, requests: &[BulkRequest], response: Option<&BulkResponse>) {
-        let mut items = HashMap::<&str, &Item>::new();
-        if let Some(response) = response {
-            for item in response.items.iter().flat_map(|op| op.values()) {
-                let current = items.entry(&item.id).or_insert(item);
-                if item.status > current.status {
-                    *current = item;
-                }
-            }
-        }
+        let outcomes = response.map(BulkResponse::outcomes).unwrap_or_default();
         for request in requests {
             if let Some(tx) = self.pending.remove(&request.acknowledgement_key) {
-                let success = items
-                    .get(request.id.as_str())
-                    .is_some_and(|item| item.success());
+                let success = outcomes.get(request.id.as_str()) == Some(&true);
                 tx.send_replace(Some(success));
             }
         }

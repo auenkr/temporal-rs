@@ -18,8 +18,8 @@ pub mod store;
 
 pub use dual::DualManager;
 pub use factory::{
-    CustomStoreFactory, ManagerConfig, ManagerParams, allow_list_for_validation, new_manager,
-    new_manager_with_dynamic_config,
+    CustomStoreFactory, ManagerConfig, ManagerParams, allow_list_for_validation,
+    elasticsearch_transport, new_manager, new_manager_with_dynamic_config,
 };
 pub use manager::Manager;
 

@@ -1,17 +1,23 @@
 //! Proof for delayed visibility writes that their workflow still exists and that no other owner of
-//! the shard can have deleted its record. It only reads.
+//! the shard can have deleted its record. It also writes the records that a store lacks. Workflows
+//! are only read.
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
+use temporal_common::error::ErrorKind;
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_history::error::{Error, Result};
 use temporal_history::shard::{ShardContext, ShardImpl, is_shard_ownership_lost};
+use temporal_history::tasks::WorkflowKey;
 use temporal_persistence::{
-    PersistenceError,
+    PersistenceError, Result as Stored,
     types::{WorkflowKeyRequest, workflow_archetype_id},
 };
-use temporal_persistence_visibility::elasticsearch::{Executions, Existence, Run};
+use temporal_persistence_visibility::elasticsearch::{
+    Debt, Executions, Existence, Rewrite, Run,
+};
+use temporal_persistence_visibility_manager::VisibilityManager;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
@@ -54,6 +60,20 @@ fn answer<T>(result: Result<T>) -> Existence {
         Ok(_) => Existence::Proven,
         Err(error) if is_passing(&error) => Existence::Unknown,
         Err(_) => Existence::Unproven,
+    }
+}
+
+/// A workflow that is gone needs no record. Any other failure may pass.
+fn rewritten(result: Result<bool>) -> Stored<Rewrite> {
+    match result {
+        Ok(true) => Ok(Rewrite::Written),
+        Ok(false) | Err(Error::Persistence(PersistenceError::NotFound(_))) => Ok(Rewrite::Outdated),
+        Err(Error::Service(error)) if matches!(error.kind(), ErrorKind::NotFound(_)) => {
+            Ok(Rewrite::Outdated)
+        }
+        Err(error) if is_shard_ownership_lost(&error) => Ok(Rewrite::Lost),
+        Err(Error::Persistence(error)) => Err(error),
+        Err(error) => Err(PersistenceError::Unavailable(error.to_string())),
     }
 }
 
@@ -139,6 +159,28 @@ impl Executions for ShardExecutions {
             .map(|(exists, run)| join(exists, owned[&run.shard_id]))
             .collect()
     }
+
+    async fn rewrite(&self, debt: &Debt, store: &dyn VisibilityManager) -> Stored<Rewrite> {
+        let shard = self.shard(debt.shard_id);
+        let Some(shard) = shard.filter(|shard| shard.owner() == debt.ownership) else {
+            return Ok(Rewrite::Lost);
+        };
+        let key = WorkflowKey {
+            namespace_id: debt.namespace_id.clone(),
+            workflow_id: debt.workflow_id.clone(),
+            run_id: debt.run_id.clone(),
+        };
+        let write = async {
+            let engine = shard.engine().await?;
+            let Some(api) = engine.workflows() else {
+                return Err(Error::unavailable("no workflow engine"));
+            };
+            api.rewrite_visibility(key, debt.task_id, debt.closed, store)
+                .await
+        };
+        let caller = CallerInfo::system(caller_type::PREEMPTABLE);
+        rewritten(scope::with_caller(caller, write).await)
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +217,29 @@ mod tests {
         assert_eq!(answer::<()>(Err(status.into())), Existence::Unknown);
         let lost = ServiceError::shard_ownership_lost("other", "this");
         assert_eq!(answer::<()>(Err(lost.into())), Existence::Unproven);
+    }
+
+    #[test]
+    fn a_record_is_owed_until_it_is_written_or_needless() {
+        let lost = ServiceError::shard_ownership_lost("other", "this");
+        for (result, expected) in [
+            (Ok(true), Rewrite::Written),
+            (Ok(false), Rewrite::Outdated),
+            (Err(Error::not_found("workflow")), Rewrite::Outdated),
+            (
+                Err(PersistenceError::NotFound(String::new()).into()),
+                Rewrite::Outdated,
+            ),
+            (Err(lost.into()), Rewrite::Lost),
+        ] {
+            assert_eq!(rewritten(result), Ok(expected));
+        }
+        for error in [
+            PersistenceError::Timeout(String::new()).into(),
+            Error::internal("other"),
+        ] {
+            assert!(rewritten(Err(error)).is_err());
+        }
     }
 
     #[test]

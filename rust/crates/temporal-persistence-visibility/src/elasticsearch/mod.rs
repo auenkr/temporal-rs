@@ -8,6 +8,7 @@ mod list;
 mod query;
 pub use list::WorkflowList;
 mod processor;
+mod recovery;
 mod store;
 
 pub use store::{WriteStore, new_workflow_manager};
@@ -18,6 +19,7 @@ pub use ack::{Acknowledgement, BulkResponse, PendingWrites};
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use evidence::{Executions, Existence, Run};
 pub use http::HttpBulkTransport;
+pub use recovery::{Debt, Debts, Rewrite};
 pub use keys::{document_id, visibility_task_key};
 use serde_json::{Map, Value, json};
 use temporal_common::{enums::GoEnum, go::Time};

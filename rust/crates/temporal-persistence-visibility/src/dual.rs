@@ -13,6 +13,7 @@ use temporal_persistence_visibility_manager::{
     DeleteWorkflowExecutionRequest, GetWorkflowExecutionRequest, ListWorkflowExecutionsRequest,
     ListWorkflowExecutionsResponse, RecordWorkflowExecutionClosedRequest,
     RecordWorkflowExecutionStartedRequest, UpsertWorkflowExecutionRequest, VisibilityManager,
+    VisibilityRequestBase,
 };
 use temporal_proto::temporal::{
     api::workflow::v1::WorkflowExecutionInfo,
@@ -30,7 +31,18 @@ use temporal_proto::temporal::{
 use temporal_searchattribute::{TypeMap, Value, VisibilityStore};
 use tokio::task::JoinSet;
 
+use crate::elasticsearch::{Debt, Debts, Executions};
+
 type Call<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// What a call writes.
+pub(crate) enum Write<'a> {
+    Record {
+        base: &'a VisibilityRequestBase,
+        closed: bool,
+    },
+    Deletion(&'a DeleteWorkflowExecutionRequest),
+}
 
 /// Works on two visibility stores, to move from one to the other.
 pub struct DualManager {
@@ -41,6 +53,8 @@ pub struct DualManager {
     writing_mode: Property<String, Global>,
     shadow_read: Property<bool, Global>,
     shadow_reads: Mutex<JoinSet<()>>,
+    debts: Option<(Arc<Debts>, Arc<dyn Executions>)>,
+    recovery: Mutex<JoinSet<()>>,
 }
 
 impl DualManager {
@@ -58,7 +72,18 @@ impl DualManager {
             writing_mode,
             shadow_read,
             shadow_reads: Mutex::default(),
+            debts: None,
+            recovery: Mutex::default(),
         }
+    }
+
+    /// Writes the records that the secondary store could not take later, even if the mode excludes
+    /// that store by then. Its bulk processor needs the same `debts`. Call this in a runtime.
+    pub fn with_recovery(mut self, debts: Arc<Debts>, executions: Arc<dyn Executions>) -> Self {
+        let run = debts.clone().run(self.secondary.clone(), executions.clone());
+        self.recovery().spawn(run);
+        self.debts = Some((debts, executions));
+        self
     }
 
     pub fn primary(&self) -> &Arc<dyn VisibilityManager> {
@@ -97,6 +122,7 @@ impl DualManager {
     /// is only logged, so that the kind of the first is not lost.
     async fn write<'a>(
         &'a self,
+        write: Write<'_>,
         call: impl Fn(&'a dyn VisibilityManager) -> Call<'a, ()>,
     ) -> Result<()> {
         match self.write_to()? {
@@ -111,7 +137,21 @@ impl DualManager {
                     (primary, secondary) => primary.and(secondary),
                 }
             }
-            (true, false) => call(&*self.primary).await,
+            (true, false) => {
+                call(&*self.primary).await?;
+                if let Some((debts, executions)) = &self.debts {
+                    match write {
+                        Write::Record { base, closed } => {
+                            // Without the shard, the next owner writes the record again.
+                            if let Some(ownership) = executions.ownership(base.shard_id) {
+                                debts.excluded(Debt::new(base, closed, ownership));
+                            }
+                        }
+                        Write::Deletion(request) => debts.excluded_deletion(request),
+                    }
+                }
+                Ok(())
+            }
             _ => call(&*self.secondary).await,
         }
     }
@@ -143,6 +183,10 @@ impl DualManager {
             }));
         }
         call(&**manager, request).await
+    }
+
+    fn recovery(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        self.recovery.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn shadow_reads(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
@@ -189,7 +233,12 @@ impl VisibilityManager for DualManager {
         &self,
         request: &RecordWorkflowExecutionStartedRequest,
     ) -> Result<()> {
-        self.write(|m| m.record_workflow_execution_started(request))
+        let base = &request.base;
+        let write = Write::Record {
+            base,
+            closed: false,
+        };
+        self.write(write, |m| m.record_workflow_execution_started(request))
             .await
     }
 
@@ -197,7 +246,9 @@ impl VisibilityManager for DualManager {
         &self,
         request: &RecordWorkflowExecutionClosedRequest,
     ) -> Result<()> {
-        self.write(|m| m.record_workflow_execution_closed(request))
+        let base = &request.base;
+        let write = Write::Record { base, closed: true };
+        self.write(write, |m| m.record_workflow_execution_closed(request))
             .await
     }
 
@@ -205,14 +256,22 @@ impl VisibilityManager for DualManager {
         &self,
         request: &UpsertWorkflowExecutionRequest,
     ) -> Result<()> {
-        self.write(|m| m.upsert_workflow_execution(request)).await
+        let base = &request.base;
+        let write = Write::Record {
+            base,
+            closed: false,
+        };
+        self.write(write, |m| m.upsert_workflow_execution(request))
+            .await
     }
 
     async fn delete_workflow_execution(
         &self,
         request: &DeleteWorkflowExecutionRequest,
     ) -> Result<()> {
-        self.write(|m| m.delete_workflow_execution(request)).await
+        let write = Write::Deletion(request);
+        self.write(write, |m| m.delete_workflow_execution(request))
+            .await
     }
 
     async fn list_workflow_executions(
@@ -297,6 +356,10 @@ impl VisibilityManager for DualManager {
 
     async fn close(&self) {
         self.shadow_reads().abort_all();
+        self.recovery().abort_all();
+        if let Some((debts, _)) = &self.debts {
+            debts.report();
+        }
         self.primary.close().await;
         self.secondary.close().await;
     }

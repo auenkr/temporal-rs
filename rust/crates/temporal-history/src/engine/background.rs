@@ -119,12 +119,45 @@ impl WorkflowApi {
             .release()
     }
 
-    /// Copy under the lease, then release it before writing to the visibility store.
     pub async fn process_visibility(
         &self,
         task: &Task,
         manager: &dyn VisibilityManager,
     ) -> Result<()> {
+        self.write_visibility(task, false, manager).await?;
+        Ok(())
+    }
+
+    /// Writes the current record of a workflow again, for a store that lacks it. False means that
+    /// the workflow is no longer open or closed as expected, and nothing was written.
+    pub async fn rewrite_visibility(
+        &self,
+        workflow_key: WorkflowKey,
+        task_id: i64,
+        closed: bool,
+        manager: &dyn VisibilityManager,
+    ) -> Result<bool> {
+        let task = Task {
+            workflow_key,
+            visibility_time: crate::time::ZERO,
+            task_id,
+            kind: if closed {
+                TaskKind::CloseVisibility { version: 0 }
+            } else {
+                TaskKind::UpsertVisibility
+            },
+        };
+        self.write_visibility(&task, true, manager).await
+    }
+
+    /// Copy under the lease, then release it before writing to the visibility store. False means
+    /// that the task is out of date. `again` is for a rewrite.
+    async fn write_visibility(
+        &self,
+        task: &Task,
+        again: bool,
+        manager: &dyn VisibilityManager,
+    ) -> Result<bool> {
         let shard = self.shard()?;
         let key = &task.workflow_key;
         let chasm = match &task.kind {
@@ -161,13 +194,15 @@ impl WorkflowApi {
             }
             TaskKind::UpsertVisibility => state.is_running(),
             TaskKind::CloseVisibility { version } => {
-                !state.is_running() && (!global || state.close_version()? == version)
+                !state.is_running()
+                    && (again || !global || state.close_version()? == version)
             }
             TaskKind::Chasm(_) if chasm.is_some() => true,
             _ => return Err(Error::NotPorted("visibility task kind")),
         };
         if !relevant {
-            return lease.release();
+            lease.release()?;
+            return Ok(false);
         }
         let mut base = visibility_base(state, task, shard.shard_id());
         let activity = chasm.is_some_and(|c| {
@@ -175,11 +210,13 @@ impl WorkflowApi {
         });
         if let Some(c) = chasm.filter(|_| activity) {
             if !state.activity_visibility(&c.info, &mut base)? {
-                return lease.release();
+                lease.release()?;
+                return Ok(false);
             }
         } else if let Some(c) = chasm {
             let Some((attrs, memo)) = state.chasm_visibility(c, &shard.services().metrics)? else {
-                return lease.release();
+                lease.release()?;
+                return Ok(false);
             };
             base.search_attributes = Some(attrs);
             base.memo = memo;
@@ -214,6 +251,10 @@ impl WorkflowApi {
             None
         };
         lease.release()?;
+        if again {
+            // Another owner may have deleted the workflow and its record while this one waited.
+            shard.assert_ownership().await?;
+        }
         if let Some((
             close_time,
             execution_duration,
@@ -241,7 +282,7 @@ impl WorkflowApi {
                 .upsert_workflow_execution(&UpsertWorkflowExecutionRequest { base })
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
