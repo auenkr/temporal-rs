@@ -1,6 +1,6 @@
 # Batch 20 integration queue
 
-Status on 2027-01-02: frozen at `5050b94b52c88c47cab1587bbdea95cbb5fbada7` on
+Status on 2027-01-02: frozen at `1d85ab790e720c250755d7950880e110693db78e` on
 `wip/combined-58960e410`, with the ten sources below. Not promoted. It starts at
 main `58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386` (batch 19, promoted). Later work
 goes to the next batch. Only fixes for failures found in verification may change
@@ -25,10 +25,15 @@ this commit.
 | f8a846138 | Child retry clocks, `f0fb49a46..d9193c88f` |
 | e1aee4d1e | Drained parallel terminal replay, `9b108d824..430cfe580` |
 | 5050b94b5 | Parent-close routing with Rust History, `1108556bc..e9a0d69d7`, behind `eval-parent-routing` |
+| 1d85ab790 | Preflight fix: rustfmt for `replication/state/remote.rs`, three redundant `..Default::default()` removed from tests |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
-The preflight is run 53285709616 on `wip/preflight-5050b94b5`, pinned to the
-frozen commit. Three earlier preflights (53284154460, 53284426072, 53284578070)
+The first final-tip preflight, run 53285709616 at 5050b94b5, failed. Audit and
+evals passed. `lint`, `features` and `scheduler` stopped on three Clippy
+`needless_update` errors in `temporal-history` tests, and `lint` also found
+unformatted code. 1d85ab790 fixes both and changes no production logic. Run
+53287471881 on `wip/preflight-1d85ab790` repeats the whole preflight, pinned to
+that commit. Three earlier preflights (53284154460, 53284426072, 53284578070)
 were cancelled when the branch moved on. In the last one the audit and the feature
 Clippy jobs had already passed at f8a846138.
 
