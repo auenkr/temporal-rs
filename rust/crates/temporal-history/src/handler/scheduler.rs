@@ -30,6 +30,29 @@ impl HistoryHandler {
             .await
             .map_err(|e| self.status(e))
     }
+
+    #[cfg(feature = "eval-scheduler-chain")]
+    async fn scheduler_handoff(
+        &self,
+        request: DescribeScheduleRequest,
+    ) -> Result<Response<DescribeScheduleResponse>, Status> {
+        let id = request
+            .frontend_request
+            .map(|request| request.schedule_id)
+            .unwrap_or_default();
+        let engine = self
+            .engine(&request.namespace_id, &id)
+            .await
+            .map_err(|e| self.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        let ready = api
+            .scheduler_handoff(&request.namespace_id, &id)
+            .await
+            .map_err(|e| self.status(e))?;
+        crate::engine::scheduler_grant::handoff::reply(ready)
+    }
 }
 
 #[tonic::async_trait]
@@ -250,6 +273,10 @@ impl SchedulerService for HistoryHandler {
                 .shard_of_workflow(&lookup.key.namespace_id, &lookup.key.workflow_id)
                 .map_err(|e| self.status(e))?;
             return owner::attest(shard.as_ref(), lookup).await;
+        }
+        #[cfg(feature = "eval-scheduler-chain")]
+        if crate::engine::scheduler_grant::handoff::is_check(&request) {
+            return self.scheduler_handoff(request.into_inner()).await;
         }
         let req = request.into_inner();
         let frontend = req
