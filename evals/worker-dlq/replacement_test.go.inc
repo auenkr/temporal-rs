@@ -29,7 +29,7 @@ import (
 )
 
 type replacement struct {
-	history HistoryClient
+	history    HistoryClient
 	onDelivery func(context.Context)
 	Mode, Op   string
 	Attempt    int

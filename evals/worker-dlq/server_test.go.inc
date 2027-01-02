@@ -236,11 +236,11 @@ func TestDLQServer(t *testing.T) {
 type fixtureHistory struct {
 	hs.UnimplementedHistoryServiceServer
 	manager persistence.HistoryTaskQueueManager
-	key *pb.HistoryDLQKey
-	merge bool
-	mu sync.Mutex
-	cursor []byte
-	reads int
+	key     *pb.HistoryDLQKey
+	merge   bool
+	mu      sync.Mutex
+	cursor  []byte
+	reads   int
 	deletes []int64
 }
 
@@ -301,16 +301,16 @@ func openDLQ(t *testing.T, ctx context.Context, engine, id string, key dlq.Key, 
 	sibling := selected
 	sibling.TargetCluster = "unselected"
 	read := func(k persistence.QueueKey) []persistence.RawHistoryTask {
-		page, err := manager.ReadRawTasks(ctx, &persistence.ReadTasksRequest{QueueKey:k, PageSize:20})
+		page, err := manager.ReadRawTasks(ctx, &persistence.ReadTasksRequest{QueueKey: k, PageSize: 20})
 		require.NoError(t, err)
 		return page.Tasks
 	}
 	seed := func(k persistence.QueueKey, n int) []persistence.RawHistoryTask {
-		_, err := manager.CreateQueue(ctx, &persistence.CreateQueueRequest{QueueKey:k})
+		_, err := manager.CreateQueue(ctx, &persistence.CreateQueueRequest{QueueKey: k})
 		require.NoError(t, err)
 		for i := 0; i < n; i++ {
-			task := &tasks.HistoryReplicationTask{WorkflowKey: definition.NewWorkflowKey("11111111-1111-4111-8111-111111111111", id+"-"+k.TargetCluster, "22222222-2222-4222-8222-222222222222"), TaskID:int64(i+1), VisibilityTimestamp:time.Unix(1700000000,0).UTC(), FirstEventID:1, NextEventID:2, Version:1, BranchToken:[]byte{byte(i),255}}
-			resp, err := manager.EnqueueTask(ctx, &persistence.EnqueueTaskRequest{QueueType:k.QueueType, SourceCluster:k.SourceCluster, TargetCluster:k.TargetCluster, SourceShardID:1+i%2, Task:task})
+			task := &tasks.HistoryReplicationTask{WorkflowKey: definition.NewWorkflowKey("11111111-1111-4111-8111-111111111111", id+"-"+k.TargetCluster, "22222222-2222-4222-8222-222222222222"), TaskID: int64(i + 1), VisibilityTimestamp: time.Unix(1700000000, 0).UTC(), FirstEventID: 1, NextEventID: 2, Version: 1, BranchToken: []byte{byte(i), 255}}
+			resp, err := manager.EnqueueTask(ctx, &persistence.EnqueueTaskRequest{QueueType: k.QueueType, SourceCluster: k.SourceCluster, TargetCluster: k.TargetCluster, SourceShardID: 1 + i%2, Task: task})
 			require.NoError(t, err)
 			require.Equal(t, int64(i), resp.Metadata.ID)
 		}
@@ -322,40 +322,40 @@ func openDLQ(t *testing.T, ctx context.Context, engine, id string, key dlq.Key, 
 	if mode == "merge" {
 		n++
 	}
-	rows, guard := seed(selected,n), seed(sibling,2)
+	rows, guard := seed(selected, n), seed(sibling, 2)
 	var blobs []string
 	for _, row := range rows {
 		blobs = append(blobs, fmt.Sprintf("%x", row.Payload.Blob.Data))
 	}
-	data, err := json.Marshal(map[string]any{"name":selected.GetQueueName(), "sibling":sibling.GetQueueName(), "blobs":blobs})
-	require.NoError(t,err)
-	require.NoError(t,os.WriteFile(filepath.Join(os.Getenv("QUEUE_RESULTS"), id+"-seed.json"), data, 0600))
+	data, err := json.Marshal(map[string]any{"name": selected.GetQueueName(), "sibling": sibling.GetQueueName(), "blobs": blobs})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("QUEUE_RESULTS"), id+"-seed.json"), data, 0600))
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t,err)
+	require.NoError(t, err)
 	server := grpc.NewServer()
-	h := &fixtureHistory{manager:manager, key:&pb.HistoryDLQKey{TaskCategory:3, SourceCluster:key.SourceCluster, TargetCluster:key.TargetCluster}, merge:mode=="merge"}
-	hs.RegisterHistoryServiceServer(server,h)
+	h := &fixtureHistory{manager: manager, key: &pb.HistoryDLQKey{TaskCategory: 3, SourceCluster: key.SourceCluster, TargetCluster: key.TargetCluster}, merge: mode == "merge"}
+	hs.RegisterHistoryServiceServer(server, h)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	return listener.Addr().String(), func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		want := []int64{3,0,0}
+		want := []int64{3, 0, 0}
 		if h.merge {
-			require.Equal(t,2,h.reads)
-			want = append(want,1)
+			require.Equal(t, 2, h.reads)
+			want = append(want, 1)
 		}
-		require.Equal(t,want,h.deletes)
+		require.Equal(t, want, h.deletes)
 		check := func(k persistence.QueueKey, expected []persistence.RawHistoryTask) {
 			got := read(k)
-			require.Len(t,got,len(expected))
+			require.Len(t, got, len(expected))
 			for i, task := range got {
-				require.Equal(t,expected[i].MessageMetadata,task.MessageMetadata)
-				require.True(t,proto.Equal(expected[i].Payload,task.Payload))
+				require.Equal(t, expected[i].MessageMetadata, task.MessageMetadata)
+				require.True(t, proto.Equal(expected[i].Payload, task.Payload))
 			}
 		}
-		check(selected,rows[n-1:])
-		check(sibling,guard)
-		t.Logf("QueueV2 %s reads=%d deletes=%v survivor=%d sibling=%d",engine,h.reads,h.deletes,n-1,len(guard))
+		check(selected, rows[n-1:])
+		check(sibling, guard)
+		t.Logf("QueueV2 %s reads=%d deletes=%v survivor=%d sibling=%d", engine, h.reads, h.deletes, n-1, len(guard))
 	}
 }

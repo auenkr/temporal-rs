@@ -47,7 +47,9 @@ impl HistoryService for Destination {
     ) -> Result<Response<HistoryPage>, Status> {
         self.0.cancel();
         if let Some(conn) = &self.1 {
-            let page = HistoryServiceClient::new(conn.clone()).get_dlq_tasks(req).await?;
+            let page = HistoryServiceClient::new(conn.clone())
+                .get_dlq_tasks(req)
+                .await?;
             rpc("read", vec![page.get_ref().dlq_tasks.len().to_string()]);
             return Ok(page);
         }
@@ -85,8 +87,14 @@ impl HistoryService for Destination {
     ) -> Result<Response<DeleteDlqTasksResponse>, Status> {
         self.0.cancel();
         if let Some(conn) = &self.1 {
-            let result = HistoryServiceClient::new(conn.clone()).delete_dlq_tasks(req).await?;
-            if rpc("delete", vec![result.get_ref().messages_deleted.to_string()]) == "lost" {
+            let result = HistoryServiceClient::new(conn.clone())
+                .delete_dlq_tasks(req)
+                .await?;
+            if rpc(
+                "delete",
+                vec![result.get_ref().messages_deleted.to_string()],
+            ) == "lost"
+            {
                 return Err(Status::unavailable("lost delete reply"));
             }
             return Ok(result);
@@ -400,7 +408,9 @@ async fn server_poll() {
         // The first destination call stops polling while the only slot is
         // held. Allow remaining shards and the normal response RPC to drain.
         let stop = CancellationToken::new();
-        let history = env_var("DLQ_HISTORY_ADDR").parse::<std::net::SocketAddrV4>().unwrap();
+        let history = env_var("DLQ_HISTORY_ADDR")
+            .parse::<std::net::SocketAddrV4>()
+            .unwrap();
         assert_eq!(*history.ip(), std::net::Ipv4Addr::LOCALHOST);
         assert_ne!(history.port(), 0);
         let conn = Connection::new(Target::Host(history.to_string()), Options::default()).unwrap();
