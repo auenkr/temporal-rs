@@ -200,6 +200,48 @@ impl RootBatch {
         Self::check_attempt(picked, policy.as_ref(), heartbeat)
     }
 
+    fn parallel_flush(
+        events: &[Stored<HistoryEvent>],
+        next: &HistoryEvent,
+        completed: &mut i64,
+        outstanding: &mut std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
+    ) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid buffered activity results");
+        WorkflowTaskScheduledEventAttributes::of(next)?;
+        // The history builder moves completions behind starts on flush.
+        // Match by schedule and assigned start ID, independent of order.
+        let split = events
+            .iter()
+            .position(|event| event.event_type() == EventType::ActivityTaskCompleted)
+            .ok_or_else(invalid)?;
+        let (inputs, results) = events.split_at(split);
+        let mut picked = std::collections::BTreeMap::new();
+        for start in inputs {
+            if start.event_type() == EventType::WorkflowExecutionSignaled {
+                Self::task_input(start, WorkflowExecutionStatus::Completed)?;
+                continue;
+            }
+            let id = ActivityTaskStartedEventAttributes::of(start)?.scheduled_event_id;
+            if !outstanding.contains_key(&id) || picked.insert(id, start).is_some() {
+                return Err(invalid());
+            }
+        }
+        if picked.len() != results.len() {
+            return Err(invalid());
+        }
+        for result in results {
+            let id = ActivityTaskCompletedEventAttributes::of(result)?.scheduled_event_id;
+            let start = picked.remove(&id).ok_or_else(invalid)?;
+            Self::parallel_result(start, result, outstanding)?;
+            *completed += 1;
+        }
+        if outstanding.is_empty() {
+            Ok(Self::InputReceived(next.event_id))
+        } else {
+            Ok(Self::Parallel(Some(next.event_id)))
+        }
+    }
+
     // A retry-enabled activity can persist its start together with its
     // result. Retain the schedule across batches in either representation.
     fn completed_activity(
@@ -271,39 +313,7 @@ impl RootBatch {
                     && next.event_type() == EventType::WorkflowTaskScheduled =>
             {
                 Self::InputCompletion(task).check_completion(done)?;
-                WorkflowTaskScheduledEventAttributes::of(next)?;
-                // The history builder moves completions behind starts on flush.
-                // Match by schedule and assigned start ID, independent of order.
-                let split = events
-                    .iter()
-                    .position(|event| event.event_type() == EventType::ActivityTaskCompleted)
-                    .ok_or_else(invalid)?;
-                let (inputs, results) = events.split_at(split);
-                let mut picked = std::collections::BTreeMap::new();
-                for start in inputs {
-                    if start.event_type() == EventType::WorkflowExecutionSignaled {
-                        Self::task_input(start, WorkflowExecutionStatus::Completed)?;
-                        continue;
-                    }
-                    let id = ActivityTaskStartedEventAttributes::of(start)?.scheduled_event_id;
-                    if !outstanding.contains_key(&id) || picked.insert(id, start).is_some() {
-                        return Err(invalid());
-                    }
-                }
-                if picked.len() != results.len() {
-                    return Err(invalid());
-                }
-                for result in results {
-                    let id = ActivityTaskCompletedEventAttributes::of(result)?.scheduled_event_id;
-                    let start = picked.remove(&id).ok_or_else(invalid)?;
-                    Self::parallel_result(start, result, outstanding)?;
-                    *completed += 1;
-                }
-                if outstanding.is_empty() {
-                    Ok(Self::InputReceived(next.event_id))
-                } else {
-                    Ok(Self::Parallel(Some(next.event_id)))
-                }
+                Self::parallel_flush(events, next, completed, outstanding)
             }
             (Self::ParallelTask(task), [done])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
@@ -1612,9 +1622,79 @@ struct CancelReplay {
 }
 
 impl CancelReplay {
+    // Go records worker failures before computing the retry. The timeout
+    // executor calls RetryActivity directly and leaves completion time unset.
+    fn check_backoff(
+        row: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
+        schedule: &HistoryEvent,
+        info: &WorkflowExecutionInfo,
+    ) -> Result<()> {
+        use crate::time::{Duration, add, from_proto_duration, from_proto_timestamp};
+        use crate::workflow::retry::{next_backoff, requested_delay};
+
+        let invalid = || Error::invalid_argument("invalid cancellation retry evidence");
+        let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
+        let policy = attrs.retry_policy.as_ref().ok_or_else(invalid)?;
+        let timestamp = |time: Option<prost_types::Timestamp>| {
+            time.as_ref()
+                .map(|value| from_proto_timestamp(Some(value)))
+                .ok_or_else(invalid)
+        };
+        let first = timestamp(schedule.event_time)?;
+        let close = timestamp(info.close_time)?;
+        let due = timestamp(row.scheduled_time)?;
+        let failure = row.retry_last_failure.as_ref().ok_or_else(invalid)?;
+        let heartbeat = match (
+            row.last_heartbeat_update_time.as_ref(),
+            &row.last_heartbeat_details,
+        ) {
+            (Some(time), Some(_)) => from_proto_timestamp(Some(time)),
+            (None, None) => first,
+            _ => return Err(invalid()),
+        };
+        let earliest = match failure.failure_info.as_ref() {
+            Some(FailureInfo::ApplicationFailureInfo(_)) => {
+                timestamp(row.last_attempt_complete_time)?
+            }
+            Some(FailureInfo::TimeoutFailureInfo(timeout))
+                if timeout.timeout_type() == TimeoutType::StartToClose
+                    && timeout.last_heartbeat_details.is_none()
+                    && row.attempt == 2
+                    && row.last_attempt_complete_time.is_none() =>
+            {
+                let limit = from_proto_duration(attrs.start_to_close_timeout.as_ref());
+                if limit <= Duration::ZERO {
+                    return Err(invalid());
+                }
+                add(first, limit)
+            }
+            _ => return Err(invalid()),
+        };
+        let delay = match requested_delay(Some(failure)) {
+            Some(delay) => delay,
+            None => next_backoff(earliest, row.attempt - 1, policy, None, None)
+                .map_err(|_| invalid())?,
+        };
+        if !is_retryable(Some(failure), &policy.non_retryable_error_types)
+            || delay <= Duration::ZERO
+            || heartbeat < first
+            || heartbeat > earliest
+            || due <= close
+            || due < add(earliest, delay)
+            || due > add(close, delay)
+            || row.retry_expiration_time.as_ref().is_some_and(|expiration| {
+                due > from_proto_timestamp(Some(expiration))
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     // The transient start of a retry-enabled activity is not in history.
-    // Require worker and heartbeat evidence for a start or retry. The
-    // rebuilt row must also match the full snapshot before persistence.
+    // Require heartbeat evidence for a live start and failure evidence
+    // with a bounded deadline for a cleared retry. The rebuilt row must
+    // also match the full snapshot before persistence.
     fn pending_activity(
         row: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
         schedule: &HistoryEvent,
@@ -1634,11 +1714,6 @@ impl CancelReplay {
         if row.attempt > 1 && row.started_event_id == 0 {
             use crate::workflow::activity::timer_task_status::SCHEDULE_TO_CLOSE;
             let first = schedule.event_time.ok_or_else(invalid)?;
-            let heartbeat = row.last_heartbeat_update_time.ok_or_else(invalid)?;
-            let completed = row.last_attempt_complete_time.ok_or_else(invalid)?;
-            let close = info.close_time.ok_or_else(invalid)?;
-            let retry = row.scheduled_time.ok_or_else(invalid)?;
-            let failure = row.retry_last_failure.as_ref();
             if closing
                 || !row.has_retry_policy
                 || (row.retry_maximum_attempts != 0 && row.attempt > row.retry_maximum_attempts)
@@ -1650,17 +1725,11 @@ impl CancelReplay {
                 || row.timer_task_status & !SCHEDULE_TO_CLOSE != 0
                 || row.started_identity.is_empty()
                 || row.retry_last_worker_identity != row.started_identity
-                || row.last_heartbeat_details.is_none()
-                || !application_failure(failure)
-                || !is_retryable(failure, &row.retry_non_retryable_error_types)
                 || (row.stamp != 0 && row.stamp != row.attempt - 1)
-                || ![first, heartbeat, completed, close, retry]
-                    .is_sorted_by_key(|time| (time.seconds, time.nanos))
-                || retry == close
             {
                 return Err(invalid());
             }
-            return Ok(());
+            return Self::check_backoff(row, schedule, info);
         }
         if row.attempt != 1
             || row.retry_last_failure.is_some()
@@ -1730,12 +1799,36 @@ impl CancelReplay {
                     _ => request.event_id - 1,
                 }))
             }
-            (TaskCompletion | InputCompletion(_), [done, commands @ .., end])
+            (TaskCompletion | InputCompletion(_) | ParallelTask(_), [done, commands @ .., end])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
             {
-                phase.check_completion(done)?;
                 let closing = end.event_type() == EventType::WorkflowExecutionCanceled;
-                let work = if closing { commands } else { &batch[1..] };
+                let (work, flush) = if let ParallelTask(task) = phase {
+                    InputCompletion(task).check_completion(done)?;
+                    if end.event_type() != EventType::WorkflowTaskScheduled {
+                        return Err(invalid());
+                    }
+                    let split = commands
+                        .iter()
+                        .position(|e| e.event_type() == EventType::ActivityTaskStarted)
+                        .ok_or_else(invalid)?;
+                    let (work, results) = commands.split_at(split);
+                    if !work.iter().all(|e| {
+                        matches!(
+                            e.event_type(),
+                            EventType::TimerStarted | EventType::ActivityTaskScheduled
+                        )
+                    }) || results
+                        .iter()
+                        .any(|e| e.event_type() == EventType::WorkflowExecutionSignaled)
+                    {
+                        return Err(invalid());
+                    }
+                    (work, Some(results))
+                } else {
+                    phase.check_completion(done)?;
+                    (if closing { commands } else { &batch[1..] }, None)
+                };
                 if !closing
                     && work.first().is_some_and(|e| {
                         e.event_type() == EventType::WorkflowExecutionCancelRequested
@@ -1756,7 +1849,6 @@ impl CancelReplay {
                     self.requested = true;
                     return Ok(TaskStart);
                 }
-                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
                 let mut names = std::collections::HashSet::new();
                 for event in work {
                     match event.event_type() {
@@ -1781,6 +1873,7 @@ impl CancelReplay {
                             }
                             self.timers += 1;
                             if !closing
+                                && flush.is_none()
                                 && work.len() == 1
                                 && !snapshot.timer_infos.contains_key(&timer.timer_id)
                             {
@@ -1802,9 +1895,13 @@ impl CancelReplay {
                                 return Err(invalid());
                             }
                             if let Some(row) = snapshot.activity_infos.get(&event.event_id) {
+                                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
+                                if flush.is_some() && (row.attempt != 1 || row.started_event_id != 0) {
+                                    return Err(invalid());
+                                }
                                 Self::pending_activity(row, event, done.event_id, closing, info)?;
                                 self.pending += 1;
-                            } else if closing {
+                            } else if closing || flush.is_some() {
                                 return Err(invalid());
                             } else if work.len() == 1 {
                                 return Ok(ActivityStart(event.event_id));
@@ -1821,9 +1918,14 @@ impl CancelReplay {
                         _ => return Err(invalid()),
                     }
                 }
+                if let Some(results) = flush {
+                    let mut completed = 0;
+                    return RootBatch::parallel_flush(results, end, &mut completed, &mut self.results);
+                }
                 if !closing && !self.results.is_empty() {
                     return Ok(Parallel(None));
                 }
+                let info = snapshot.execution_info.as_ref().ok_or_else(invalid)?;
                 let close = WorkflowExecutionCanceledEventAttributes::of(end)?;
                 if !closing
                     || !self.results.is_empty()
@@ -4439,6 +4541,20 @@ mod tests {
             event_id: 15,
             event_time: stamp(1),
             version: 2,
+            event_type: EventType::ActivityTaskScheduled as i32,
+            attributes: Some(
+                ActivityTaskScheduledEventAttributes {
+                    start_to_close_timeout: Some(prost_types::Duration { seconds: 2, nanos: 0 }),
+                    retry_policy: Some(RetryPolicy {
+                        initial_interval: Some(prost_types::Duration { seconds: 2, nanos: 0 }),
+                        backoff_coefficient: 2.0,
+                        maximum_attempts: 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .into_attributes(),
+            ),
             ..Default::default()
         };
         let info = WorkflowExecutionInfo {
@@ -4480,6 +4596,32 @@ mod tests {
         row.last_attempt_complete_time = stamp(1);
         assert!(!valid(&row, false));
         row.last_attempt_complete_time = stamp(3);
+        row.last_heartbeat_details = None;
+        assert!(!valid(&row, false));
+        row.last_heartbeat_update_time = None;
+        assert!(valid(&row, false));
+        row.last_attempt_complete_time = None;
+        assert!(!valid(&row, false));
+        let timeout = |kind: TimeoutType| {
+            use temporal_proto::temporal::api::failure::v1::TimeoutFailureInfo;
+            Some(Failure {
+                failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                    timeout_type: kind as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        row.retry_last_failure = timeout(TimeoutType::ScheduleToClose);
+        assert!(!valid(&row, false));
+        row.retry_last_failure = timeout(TimeoutType::StartToClose);
+        assert!(valid(&row, false));
+        row.scheduled_time = stamp(7);
+        assert!(!valid(&row, false));
+        row.scheduled_time = stamp(5);
+        row.retry_expiration_time = stamp(4);
+        assert!(!valid(&row, false));
+        row.retry_expiration_time = None;
         row.retry_last_failure = None;
         assert!(!valid(&row, false));
     }
