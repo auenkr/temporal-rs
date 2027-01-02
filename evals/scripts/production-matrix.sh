@@ -201,8 +201,12 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
             tee "$RESULTS/scheduler-claim-versions.txt" |
             awk 'END { exit (NR != 1 || NF != 5 || $4 <= 0 || $5 <= $4) }'
         fi
-        grep -rh '^scheduler recovery fenced ' "$RESULTS/rust_history-logs" |
-          awk 'END { exit (NR != 1) }'
+        # One process fences one transfer. It may only repeat that after it
+        # refused to publish because the source had changed meanwhile.
+        awk '/^scheduler recovery fenced / { fenced[FILENAME]++; ids[$4,$5]++ }
+             /"error":"scheduler source changed before publication"/ { refused[FILENAME]++ }
+             END { for (file in fenced) if (fenced[file] != 1 + refused[file]) bad=1
+                   exit (bad || length(fenced) != 1 || length(ids) != 1) }' "$RESULTS"/rust_history-logs/*-history-rust.log
       fi
       grep -rh '^scheduler grant ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-grant.txt" |
         awk -v committed="${SCHEDULER_CLAIM_COMMITTED:-0}" -v native="${SCHEDULER_GO_TARGET:-0}" '$3 == "rejected" { rejected++; ids[$6]++ }
@@ -222,7 +226,7 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
     fi
     # Both Rust owners must send from a fresh record and reject the same
     # transfer after committing backoff. Log files may arrive out of order.
-    grep -rh 'scheduler source ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-source.txt" |
+    grep -rhE '^scheduler source (bound|revoked) ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-source.txt" |
       awk '/scheduler source/ {
         if (NF != 7 || ($6 != 2 && $6 != 3)) bad = 1
         ids[$4, $5]++
