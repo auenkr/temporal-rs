@@ -1,0 +1,10 @@
+# The disposable session comparison with a slower drain, so that some runs are
+# still stranded after both outages of a planned handoff.
+frontend.enableMultiSessionWorkers:
+  - value: true
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1
+matching.sessionWorkerQueueDrainMaxRatePerSecond:
+  - value: 0.4

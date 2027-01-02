@@ -91,6 +91,8 @@ type Cluster struct {
 	processes               map[string]*process
 	starts                  int
 	secondFrontend          string
+	// Offline, if set, runs while a service that is being swapped has no process.
+	Offline func(service string) error
 }
 
 // Start starts every service and waits until all of them serve and have joined membership. On
@@ -577,6 +579,11 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	if err := c.StopService("history"); err != nil {
 		return err
 	}
+	if c.Offline != nil {
+		if err := c.Offline("history"); err != nil {
+			return err
+		}
+	}
 	if name := os.Getenv("EVALS_SCENARIO"); name == "scheduler_unlimited" || name == "scheduler_catchup" {
 		// Miss two 15-second ticks with no History process listening.
 		fmt.Printf("peer-timing %d stopped for 31s\n", time.Now().UnixNano())
@@ -786,6 +793,11 @@ func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
 	previous := c.PIDs()["matching"]
 	if err := c.StopService("matching"); err != nil {
 		return err
+	}
+	if c.Offline != nil {
+		if err := c.Offline("matching"); err != nil {
+			return err
+		}
 	}
 	return c.StartMatchingReplacement(ctx, impl, previous)
 }
