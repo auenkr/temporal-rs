@@ -132,14 +132,19 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 		}
 		return nil, fmt.Errorf("live pagination did not terminate")
 	}
-	base := start("base")
-	task, err := service.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: id})
-	check(err)
-	if !proto.Equal(task.WorkflowExecution, base) || task.StartedEventId != 3 {
-		t.Fatal("unexpected base task")
+	complete := func(run *commonpb.WorkflowExecution, started int64) {
+		t.Helper()
+		task, err := service.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: id})
+		check(err)
+		if !proto.Equal(task.WorkflowExecution, run) || task.StartedEventId != started {
+			t.Fatalf("expected run %s started at %d, got %v at %d", run.RunId, started, task.WorkflowExecution, task.StartedEventId)
+		}
+		_, err = service.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: task.TaskToken, Identity: id})
+		check(err)
 	}
-	_, err = service.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: task.TaskToken, Identity: id})
-	check(err)
+	nested := os.Getenv("ARCHIVE_NESTED") == "true"
+	base := start("base")
+	complete(base, 3)
 	type archivedRun struct {
 		run      *commonpb.WorkflowExecution
 		prefix   string
@@ -155,13 +160,23 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 	for i := range runs {
 		run := base
 		label := fmt.Sprintf("branch-%d", i)
+		parent, finish := 0, 4
+		if nested && i == 2 {
+			parent, finish = 1, 7
+		}
 		if i > 0 {
+			if runs[parent].live.Events[finish-1].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != int64(finish-1) {
+				t.Fatal("reset point must be a completed workflow task")
+			}
 			resp, err := service.ResetWorkflowExecution(ctx, &wf.ResetWorkflowExecutionRequest{
-				Namespace: ns, WorkflowExecution: base, RequestId: uuid.NewString(), Reason: label,
-				WorkflowTaskFinishEventId: 4, ResetReapplyType: enumspb.RESET_REAPPLY_TYPE_NONE,
+				Namespace: ns, WorkflowExecution: runs[parent].run, RequestId: uuid.NewString(), Reason: label,
+				WorkflowTaskFinishEventId: int64(finish), ResetReapplyType: enumspb.RESET_REAPPLY_TYPE_NONE,
 			})
 			check(err)
 			run = &commonpb.WorkflowExecution{WorkflowId: id, RunId: uuid.MustParse(resp.RunId).String()}
+		}
+		if nested && i == 1 {
+			complete(run, 6)
 		}
 		for n := range 4 {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{
@@ -174,8 +189,12 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 		check(err)
 		h, err := read(run)
 		check(err)
-		if len(h.Events) != 10 || h.Events[9].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != label {
-			t.Fatal("incomplete closed history")
+		count := 10
+		if nested && i > 0 {
+			count = 13
+		}
+		if len(h.Events) != count || h.Events[count-1].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != label {
+			t.Fatalf("expected %d events ending in %s termination, got %d", count, label, len(h.Events))
 		}
 		signals := 0
 		for _, event := range h.Events {
@@ -190,12 +209,12 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 			t.Fatal("missing branch signals")
 		}
 		if i > 0 {
-			failure := h.Events[3].GetWorkflowTaskFailedEventAttributes()
-			if failure.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW || failure.GetBaseRunId() != base.RunId || failure.GetNewRunId() != run.RunId {
+			failure := h.Events[finish-1].GetWorkflowTaskFailedEventAttributes()
+			if failure.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW || failure.GetBaseRunId() != runs[parent].run.RunId || failure.GetNewRunId() != run.RunId {
 				t.Fatal("missing public reset lineage")
 			}
-			for j := range 3 {
-				if !proto.Equal(h.Events[j], runs[0].live.Events[j]) {
+			for j := range finish - 1 {
+				if !proto.Equal(h.Events[j], runs[parent].live.Events[j]) {
 					t.Fatal("reset changed shared prefix")
 				}
 			}
@@ -228,15 +247,20 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 		t.Fatal("unexpected root branch")
 	}
 	seen := map[string]bool{root.BranchId: true}
-	for _, r := range runs[1:] {
-		leaf := r.branch()
-		want := &pb.HistoryBranchRange{BranchId: root.BranchId, BeginNodeId: 1, EndNodeId: 4}
-		if leaf.TreeId != root.TreeId || seen[leaf.BranchId] || len(leaf.Ancestors) != 1 || !proto.Equal(leaf.Ancestors[0], want) {
-			t.Fatal("expected distinct sibling branches sharing [1,4)")
+	for i := 1; i < len(runs); i++ {
+		leaf := runs[i].branch()
+		want := &pb.HistoryBranch{TreeId: root.TreeId, BranchId: leaf.BranchId, Ancestors: []*pb.HistoryBranchRange{
+			{BranchId: root.BranchId, BeginNodeId: 1, EndNodeId: 4},
+		}}
+		if nested && i == 2 {
+			want.Ancestors = append(want.Ancestors, &pb.HistoryBranchRange{BranchId: runs[1].branch().BranchId, BeginNodeId: 4, EndNodeId: 7})
 		}
+		if seen[leaf.BranchId] || !proto.Equal(leaf, want) {
+			t.Fatalf("expected branch %v, got %v", want, leaf)
+		}
+		t.Logf("verified run %d persisted branch %v", i, leaf)
 		seen[leaf.BranchId] = true
 	}
-	t.Log("confirmed distinct persisted siblings sharing root events 1–3")
 	unchanged := func() {
 		t.Helper()
 		for _, r := range runs {
@@ -306,12 +330,12 @@ func testResetArchive(ctx context.Context, t *testing.T, servers *cluster.Cluste
 	}
 	cleanup(runs[0])
 	cleanup(runs[1])
-	sibling, err := read(runs[2].run)
+	pending, err := read(runs[2].run)
 	check(err)
-	if !proto.Equal(sibling, runs[2].live) || runs[2].evidence() != runs[2].before {
-		t.Fatal("retention damaged pending sibling")
+	if !proto.Equal(pending, runs[2].live) || runs[2].evidence() != runs[2].before {
+		t.Fatal("retention damaged pending reset run")
 	}
-	t.Log("shared ancestor and pending sibling intact after base and sibling cleanup")
+	t.Log("pending reset and inherited events intact after both earlier runs were deleted")
 	store.mu.Lock()
 	store.hold = ""
 	store.mu.Unlock()

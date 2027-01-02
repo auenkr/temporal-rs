@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [reset, restart]
+        suite: [nested, reset, restart]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -98,8 +98,9 @@ jobs:
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
           # Service-owned databases are separate from the mirrored inventory.
           pairs=(go_rust_mysql rust_go_mysql go_rust_postgres rust_go_postgres)
-          if [[ "${{ matrix.suite }}" == reset ]]; then
+          if [[ "${{ matrix.suite }}" != restart ]]; then
             export ARCHIVE_RESET=true
+            if [[ "${{ matrix.suite }}" == nested ]]; then export ARCHIVE_NESTED=true; fi
             pairs=(go_go_mysql go_rust_mysql rust_go_mysql go_go_postgres go_rust_postgres rust_go_postgres)
           fi
           for pair in "${pairs[@]}"; do
