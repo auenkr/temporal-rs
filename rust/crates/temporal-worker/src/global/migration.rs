@@ -44,6 +44,7 @@ pub enum Reads {
 }
 
 pub struct Bindings {
+    pub(super) local_v2: Option<Arc<dyn Activities>>,
     pub(super) generation: Option<Arc<dyn Activities>>,
     pub(super) reads: Option<Reads>,
     pub(super) watermarks: Option<Arc<dyn Activities>>,
@@ -94,6 +95,7 @@ impl Bindings {
             return Err("migration requires a dedicated evals-migration- namespace".into());
         }
         Ok(Self {
+            local_v2: None,
             generation: None,
             reads: None,
             watermarks: None,

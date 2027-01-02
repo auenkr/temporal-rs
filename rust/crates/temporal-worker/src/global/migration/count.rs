@@ -21,6 +21,9 @@ impl Bindings {
     }
 
     pub(super) fn read_queues(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
+        if let Some(provider) = &self.local_v2 {
+            self.activity(default, "VerifyReplicationTasks", provider);
+        }
         [
             (
                 MIGRATION_ACTIVITY_TASK_QUEUE,

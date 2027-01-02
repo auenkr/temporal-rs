@@ -88,6 +88,9 @@ pub(super) fn validate(
                 }
             }
         }
+        if binding.local_v2.is_some() {
+            default.activities.insert("VerifyReplicationTasks");
+        }
         if binding.generation.is_some() {
             classic.activities.insert("GenerateReplicationTasks");
             sharded.activities.insert("ShardedGenerateReplicationTasks");

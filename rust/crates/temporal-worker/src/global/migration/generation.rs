@@ -13,6 +13,8 @@ use temporal_proto::temporal::{
 };
 use temporal_workflow::value;
 use tonic::{Request, Status};
+mod verify;
+type Replica = Arc<dyn admin::admin_service_server::AdminService>;
 
 pub struct GenerationServices {
     pub namespaces: Arc<temporal_namespace::Registry>,
@@ -21,6 +23,7 @@ pub struct GenerationServices {
 }
 
 struct Generate {
+    replica: Option<Replica>,
     services: GenerationServices,
     id: String,
     target: String,
@@ -31,11 +34,35 @@ struct Generate {
 impl crate::global::Global {
     /// Extend a disposable read group with one explicitly authorized replica.
     pub fn with_migration_generation(
+        self,
+        namespace: &str,
+        id: uuid::Uuid,
+        target: &str,
+        services: GenerationServices,
+    ) -> Result<Self, String> {
+        self.bind_generation(namespace, id, target, services, None)
+    }
+
+    /// Also accept classic V2 local calls. The injected Admin service must be
+    /// bound to `target`. No endpoint or client is selected from activity input.
+    pub fn with_migration_local_v2(
+        self,
+        namespace: &str,
+        id: uuid::Uuid,
+        target: &str,
+        services: GenerationServices,
+        replica: Replica,
+    ) -> Result<Self, String> {
+        self.bind_generation(namespace, id, target, services, Some(replica))
+    }
+
+    fn bind_generation(
         mut self,
         namespace: &str,
         id: uuid::Uuid,
         target: &str,
         services: GenerationServices,
+        replica: Option<Replica>,
     ) -> Result<Self, String> {
         let binding = self
             .migration
@@ -53,13 +80,18 @@ impl crate::global::Global {
                 "generation requires a namespace ID and one isolated evals- replica".into(),
             );
         }
-        binding.generation = Some(Arc::new(Generate {
+        let provider = Arc::new(Generate {
+            replica,
             services,
             id: id.to_string(),
             target: target.into(),
             via_frontend: keys::WORKER_GENERATE_MIGRATION_TASK_VIA_FRONTEND.get(&self.config),
             history_rate: keys::WORKER_ENABLE_HISTORY_RATE_LIMITER.get(&self.config),
-        }));
+        });
+        if provider.replica.is_some() {
+            binding.local_v2 = Some(provider.clone());
+        }
+        binding.generation = Some(provider);
         Ok(self)
     }
 }
@@ -98,9 +130,30 @@ impl Activities for Generate {
     async fn execute(
         &self,
         name: &str,
-        ctx: ActivityContext,
+        mut ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
+        if ctx.info.is_local {
+            let replica = self.replica.as_ref().ok_or_else(invalid)?;
+            if ctx.info.workflow_type != classic::WORKFLOW_V2
+                || ctx.info.task_queue != DEFAULT_WORKER_TASK_QUEUE
+                || ctx.info.activity_type != name
+                || !matches!(name, "GenerateReplicationTasks" | "VerifyReplicationTasks")
+            {
+                return Err(invalid());
+            }
+            // Local retries restart the page. A remote checkpoint must never
+            // skip generation or become a local activity marker.
+            ctx.heartbeat = None;
+            ctx.info.heartbeat_details = None;
+            if name == "VerifyReplicationTasks" {
+                return tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => Err(crate::service_error(&Status::cancelled("context canceled").into())),
+                    result = self.verify(&ctx, input, replica) => result,
+                };
+            }
+        }
         let dedicated = match name {
             "GenerateReplicationTasks" => MIGRATION_ACTIVITY_TASK_QUEUE,
             "ShardedGenerateReplicationTasks" => MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
@@ -110,8 +163,7 @@ impl Activities for Generate {
             return Err(invalid());
         };
         let params: Params = value::from_json(Some(arg)).map_err(|_| invalid())?;
-        if ctx.info.is_local
-            || ctx.info.activity_type != name
+        if ctx.info.activity_type != name
             || (ctx.info.task_queue != DEFAULT_WORKER_TASK_QUEUE
                 && ctx.info.task_queue != dedicated)
             || params.id != self.id
@@ -133,7 +185,7 @@ impl Activities for Generate {
 }
 
 impl Generate {
-    async fn run(&self, ctx: &ActivityContext, params: Params) -> Result<(), Error> {
+    async fn namespace(&self, ctx: &ActivityContext) -> Result<Arc<temporal_namespace::Namespace>, Error> {
         // Recheck membership on each attempt even when the registry has a cached entry.
         let ns = self
             .services
@@ -150,6 +202,11 @@ impl Generate {
         {
             return Err(invalid());
         }
+        Ok(ns)
+    }
+
+    async fn run(&self, ctx: &ActivityContext, params: Params) -> Result<(), Error> {
+        let ns = self.namespace(ctx).await?;
         // Unlike seed, a generation heartbeat identifies a completed execution.
         let start = value::first(ctx.info.heartbeat_details.as_ref())
             .and_then(|p| value::from_json::<usize>(Some(p)).ok())

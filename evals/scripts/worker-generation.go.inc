@@ -55,7 +55,8 @@ func (g *genTrace) record(ctx context.Context, route, ns, w, r string, a uint32,
 	if w == "gone" {
 		return serviceerror.NewNotFound("gone")
 	}
-	if w == "third" && g.mode == "fail" {
+	if w == "third" && (g.mode == "fail" || g.mode == "generate-retry") {
+		g.mode = "failed"
 		return serviceerror.NewUnavailable("offline")
 	}
 	return nil

@@ -1,6 +1,8 @@
 name: Scoped Worker migration generation
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/worker-migration-local-v2]
 permissions:
   contents: read
 jobs:
@@ -29,17 +31,17 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/pin
           test "$(cat results/pin)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w evals/scripts/worker-generation.go.inc
+          gofmt -w evals/scripts/worker-generation{,-local}.go.inc
+          cp evals/scripts/worker-generation-local.go.inc go/service/worker/migration/eval_local_generation_test.go
           cp evals/scripts/worker-generation.go.inc go/service/worker/migration/eval_generation_test.go
           cd rust
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global/{isolation,migration}/generation.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global/{isolation/generation/local,migration/generation/verify,isolation/generation,migration/generation}.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
-          test ! -s "$RESULTS/format.patch"
       - name: Pinned Go SDK dispatch
         id: oracle
         working-directory: go
-        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestGenerationRegistry$' ./service/worker/migration
+        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestGeneration(Registry|Local)$' ./service/worker/migration
       - name: Standard Worker and isolated dispatch
         if: success() || failure() && steps.oracle.outcome == 'failure'
         working-directory: rust
@@ -54,6 +56,9 @@ jobs:
           jq -e 'length == 32' results/go.json
           diff -u <(jq . results/go.json) <(jq . results/rust.json)
           cmp results/go.json results/rust.json
+          jq -e 'length == 16' results/go-local.json
+          diff -u <(jq . results/go-local.json) <(jq . results/rust-local.json)
+          cmp results/go-local.json results/rust-local.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

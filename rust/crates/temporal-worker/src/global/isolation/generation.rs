@@ -14,6 +14,7 @@ use temporal_proto::temporal::{
 };
 use temporal_workflow::{ActivityInfo, Duration, value};
 use tonic::{Request, Response, Status};
+mod local;
 
 const NS: &str = "evals-migration-generate";
 const ID: &str = "cccccccc-aaaa-4111-8000-000000000001";
@@ -36,7 +37,10 @@ impl NamespacePersistence for Store {
                     state: NamespaceState::Registered.into(),
                     ..Default::default()
                 }),
-                config: Some(Default::default()),
+                config: Some(temporal_proto::temporal::server::api::persistence::v1::NamespaceConfig {
+                    retention: Some(prost_types::Duration { seconds: 3600, nanos: 0 }),
+                    ..Default::default()
+                }),
                 replication_config: Some(NamespaceReplicationConfig {
                     active_cluster_name: "active".into(),
                     clusters: vec!["active".into(), TARGET.into()],
@@ -76,13 +80,19 @@ impl Trace {
         ]));
         match execution.workflow_id.as_str() {
             "gone" => Err(Status::not_found("gone")),
-            "third" if state.0 == "fail" => Err(Status::unavailable("offline")),
+            "third" if matches!(state.0, "fail" | "generate-retry") => {
+                state.0 = "failed";
+                Err(Status::unavailable("offline"))
+            }
             _ => Ok(()),
         }
     }
 }
 #[async_trait]
 impl HistoryService for Trace {
+    async fn describe_mutable_state(&self,req:Request<history::DescribeMutableStateRequest>)->Result<Response<history::DescribeMutableStateResponse>,Status>{
+        local::source(self,req)
+    }
     async fn generate_last_history_replication_tasks(
         &self,
         req: Request<history::GenerateLastHistoryReplicationTasksRequest>,
