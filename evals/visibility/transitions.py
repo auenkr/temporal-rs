@@ -842,14 +842,18 @@ def unseen_case(kind, first, second):
                 assert [secondary(doc) for doc in docs] == [None] * len(docs)
                 return docs
 
-            def deleted(cut, doc):
-                """False if the deletion joined the kept write in a bulk."""
-                def last_worker():
-                    """Go now retries the last kept write. The next worker in turn has none."""
+            def await_free_worker(cut, doc):
+                """Wait until Go starts to retry the kept write that is not of `doc`. The next worker in turn
+                has none, so it takes the next request."""
+                def last():
                     bulks = [{target['_id'] for _, target in actions} for actions, _ in list(cut.bulks)[-2:]]
                     return len(bulks) == 2 and bulks[1] - {doc} and (doc in bulks[1] or not bulks[0] - {doc})
+                until(last, 60)
+
+            def deleted(cut, doc):
+                """False if the deletion joined the kept write in a bulk."""
                 if kind == 'unseen':
-                    until(last_worker, 60)
+                    await_free_worker(cut, doc)
                 helper('delete', doc)
 
                 def joined():
@@ -919,6 +923,7 @@ def unseen_case(kind, first, second):
                     if not apart[0]:
                         continue
                     # Another run of that workflow ID. Its record is there before the old write.
+                    await_free_worker(cut, doc)
                     other = helper('start', doc.split('~')[0], 'reused', 2)
                     assert other != doc
                     until(lambda: secondary(other) or cut.restored.is_set(), 60)
