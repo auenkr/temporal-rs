@@ -13,7 +13,7 @@ formatting.
 
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
-| Replication retries, contains da4209919 and 51e15683c | 5e5ea49fb | 9939759bc1364a74eb7ab240870f58f55ff270fa | c262263f5 | 53261392996 |
+| Replication retries and parallel timeouts, contains 9939759bc, da4209919 and 51e15683c | 5e5ea49fb | 7161a4548864f287d035bfce097a6d3120e4a325 | 226622668 | 53264597851 |
 | Nexus endpoint fallback and callbacks, contains a0224fe8c and 70177dbc3 | 5e5ea49fb | bf3384c279d3addae84750df02a15f21e25b875f | b74eff68a | 53266197016 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild and live child clocks, contains 52594c3d9 | 5e5ea49fb | f0fb49a462f92e0a9b820aa16e0f8422347e14a1 | 1fe523270 | 53263906326 |
@@ -21,8 +21,9 @@ formatting.
 | Worker registration and parent close, contains ba63d0b2b and 6029d87b7 | 5e5ea49fb | 9e418d0628fbe6a5cf7a56f656701f2847d60179 | 65e79148c | 53264764637 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
 | Worker DLQ activities, apply after the Worker source | 6029d87b7 | cd488186fc9f8507a804e8962f561ac30b10ad71 | cd488186f | 53275485458 |
+| Standby restart wait, evals only, apply on batch 19 | 58960e410 | 3ac0fe6216943cd6c2adf7600838266e845b7fb8 | 86df9fe03, a8c139768, 4f3a52252 | 53273821165, 53273853805, 53276684476 |
 
-A trial merge of all eight on the batch 19 candidate has one conflict: the push
+A trial merge of all nine on the batch 19 candidate has one conflict: the push
 filter in `elasticsearch-keys.yml`. Keep the `branches` line of main and take
 everything else from the source. `services/history/background.rs` is changed by
 both the Nexus and the Elasticsearch source, in separate places.
@@ -42,6 +43,19 @@ with any other source here.
   standby until the workflow closes. The source changed the fixture that
   `callback_retry`, `callback_multi`, `callback_timer` and `callback_start`
   share, but ran only `callback_handoff`.
+
+## Parallel timeouts and standby restarts
+
+- Parallel timeouts: Rust now imports delayed LOW history in which several
+  activities time out together on their second attempt. Before, import stalled at
+  16/25 without an unsafe ACK. Covered only for standalone canceled root
+  workflows, two attempts, and heartbeat timeouts that carry details. Other
+  shapes are still rejected.
+- Standby wait: the range changes two eval files and a note, no server code. The
+  three tested commits have the same eval files as the tip. Two of them, a8c139768
+  and 4f3a52252, also add one workflow each, which the range leaves out. Run
+  53273853805 took its Rust History from 58960e410, so rerun it with every binary
+  built from the combined candidate.
 
 ## Worker DLQ activities
 
@@ -96,7 +110,11 @@ Multi-node clusters with lagging replicas are not tested. See
 ## Checks for the combined candidate
 
 - `history-raw-terminal` with the unequal readiness case of the replication
-  source, and its Go control
+  source, and its Go control. Each must reach 87/87 and print both
+  `parallel-timeouts` and `buffered-timeouts`
+- Live markers (standby and both), with a pinned driver
+- `namespace-smoke` with `global_restore=true` and `frontend_bootstrap=true`. The
+  `bootstrap-pair` job must succeed. `history-readiness` always skips it
 - `history-direct-reapply` with `delivery-backoff`: 24 cases, failed, canceled and
   successful callbacks in both handoff directions for four peer pairings. Each
   of the four jobs must print six `Nexus backoff verified` lines
@@ -128,4 +146,5 @@ A pinned Go server that restarts within 20 s of its peers stopping still finds
 them in the membership table. Its first join then fails. Go retries only within
 one minute, so a first join longer than that ends the process. This failed two
 batch 19 jobs before any check of the candidate (66 s and 77 s, against 32 to
-42 s in passing runs). Wait until the stopped peers expire before restarting.
+42 s in passing runs). The standby restart wait above addresses this for the native
+standby and live marker fixtures. It has not been checked for other fixtures.
