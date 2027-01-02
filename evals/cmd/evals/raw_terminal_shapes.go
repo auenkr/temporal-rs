@@ -42,6 +42,10 @@ func terminalProbe(i int) string {
 			return "cutoff"
 		case 16, 78:
 			return "expired"
+		case 17, 79:
+			return "parallel-timeouts"
+		case 18, 80:
+			return "buffered-timeouts"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {

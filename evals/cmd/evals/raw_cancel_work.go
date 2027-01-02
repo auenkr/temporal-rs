@@ -24,6 +24,8 @@ import (
 
 func cancelWorkKind(kind string) bool {
 	switch kind {
+	case "parallel-timeouts", "buffered-timeouts":
+		return true
 	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered", "commands", "no-beat", "timeout", "exhausted", "cutoff", "expired":
 		return true
 	}
@@ -63,6 +65,13 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
 	ids := []string{"complete"}
+	parallelTimeout := kind == "parallel-timeouts" || kind == "buffered-timeouts"
+	if parallelTimeout {
+		ids = []string{"mixed", "heartbeat", "deadline", "queued"}
+		if kind == "buffered-timeouts" {
+			ids = append(ids, "trigger")
+		}
+	}
 	terminalTimeout := kind == "exhausted" || kind == "cutoff" || kind == "expired"
 	if terminalTimeout {
 		ids = []string{kind}
@@ -85,6 +94,15 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 	var schedules []*command.Command
 	for _, id := range ids {
 		cmd := activity(id)
+		if parallelTimeout && id != "queued" && id != "trigger" {
+			a := cmd.GetScheduleActivityTaskCommandAttributes()
+			a.RetryPolicy.MaximumAttempts = 2
+			if id == "deadline" {
+				a.StartToCloseTimeout = durationpb.New(2 * time.Second)
+			} else {
+				a.HeartbeatTimeout = durationpb.New(time.Second)
+			}
+		}
 		if terminalTimeout {
 			a := cmd.GetScheduleActivityTaskCommandAttributes()
 			a.StartToCloseTimeout = durationpb.New(time.Second)
@@ -176,6 +194,11 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			}
 		}
 	}
+	if parallelTimeout {
+		if err := parallelTimeoutAttempts(ctx, client, req, run, schedules, tokens); err != nil {
+			return nil, err
+		}
+	}
 	if active != nil {
 		var work []*command.Command
 		if kind == "commands" {
@@ -206,6 +229,11 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 	}
 	if terminalTimeout {
 		if err := checkTerminalTimeout(want, kind); err != nil {
+			return nil, err
+		}
+	}
+	if parallelTimeout {
+		if err := checkParallelTimeouts(want, run, kind); err != nil {
 			return nil, err
 		}
 	}
@@ -307,6 +335,16 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 	info := got.GetExecutionInfo()
 	n, timers, completed := 0, 0, 1
 	switch kind {
+	case "parallel-timeouts", "buffered-timeouts":
+		n, completed = 1, 3
+		if kind == "buffered-timeouts" {
+			completed++
+		}
+		for id, row := range want.ActivityInfos {
+			if row.ActivityId != "queued" || row.ScheduledEventId != id || row.Attempt != 1 || row.StartedEventId != 0 {
+				return fmt.Errorf("unexpected pending timeout sibling: %v", row)
+			}
+		}
 	case "pending":
 		n, timers = 1, 1
 	case "parallel":
