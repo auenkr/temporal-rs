@@ -9,6 +9,11 @@
 //!
 //! A permit is settled once its outcome is known: the exact run, or that the
 //! call created nothing. Until then it blocks a planned handoff.
+//!
+//! The permit and the schedule are separate commits. If the second one fails,
+//! the schedule still shows that the start was never readied, and the next
+//! owner that readies it renews the unused permit. If another owner has handled
+//! the start instead, [`recover`] closes the permit.
 use super::postgres::{connect, lock_source, unavailable};
 use super::*;
 use crate::engine::scheduler::write_marker;
@@ -22,6 +27,9 @@ const PREFIX: &str = "chain-buffer-fresh-";
 /// Their process is lost after the permit is used and before the call.
 const LOST_PREFIX: &str = "chain-buffer-fresh-issued-";
 
+/// Their schedule commit fails at the point that follows, if this is opted into.
+const COMMIT_PREFIX: &str = "chain-buffer-fresh-commit-";
+
 /// Opt-in. Without it these schedules send their starts unchecked.
 pub(super) fn enabled() -> bool {
     std::env::var("EVALS_SCHEDULER_PERMIT").as_deref() == Ok("1")
@@ -33,6 +41,58 @@ pub(in crate::engine) fn required(key: &WorkflowKey) -> bool {
 
 pub(in crate::engine) fn lost_before_call(key: &WorkflowKey) -> bool {
     required(key) && key.workflow_id.starts_with(LOST_PREFIX)
+}
+
+fn breaks_at(id: &str, point: &str) -> bool {
+    id.strip_prefix(COMMIT_PREFIX)
+        .and_then(|rest| rest.strip_prefix(point))
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Whether this process has to fail the schedule commit at this point.
+pub(in crate::engine) fn breaks(key: &WorkflowKey, point: &str) -> bool {
+    let breaks = required(key)
+        && breaks_at(&key.workflow_id, point)
+        && std::env::var("EVALS_FAIL_SCHEDULER_COMMIT").as_deref() == Ok("1");
+    if breaks {
+        write_marker(
+            std::io::stderr(),
+            format_args!("scheduler commit failed {point} {}", key.workflow_id),
+        );
+    }
+    breaks
+}
+
+/// Fixture fault. Advances the stored record version after the permit was
+/// written, so that the schedule commit that follows fails in the database.
+pub(in crate::engine) async fn break_commit(
+    key: &WorkflowKey,
+    shard: i32,
+    version: i64,
+    point: &str,
+) -> Result<()> {
+    if !breaks(key, point) {
+        return Ok(());
+    }
+    let changed = sqlx::query(
+        "UPDATE executions SET db_record_version=db_record_version+1
+         WHERE shard_id=$1 AND namespace_id=uuid_send($2::text::uuid) AND workflow_id=$3
+             AND run_id=uuid_send($4::text::uuid) AND db_record_version=$5",
+    )
+    .bind(shard)
+    .bind(&key.namespace_id)
+    .bind(&key.workflow_id)
+    .bind(&key.run_id)
+    .bind(version)
+    .execute(&mut connect().await?)
+    .await
+    .map_err(unavailable)?
+    .rows_affected();
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(Error::unavailable("scheduler source changed"))
+    }
 }
 
 fn sendable(start: &BufferedStart) -> bool {
@@ -202,6 +262,7 @@ struct Permit {
     state: String,
     request_digest: Option<Vec<u8>>,
     target_run: Option<String>,
+    issued_range: Option<i64>,
 }
 
 type Row = (
@@ -212,6 +273,7 @@ type Row = (
     String,
     Option<Vec<u8>>,
     Option<String>,
+    Option<i64>,
 );
 
 impl From<Row> for Permit {
@@ -224,6 +286,7 @@ impl From<Row> for Permit {
             state,
             request_digest,
             target_run,
+            issued_range,
         ) = row;
         Self {
             target_id,
@@ -233,6 +296,7 @@ impl From<Row> for Permit {
             state,
             request_digest,
             target_run,
+            issued_range,
         }
     }
 }
@@ -252,7 +316,14 @@ fn decide(permit: Option<&Permit>, source: &Source<'_>, digest: &[u8]) -> Decisi
         "issued" if permit.request_digest.as_deref() == Some(digest) => Decision::Reconcile,
         // The outcome is known, but the schedule does not have it yet.
         "settled" if permit.target_run.is_some() => Decision::Reconcile,
-        "settled" if permit.request_digest.as_deref() == Some(digest) => Decision::Drop,
+        "settled" if permit.request_digest.as_deref() == Some(digest) => {
+            // The ID may be free by now, and an owner in between may have sent
+            // the start again.
+            match permit.issued_range {
+                Some(last) if (0..=1).contains(&(source.range - last)) => Decision::Drop,
+                _ => Decision::Refuse("gap"),
+            }
+        }
         // Each owner raises the range. With none skipped, the witness was this
         // owner or the one before it, and neither sends without the permit.
         "fresh" if source.range - permit.source_range > 1 => Decision::Refuse("gap"),
@@ -312,7 +383,7 @@ impl Source<'_> {
         }
         let row: Option<Row> = sqlx::query_as(
             "SELECT target_id, source_shard, source_range, source_version, state, request_digest,
-                    target_run
+                    target_run, issued_range
              FROM eval_scheduler_permit
              WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
              FOR UPDATE",
@@ -331,6 +402,21 @@ impl Source<'_> {
             if first != 1 || self.use_up(&mut tx, digest).await? != 0 {
                 return Err(Error::internal("scheduler permit used twice"));
             }
+        }
+        if decision == Decision::Drop {
+            // Lets the next owner repeat the drop if this one fails as well.
+            sqlx::query(
+                "UPDATE eval_scheduler_permit SET issued_range=$5
+                 WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4",
+            )
+            .bind(&self.key.namespace_id)
+            .bind(&self.key.workflow_id)
+            .bind(&self.key.run_id)
+            .bind(&self.request.request_id)
+            .bind(self.range)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
         }
         tx.commit().await.map_err(unavailable)?;
         match decision {
@@ -355,7 +441,9 @@ impl Source<'_> {
 /// Stores the outcome of a start before the schedule records it. This is a fact
 /// about a single call or a proven run, so it does not depend on who owns the
 /// shard. Without a run, the call created nothing. A start that another owner
-/// sent may have no permit, and is accepted only if history has proven it.
+/// sent may have no permit, and is accepted only if history has proven it. The
+/// same goes for a run that another owner created after the call of this permit
+/// had created nothing.
 pub(in crate::engine) async fn settle(
     key: &WorkflowKey,
     request: &str,
@@ -368,7 +456,8 @@ pub(in crate::engine) async fn settle(
         "UPDATE eval_scheduler_permit SET state='settled', target_run=$5::text
          WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
              AND (state='issued' OR (state='fresh' AND $6)
-                 OR (state='settled' AND target_run IS NOT DISTINCT FROM $5::text))",
+                 OR (state='settled' AND (target_run IS NOT DISTINCT FROM $5::text
+                     OR (target_run IS NULL AND $6))))",
     )
     .bind(&key.namespace_id)
     .bind(&key.workflow_id)
@@ -381,10 +470,17 @@ pub(in crate::engine) async fn settle(
     .map_err(unavailable)?
     .rows_affected();
     if settled == 0 {
-        let exists = outcomes(&mut tx, key)
-            .await?
-            .iter()
-            .any(|(known, _)| known == request);
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM eval_scheduler_permit
+             WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4)",
+        )
+        .bind(&key.namespace_id)
+        .bind(&key.workflow_id)
+        .bind(&key.run_id)
+        .bind(request)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         if exists || !proven {
             return Err(Error::internal("scheduler permit has another outcome"));
         }
@@ -400,14 +496,102 @@ pub(in crate::engine) async fn settle(
     Ok(())
 }
 
-/// The run of every permit of one schedule run, if it is settled with one.
+/// What became of a start whose permit was never used. None keeps it blocked.
+#[derive(Debug, PartialEq)]
+enum Obsolete<'a> {
+    /// Another owner sent it, and the schedule has its run.
+    Recorded(&'a str),
+    /// The schedule no longer has it, so nobody will send it.
+    Gone,
+}
+
+fn obsolete<'a>(
+    starts: &'a [BufferedStart],
+    request: &str,
+    witnessed: i64,
+    version: i64,
+) -> Option<Obsolete<'a>> {
+    // The commit that the permit was written for needs the witnessed version.
+    // Once the record has a later one, that commit can no longer succeed late.
+    if witnessed >= version {
+        return None;
+    }
+    let mut same = starts.iter().filter(|start| start.request_id == request);
+    match (same.next(), same.next()) {
+        (None, _) => Some(Obsolete::Gone),
+        (Some(start), None) if !start.run_id.is_empty() => Some(Obsolete::Recorded(&start.run_id)),
+        _ => None,
+    }
+}
+
+/// Closes unused permits that another owner has made obsolete. The caller holds
+/// the lock on the source that `starts` was read from. A used permit stays open,
+/// because its call may have created another run than the recorded one.
+pub(super) async fn recover(
+    db: &mut PgConnection,
+    key: &WorkflowKey,
+    version: i64,
+    starts: &[BufferedStart],
+) -> Result<Vec<(String, Option<String>)>> {
+    let fresh: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT request_id, source_version FROM eval_scheduler_permit
+         WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND state='fresh'
+         FOR UPDATE",
+    )
+    .bind(&key.namespace_id)
+    .bind(&key.workflow_id)
+    .bind(&key.run_id)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(unavailable)?;
+    let mut recovered = Vec::new();
+    for (request, witnessed) in fresh {
+        let (state, run) = match obsolete(starts, &request, witnessed, version) {
+            Some(Obsolete::Recorded(run)) => ("settled", Some(run)),
+            Some(Obsolete::Gone) => ("retired", None),
+            None => continue,
+        };
+        sqlx::query(
+            "UPDATE eval_scheduler_permit SET state=$5, target_run=$6
+             WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4",
+        )
+        .bind(&key.namespace_id)
+        .bind(&key.workflow_id)
+        .bind(&key.run_id)
+        .bind(&request)
+        .bind(state)
+        .bind(run)
+        .execute(&mut *db)
+        .await
+        .map_err(unavailable)?;
+        recovered.push((request, run.map(str::to_owned)));
+    }
+    Ok(recovered)
+}
+
+/// Call this once the recovery is committed.
+pub(super) fn report_recovered(recovered: &[(String, Option<String>)], version: i64) {
+    for (request, run) in recovered {
+        write_marker(
+            std::io::stderr(),
+            format_args!(
+                "scheduler permit recovered {request} {} {version}",
+                run.as_deref().unwrap_or("-")
+            ),
+        );
+    }
+}
+
+/// The run that every permit of one schedule run requires. An open permit allows
+/// none. A call that created nothing says nothing about the runs of others.
 pub(super) async fn outcomes(
     db: &mut PgConnection,
     key: &WorkflowKey,
 ) -> Result<Vec<(String, Option<String>)>> {
     sqlx::query_as(
         "SELECT request_id, target_run FROM eval_scheduler_permit
-         WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3",
+         WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3
+             AND (target_run IS NOT NULL OR state IN ('fresh','issued'))",
     )
     .bind(&key.namespace_id)
     .bind(&key.workflow_id)
@@ -500,6 +684,7 @@ mod tests {
             state: "fresh".into(),
             request_digest: None,
             target_run: None,
+            issued_range: None,
         };
         let ask = |permit: &Permit, range, version| {
             decide(Some(permit), &source(range, version), b"digest")
@@ -531,7 +716,12 @@ mod tests {
         // A settled permit never sends either.
         let mut settled = issued.clone();
         settled.state = "settled".into();
-        assert_eq!(ask(&settled, 20, 5), Decision::Drop);
+        settled.issued_range = Some(7);
+        assert_eq!(ask(&settled, 7, 5), Decision::Drop);
+        assert_eq!(ask(&settled, 8, 5), Decision::Drop);
+        // Another owner may have sent it after the ID became free.
+        assert_eq!(ask(&settled, 9, 5), Decision::Refuse("gap"));
+        assert_eq!(ask(&settled, 6, 5), Decision::Refuse("gap"));
         settled.target_run = Some("run".into());
         assert_eq!(ask(&settled, 20, 5), Decision::Reconcile);
         // History proved a start that this owner could not send.
@@ -542,5 +732,33 @@ mod tests {
         assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
         issued.state = "settled".into();
         assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
+    }
+
+    #[test]
+    fn unused_permits_become_obsolete() {
+        let pending = [start("a", 1), start("b", -1)];
+        let recorded = [BufferedStart {
+            run_id: "run".into(),
+            ..start("a", 1)
+        }];
+        // Neither a waiting start nor one that may have been sent is settled.
+        assert_eq!(obsolete(&pending, "a", 4, 5), None);
+        assert_eq!(obsolete(&pending, "b", 4, 5), None);
+        assert_eq!(obsolete(&pending, "c", 4, 5), Some(Obsolete::Gone));
+        let run = Some(Obsolete::Recorded("run"));
+        assert_eq!(obsolete(&recorded, "a", 4, 5), run);
+        // The commit of the permit could still succeed.
+        assert_eq!(obsolete(&pending, "c", 5, 5), None);
+        assert_eq!(obsolete(&recorded, "a", 5, 5), None);
+        let twice = [recorded[0].clone(), recorded[0].clone()];
+        assert_eq!(obsolete(&twice, "a", 4, 5), None);
+    }
+
+    #[test]
+    fn commits_fail_at_one_point() {
+        let id = "chain-buffer-fresh-commit-ready-go-1";
+        assert!(breaks_at(id, "ready"));
+        assert!(!breaks_at(id, "readied") && !breaks_at(id, "drop"));
+        assert!(!breaks_at("chain-buffer-fresh-ready-1", "ready"));
     }
 }

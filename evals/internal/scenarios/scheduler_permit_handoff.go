@@ -130,6 +130,27 @@ func (t *missingTarget) send(ctx context.Context, altered bool) error {
 	return nil
 }
 
+// refuseHandOver checks the reply for this schedule, and that handOver refuses.
+func (t *missingTarget) refuseHandOver(ctx context.Context, c schedulerpb.SchedulerServiceClient, want string) error {
+	gate := t.gate()
+	if err := gate.wantBlocked(ctx, c, want); err != nil {
+		return err
+	}
+	// A record that is being written has no answer for a moment.
+	if err := eventually(ctx, 20*time.Second, func() error {
+		if err := handOver(ctx, t.env, c, []*closedTarget{gate}); !errors.Is(err, errHandoffBlocked) {
+			return fmt.Errorf("%s: handoff with an open start: %v", t.kind, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if t.env.Cluster.PIDs()["history"] == 0 {
+		return fmt.Errorf("%s: blocked handoff stopped History", t.kind)
+	}
+	return nil
+}
+
 func checkPermitHandoff(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, migrate func(string) *schedulerpb.CreateFromMigrationStateRequest) error {
 	desc, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
@@ -157,22 +178,15 @@ func checkPermitHandoff(ctx context.Context, env *Env, original string, run func
 
 	// blocked checks the reply for one schedule, and that handOver refuses.
 	blocked := func(c schedulerpb.SchedulerServiceClient, kind string, unrecorded, unresolved, permits int) error {
-		t := targets[kind].gate()
 		if !rust {
-			if ready, err := t.askReady(ctx, c); err != nil || ready != "" {
+			if ready, err := targets[kind].gate().askReady(ctx, c); err != nil || ready != "" {
 				return fmt.Errorf("%s: Go answered the handoff check: %q %v", kind, ready, err)
 			}
 			return nil
 		}
 		want := fmt.Sprintf("unrecorded=%d unresolved=%d mismatched=0 permits=%d", unrecorded, unresolved, permits)
-		if err := t.wantBlocked(ctx, c, want); err != nil {
+		if err := targets[kind].refuseHandOver(ctx, c, want); err != nil {
 			return err
-		}
-		if err := handOver(ctx, env, c, []*closedTarget{t}); !errors.Is(err, errHandoffBlocked) {
-			return fmt.Errorf("%s: handoff with an open start: %v", kind, err)
-		}
-		if cl.PIDs()["history"] == 0 {
-			return fmt.Errorf("%s: blocked handoff stopped History", kind)
 		}
 		fmt.Printf("scheduler permit handoff blocked target=%s %s\n", kind, want)
 		return nil

@@ -43,7 +43,7 @@ func SchedulerMissingTarget(original string) Scenario {
 const permitTable = `CREATE TABLE eval_scheduler_permit (
 	namespace_id text NOT NULL, schedule_id text NOT NULL, schedule_run text NOT NULL, request_id text NOT NULL,
 	target_id text NOT NULL, source_shard integer NOT NULL, source_range bigint NOT NULL, source_version bigint NOT NULL,
-	state text NOT NULL CHECK (state IN ('fresh','issued','settled')),
+	state text NOT NULL CHECK (state IN ('fresh','issued','settled','retired')),
 	issued_range bigint, issued_version bigint, generation text, request_digest bytea, target_run text,
 	PRIMARY KEY (namespace_id, schedule_id, schedule_run, request_id),
 	CHECK (state<>'fresh' OR request_digest IS NULL), CHECK (state<>'issued' OR request_digest IS NOT NULL),

@@ -373,9 +373,9 @@ macro_rules! open_records {
         concat!(
             "SELECT count(*) FROM ",
             $table,
-            " r WHERE r.state<>'",
+            " r WHERE r.state NOT IN (",
             $done,
-            "' AND NOT EXISTS (SELECT 1 FROM current_chasm_executions c
+            ") AND NOT EXISTS (SELECT 1 FROM current_chasm_executions c
                  WHERE c.namespace_id=uuid_send(r.namespace_id::uuid)
                      AND c.business_id=r.schedule_id AND c.archetype_id=$1
                      AND (c.run_id<>uuid_send(r.schedule_run::uuid) OR c.state=$2))"
@@ -422,6 +422,9 @@ fn blockers(
 /// Why a handoff has to wait. Unresolved records and unsettled permits of every
 /// schedule count, but starts without a run ID only for this one. The next owner
 /// takes over all schedules, so the caller has to ask for each of them.
+///
+/// Asking also closes the unused permits of this schedule that another owner has
+/// made obsolete, so an earlier answer for another schedule may have improved.
 pub(in crate::engine) async fn blocked(
     key: &WorkflowKey,
     shard: i32,
@@ -436,7 +439,7 @@ pub(in crate::engine) async fn blocked(
     }
     let unresolved = count_open(
         &mut tx,
-        open_records!("eval_scheduler_reconciliation", "resolved"),
+        open_records!("eval_scheduler_reconciliation", "'resolved'"),
     )
     .await?;
     let mut records: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -449,12 +452,17 @@ pub(in crate::engine) async fn blocked(
     .fetch_all(&mut *tx)
     .await
     .map_err(unavailable)?;
+    let mut recovered = Vec::new();
     let permits = if permit::enabled() {
+        recovered = permit::recover(&mut tx, key, version, starts).await?;
         records.extend(permit::outcomes(&mut tx, key).await?);
-        Some(count_open(&mut tx, open_records!("eval_scheduler_permit", "settled")).await?)
+        let query = open_records!("eval_scheduler_permit", "'settled','retired'");
+        Some(count_open(&mut tx, query).await?)
     } else {
         None
     };
+    tx.commit().await.map_err(unavailable)?;
+    permit::report_recovered(&recovered, version);
     Ok(blockers(starts, &records, unresolved, permits))
 }
 

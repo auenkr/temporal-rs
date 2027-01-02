@@ -857,6 +857,7 @@ impl WorkflowApi {
         super::child::require_active(state, shard.as_ref())?;
         let metrics = &shard.services().metrics;
         let before = permit::Before::load(state, shard.as_ref())?;
+        let version = state.update_condition().1;
         let dropped = Outcome {
             request: request.clone(),
             attempt: 1,
@@ -871,6 +872,7 @@ impl WorkflowApi {
         if let Some(before) = before {
             before.compare(state)?.witness().await?;
         }
+        permit::break_commit(key, shard.shard_id(), version, "drop").await?;
         lease
             .persist(
                 shard.as_ref(),
@@ -1322,7 +1324,10 @@ impl WorkflowApi {
                 ));
             }
         }
+        let version = state.update_condition().1;
         state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
+        super::scheduler_grant::permit::break_commit(key, shard.shard_id(), version, "record")
+            .await?;
         let mut lease = lease
             .persist(
                 shard.as_ref(),
