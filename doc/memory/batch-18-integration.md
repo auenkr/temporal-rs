@@ -1,6 +1,6 @@
 # Batch 18 integration evidence
 
-Candidate: branch `wip/combined-b30c85025` at `5e5ea49fb3b8c963f22f9fffcfe6baee5c077484`, Go `6f1263af4e13f70502187053004d4680d582e043`. It starts at main `b30c85025f76c244d0481cfb34bd6f2cc56eaa74` (batch 17). It was not promoted when this was written. This note is outside the candidate.
+Candidate: branch `wip/combined-b30c85025` at `5e5ea49fb3b8c963f22f9fffcfe6baee5c077484`, Go `6f1263af4e13f70502187053004d4680d582e043`. It starts at main `b30c85025f76c244d0481cfb34bd6f2cc56eaa74` (batch 17). It was promoted: main is at this commit. This note is outside the candidate.
 
 ## Integration boundaries
 

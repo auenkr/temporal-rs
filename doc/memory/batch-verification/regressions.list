@@ -1,16 +1,19 @@
-wip/combined-b30c85025 ci -f full=true
-wip/combined-b30c85025 elasticsearch-keys
-wip/combined-b30c85025 history-readiness
-wip/combined-b30c85025 cassandra-startup
-wip/combined-b30c85025 cassandra-restart
-wip/combined-b30c85025 cassandra-prepared
-wip/combined-b30c85025 cassandra-transport
-wip/combined-b30c85025 matching-cassandra
-wip/combined-b30c85025 matching-cassandra-fair
-wip/combined-b30c85025 matching-cassandra-cluster
-wip/combined-b30c85025 matching-cassandra-cluster -f shards=true -f history=single
-wip/combined-b30c85025 matching-cassandra-cluster -f shards=true -f history=ring
-wip/combined-b30c85025 matching-cassandra-cluster -f shards=true -f history=live
-wip/combined-b30c85025 evals -f scenario=scheduler_claim_owner_tls -f iterations=1
-wip/tmp-b18-1 evals -f scenario=scheduler_claim_go_target -f iterations=1
-wip/combined-b30c85025 evals -f scenario=scheduler_closed_target -f iterations=1
+wip/combined-5e5ea49fb ci -f full=true
+wip/combined-5e5ea49fb elasticsearch-keys
+wip/combined-5e5ea49fb history-readiness
+wip/combined-5e5ea49fb cassandra-startup
+wip/combined-5e5ea49fb cassandra-restart
+wip/combined-5e5ea49fb cassandra-prepared
+wip/combined-5e5ea49fb cassandra-transport
+wip/combined-5e5ea49fb matching-cassandra
+wip/combined-5e5ea49fb matching-cassandra-fair
+wip/combined-5e5ea49fb matching-cassandra-cluster
+wip/combined-5e5ea49fb matching-cassandra-cluster -f shards=true -f history=single
+wip/combined-5e5ea49fb matching-cassandra-cluster -f shards=true -f history=ring
+wip/combined-5e5ea49fb matching-cassandra-cluster -f shards=true -f history=live
+wip/combined-5e5ea49fb evals -f scenario=scheduler_claim_owner_tls -f iterations=1
+wip/tmp-b19-1 evals -f scenario=scheduler_claim_go_target -f iterations=1
+wip/combined-5e5ea49fb evals -f scenario=scheduler_closed_target -f iterations=1
+wip/combined-5e5ea49fb evals -f scenario=scheduler_handoff_ready -f iterations=1
+wip/combined-5e5ea49fb cassandra-combined
+wip/combined-5e5ea49fb cassandra-worker-ring
