@@ -244,6 +244,159 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Rust adoption of a target created by Go
+
+[scheduler_claim_go_target 53198614213](https://github.com/auenkr/temporal-rs/actions/runs/53198614213)
+passed both jobs, Go baseline and Rust candidate, at
+`7e38d2237c06c17e8cfdfef45ba873dbc85ec44c`. One iteration each,
+over the internode mTLS profile below.
+
+Pinned Go commits the target and its callback through StartWorkflowExecution
+and the response is lost. Go writes no fixture SQL grant: the table had zero
+rows before Rust adopted. Rust reads the persisted start and registration,
+compares them with the request rebuilt from the scheduler, and only then
+records the decision with the existing run ID. It never creates a target.
+
+| | Retry success | Retry exhaustion |
+|---|---|---|
+| Later retry authors | Go → Rust | Rust → Go |
+| Target run, unchanged throughout | `01a2d334-1310-7783-85be-1f659cc8ea7a` | `01a2d33a-87e3-7b09-884f-7d9908aa5593` |
+| Source → target shard | 1 → 2 | 2 → 3 |
+| Issuer → recovery process | 43276 → 43989 | 48955 → 49615 |
+
+* Both jobs recorded 1 adopted, 0 created, 3 replays and 1 altered-input
+  rejection. Each of 4 adoption checks refused 8 cases: a missing target and
+  a changed request ID, type, queue, input, retry policy, timeout or callback.
+  Two RPC probes also refused a missing and a replaced target.
+* Rust crashed after adopting. A Go owner advanced the source, and Rust
+  recovered with replacement certificates (versions 8 → 11, ranges 3 → 5).
+  Go committed the final scheduler attempt. There was one callback
+  registration, and one terminal outcome after Rust and Go restarts.
+* The prior observer certificate, a wrong role and a stale digest were denied.
+
+Two differences from Rust-created targets broke earlier runs:
+
+* Go's stored callback reference carries an execution watermark
+  (`execution_last_update`) that Rust's root reference lacks. Recording a lost
+  response with the adopted request failed with `tracked scheduler request
+  changed`. Record the outcome against the original source request.
+* Both receivers drop that watermark on completion, so an exact comparison
+  with the stored reference failed with `missing or stale scheduler history
+  evidence`. Recover the stored reference from the durable decision and accept
+  only the same reference reduced to `ComponentCreation`. Every other
+  difference must still be refused.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53189234289](https://github.com/auenkr/temporal-rs/actions/runs/53189234289) | `5e64cf70d` | Both failed: retry lost after recovery |
+| [Evals 53193748882](https://github.com/auenkr/temporal-rs/actions/runs/53193748882) | `4c7c83ee2` | Both failed: final callback |
+| [Checks 53193775883](https://github.com/auenkr/temporal-rs/actions/runs/53193775883) | `4c7c83ee2` | Default Clippy, default server check, go vet and 530 History tests passed (10 ignored); fixture Clippy failed |
+| [Evals 53198614213](https://github.com/auenkr/temporal-rs/actions/runs/53198614213) | `7e38d2237` | Both passed |
+| [Checks 53201675103](https://github.com/auenkr/temporal-rs/actions/runs/53201675103) | `de4775562` | Format, fixture Clippy and fixture tests passed |
+
+`de4775562` changes one test-only line after the passing Evals. The default
+build checks were not repeated after `4c7c83ee2`; every later code edit is
+compiled only with the `eval-scheduler-chain` feature.
+
+### Targets closed before their run ID was recorded
+
+[scheduler_closed_target 53215538942](https://github.com/auenkr/temporal-rs/actions/runs/53215538942)
+passed for the Go baseline and the Rust History candidate at
+`933ba99c0bf5d97578f220c409bb1d62505a5fc7`, one iteration each. Go creates
+five targets, loses every start response, and accepts each target's result
+before the retry is due. The start then has a result but no run ID. Owners
+run in sequence: the owner under test, a second process of it, then Go.
+
+| Case | Go owner | Rust owner | Go after Rust |
+|---|---|---|---|
+| Success | original run recorded | original run recorded | unchanged |
+| Run timeout | original run recorded | original run recorded | unchanged |
+| Exhausted retries | start dropped, 0 actions | first run recorded, 1 action | unchanged |
+| Target deleted | second run created | refused, start stays pending | second run created |
+| Workflow ID reused | start dropped, 0 actions | refused, start stays pending | start dropped, 0 actions |
+
+Why Go differs: it always sends the start again and relies on request ID
+deduplication against the current run. A retry successor has a request ID of
+its own, so Go gets AlreadyStarted for its own target and drops the start.
+After a deletion nothing is left to deduplicate against.
+
+Rust reads history instead, for schedules with the prefix
+`chain-reverse-retry-closed-` in an `eval-scheduler-chain` build. It needs no
+grant table and never sends a start on this path.
+
+* **Exact run.** It goes from the current run to the first run of its chain.
+  That run must hold the scheduler's request ID and match the persisted start
+  and callback. A closed chain must end at the current run.
+* **Exact generation.** The source transfer must still be bound, the stored
+  callback reference must pass the staleness check against the scheduler's
+  transition history, and an early result must have the status and close time
+  that history proves. The write is still conditional on the shard range.
+* **Refusal.** A missing, unmatched or unproven target returns `Unavailable`
+  and writes nothing. The attempt number cannot prove that no start was sent,
+  so a missing target is never treated as safe to create.
+
+Rust proved 3 targets once each, and each proof also refused 8 altered
+expectations. It refused the deleted target as `missing` (27 times) and the
+reused ID as `unmatched` (28 times) across two processes. Those repeats are
+the queue retrying, not new decisions.
+
+A duplicate callback with a different result was replayed with the original
+token at the handovers and after each owner settled. It never changed the
+result, run or action count. In the deletion case the second run failed for
+real; its callback carries the same request ID and was ignored too.
+
+Two traps for eval authors:
+
+* A retry successor registers the inherited callback under its own request
+  ID, while the token names the scheduler's. Compare the token with the
+  scheduler's request ID.
+* In awk, reading `proven[id]` creates the entry. Use `id in proven`.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53206623205](https://github.com/auenkr/temporal-rs/actions/runs/53206623205) | `d79f6d6ae` | Failed: Rust build |
+| [Evals 53208191777](https://github.com/auenkr/temporal-rs/actions/runs/53208191777) | `d53b3a763` | Failed in the Go baseline: eval token check |
+| [Evals 53210144942](https://github.com/auenkr/temporal-rs/actions/runs/53210144942) | `8bc68703b` | Both scenarios passed; the evidence count failed |
+| [Evals 53215538942](https://github.com/auenkr/temporal-rs/actions/runs/53215538942) | `933ba99c0` | Passed |
+| [Evals 53215566673](https://github.com/auenkr/temporal-rs/actions/runs/53215566673) | `933ba99c0` | `scheduler_claim_go_target` regression: both jobs passed |
+| [Checks 53215539747](https://github.com/auenkr/temporal-rs/actions/runs/53215539747) | `933ba99c0` | Format, go vet, default and fixture Clippy, default and fixture server checks, 42 fixture tests and 530 History tests passed (10 ignored) |
+
+### Limits of closed target reconciliation
+
+* **Go is unchanged.** It issues no grant and does not know about a Rust
+  refusal. When Go takes over a start that Rust refused, it creates a second
+  run after a deletion and drops the start after ID reuse. A single execution
+  holds only while Rust owns the start.
+* **Visible difference.** After exhausted retries Rust counts an action that
+  Go loses. This is deliberate, but it is not parity with pinned Go.
+* **No way out of a refusal.** The start stays pending and the queue keeps
+  retrying. An operator decision or a shared tombstone is still needed.
+* **Retention.** The proof needs the target's history. Once retention removes
+  it, a completed target looks the same as a missing one.
+* **Bounded proof.** A chain over 16 runs, about 1,024 events, 65 pages or
+  8 MiB of history is refused even when it is complete.
+* **Refused or untested.** By design, reset chains, terminated targets and
+  retry successors that are still running are refused, but the comparison
+  does not exercise them. It also does not exercise a target that is still
+  open when Rust reconciles, a canceled target, or a Continue-As-New chain.
+
+### What still blocks registration
+
+* **Missing targets.** A missing target is refused, not created, and nothing
+  resolves the refused start. Creation is still not atomic with the decision.
+  Closed targets are resolved only on the grantless fixture path above; the
+  grant path still adopts running first runs only.
+* **Shared protocol.** Go only creates targets and reads decisions. It issues
+  no grant, so Go and Rust owners do not yet share a decision protocol.
+* **Concurrency and trust.** Owners ran one at a time on one host. Concurrent
+  cross-host recovery and independent trust domains are untested. Certificates
+  were replaced across a restart, not rotated live.
+* **Storage.** Production needs restricted database roles, per-generation
+  keys, and retention across deletion and ID reuse. The table holds one row.
+* **Request normalization.** Only the fixture's request shape is compared.
+
+Registration remains disabled by default.
+
 ## Internode service identities and cross-process decision reads
 
 [scheduler_claim_owner_tls 53184995092](https://github.com/auenkr/temporal-rs/actions/runs/53184995092)

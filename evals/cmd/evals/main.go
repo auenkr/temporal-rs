@@ -792,6 +792,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_limit" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTransferLimit(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_closed_target" {
+		selected = []scenarios.Scenario{scenarios.SchedulerClosedTarget(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTransferRetry(impl["history"])}
 	}
@@ -1183,6 +1186,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 		if strings.HasPrefix(os.Getenv("SCHEDULER_RECEIPT_OUTCOME"), "timeout_retry_timeout-") {
 			timeout = 7 * time.Minute
 		}
+	}
+	if scenario.Name == "scheduler_closed_target" {
+		timeout = 12 * time.Minute
 	}
 	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {
 		// A second default checkpoint interval and graceful replacement.
