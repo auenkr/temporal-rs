@@ -226,7 +226,7 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
     fi
     # Both Rust owners must send from a fresh record and reject the same
     # transfer after committing backoff. Log files may arrive out of order.
-    grep -rh 'scheduler source ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-source.txt" |
+    grep -rhE '^scheduler source (bound|revoked) ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-source.txt" |
       awk '/scheduler source/ {
         if (NF != 7 || ($6 != 2 && $6 != 3)) bad = 1
         ids[$4, $5]++
