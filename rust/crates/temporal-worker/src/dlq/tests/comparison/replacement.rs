@@ -305,18 +305,33 @@ async fn sql_replacement() {
 #[tokio::test]
 #[ignore = "one process per server workflow task"]
 async fn server_task() {
- let bytes=fs::read(env_var("DLQ_TASK")).unwrap();
- let mut response=PollWorkflowTaskQueueResponse::decode(&bytes[..]).unwrap();
- assert!(response.next_page_token.is_empty());
- assert_eq!(response.history.as_ref().unwrap().events[0].event_id,1);
- assert!(response.queries.is_empty());
- response.queries.insert("probe".into(),WorkflowQuery{query_type:PROGRESS_QUERY.into(),..Default::default()});
- let mut task=WorkflowTask{response,pages:Box::new(Offline)};
- let mut reg=Registry::new();register_workflow(&mut reg);
- let mut opts=temporal_workflow::WorkerOptions::default();
- opts.namespace=env_var("DLQ_NS");opts.identity="dlq-rust".into();opts.supports_sdk_metadata=true;
- let mut run=Run::new(Arc::new(reg),opts);
- let Some(Completion::Task(reply))=run.process(&mut task,&Offline).await.unwrap() else {panic!("missing workflow completion")};
- assert_eq!(reply.commands.len(),1);assert!(!reply.force_create_new_workflow_task);
- fs::write(env_var("DLQ_REPLY"),reply.encode_to_vec()).unwrap();
+    let bytes = fs::read(env_var("DLQ_TASK")).unwrap();
+    let mut response = PollWorkflowTaskQueueResponse::decode(&bytes[..]).unwrap();
+    assert!(response.next_page_token.is_empty());
+    assert_eq!(response.history.as_ref().unwrap().events[0].event_id, 1);
+    assert!(response.queries.is_empty());
+    response.queries.insert(
+        "probe".into(),
+        WorkflowQuery {
+            query_type: PROGRESS_QUERY.into(),
+            ..Default::default()
+        },
+    );
+    let mut task = WorkflowTask {
+        response,
+        pages: Box::new(Offline),
+    };
+    let mut reg = Registry::new();
+    register_workflow(&mut reg);
+    let mut opts = temporal_workflow::WorkerOptions::default();
+    opts.namespace = env_var("DLQ_NS");
+    opts.identity = "dlq-rust".into();
+    opts.supports_sdk_metadata = true;
+    let mut run = Run::new(Arc::new(reg), Arc::new(opts));
+    let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
+        panic!("missing workflow completion")
+    };
+    assert_eq!(reply.commands.len(), 1);
+    assert!(!reply.force_create_new_workflow_task);
+    fs::write(env_var("DLQ_REPLY"), reply.encode_to_vec()).unwrap();
 }
