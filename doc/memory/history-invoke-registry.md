@@ -21,3 +21,25 @@ Actions HANDOFF 52173449835, artifact 18001827657, tested 9265146923460cb9e81dc8
 | Missing workflow, no run ID | `executor for remote method missing.method: not registered` |
 
 The probe compares the existing run's entire `DescribeMutableState.DatabaseMutableState` protobuf before and after the group with `proto.Equal`. This establishes unchanged persisted state for that run across the group. It does not inspect every SQL table or take a snapshot between calls. Single-revision checker 52175587365, artifact 18002535578, reported `rejection-only` for both windows with zero unmatched rows. No additional dispatch was needed.
+
+## Normal-build dispatch follow-up
+
+From `58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386`, the Rust handler now
+resolves the shard engine and uses `handler/remote.rs` for dispatch. The
+host builds the registry once, matching the startup-only registration in
+`go/service/history/hsm/registry.go`. It starts empty on the same Go pin.
+The earlier statement about no Rust registered executor path describes the
+old implementation. Production RPC coverage remains rejection-only.
+
+`history-rejection-effects.yml` checks the pinned source guard, then compares
+`evals/cmd/history-remote-method` with the Rust `remote_method` integration
+test before running the standard live server probes. Only the isolated
+registries register `fixture`. Compare duplicate rejection and preservation
+of the first executor, case-sensitive lookup before decoding, malformed input,
+Aborted propagation, serialization failure, binary output and cumulative
+executor calls. The Go fixture ignores the environment. Rust counts calls via
+a test engine. Both verify the workflow key and machine transition count.
+Neither fixture loads an HSM node. A future production registration requires
+its actual method, codec, environment access and persistence checks. Do not
+infer successful live invocation or generic HSM read/write support from this
+registry comparison.

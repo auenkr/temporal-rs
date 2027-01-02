@@ -91,7 +91,11 @@ async fn registry_contract() {
         };
         let (code, message, output) = match registry.execute(&engine, request).await {
             Ok(response) => (0, String::new(), response.output),
-            Err(status) => (status.code() as i32, status.message().to_owned(), Bytes::new()),
+            Err(status) => (
+                status.code() as i32,
+                status.message().to_owned(),
+                Bytes::new(),
+            ),
         };
         let calls = engine.0.load(Ordering::Relaxed);
         let hex: String = output.iter().map(|byte| format!("{byte:02x}")).collect();
