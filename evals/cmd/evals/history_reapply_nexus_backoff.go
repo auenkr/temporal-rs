@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
@@ -60,18 +61,28 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 		if _, err := verifyBinary(active.peers[1].Process.Pid, matching); err != nil {
 			return err
 		}
-		for _, owner := range []string{"RUST_SERVER", "GO_SERVER"} {
-			test := nexusLoss{phase: "backoff", recreate: "default", outcome: state}
-			if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, owner, false, false, test); err != nil {
-				return fmt.Errorf("backoff peers=%s target=%s outcome=%s: %w", peers, owner, state, err)
+		phases := []string{""}
+		if os.Getenv("REAPPLY_NEXUS_CONFLICT") == "true" {
+			phases = []string{"start", "cancel"}
+		}
+		for _, phase := range phases {
+			for _, owner := range []string{"RUST_SERVER", "GO_SERVER"} {
+				test := nexusLoss{phase: "backoff", recreate: "default", outcome: state, conflict: phase}
+				if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, owner, false, false, test); err != nil {
+					return fmt.Errorf("backoff peers=%s target=%s outcome=%s phase=%s: %w", peers, owner, state, phase, err)
+				}
+				if phase == "" {
+					fmt.Printf("Nexus backoff verified peers=%s target=%s outcome=%s\n", peers, owner, state)
+				} else {
+					fmt.Printf("Nexus conflict verified peers=%s target=%s outcome=%s phase=%s\n", peers, owner, state, phase)
+				}
 			}
-			fmt.Printf("Nexus backoff verified peers=%s target=%s outcome=%s\n", peers, owner, state)
 		}
 	}
 	return nil
 }
 
-func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusOperationScheduledEventAttributes, state string) error {
+func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusOperationScheduledEventAttributes, state, token string) error {
 	cause := &failure.Failure{Message: "operation " + state}
 	if state == "canceled" {
 		cause.FailureInfo = &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{}}
@@ -80,7 +91,7 @@ func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusO
 		Message: "nexus operation completed unsuccessfully", Cause: cause,
 		FailureInfo: &failure.Failure_NexusOperationExecutionFailureInfo{NexusOperationExecutionFailureInfo: &failure.NexusOperationFailureInfo{
 			Endpoint: scheduled.Endpoint, Service: "test", Operation: "echo", ScheduledEventId: 5,
-			OperationId: "test-token", OperationToken: "test-token",
+			OperationId: token, OperationToken: token,
 		}},
 	}
 	switch state {
@@ -98,18 +109,104 @@ func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusO
 	return fmt.Errorf("unexpected %s terminal event %v", state, event)
 }
 
-func nexusTerminalState(ctx context.Context, db *workerCluster, run string) error {
+func nexusTerminalState(ctx context.Context, db *workerCluster, run string, next int) error {
 	key := uuid.MustParse(run)
-	raw, err := db.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=14", key[:]))
+	raw, err := db.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=%d", key[:], next))
 	data, decode := hex.DecodeString(raw)
 	var info pb.WorkflowExecutionInfo
 	if err != nil || decode != nil || len(data) == 0 || proto.Unmarshal(data, &info) != nil {
 		return fmt.Errorf("terminal execution read: %v %v", err, decode)
 	}
-	if len(info.SubStateMachinesByType["nexusoperations.Operation"].GetMachinesById()) != 0 {
-		return fmt.Errorf("terminal operation retained retry state")
+	if len(info.SubStateMachinesByType["nexusoperations.Operation"].GetMachinesById()) != 0 || len(info.StateMachineTimers) != 0 {
+		return fmt.Errorf("terminal operation retained retry state or timers: %v", info.StateMachineTimers)
 	}
 	return nil
+}
+
+func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, owner string, test nexusLoss, before *history.History, due time.Time,
+	read func() (*history.History, error), post func(string, string, int) error, replace func(string, int) error) error {
+	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
+	if err := post(worker, test.outcome, http.StatusBadRequest); err != nil {
+		return err
+	}
+	if err := post(source, test.outcome, http.StatusOK); err != nil {
+		return err
+	}
+	if !time.Now().Before(due) {
+		return fmt.Errorf("callback missed retry deadline %s", due)
+	}
+	terminal := 7
+	if test.conflict == "cancel" {
+		terminal = 11
+	}
+	next := terminal + 2
+	final, err := read()
+	if err != nil || len(final.GetEvents()) != next-1 || !proto.Equal(before.Events[4], final.Events[4]) || final.Events[terminal].GetWorkflowTaskScheduledEventAttributes() == nil {
+		return fmt.Errorf("unexpected conflict history: %v %v", final, err)
+	}
+	started := final.Events[5].GetNexusOperationStartedEventAttributes()
+	if started.GetScheduledEventId() != 5 || started.GetRequestId() != scheduled.RequestId || started.GetOperationToken() != "test-token" {
+		return fmt.Errorf("unexpected start %v", started)
+	}
+	if test.conflict == "cancel" {
+		requested := final.Events[9].GetNexusOperationCancelRequestedEventAttributes()
+		if requested.GetScheduledEventId() != 5 || requested.GetWorkflowTaskCompletedEventId() != 9 {
+			return fmt.Errorf("unexpected cancel request %v", requested)
+		}
+	}
+	event := final.Events[terminal-1]
+	if test.outcome == "succeeded" {
+		result := event.GetNexusOperationCompletedEventAttributes()
+		if result.GetScheduledEventId() != 5 || result.GetRequestId() != scheduled.RequestId || !proto.Equal(result.GetResult(), scheduled.Input) {
+			return fmt.Errorf("unexpected success %v", result)
+		}
+	} else if err := nexusTerminalFailure(event, scheduled, test.outcome, "test-token"); err != nil {
+		return err
+	}
+	verify := func() error {
+		after, err := read()
+		if err != nil || !proto.Equal(final, after) {
+			return fmt.Errorf("conflict changed history: %v %v", after, err)
+		}
+		return nexusTerminalState(ctx, db, run, next)
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	previous := "GO_SERVER"
+	if owner == "GO_SERVER" {
+		previous = "RUST_SERVER"
+	}
+	for _, ns := range []string{"", source} {
+		if ns == source {
+			if err := replace(previous, next); err != nil {
+				return err
+			}
+		}
+		for _, outcome := range []string{"succeeded", "failed", "canceled"} {
+			if err := post(ns, outcome, http.StatusNotFound); err != nil {
+				return err
+			}
+			if err := verify(); err != nil {
+				return err
+			}
+		}
+	}
+	if !time.Now().Before(due) {
+		return fmt.Errorf("conflict takeover missed retry deadline %s", due)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Until(due) + time.Second):
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	if err := replace(owner, next); err != nil {
+		return err
+	}
+	return verify()
 }
 
 // Read the persisted deadline before stopping History. Both implementations
@@ -145,6 +242,15 @@ func nexusRetryDeadline(ctx context.Context, db *workerCluster, run string, sche
 				return fmt.Errorf("start state=%v attempt=%d", op.State, op.Attempt)
 			}
 			due = next.AsTime()
+			found := false
+			for _, group := range info.StateMachineTimers {
+				if group.Deadline.AsTime().Equal(due) && group.Scheduled && len(group.Infos) == 1 {
+					found = true
+				}
+			}
+			if !found {
+				return fmt.Errorf("missing scheduled backoff timer at %s: %v", due, info.StateMachineTimers)
+			}
 			delay := due.Sub(last.AsTime())
 			if failed == nil || delay < 9600*time.Millisecond || delay > 12*time.Second {
 				return fmt.Errorf("cancel=%t delay=%v failure=%v", cancel, delay, failed)

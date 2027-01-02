@@ -199,6 +199,7 @@ type nexusLoss struct {
 	phase     string
 	recreate  string
 	outcome   string
+	conflict  string
 	configure func() (context.Context, error)
 }
 
@@ -499,8 +500,11 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			}
 			owner, next := target, 6
 			if canceling {
-				owner, next = "GO_SERVER", 11
-				if target == "GO_SERVER" {
+				next = 11
+				if test.conflict == "" {
+					owner = "GO_SERVER"
+				}
+				if test.conflict == "" && target == "GO_SERVER" {
 					owner = "RUST_SERVER"
 				}
 			}
@@ -515,19 +519,23 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil || req.GetRequestId() != scheduled.RequestId || !proto.Equal(req.GetPayload(), payload) || req.GetService() != "test" || req.GetOperation() != "echo" {
 			return fmt.Errorf("start attempt=%d request=%v: %v", attempt, req, err)
 		}
-		if attempt == 1 && !synchronous {
-			if err := retry(job); err != nil {
-				return err
-			}
-			if test.phase == "retry" && test.recreate != "default" {
-				return deleted()
-			}
-			continue
-		}
 		for key, value := range req.CallbackHeader {
 			if strings.EqualFold(key, "Temporal-Callback-Token") {
 				callback = value
 			}
+		}
+		if attempt == 1 && !synchronous && test.conflict != "cancel" {
+			if err := retry(job); err != nil {
+				return err
+			}
+			if test.conflict == "start" {
+				break
+			}
+			callback = ""
+			if test.phase == "retry" && test.recreate != "default" {
+				return deleted()
+			}
+			continue
 		}
 		success := &nexus.StartOperationResponse{Variant: &nexus.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexus.StartOperationResponse_Async{OperationToken: "test-token"}}}
 		if synchronous {
@@ -539,6 +547,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		})
 		if err != nil {
 			return err
+		}
+		if test.conflict == "cancel" {
+			break
 		}
 		if synchronous {
 			return awaitRestoreFor(ctx, 15*time.Second, "Nexus synchronous success owner="+target, func(call context.Context) error {
@@ -561,6 +572,50 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	ref, err := commonnexus.NewCallbackTokenGenerator().DecodeCompletion(token)
 	if err != nil || ref.GetNamespaceId() != sourceID || ref.GetWorkflowId() != run.WorkflowId || ref.GetRequestId() != scheduled.RequestId || ref.GetRunId() != run.RunId {
 		return fmt.Errorf("invalid callback reference: %v", err)
+	}
+	post := func(namespace, outcome string, want int) error {
+		path := "/nexus/callback"
+		if namespace != "" {
+			path = "/namespaces/" + url.PathEscape(namespace) + path
+		}
+		state, content, body := "succeeded", "application/octet-stream", payload.Data
+		switch outcome {
+		case "failed":
+			state, content, body = "failed", "application/json", []byte(`{"message":"operation failed"}`)
+		case "canceled":
+			state, content, body = "canceled", "application/json", []byte(`{"message":"wrapper","metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"canceled"},"cause":{"message":"operation canceled"}}`)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", active.httpPort, path), bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", content)
+		req.Header.Set("Nexus-Operation-State", state)
+		req.Header.Set("Nexus-Operation-Token", "test-token")
+		req.Header.Set("Temporal-Callback-Token", callback)
+		local := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := local.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			return fmt.Errorf("callback %s %s: HTTP %d, want %d", path, outcome, resp.StatusCode, want)
+		}
+		return nil
+	}
+	conflict := func() error {
+		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
+		if err := nexusConflict(ctx, db, run.RunId, name, cross, target, test, before, due, read, post, replace); err != nil {
+			return err
+		}
+		if err := empty(); err != nil {
+			return err
+		}
+		return checkRetired()
+	}
+	if test.conflict == "start" {
+		return conflict()
 	}
 	if err := awaitRestoreFor(ctx, 15*time.Second, "Nexus async retry started", func(call context.Context) error {
 		h, err := fullLocalHistory(call, client, name, run)
@@ -593,37 +648,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		return err
 	}
 	defer conn.Close()
-	public := func(namespace string, want int) error {
-		path := "/nexus/callback"
-		if namespace != "" {
-			path = "/namespaces/" + url.PathEscape(namespace) + path
-		}
-		state, content, body := "succeeded", "application/octet-stream", payload.Data
-		switch test.outcome {
-		case "failed":
-			state, content, body = "failed", "application/json", []byte(`{"message":"operation failed"}`)
-		case "canceled":
-			state, content, body = "canceled", "application/json", []byte(`{"message":"wrapper","metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"canceled"},"cause":{"message":"operation canceled"}}`)
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", active.httpPort, path), bytes.NewReader(body))
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Content-Type", content)
-		req.Header.Set("Nexus-Operation-State", state)
-		req.Header.Set("Nexus-Operation-Token", "test-token")
-		req.Header.Set("Temporal-Callback-Token", callback)
-		local := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		resp, err := local.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != want {
-			return fmt.Errorf("callback %s: HTTP %d, want %d", path, resp.StatusCode, want)
-		}
-		return nil
-	}
+	public := func(namespace string, want int) error { return post(namespace, test.outcome, want) }
 	finish := func() error {
 		if test.recreate != "" {
 			if err := public(cross, http.StatusBadRequest); err != nil {
@@ -686,6 +711,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err := retry(job); err != nil {
 			return err
 		}
+		if test.conflict == "cancel" {
+			return conflict()
+		}
 		again, err := pollNexus()
 		if err != nil || !proto.Equal(again.GetRequest().GetCancelOperation(), job.Request.GetCancelOperation()) {
 			return fmt.Errorf("cancel retry %v: %v", again.GetRequest(), err)
@@ -725,7 +753,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			return fmt.Errorf("early terminal event %v", event)
 		}
 		if event.GetNexusOperationFailedEventAttributes() != nil || event.GetNexusOperationCanceledEventAttributes() != nil {
-			if err := nexusTerminalFailure(event, scheduled, test.outcome); err != nil {
+			if err := nexusTerminalFailure(event, scheduled, test.outcome, "test-token"); err != nil {
 				return err
 			}
 			count++
@@ -765,7 +793,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			final.Events[11].GetWorkflowTaskScheduledEventAttributes() == nil || final.Events[12].EventId != 13 {
 			return fmt.Errorf("unexpected start, cancellation ACK or terminal ordering: %v", final)
 		}
-		if err := nexusTerminalState(ctx, db, run.RunId); err != nil {
+		if err := nexusTerminalState(ctx, db, run.RunId, 14); err != nil {
 			return err
 		}
 		if err := replace(target, 14); err != nil {
@@ -778,7 +806,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil || !proto.Equal(final, reloaded) {
 			return fmt.Errorf("terminal history changed across takeover: %v", err)
 		}
-		if err := nexusTerminalState(ctx, db, run.RunId); err != nil {
+		if err := nexusTerminalState(ctx, db, run.RunId, 14); err != nil {
 			return err
 		}
 	}
