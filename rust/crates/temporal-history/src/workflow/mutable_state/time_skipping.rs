@@ -342,8 +342,15 @@ impl MutableState {
         let ff = ts.fast_forward_info.as_ref().ok_or_else(invalid)?;
         // Go shares the options event's config with mutable state until commit.
         // A same-batch skip can therefore already have disabled the config.
-        let completed_session =
-            a.disabled_after_fast_forward && !ff.has_reached && ts.session_skip_count == 0;
+        // A child retry can also reach its inherited target in the start
+        // batch, with a nonzero count from the previous attempt.
+        let retry_start = event.event_id == 2
+            && !self.execution_info.parent_workflow_id.is_empty()
+            && self.execution_info.attempt > 1
+            && a.target_time == ff.target_time;
+        let completed_session = a.disabled_after_fast_forward
+            && !ff.has_reached
+            && (ts.session_skip_count == 0 || retry_start);
         if (!config.enabled && !completed_session && !self.replay_overdue_clock)
             || ts.session_skip_count >= config.max_session_skip_count
             || event.event_time.is_none()

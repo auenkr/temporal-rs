@@ -887,6 +887,8 @@ fn time_skipping_child_retry_stops_at_inherited_deadline() {
     let next = state.next_event_id();
     state.advance_time().unwrap();
     state.advance_time().unwrap();
+    let mut transition = state.history.buffered_events().next().unwrap().clone();
+    transition.event_id = next;
     state.flush_buffered_events();
     assert_eq!(state.next_event_id(), next + 1);
     assert_eq!(state.skipped(), Duration::from_secs(30));
@@ -905,6 +907,22 @@ fn time_skipping_child_retry_stops_at_inherited_deadline() {
     let due = tasks.next().unwrap().visibility_time;
     assert_eq!(to_proto_timestamp(due), at(20));
     assert!(tasks.next().is_none());
+
+    // A rebuild before physical expiry sees a disabled start config and
+    // the previous attempt's count, then the recorded event at ID 2.
+    let (mut replay, _, _) = started_run(state.settings.clone());
+    replay.administrative_rebuild = true;
+    replay.execution_info.parent_workflow_id = "parent".to_owned();
+    replay.execution_info.attempt = 2;
+    replay
+        .start_skipping(ts.config.as_ref().unwrap(), Some(&propagation))
+        .unwrap();
+    replay.replay_time_transition(&transition).unwrap();
+    assert!(replay.replay_time_transition(&transition).is_err());
+    assert_eq!(replay.skipped(), state.skipped());
+    let restored = replay.execution_info.time_skipping_info.as_ref().unwrap();
+    assert_eq!(restored.session_skip_count, ts.session_skip_count);
+    assert_eq!(restored.fast_forward_info, ts.fast_forward_info);
 }
 
 #[test]
