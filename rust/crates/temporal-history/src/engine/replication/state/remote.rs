@@ -1613,7 +1613,7 @@ struct CancelReplay {
 
 impl CancelReplay {
     // The transient start of a retry-enabled activity is not in history.
-    // Accept it only with first-attempt worker and heartbeat evidence. The
+    // Require worker and heartbeat evidence for a start or retry. The
     // rebuilt row must also match the full snapshot before persistence.
     fn pending_activity(
         row: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
@@ -1626,9 +1626,43 @@ impl CancelReplay {
         if row.scheduled_event_id != schedule.event_id
             || row.scheduled_event_batch_id != batch_id
             || row.version != schedule.version
-            || row.attempt != 1
             || row.cancel_requested
             || row.last_update_versioned_transition.is_some()
+        {
+            return Err(invalid());
+        }
+        if row.attempt > 1 && row.started_event_id == 0 {
+            use crate::workflow::activity::timer_task_status::SCHEDULE_TO_CLOSE;
+            let first = schedule.event_time.ok_or_else(invalid)?;
+            let heartbeat = row.last_heartbeat_update_time.ok_or_else(invalid)?;
+            let completed = row.last_attempt_complete_time.ok_or_else(invalid)?;
+            let close = info.close_time.ok_or_else(invalid)?;
+            let retry = row.scheduled_time.ok_or_else(invalid)?;
+            let failure = row.retry_last_failure.as_ref();
+            if closing
+                || !row.has_retry_policy
+                || (row.retry_maximum_attempts != 0 && row.attempt > row.retry_maximum_attempts)
+                || row.first_scheduled_time != Some(first)
+                || row.start_version != crate::constants::EMPTY_VERSION
+                || row.started_time.is_some()
+                || row.started_clock.is_some()
+                || !row.request_id.is_empty()
+                || row.timer_task_status & !SCHEDULE_TO_CLOSE != 0
+                || row.started_identity.is_empty()
+                || row.retry_last_worker_identity != row.started_identity
+                || row.last_heartbeat_details.is_none()
+                || !application_failure(failure)
+                || !is_retryable(failure, &row.retry_non_retryable_error_types)
+                || (row.stamp != 0 && row.stamp != row.attempt - 1)
+                || ![first, heartbeat, completed, close, retry]
+                    .is_sorted_by_key(|time| (time.seconds, time.nanos))
+                || retry == close
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        if row.attempt != 1
             || row.retry_last_failure.is_some()
             || row.last_attempt_complete_time.is_some()
             || row.stamp != 0
@@ -1821,9 +1855,12 @@ impl CancelReplay {
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(TaskStart)
             }
-            (ActivityStart(_) | ActivityCompletion(_, _) | Parallel(_), [first, ..])
-                if !matches!(phase, Parallel(_))
-                    || first.event_type() == EventType::ActivityTaskStarted =>
+            // A pending workflow task can start before all results arrive.
+            // Reuse the schedule map through the task and its buffered flush.
+            (ActivityStart(_) | ActivityCompletion(_, _) | Parallel(_) | ParallelTask(_), _)
+                if !batch
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowExecutionSignaled) =>
             {
                 let mut completed = 0;
                 phase.completed_activity(batch, previous, last, &mut completed, &mut self.results)
@@ -4391,6 +4428,121 @@ mod tests {
         info.root_run_id = info.parent_run_id.clone();
         nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
         assert!(!valid_child_parent(&info, &nested));
+    }
+
+    #[test]
+    fn delayed_cancel_requires_unexpired_backoff() {
+        use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
+
+        let stamp = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let schedule = HistoryEvent {
+            event_id: 15,
+            event_time: stamp(1),
+            version: 2,
+            ..Default::default()
+        };
+        let info = WorkflowExecutionInfo {
+            close_time: stamp(4),
+            ..Default::default()
+        };
+        let mut row = ActivityInfo {
+            scheduled_event_id: 15,
+            scheduled_event_batch_id: 12,
+            scheduled_time: stamp(5),
+            first_scheduled_time: stamp(1),
+            version: 2,
+            attempt: 2,
+            has_retry_policy: true,
+            retry_maximum_attempts: 2,
+            start_version: crate::constants::EMPTY_VERSION,
+            started_identity: "worker".into(),
+            retry_last_worker_identity: "worker".into(),
+            last_heartbeat_update_time: stamp(2),
+            last_heartbeat_details: Some(Default::default()),
+            last_attempt_complete_time: stamp(3),
+            retry_last_failure: Some(Failure {
+                failure_info: Some(FailureInfo::ApplicationFailureInfo(Default::default())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let valid = |row: &ActivityInfo, closing| {
+            CancelReplay::pending_activity(row, &schedule, 12, closing, &info).is_ok()
+        };
+        assert!(valid(&row, false));
+        assert!(!valid(&row, true));
+        row.scheduled_time = stamp(4);
+        assert!(!valid(&row, false));
+        row.scheduled_time = stamp(5);
+        row.attempt = 3;
+        assert!(!valid(&row, false));
+        row.attempt = 2;
+        row.last_attempt_complete_time = stamp(1);
+        assert!(!valid(&row, false));
+        row.last_attempt_complete_time = stamp(3);
+        row.retry_last_failure = None;
+        assert!(!valid(&row, false));
+    }
+
+    #[test]
+    fn delayed_cancel_matches_buffered_results_to_live_task() {
+        let check = |task, result, started| {
+            let mut replay = CancelReplay::default();
+            replay.results.insert(5, (None, false));
+            replay.results.insert(6, (None, false));
+            let snapshot = WorkflowMutableState {
+                next_event_id: 20,
+                ..Default::default()
+            };
+            let start = event(
+                10,
+                WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: task,
+                    ..Default::default()
+                },
+            );
+            let phase = replay.advance(RootBatch::Parallel(Some(9)), &[start], None, &snapshot)?;
+            let pick = |id, scheduled_event_id| {
+                event(
+                    id,
+                    ActivityTaskStartedEventAttributes {
+                        scheduled_event_id,
+                        attempt: 1,
+                        ..Default::default()
+                    },
+                )
+            };
+            let finish = |id, scheduled_event_id, started_event_id| {
+                event(
+                    id,
+                    ActivityTaskCompletedEventAttributes {
+                        scheduled_event_id,
+                        started_event_id,
+                        ..Default::default()
+                    },
+                )
+            };
+            let batch = [
+                event(
+                    11,
+                    WorkflowTaskCompletedEventAttributes {
+                        scheduled_event_id: 9,
+                        started_event_id: 10,
+                        ..Default::default()
+                    },
+                ),
+                pick(12, 6),
+                pick(13, 5),
+                finish(14, 6, 12),
+                finish(15, result, started),
+                event(16, WorkflowTaskScheduledEventAttributes::default()),
+            ];
+            replay.advance(phase, &batch, None, &snapshot)
+        };
+        assert_eq!(check(9, 5, 13).unwrap(), RootBatch::InputReceived(16));
+        assert!(check(8, 5, 13).is_err());
+        assert!(check(9, 6, 12).is_err());
+        assert!(check(9, 5, 12).is_err());
     }
 
     #[test]
