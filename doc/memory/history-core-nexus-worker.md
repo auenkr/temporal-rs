@@ -263,3 +263,42 @@ No additional runtime divergence surfaced. This covers clean stops and
 delayed callbacks under permissive loopback auth. It does not exercise
 crash recovery, callbacks arriving during backoff, malformed failure data,
 conflicting duplicate outcomes, TLS or authorization denial.
+
+## Callback during start or cancellation backoff
+
+Use `delivery-conflict` in `history-direct-reapply.yml`. The baseline
+[job 164984939827](https://github.com/auenkr/temporal-rs/actions/runs/53275203240/job/164984939827)
+at `3d5300a04745768ab24bb0b97bc4fc36459fad90` showed that Rust recorded
+the start token at event 6 but omitted the token and legacy operation ID
+from failure 7. Remaining baseline jobs were canceled. Go 6f1263af4 uses
+the cached operation mutated by `fabricateStartedEventIfMissing`. Rust
+held an earlier snapshot. Refresh the operation after applying that start
+for unsuccessful completions so both fields reach the failure wrapper.
+
+[Actions 53275325769](https://github.com/auenkr/temporal-rs/actions/runs/53275325769)
+passed `2a62d54444431cc4d45ea27d68a42a96580fd111` on all four Go/Rust
+Frontend and Matching pairings. Each job ran three winning outcomes in
+both backoff phases and both History directions. Each of the 48 cases
+used three sequential History replacements. The first follows a durable
+retryable failure, a scheduled timer matching the retry deadline and a
+same-name endpoint recreation. The replacement accepts the original
+callback before that deadline. A worker-namespace request returns 400.
+
+* During start backoff the callback supplies the missing start at 6,
+  followed by terminal 7 and workflow task 8. During cancellation backoff
+  request 10 is followed by terminal 11 and workflow task 12 without ACK.
+* Each winner receives one identical and two conflicting replays via the
+  unscoped path. The predecessor takes over again before the deadline and
+  receives the same three replays via the source namespace path. All 288
+  return 404. Each check compares the complete history and confirms that
+  the operation subtree and all mutable-state timer groups are gone.
+* A private poll on the new queue spans the original deadline plus two
+  seconds. A final takeover verifies the history and SQL state again.
+  Bounded polls also check the retired and wrong-namespace queues. These
+  checks do not assert physical removal of stale queue rows, concurrent
+  callback races, process crashes, authentication denial or external URLs.
+
+[Regression run 53279303567](https://github.com/auenkr/temporal-rs/actions/runs/53279303567)
+passed `delivery-backoff` on the same code SHA. All 24 delayed completion
+cases still passed with the added checks for a scheduled retry timer before
+replacement and empty mutable-state timer groups after completion.
