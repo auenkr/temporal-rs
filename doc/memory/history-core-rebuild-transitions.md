@@ -106,6 +106,43 @@ guarded. Parent-child inheritance, unbounded clocks and remote recovery
 remain outside this implementation. A propagated target already overdue
 at rebuild with subsequent recorded skips was not exercised.
 
+## Local parent and child clock replay
+
+At Go `6f1263af4e13f70502187053004d4680d582e043`, compare
+`PropagateTimeSkippingToOtherExecution` with `propagateTimeSkippingToNextRun`.
+A child starts its own run chain with count zero. An inherited positive
+offset survives DisablePropagation, even with no config, target or forward
+stamp. A child started before its parent's first skip can instead receive
+an absolute target with no initial duration. Keep the local namespace,
+parent run, initiation ID and first-run checks separate from successor
+ancestry. Administrative reconstruction drops the parent's shard clock.
+
+Go `applyFastForward` tests an inherited deadline against shard time plus
+the initial offset. A deadline already due at rebuild disables the session
+immediately. Recorded transitions still advance count and offset, including
+skips that predate the deadline. Use event time for those deltas. Full
+refresh schedules the pending user timer at logical expiry minus the final
+offset, with the shard's persistence tick. It must not revive a reached
+fast-forward. Compare new rows per overwrite because previous queue rows
+can still be present.
+
+Use History time skipping with `rebuild=true`. The Go writer creates
+clockQueued on a queue with no poller, clockOffset with propagation
+disabled after a one-minute skip, and clockOverdue with a short remaining
+window. Wait for the inherited deadline before swapping Go → Rust → Go.
+Each owner repairs each child twice. The Rust writer continues to cover
+the reverse sequence for successor chains. Live Rust creation of timed
+children, parents with pending children, unbounded sessions, cross-namespace
+clocks and remote recovery remain outside this local repair comparison.
+
+[Run 53256271677](https://github.com/auenkr/temporal-rs/actions/runs/53256271677)
+at `3309bcf0259a4871779493bf9495471373d3ff82` passed five Rust tests,
+then the Go fixture timed out waiting for a transition after the timer.
+Go can skip before the first child workflow task is scheduled. In this
+history the start already has a disabled config, event 2 completes the
+fast-forward, event 3 schedules the task and event 6 starts the timer.
+Leaving the child queue unpolled does not block that initial skip.
+
 ## Other boundaries
 
 * ActivityPropertiesModifiedExternally and WorkflowPropertiesModifiedExternally
