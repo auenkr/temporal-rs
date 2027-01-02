@@ -854,6 +854,78 @@ fn time_skipping_child_deadline_is_local_and_count_is_fresh() {
 }
 
 #[test]
+fn time_skipping_child_retry_stops_at_inherited_deadline() {
+    use temporal_proto::temporal::api::common::v1::{
+        FastForwardConfig, TimeSkippingConfig, TimeSkippingStatePropagation,
+    };
+    use temporal_proto::temporal::server::api::enums::v1::WorkflowBackoffType;
+    let (mut state, _, _) = started_run(Settings::default());
+    state.settings.time_skipping_enabled = true;
+    state.settings.max_skip = Duration::from_secs(100);
+    let at = |seconds| to_proto_timestamp(NOW + chrono::Duration::seconds(seconds));
+    state.execution_info.parent_workflow_id = "parent".to_owned();
+    state.execution_info.attempt = 2;
+    state.execution_info.start_time = Some(at(10));
+    state.execution_info.execution_time = Some(at(50));
+    let config = TimeSkippingConfig {
+        enabled: true,
+        max_session_skip_count: 5,
+        fast_forward_config: Some(FastForwardConfig {
+            id: "retry".to_owned(),
+            duration: Some(to_proto_duration(Duration::from_secs(60))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let propagation = TimeSkippingStatePropagation {
+        initial_skipped_duration: Some(to_proto_duration(Duration::from_secs(10))),
+        initial_skip_count: 1,
+        fast_forward_target_time: Some(at(30)),
+        ..Default::default()
+    };
+    state.start_skipping(&config, Some(&propagation)).unwrap();
+    let next = state.next_event_id();
+    state.advance_time().unwrap();
+    state.advance_time().unwrap();
+    let mut transition = state.history.buffered_events().next().unwrap().clone();
+    transition.event_id = next;
+    state.flush_buffered_events();
+    assert_eq!(state.next_event_id(), next + 1);
+    assert_eq!(state.skipped(), Duration::from_secs(30));
+    let ts = state.execution_info.time_skipping_info.as_ref().unwrap();
+    assert_eq!(ts.session_skip_count, 2);
+    assert!(ts.fast_forward_info.as_ref().unwrap().has_reached);
+    let mut tasks = state.insert_tasks().values().flatten().filter(|task| {
+        matches!(
+            task.kind,
+            TaskKind::WorkflowBackoff {
+                backoff_type: WorkflowBackoffType::Retry,
+                ..
+            }
+        )
+    });
+    let due = tasks.next().unwrap().visibility_time;
+    assert_eq!(to_proto_timestamp(due), at(20));
+    assert!(tasks.next().is_none());
+
+    // A rebuild before physical expiry sees a disabled start config and
+    // the previous attempt's count, then the recorded event at ID 2.
+    let (mut replay, _, _) = started_run(state.settings.clone());
+    replay.administrative_rebuild = true;
+    replay.execution_info.parent_workflow_id = "parent".to_owned();
+    replay.execution_info.attempt = 2;
+    replay
+        .start_skipping(ts.config.as_ref().unwrap(), Some(&propagation))
+        .unwrap();
+    replay.replay_time_transition(&transition).unwrap();
+    assert!(replay.replay_time_transition(&transition).is_err());
+    assert_eq!(replay.skipped(), state.skipped());
+    let restored = replay.execution_info.time_skipping_info.as_ref().unwrap();
+    assert_eq!(restored.session_skip_count, ts.session_skip_count);
+    assert_eq!(restored.fast_forward_info, ts.fast_forward_info);
+}
+
+#[test]
 fn time_skipping_bounds_and_physical_deadline() {
     use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
     use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};

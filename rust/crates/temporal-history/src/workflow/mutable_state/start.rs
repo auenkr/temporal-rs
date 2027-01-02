@@ -155,6 +155,24 @@ impl MutableState {
             && (event.time_skipping_config.is_some() || propagated.is_some());
         if child_clock {
             let parent = event.parent_workflow_execution.as_ref().unwrap();
+            let backoff = from_proto_duration(event.first_workflow_task_backoff.as_ref());
+            let initial = event.first_execution_run_id == execution.run_id
+                && event.continued_execution_run_id.is_empty()
+                && propagated.is_some_and(|p| p.initial_skip_count == 0)
+                && backoff == Duration::ZERO;
+            // Unlike the initial transfer, a retry snapshots the child's own session.
+            let retry = event.initiator() == ContinueAsNewInitiator::Retry
+                && event.attempt > 1
+                && event
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|p| event.attempt <= p.maximum_attempts)
+                && !event.first_execution_run_id.is_empty()
+                && event.first_execution_run_id != execution.run_id
+                && !event.continued_execution_run_id.is_empty()
+                && event.continued_execution_run_id != execution.run_id
+                && propagated.is_some_and(|p| p.initial_skipped_duration.is_some())
+                && backoff >= Duration::ZERO;
             if (!self.administrative_rebuild && parent_clock.is_none())
                 || self.namespace.is_global()
                 || !self.settings.time_skipping_enabled
@@ -163,11 +181,11 @@ impl MutableState {
                 || parent.run_id.is_empty()
                 || parent.run_id == execution.run_id
                 || event.parent_initiated_event_id <= 0
-                || event.first_execution_run_id != execution.run_id
-                || !event.continued_execution_run_id.is_empty()
-                || propagated.is_none_or(|p| p.initial_skip_count != 0)
-                || (!self.administrative_rebuild && event.retry_policy.is_some())
-                || from_proto_duration(event.first_workflow_task_backoff.as_ref()) > Duration::ZERO
+                || (!initial && !retry)
+                || event
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|p| p.maximum_attempts <= 0)
                 || !event.cron_schedule.is_empty()
                 || !event.completion_callbacks.is_empty()
             {

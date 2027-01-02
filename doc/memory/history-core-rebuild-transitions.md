@@ -202,3 +202,42 @@ Overdue, offset-only and queued next IDs were 7, 6 and 4 with counts 1, 0
 and 1. Only the first two had a user timer and all had two run timeouts.
 [Earlier run](https://github.com/auenkr/temporal-rs/actions/runs/53261645495)
 stopped at formatting, before the build.
+
+## Local child retries with inherited clocks
+
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043` sets up a retry in
+`service/history/workflow/retry.go` using the original parent and initiation
+identity. `propagateTimeSkippingToNextRun` copies the child's effective config,
+accumulated duration, session count and absolute target. Only the initial child
+transfer starts with count zero. A reached target remains visible to pollers.
+Retry eligibility compares virtual now plus backoff against execution expiry.
+
+The live child can spend its entire remaining fast-forward budget before its
+first workflow task. The synthetic Rust clock test also covers an enabled
+retry with 10 seconds inherited, execution at second 50 and target at second
+30. Two advances produce one transition and leave 20 seconds of physical
+backoff. A rebuild before physical expiry sees the disabled start config
+and a nonzero inherited count. Accept the recorded event 2 at the inherited
+target once. The first [test run](https://github.com/auenkr/temporal-rs/actions/runs/53279083436)
+checked the event ID too early, before flushing buffered history.
+
+The [first differential run](https://github.com/auenkr/temporal-rs/actions/runs/53280533671)
+found two pending retry timers during Rust repair of a Go history. Full task
+refresh and timeout restart both regenerate workflow start tasks. Check the
+type, run and physical deadline of each new row on every pass. The task
+handler ignores a later backoff delivery once the first workflow task has
+been scheduled. The eval checks unchanged histories and branch, one parent
+initiation and child start, two execution rows across a retry, and one row
+when expiry prevents a retry. It does not wait 20 minutes for the repaired
+pending timers to fire. A separate three-second retry reaches a user timer
+before replacement and must regenerate no backoff timers.
+
+[Run 53282373106](https://github.com/auenkr/temporal-rs/actions/runs/53282373106/job/165007800858)
+passed at `9a4114721e644497b6a1caae2f2963c9bcfb0d14` from base
+`f0fb49a462f92e0a9b820aa16e0f8422347e14a1`. Seven Rust tests and 136 repairs
+passed, including 40 child retry repairs across Go → Rust → Go and Rust → Go
+→ Rust. Every retry case retained count 1 and a reached target. The pending
+successor had next ID 2 and two backoff rows. The elapsed successor had next
+ID 6 and one user timer. The expired child closed at next ID 7 with retry
+state Timeout and no successor. Scope remains same-namespace local children
+with finite attempts. Cron, remote and unbounded timed retries remain guarded.
