@@ -114,7 +114,9 @@ impl Secondary {
         let found = self.transport.existing(&lookups).await;
         let found = found.map_err(|e| format!("the secondary store does not answer: {e:?}"))?;
         let pairs = runs.into_iter().zip(found);
-        Ok(pairs.filter_map(|(run, found)| (!found).then_some(run)).collect())
+        Ok(pairs
+            .filter_map(|(run, found)| (!found).then_some(run))
+            .collect())
     }
 }
 

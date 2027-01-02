@@ -80,7 +80,9 @@ impl DualManager {
     /// Writes the records that the secondary store could not take later, even if the mode excludes
     /// that store by then. Its bulk processor needs the same `debts`. Call this in a runtime.
     pub fn with_recovery(mut self, debts: Arc<Debts>, executions: Arc<dyn Executions>) -> Self {
-        let run = debts.clone().run(self.secondary.clone(), executions.clone());
+        let run = debts
+            .clone()
+            .run(self.secondary.clone(), executions.clone());
         self.recovery().spawn(run);
         self.debts = Some((debts, executions));
         self

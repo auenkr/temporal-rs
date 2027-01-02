@@ -194,8 +194,7 @@ impl WorkflowApi {
             }
             TaskKind::UpsertVisibility => state.is_running(),
             TaskKind::CloseVisibility { version } => {
-                !state.is_running()
-                    && (again || !global || state.close_version()? == version)
+                !state.is_running() && (again || !global || state.close_version()? == version)
             }
             TaskKind::Chasm(_) if chasm.is_some() => true,
             _ => return Err(Error::NotPorted("visibility task kind")),

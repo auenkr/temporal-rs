@@ -454,7 +454,11 @@ mod tests {
         document_id("workflow", run)
     }
 
-    fn start(debts: &Arc<Debts>, store: &Arc<FakeStore>, workflows: &Arc<Workflows>) -> JoinSet<()> {
+    fn start(
+        debts: &Arc<Debts>,
+        store: &Arc<FakeStore>,
+        workflows: &Arc<Workflows>,
+    ) -> JoinSet<()> {
         let mut tasks = JoinSet::new();
         let store = Arc::new(manager(store.clone(), 1_000_000));
         tasks.spawn(debts.clone().run(store, workflows.clone()));

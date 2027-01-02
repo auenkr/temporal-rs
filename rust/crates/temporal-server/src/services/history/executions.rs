@@ -14,9 +14,7 @@ use temporal_persistence::{
     PersistenceError, Result as Stored,
     types::{WorkflowKeyRequest, workflow_archetype_id},
 };
-use temporal_persistence_visibility::elasticsearch::{
-    Debt, Executions, Existence, Rewrite, Run,
-};
+use temporal_persistence_visibility::elasticsearch::{Debt, Executions, Existence, Rewrite, Run};
 use temporal_persistence_visibility_manager::VisibilityManager;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
