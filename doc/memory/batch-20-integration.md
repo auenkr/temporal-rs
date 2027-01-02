@@ -23,6 +23,7 @@ promoted and not yet tested as a combination. Main is
 | 08f4e3147 | The four new Worker workflows run on manual triggers only |
 | 59671c28e | DLQ process replacement, `555119e64..030b391cd`, tests and evals only |
 | f8a846138 | Child retry clocks, `f0fb49a46..d9193c88f` |
+| e1aee4d1e | Drained parallel terminal replay, `9b108d824..430cfe580` |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
 The preflight is run 53284578070 on `wip/preflight-f8a846138`, pinned to
@@ -41,7 +42,7 @@ formatting.
 
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
-| Replication retries and parallel timeouts, contains 7161a4548, 9939759bc, da4209919 and 51e15683c | 5e5ea49fb | 9b108d8241eb3ce3bb6fa43033ce40368098b33c | f25ec36f5, Go control c51fb16d3 | 53280526660, 53280276880 |
+| Replication retries and parallel timeouts, contains 7161a4548, 9939759bc, da4209919, 51e15683c and 9b108d824 (runs 53280526660, 53280276880) | 5e5ea49fb | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 1876f604d, Go control befaf4da0 | 53283396931, 53283140567 |
 | Nexus endpoint fallback and callbacks, contains bf3384c27, a0224fe8c and 70177dbc3 | 5e5ea49fb | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 2a62d5444 | 53275325769, 53279303567 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild, live child clocks and child retries, contains 52594c3d9 and f0fb49a46 (run 53263906326) | 5e5ea49fb | d9193c88f45135c6392d610425cc91572d70ec2e | 9a4114721 | 53282373106 |
@@ -94,7 +95,10 @@ crashes, TLS, denied authorization and external URLs are not tested.
   canceled, completed or failed, with a queued activity left over and heartbeat
   timeouts that carry details. Attempts go up to two, or three for a heartbeat
   timeout in completed and failed workflows. Completed and failed workflows with
-  no activity left, deeper retries and concurrent owners are not compared.
+  no activity left (drained) are covered too, with four and five heartbeat
+  attempts. They need a user timer that has fired: without one, drained parallel
+  timeouts are not shown to recover. Linked runs, other retry depths, heartbeat
+  timeouts without details and concurrent owners are not compared.
 - Standby wait: the range changes two eval files and a note, no server code. The
   three tested commits have the same eval files as the tip. Two of them, a8c139768
   and 4f3a52252, also add one workflow each, which the range leaves out. Run
@@ -237,8 +241,11 @@ Multi-node clusters with lagging replicas are not tested. See
 
 - `history-raw-terminal` with the unequal readiness case of the replication
   source, and its Go control. Each must reach 87/87 before and after
-  reconnect, and print six lines each for `parallel-timeouts` and
-  `buffered-timeouts` (canceled), `completed-timeouts` and `failed-timeouts`
+  reconnect. Both must cover the queued-sibling cases `parallel-timeouts` and
+  `buffered-timeouts` (canceled), `completed-timeouts` and `failed-timeouts`, and
+  the cases `drained-completed` and `drained-failed`: six attempt lines and four
+  `duplicate unchanged` lines each. The Rust receiver job also runs eight
+  `delayed_cancel_` tests
 - Live markers (standby and both), with a pinned driver
 - `namespace-smoke` with `global_restore=true` and `frontend_bootstrap=true`. The
   `bootstrap-pair` job must succeed. `history-readiness` always skips it
