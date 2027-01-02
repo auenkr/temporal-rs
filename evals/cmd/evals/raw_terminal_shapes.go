@@ -54,6 +54,10 @@ func terminalProbe(i int) string {
 			return "drained-completed"
 		case 22, 84:
 			return "drained-failed"
+		case 23, 85:
+			return "timer-free-completed"
+		case 24, 86:
+			return "timer-free-failed"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {
