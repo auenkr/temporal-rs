@@ -3,7 +3,9 @@ use std::sync::Arc;
 use temporal_client::MatchingClient;
 use temporal_common::authorization::{Authorizer, CallTarget, Decision};
 use temporal_dynamicconfig::{Collection, keys::nexus_operation};
-use temporal_history::engine::nexus_cancel::{CancelResult, Delivery, InvocationResult, Outcome};
+use temporal_history::engine::nexus_cancel::{
+    CancelResult, Delivery, InvocationResult, Outcome, workflow_endpoint_by_name,
+};
 use temporal_history::error::Error;
 use temporal_history::queues::TaskError;
 use temporal_history::time::Duration;
@@ -167,10 +169,7 @@ pub(super) async fn dispatch(
             }) else {
                 return failed(CallError::endpoint_not_registered());
             };
-            let Some(entry) =
-                temporal_history::engine::nexus_cancel::workflow_endpoint_by_name(endpoints, &name)
-                    .await?
-            else {
+            let Some(entry) = workflow_endpoint_by_name(endpoints, &name).await? else {
                 return failed(CallError::endpoint_not_registered());
             };
             entry

@@ -254,7 +254,7 @@ jobs:
           bash scripts/setup-postgres.sh global_standby visibility_standby
           printf '\nhistory.enableTransitionHistory:\n  - value: %s\n' "$REAPPLY_UPDATE_DELIVERY" >> "$DYNAMIC_CONFIG"
           if [[ "$REAPPLY_NEXUS_RECREATE" == strict ]]; then
-            printf '\nnexusoperation.enableEndpointNameFallback:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+            printf '\nnexusoperation.enableEndpointNameFallback:\n  - value: false\n    constraints:\n      namespace: restore-nexus-strict\n' >> "$DYNAMIC_CONFIG"
           fi
           if [[ "$REAPPLY_UPDATE_CALLBACKS" == true ]]; then
             printf '\nhistory.enableUpdateCallbacks:\n  - value: true\nhistory.enableUpdateCallbackRequestIDMirroring:\n  - value: true\n' >> "$DYNAMIC_CONFIG"

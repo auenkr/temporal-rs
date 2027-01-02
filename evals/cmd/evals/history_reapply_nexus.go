@@ -205,21 +205,22 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
 	defer cancel()
 	client := active.workflow
-	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
-	endpoint := worker.TaskQueue.Name
 	cross := workerName
 	move := test.phase == "" && os.Getenv("REAPPLY_NEXUS_POLICY") == "true" && name != cross && !buffered && !synchronous
 	hold := filepath.Join(os.Getenv("RESULTS"), "lookup.hold")
 	seen := filepath.Join(os.Getenv("RESULTS"), "lookup.seen")
 	if move || test.recreate != "" {
 		workerName = name
-		worker = smokeStartRequest(name)
-		endpoint = worker.TaskQueue.Name
 	}
+	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
+	endpoint := worker.TaskQueue.Name
+	holdRetry := test.phase == "retry" && test.recreate != ""
 	if move || test.phase == "dispatch" {
 		if err := os.WriteFile(hold, nil, 0600); err != nil {
 			return err
 		}
+	}
+	if move || test.phase == "dispatch" || holdRetry {
 		defer os.Remove(hold)
 		defer os.Remove(seen)
 	}
@@ -390,16 +391,21 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		return checkRetired()
 	}
-	if move || test.phase == "dispatch" {
-		until := time.Now().Add(4 * time.Second)
+	waitLookup := func() error {
+		until := time.Now().Add(10 * time.Second)
 		for {
 			if _, err := os.Stat(seen); err == nil {
-				break
+				return nil
 			}
 			if time.Now().After(until) {
 				return fmt.Errorf("lookup barrier missed")
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if move || test.phase == "dispatch" {
+		if err := waitLookup(); err != nil {
+			return err
 		}
 		if test.phase == "dispatch" {
 			if err := replaceEndpoint(); err != nil {
@@ -437,7 +443,12 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	}
 	retry := func(job *wf.PollNexusTaskQueueResponse) error {
 		previous, identity := workerName, worker.Identity
-		if (test.phase == "retry" && job.Request.GetStartOperation() != nil) || (test.phase == "cancel" && job.Request.GetCancelOperation() != nil) {
+		startRetry := test.phase == "retry" && job.Request.GetStartOperation() != nil
+		if startRetry && holdRetry {
+			if err := os.WriteFile(hold, nil, 0600); err != nil {
+				return err
+			}
+		} else if startRetry || (test.phase == "cancel" && job.Request.GetCancelOperation() != nil) {
 			if err := replaceEndpoint(); err != nil {
 				return err
 			}
@@ -451,6 +462,15 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			Namespace: previous, Identity: identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
 		})
+		if err == nil && startRetry && holdRetry {
+			if err := waitLookup(); err != nil {
+				return err
+			}
+			if err := replaceEndpoint(); err != nil {
+				return err
+			}
+			return os.Remove(hold)
+		}
 		return err
 	}
 	var callback string
