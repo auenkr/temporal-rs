@@ -58,9 +58,9 @@ func terminalProbe(i int) string {
 			return "timer-free-completed"
 		case 24, 86:
 			return "timer-free-failed"
-		case 25, 26:
+		case 25, 26, 32, 33:
 			if lowBlockCount() == 64 {
-				if i == 25 {
+				if i == 25 || i == 33 {
 					return "continue"
 				}
 				return "continued"
@@ -188,6 +188,11 @@ func (r *rawProcess) replayTerminalProbes(ctx context.Context) error {
 		}
 		if cancelWorkKind(kind) || kind == "continue" || kind == "continued" {
 			if err := checkCancelWork(ctx, client, probe, req.WorkflowState, kind); err != nil {
+				return err
+			}
+		}
+		if i == 33 && kind == "continue" {
+			if err := r.checkEarlyOwner(ctx, probe.next, false); err != nil {
 				return err
 			}
 		}

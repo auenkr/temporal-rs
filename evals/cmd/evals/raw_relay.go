@@ -176,6 +176,7 @@ type rawProcess struct {
 	probeIDs  sync.Map
 	probeHits sync.Map
 	probeRead sync.Map
+	earlyOwner string
 	firstWave int64
 	released  [3]int64
 	senderPID int

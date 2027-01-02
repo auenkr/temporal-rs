@@ -68,6 +68,7 @@ type gapRelay struct {
 	middleRestored    atomic.Bool
 	probeOpen         [2]atomic.Bool
 	probeHits         [64]atomic.Int64
+	latePredecessors  sync.Map
 	retryReplay       atomic.Pointer[retryReplay]
 	replaced          atomic.Bool
 	updateQueue       *updateQueueProbe
@@ -243,6 +244,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if err != nil || i < 0 {
 					return status.Error(codes.InvalidArgument, "invalid outage index")
 				}
+				// Hold the bounded snapshot import, leaving ancestry-only
+				// reads available to prove the successor's missing link.
+				if _, late := r.latePredecessors.Load(req.Execution.RunId); late && req.EndEventId > 0 {
+					i++
+				}
 				if gate := lowProbeGate(i); gate >= 0 && i < len(r.probeHits) && !r.probeOpen[gate].Load() {
 					hits := r.probeHits[i].Add(1)
 					r.reverseReport(rawReport{Kind: "probe-unavailable", Run: req.Execution.RunId, ID: hits})
@@ -309,7 +315,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
-		if r.reverseReport != nil && os.Getenv("RAW_LOW_WAVES") == "true" && err == nil && len(page.GetNextPageToken()) == 0 && len(page.GetHistoryBatches()) > 0 && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "outage-progress-") {
+		if r.reverseReport != nil && os.Getenv("RAW_LOW_WAVES") == "true" && req.EndEventId > 0 && err == nil && len(page.GetNextPageToken()) == 0 && len(page.GetHistoryBatches()) > 0 && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "outage-progress-") {
 			r.reverseReport(rawReport{Kind: "probe-read", Run: req.Execution.RunId, ID: time.Now().UnixMilli()})
 		}
 		if middle && err == nil && len(page.GetHistoryBatches()) > 0 && r.middleOutage.CompareAndSwap(outage, nil) {
@@ -893,6 +899,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						return fmt.Errorf("invalid unrelated LOW %d", task.SourceTaskId)
 					}
 					report := rawReport{Kind: "probe-low", Shard: reverseShard, Run: raw.RunId, ID: task.SourceTaskId}
+					if strings.HasPrefix(raw.WorkflowId, "outage-progress-32-") && snapshot.WorkflowState.GetExecutionInfo().GetNewExecutionRunId() != "" {
+						r.latePredecessors.Store(raw.RunId, true)
+					}
 					if os.Getenv("RAW_TERMINAL_SHAPES") == "true" && snapshot.WorkflowState.NextEventId > 4 {
 						data, err := proto.Marshal(&historyservice.ReplicateWorkflowStateRequest{
 							NamespaceId: raw.NamespaceId, RemoteCluster: "standby", WorkflowState: snapshot.WorkflowState,

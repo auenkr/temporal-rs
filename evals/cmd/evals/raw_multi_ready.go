@@ -289,12 +289,15 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 			return err
 		}
 		run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
-		if terminalProbe(i) == "continue" {
+		if kind := terminalProbe(i); kind == "continue" || kind == "continued" {
 			head, err := finishActivityRoot(ctx, source, b.receiver, b.ns, req, run, true)
 			if err != nil {
 				return err
 			}
 			r.probes[i], r.probes[i+1] = head, head.next
+			if kind == "continued" {
+				r.probes[i], r.probes[i+1] = head.next, head
+			}
 			continue
 		}
 		if kind := terminalProbe(i); kind != "" {
@@ -443,6 +446,20 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 	})
 }
 
+// A late non-current import must not rewrite the earlier current pointer.
+func (r *rawProcess) checkEarlyOwner(ctx context.Context, tail *rawBootstrap, capture bool) error {
+	id := uuid.MustParse(tail.run.RunId)
+	row, err := (&workerCluster{restoreCluster: tail.receiver}).sql(ctx, fmt.Sprintf(`SELECT xmin, ctid FROM current_executions WHERE run_id=decode('%x','hex')`, id[:]))
+	if err != nil || row == "" || (!capture && row != r.earlyOwner) {
+		return fmt.Errorf("successor-first owner changed %q -> %q: %v", r.earlyOwner, row, err)
+	}
+	if capture {
+		r.earlyOwner = row
+	}
+	fmt.Printf("LOW successor-first current=%s predecessorHeld=%t owner=%s\n", tail.run.RunId, capture, row)
+	return nil
+}
+
 // Release in queue order. A successful read alone is insufficient evidence
 // of recovery: require exact local visibility while the next gate stays shut.
 func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, middle int64) error {
@@ -476,6 +493,11 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 					// Require every head to hit its gate and both runs to stay
 					// absent. reportCatchup requires a final page per run.
 					head := i == 0 || r.probes[i-1].next != probe
+					// The second pair straddles the gates. Its predecessor
+					// can start fetching only after the successor commits.
+					if i > 0 && probe.next == r.probes[i-1] && stage < 2 {
+						head = false
+					}
 					if head {
 						required++
 					}
@@ -528,6 +550,11 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 			}
 			if r.recovered.Load() == nil {
 				return fmt.Errorf("waiting for middle retry")
+			}
+			if stage == 2 && terminalProbe(32) == "continued" {
+				if err := r.checkEarlyOwner(call, r.probes[32], true); err != nil {
+					return err
+				}
 			}
 			for _, run := range []*rawBootstrap{b, b.middle, b.next} {
 				execution := run.run
