@@ -463,6 +463,7 @@ impl MutableState {
             return Ok(());
         }
         self.transition_time(Some(target), budget <= next);
+        self.refresh_skipped_execution_timeout();
         for id in self
             .pending
             .timers()

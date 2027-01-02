@@ -23,6 +23,7 @@ type HistoryTimeWrites struct {
 	runs     map[string]string
 	delivery []*retryDelivery
 	cron     []*clockCron
+	calendar []*calendarChain
 }
 
 func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
@@ -77,6 +78,9 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 			if err := w.writeClockOptions(ctx, e); err != nil {
 				return err
 			}
+		}
+		if err := w.startCalendar(ctx, e); err != nil {
+			return err
 		}
 		if err := w.startRetryDelivery(ctx, e); err != nil {
 			return err

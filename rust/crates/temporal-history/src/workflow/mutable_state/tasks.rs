@@ -85,11 +85,7 @@ impl MutableState {
             && !time::is_zero(execution_expiration)
             && status == timer_task_status::NONE
         {
-            let first_run_id = info.first_execution_run_id.clone();
-            let kind = TaskKind::WorkflowExecutionTimeout { first_run_id };
-            let mut task = self.new_task(execution_expiration, kind);
-            task.workflow_key.run_id.clear();
-            self.add_task(task);
+            self.add_execution_timeout(execution_expiration);
             status = WORKFLOW_EXECUTION_TIMER_CREATED;
         }
         if !time::is_zero(run_expiration)
@@ -100,6 +96,26 @@ impl MutableState {
             self.add_task(self.new_task(run_expiration, kind));
         }
         status
+    }
+
+    fn add_execution_timeout(&mut self, expiration: Time) {
+        let first_run_id = self.execution_info.first_execution_run_id.clone();
+        let kind = TaskKind::WorkflowExecutionTimeout { first_run_id };
+        let mut task = self.new_task(expiration, kind);
+        task.workflow_key.run_id.clear();
+        self.add_task(task);
+    }
+
+    // A chain timer targets the current run. Its old physical deadline is
+    // stale after a skip, even if the logical expiration did not change.
+    pub(super) fn refresh_skipped_execution_timeout(&mut self) {
+        let info = &self.execution_info;
+        let expiration = time_value(info.workflow_execution_expiration_time.as_ref());
+        if info.workflow_execution_timer_task_status == WORKFLOW_EXECUTION_TIMER_CREATED
+            && !time::is_zero(expiration)
+        {
+            self.add_execution_timeout(expiration);
+        }
     }
 
     pub(super) fn generate_record_workflow_started_tasks(&mut self, start_version: i64) {

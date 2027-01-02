@@ -199,6 +199,9 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 	if err := w.verifyClockCron(ctx, e, id); err != nil {
 		return err
 	}
+	if err := w.verifyCalendar(ctx, e, id); err != nil {
+		return err
+	}
 	cases := []string{"waitWorkflow", "timerWorkflow", "pendingTimer", "pendingForward", "continue", "continue-next", "retry", "retry-next"}
 	cases = append(cases, "clockOverdue", "clockOffset", "clockQueued")
 	cases = append(cases, "clockRetryPending", "clockRetryPending-next", "clockRetryElapsed", "clockRetryElapsed-next", "clockRetryExpires")
