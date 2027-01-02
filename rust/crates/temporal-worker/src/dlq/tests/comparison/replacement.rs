@@ -122,7 +122,8 @@ fn dedicated(stop: CancellationToken) -> Registry {
     let mut k = key();
     k.task_category_id = 3;
     let admin_stop = stop.clone();
-    let source: Dial = Arc::new(move |cluster| Ok(Arc::new(Source(cluster.into(), admin_stop.clone()))));
+    let source: Dial =
+        Arc::new(move |cluster| Ok(Arc::new(Source(cluster.into(), admin_stop.clone()))));
     let (queue, reg) = register_routed(
         &mut Registry::new(),
         k,
@@ -388,10 +389,13 @@ async fn server_poll() {
         config.activity_pollers = 1;
         config.concurrent_activities = 1;
         config.stop_timeout = temporal_common::go::Duration::from_secs(10);
-        timeout(WallTime::from_secs(35), worker::run(frontend, config, Arc::new(reg), stop))
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(
+            WallTime::from_secs(35),
+            worker::run(frontend, config, Arc::new(reg), stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         return;
     }
     let mut config = WorkerConfig::new(&ns, &queue, "dlq-rust");

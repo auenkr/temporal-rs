@@ -30,15 +30,15 @@ import (
 
 type replacement struct {
 	onDelivery func(context.Context)
-	Mode, Op string
-	Attempt  int
-	Merge    MergeParams
-	Delete   DeleteParams
-	Tasks    []*pb.HistoryTask
-	Token    []byte
-	Page     *history.GetDLQTasksResponse
-	Deleted  *history.DeleteDLQTasksResponse
-	Retry    bool
+	Mode, Op   string
+	Attempt    int
+	Merge      MergeParams
+	Delete     DeleteParams
+	Tasks      []*pb.HistoryTask
+	Token      []byte
+	Page       *history.GetDLQTasksResponse
+	Deleted    *history.DeleteDLQTasksResponse
+	Retry      bool
 }
 
 func (r *replacement) rpc(op string, args ...string) string {
