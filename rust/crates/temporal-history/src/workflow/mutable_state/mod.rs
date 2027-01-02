@@ -992,7 +992,11 @@ fn check_ported(
             && !info.parent_run_id.is_empty()
             && info.parent_run_id != record.execution_state.run_id
             && info.parent_initiated_id > 0
-            && info.first_execution_run_id == record.execution_state.run_id;
+            && (info.first_execution_run_id == record.execution_state.run_id
+                || (info.has_retry_policy
+                    && info.attempt > 1
+                    && info.attempt <= info.retry_maximum_attempts
+                    && ts.initial_skipped_duration.is_some()));
         let offset_only = child
             && ts.initial_skipped_duration.is_some()
             && ts.initial_skipped_duration == ts.accumulated_skipped_duration

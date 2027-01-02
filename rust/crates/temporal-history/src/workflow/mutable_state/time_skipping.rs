@@ -186,6 +186,7 @@ impl MutableState {
         let offset = from_proto_duration(initial.as_ref());
         if offset <= Duration::ZERO
             || offset > self.settings.max_skip
+            || propagation.initial_skip_count != 0
             || propagation.fast_forward_target_time.is_some()
         {
             return Err(Error::NotPorted("invalid inherited child offset"));

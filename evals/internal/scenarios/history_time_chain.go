@@ -21,6 +21,9 @@ import (
 
 func timeChainWorkflow(ctx workflow.Context, kind string, continued bool) (string, error) {
 	first := !continued && workflow.GetInfo(ctx).Attempt == 1
+	if first && kind == "childRetry" {
+		return "", temporal.NewApplicationError("retry child", "TimedRetry")
+	}
 	delay := 4 * time.Minute
 	if first {
 		delay = 2 * time.Minute

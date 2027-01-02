@@ -91,8 +91,8 @@ jobs:
               ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
               jq -e '.status=="passed"' "$RESULTS/$side.json"
               grep '^TIME_REBUILD ' "$RESULTS/$side.log" | grep -Ev '^TIME_REBUILD clock(Replace|Clear) ' > "$RESULTS/$side.txt"
-              test "$(wc -l < "$RESULTS/$side.txt")" = 44
-              diff -u <(head -22 "$RESULTS/$side.txt") <(tail -22 "$RESULTS/$side.txt")
+              test "$(wc -l < "$RESULTS/$side.txt")" = 60
+              diff -u <(head -30 "$RESULTS/$side.txt") <(tail -30 "$RESULTS/$side.txt")
               if [[ "$side" == go ]]; then
                 grep -E '^TIME_REBUILD clock(Replace|Clear) ' "$RESULTS/$side.log" > "$RESULTS/options.txt"
                 test "$(wc -l < "$RESULTS/options.txt")" = 8

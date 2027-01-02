@@ -58,7 +58,11 @@ impl MutableState {
         self.check_mutability(INITIATED)?;
         let (config, propagation) = self.child_clock(&target_namespace_id)?;
         if (config.is_some() || propagation.is_some())
-            && (!command.cron_schedule.is_empty() || command.retry_policy.is_some())
+            && (!command.cron_schedule.is_empty()
+                || command
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|p| p.maximum_attempts <= 0))
         {
             return Err(Error::NotPorted("timed child chain"));
         }
