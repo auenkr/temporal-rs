@@ -5,6 +5,8 @@ pub mod executions;
 pub mod guarded;
 pub mod parent;
 pub mod reclaim;
+mod replay;
+pub use replay::replay_completed;
 pub mod resolution;
 pub mod validation;
 pub mod workflow;

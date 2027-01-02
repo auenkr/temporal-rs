@@ -86,6 +86,9 @@ pub fn handle_completion(
     if start.run_id.is_empty() && start.attempt <= 0 {
         return Err(ServiceError::failed_precondition("start not dispatched"));
     }
+    let serial = !closed
+        && manual::tracked(start.overlap_policy)
+        && active::pending(&ctx.as_context(), root).is_ok();
     let workflow_id = start.workflow_id.clone();
     let outcome = completion
         .outcome
@@ -129,7 +132,7 @@ pub fn handle_completion(
         .state
         .as_mut()
         .ok_or_else(|| ServiceError::internal("missing schedule state"))?;
-    if !state.paused && !manual_success {
+    if !state.paused && !manual_success && !serial {
         if !tracked
             || !matches!(status, Status::Failed | Status::TimedOut)
             || !schedule
@@ -225,6 +228,14 @@ pub fn handle_completion(
         if let Some(next) = i.buffered_starts.iter_mut().find(|b| b.attempt == 0) {
             next.desired_time = completion.close_time;
         }
+    } else if serial {
+        if let Some(next) = i
+            .buffered_starts
+            .iter_mut()
+            .find(|b| b.attempt <= 0 && manual::tracked(b.overlap_policy))
+        {
+            next.desired_time = completion.close_time;
+        }
     } else if !automatic && !settled(i) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }
@@ -237,6 +248,10 @@ pub fn handle_completion(
     let end = i.buffered_starts.len().saturating_sub(10);
     if end > first {
         i.buffered_starts.drain(first..end);
+    }
+    if serial {
+        manual::select(ctx, root, inv)?;
+        retry::add_tasks(ctx, inv)?;
     }
     log(ctx, inv, format!("recording completed action: {id}"))?;
     if closed {

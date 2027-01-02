@@ -135,7 +135,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, history_eager_peers, frontend_archive, frontend_nexus, frontend_gateway, frontend_updates, frontend_start, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_nexus_hosts, matching_dispatch, matching_hosts, matching_eviction, matching_fair_cleanup, matching_weighted_cleanup, matching_counter_restore, matching_counter_eviction, matching_sketch_load, matching_cold_keys, matching_polls, matching_poll_restart, matching_combined, matching_coverage, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, history_sync, workflow_activity, update, child_workflow, child_cron_handoff, child_cross, child_cross_disabled, child_versioned, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_delivery_retry, scheduler_delivery_lost_ack, scheduler_delivery_terminal, scheduler_delivery_repeated, scheduler_chain, scheduler_reverse, scheduler_transfer_limit, scheduler_closed_target, scheduler_exhausted_outcomes, scheduler_external_cancel, scheduler_first_grant, scheduler_claim_recovery, scheduler_claim_advance, scheduler_claim_postgres, scheduler_claim_committed, scheduler_claim_outcomes, scheduler_claim_continue, scheduler_claim_retry, scheduler_claim_mixed_retry, scheduler_claim_retry_continue, scheduler_claim_rust_continue, scheduler_claim_reset_exhaustion, scheduler_claim_timeout_retry, scheduler_claim_timeout_exhaustion, scheduler_claim_owner_tls, scheduler_claim_go_target, scheduler_transfer_retry, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, scheduler_buffer_one, scheduler_mixed, scheduler_patch, scheduler_pending_patch, scheduler_timer_cancel_restart, scheduler_timer_cancel_pending, scheduler_timer_terminate, scheduler_timer_terminate_restart, scheduler_timer_skip, scheduler_timer_allow_all, scheduler_timer_cancel, scheduler_timer_all_mixed, scheduler_timer_all_limited, scheduler_timer_all, scheduler_timer_queued, scheduler_timer_full, scheduler_timer_overlap, scheduler_timer_restart, scheduler_pending_timers, scheduler_pending_hourly, scheduler_pending_due, scheduler_pending_budget, scheduler_public, scheduler_public_trace, scheduler_create, scheduler_restart, scheduler_once, scheduler_catchup, scheduler_unlimited, scheduler_recurring, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, nexus_backoff, nexus_overdue, nexus_cancel_pending, nexus_cancel_swap, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention, scheduler_update_times, scheduler_update_handoff, scheduler_delete_guards, scheduler_id_reuse, scheduler_public_id_reuse, scheduler_to_workflow, scheduler_to_workflow_cross, scheduler_to_workflow_active, scheduler_to_workflow_drain, scheduler_reconnect, scheduler_timing, scheduler_durable, scheduler_cleanup_observe, scheduler_delete_loss, scheduler_timing_audit]
+        options: [all, history_eager_peers, frontend_archive, frontend_nexus, frontend_gateway, frontend_updates, frontend_start, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_nexus_hosts, matching_dispatch, matching_hosts, matching_eviction, matching_fair_cleanup, matching_weighted_cleanup, matching_counter_restore, matching_counter_eviction, matching_sketch_load, matching_cold_keys, matching_late_overload, matching_live_arrivals, matching_task_expiry, matching_workflow_expiry, matching_forward_expiry, matching_cold_overload, matching_cold_stream, matching_polls, matching_poll_restart, matching_combined, matching_coverage, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, history_sync, workflow_activity, update, child_workflow, child_cron_handoff, child_cross, child_cross_disabled, child_versioned, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_delivery_retry, scheduler_delivery_lost_ack, scheduler_delivery_terminal, scheduler_delivery_repeated, scheduler_chain, scheduler_reverse, scheduler_transfer_limit, scheduler_exhausted_outcomes, scheduler_external_cancel, scheduler_first_grant, scheduler_claim_recovery, scheduler_claim_advance, scheduler_claim_postgres, scheduler_claim_committed, scheduler_claim_outcomes, scheduler_claim_continue, scheduler_claim_retry, scheduler_claim_mixed_retry, scheduler_claim_retry_continue, scheduler_claim_rust_continue, scheduler_claim_reset_exhaustion, scheduler_claim_timeout_retry, scheduler_claim_timeout_exhaustion, scheduler_claim_owner_tls, scheduler_closed_target, scheduler_claim_go_target, scheduler_transfer_retry, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, scheduler_buffer_one, scheduler_mixed, scheduler_patch, scheduler_pending_patch, scheduler_timer_cancel_restart, scheduler_timer_cancel_pending, scheduler_timer_terminate, scheduler_timer_terminate_restart, scheduler_timer_skip, scheduler_timer_allow_all, scheduler_timer_cancel, scheduler_timer_all_mixed, scheduler_timer_all_limited, scheduler_timer_all, scheduler_timer_queued, scheduler_timer_full, scheduler_timer_overlap, scheduler_timer_restart, scheduler_pending_timers, scheduler_pending_hourly, scheduler_pending_due, scheduler_pending_budget, scheduler_public, scheduler_public_trace, scheduler_create, scheduler_restart, scheduler_once, scheduler_catchup, scheduler_unlimited, scheduler_recurring, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, nexus_backoff, nexus_overdue, nexus_cancel_pending, nexus_cancel_swap, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention, scheduler_update_times, scheduler_update_handoff, scheduler_delete_guards, scheduler_id_reuse, scheduler_public_id_reuse, scheduler_to_workflow, scheduler_to_workflow_cross, scheduler_to_workflow_active, scheduler_to_workflow_drain, scheduler_reconnect, scheduler_timing, scheduler_durable, scheduler_cleanup_observe, scheduler_delete_loss, scheduler_timing_audit]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -306,14 +306,42 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Select isolated Matching poll metrics
-        if: inputs.matching_poll_metrics || inputs.scenario == 'matching_fair_cleanup' || inputs.scenario == 'matching_weighted_cleanup' || inputs.scenario == 'matching_counter_restore' || inputs.scenario == 'matching_counter_eviction' || inputs.scenario == 'matching_sketch_load' || inputs.scenario == 'matching_cold_keys'
+        if: inputs.matching_poll_metrics || inputs.scenario == 'matching_fair_cleanup' || inputs.scenario == 'matching_weighted_cleanup' || inputs.scenario == 'matching_counter_restore' || inputs.scenario == 'matching_counter_eviction' || inputs.scenario == 'matching_sketch_load' || inputs.scenario == 'matching_cold_keys' || inputs.scenario == 'matching_cold_stream' || inputs.scenario == 'matching_cold_overload' || inputs.scenario == 'matching_late_overload' || inputs.scenario == 'matching_live_arrivals' || inputs.scenario == 'matching_task_expiry' || inputs.scenario == 'matching_workflow_expiry' || inputs.scenario == 'matching_forward_expiry'
         run: |
-          if [[ "$EVALS_SCENARIO" == matching_fair_cleanup || "$EVALS_SCENARIO" == matching_weighted_cleanup || "$EVALS_SCENARIO" == matching_counter_restore || "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys ]]; then
-            if [[ "$EVALS_SCENARIO" == matching_weighted_cleanup || "$EVALS_SCENARIO" == matching_counter_restore || "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys ]]; then echo MATCHING_WEIGHTED_CLEANUP=true >> "$GITHUB_ENV"; fi
-            if [[ "$EVALS_SCENARIO" == matching_counter_restore || "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys ]]; then echo MATCHING_COUNTER_RESTORE=true >> "$GITHUB_ENV"; fi
-            if [[ "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys ]]; then echo MATCHING_COUNTER_EVICTION=true >> "$GITHUB_ENV"; fi
+          if [[ "$EVALS_SCENARIO" == matching_forward_expiry ]]; then
+            echo MATCHING_FORWARD_EXPIRY=true >> "$GITHUB_ENV"
+            EVALS_SCENARIO=matching_fair_cleanup
+          fi
+          if [[ "$EVALS_SCENARIO" == matching_workflow_expiry ]]; then
+            echo MATCHING_WORKFLOW_EXPIRY=true >> "$GITHUB_ENV"
+            EVALS_SCENARIO=matching_fair_cleanup
+          fi
+          if [[ "$EVALS_SCENARIO" == matching_task_expiry ]]; then
+            EVALS_SCENARIO=matching_eviction
+            ITERATIONS=1
+            echo MATCHING_TASK_EXPIRY=true >> "$GITHUB_ENV"
+            echo EVALS_SCENARIO=matching_eviction >> "$GITHUB_ENV"
+            echo ITERATIONS=1 >> "$GITHUB_ENV"
+          fi
+          if [[ "$EVALS_SCENARIO" == matching_live_arrivals ]]; then
+            echo MATCHING_LIVE_ARRIVALS=true >> "$GITHUB_ENV"
+            EVALS_SCENARIO=matching_late_overload
+          fi
+          if [[ "$EVALS_SCENARIO" == matching_late_overload ]]; then
+            echo MATCHING_LATE_OVERLOAD=true >> "$GITHUB_ENV"
+            EVALS_SCENARIO=matching_cold_overload
+          fi
+          if [[ "$EVALS_SCENARIO" == matching_cold_overload ]]; then
+            echo MATCHING_COLD_OVERLOAD=true >> "$GITHUB_ENV"
+            EVALS_SCENARIO=matching_cold_stream
+          fi
+          if [[ "$EVALS_SCENARIO" == matching_fair_cleanup || "$EVALS_SCENARIO" == matching_weighted_cleanup || "$EVALS_SCENARIO" == matching_counter_restore || "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys || "$EVALS_SCENARIO" == matching_cold_stream ]]; then
+            if [[ "$EVALS_SCENARIO" == matching_weighted_cleanup || "$EVALS_SCENARIO" == matching_counter_restore || "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys || "$EVALS_SCENARIO" == matching_cold_stream ]]; then echo MATCHING_WEIGHTED_CLEANUP=true >> "$GITHUB_ENV"; fi
+            if [[ "$EVALS_SCENARIO" == matching_counter_restore || "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys || "$EVALS_SCENARIO" == matching_cold_stream ]]; then echo MATCHING_COUNTER_RESTORE=true >> "$GITHUB_ENV"; fi
+            if [[ "$EVALS_SCENARIO" == matching_counter_eviction || "$EVALS_SCENARIO" == matching_sketch_load || "$EVALS_SCENARIO" == matching_cold_keys || "$EVALS_SCENARIO" == matching_cold_stream ]]; then echo MATCHING_COUNTER_EVICTION=true >> "$GITHUB_ENV"; fi
             if [[ "$EVALS_SCENARIO" == matching_sketch_load ]]; then echo MATCHING_SKETCH_LOAD=true >> "$GITHUB_ENV"; fi
-            if [[ "$EVALS_SCENARIO" == matching_cold_keys ]]; then echo MATCHING_COLD_KEYS=true >> "$GITHUB_ENV"; fi
+            if [[ "$EVALS_SCENARIO" == matching_cold_keys || "$EVALS_SCENARIO" == matching_cold_stream ]]; then echo MATCHING_COLD_KEYS=true >> "$GITHUB_ENV"; fi
+            if [[ "$EVALS_SCENARIO" == matching_cold_stream ]]; then echo MATCHING_COLD_STREAM=true >> "$GITHUB_ENV"; fi
             EVALS_SCENARIO=matching_eviction
             ITERATIONS=1
             echo EVALS_SCENARIO=matching_eviction >> "$GITHUB_ENV"
@@ -333,7 +361,7 @@ jobs:
             if [[ "$ITERATIONS" == 1 ]]; then echo MATCHING_RECONNECT_CLEANUP=true >> "$GITHUB_ENV"; fi
             if [[ "$ITERATIONS" == 3 ]]; then echo MATCHING_RECONNECT_DIRECT=true >> "$GITHUB_ENV"; fi
           fi
-          if [[ '${{ inputs.scenario }}' == matching_fair_cleanup || '${{ inputs.scenario }}' == matching_weighted_cleanup || '${{ inputs.scenario }}' == matching_counter_restore || '${{ inputs.scenario }}' == matching_counter_eviction || '${{ inputs.scenario }}' == matching_sketch_load || '${{ inputs.scenario }}' == matching_cold_keys ]]; then
+          if [[ '${{ inputs.scenario }}' == matching_fair_cleanup || '${{ inputs.scenario }}' == matching_weighted_cleanup || '${{ inputs.scenario }}' == matching_counter_restore || '${{ inputs.scenario }}' == matching_counter_eviction || '${{ inputs.scenario }}' == matching_sketch_load || '${{ inputs.scenario }}' == matching_cold_keys || '${{ inputs.scenario }}' == matching_cold_stream || '${{ inputs.scenario }}' == matching_cold_overload || '${{ inputs.scenario }}' == matching_late_overload || '${{ inputs.scenario }}' == matching_live_arrivals || '${{ inputs.scenario }}' == matching_workflow_expiry || '${{ inputs.scenario }}' == matching_forward_expiry ]]; then
             echo DYNAMIC_CONFIG=config/matching-fair-cleanup.yaml >> "$GITHUB_ENV"
           else
             echo DYNAMIC_CONFIG=config/matching-poll-metrics.yaml >> "$GITHUB_ENV"
@@ -406,6 +434,17 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           overlay=()
+          if [[ "${MATCHING_FORWARD_EXPIRY:-}" == true ]]; then
+            gofmt -d ../evals/internal/scenarios/matching_{workflow,forward}_expiry.go
+            python3 ../evals/scripts/matching-expiry-route.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/matching-expiry-route.json")
+          fi
+          if [[ "${MATCHING_TASK_EXPIRY:-}" == true ]]; then
+            gofmt -d ../evals/internal/scenarios/matching_task_expiry.go | tee "$RUNNER_TEMP/expiry-format.diff"
+            test ! -s "$RUNNER_TEMP/expiry-format.diff"
+            python3 ../evals/scripts/matching-task-expiry.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/matching-task-expiry.json")
+          fi
           if [[ "$EVALS_SCENARIO" == matching_eviction && "${MATCHING_SKETCH_LOAD:-}" == true ]]; then
             overlay=(-overlay="$RUNNER_TEMP/matching-sketch.json")
           fi
@@ -501,6 +540,10 @@ jobs:
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
+      - name: Check Matching expiry and response metrics formatting
+        if: inputs.scenario == 'matching_task_expiry'
+        working-directory: rust
+        run: rustfmt --edition 2024 --check --config skip_children=true crates/temporal-matching/src/{dispatch,handler,handler/telemetry}.rs
       - name: Check schedule operator formatting
         if: env.EVALS_SCENARIO == 'scheduler_update_times' || env.EVALS_SCENARIO == 'scheduler_update_handoff'
         working-directory: rust
@@ -602,6 +645,17 @@ jobs:
       - name: Select the production executable independently of Cargo target updates
         if: steps.rust_recipe.outputs.production == 'true'
         run: echo "RUST_SERVER=$GITHUB_WORKSPACE/bin/temporal-server" >> "$GITHUB_ENV"
+      - name: Compare signed Matching task expiry against pinned Go
+        if: inputs.scenario == 'matching_live_arrivals'
+        shell: bash
+        run: |
+          cp evals/scripts/matching-expiry.go.inc "$RUNNER_TEMP/expiry.go"
+          (cd go && go run "$RUNNER_TEMP/expiry.go") > "$RUNNER_TEMP/expiry.go.txt"
+          (cd rust && cargo test --locked --release -p temporal-matching --lib signed_task_expiry -- --nocapture) | tee "$RUNNER_TEMP/expiry.log"
+          grep '^expiry ' "$RUNNER_TEMP/expiry.log" > "$RUNNER_TEMP/expiry.rs.txt"
+          diff -u "$RUNNER_TEMP/expiry.go.txt" "$RUNNER_TEMP/expiry.rs.txt"
+          (cd rust && rustfmt --edition 2024 --check crates/temporal-matching/src/dispatch.rs)
+          test -z "$(gofmt -l evals/internal/scenarios/matching_live_arrivals.go "$RUNNER_TEMP/expiry.go")"
       - name: Verify Frontend retries
         if: inputs.scenario == 'frontend_start'
         working-directory: rust

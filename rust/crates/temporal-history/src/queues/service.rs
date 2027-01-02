@@ -71,11 +71,7 @@ where
             memory: None,
             stopped: CancellationToken::new(),
             workers: TaskTracker::new(),
-            failover: on_failover(
-                &namespaces,
-                services.clusters.current_cluster_name(),
-                &queues,
-            ),
+            failover: on_failover(&namespaces, &shard, &queues),
             namespaces,
         };
         for (category, options) in queues {
@@ -140,15 +136,23 @@ impl Engine for QueueEngine {
 /// (`registerNamespaceStateChangeCallback`).
 fn on_failover(
     namespaces: &Registry,
-    current_cluster: &str,
+    shard: &Arc<dyn ShardContext>,
     queues: &BTreeMap<Category, QueueOptions>,
 ) -> CallbackId {
-    let current_cluster = current_cluster.to_owned();
+    let clusters = &shard.services().clusters;
+    let current_cluster = clusters.current_cluster_name().to_owned();
+    let global = clusters.is_global_namespace_enabled();
+    let shard = Arc::downgrade(shard);
     let reschedulers: Vec<_> = queues
         .values()
         .map(|options| options.context.rescheduler.clone())
         .collect();
     namespaces.register_callback("history queues", move |namespace, deleted| {
+        // Registration replays cached namespaces before acquisition. The
+        // shard resolves pending watermarks once its task range is known.
+        if global && let Some(shard) = shard.upgrade() {
+            shard.update_handover_namespace(namespace, deleted);
+        }
         if !deleted && namespace.is_replicated() && namespace.is_active_in(&current_cluster) {
             for rescheduler in &reschedulers {
                 rescheduler.reschedule_namespace(namespace.id());

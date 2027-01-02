@@ -1,5 +1,5 @@
 //! Cassandra cluster discovery and metadata, matching the Go partition-zero tables.
-use super::unavailable;
+use super::{driver_error, unavailable};
 use async_trait::async_trait;
 use scylla::{
     client::session::Session,
@@ -40,7 +40,7 @@ impl CassandraCluster {
             .session
             .query_single_page(statement, args, state)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let next = match state {
             PagingStateResponse::NoMorePages => vec![],
             PagingStateResponse::HasMorePages { state } => state
@@ -94,7 +94,7 @@ impl ClusterMetadataStore for CassandraCluster {
         })
     }
     async fn get_cluster_metadata(&self, name: &str) -> Result<ClusterMetadata> {
-        let rows=self.session.query_unpaged("SELECT data,data_encoding,version FROM cluster_metadata_info WHERE metadata_partition=0 AND cluster_name=?",(name,)).await.map_err(unavailable)?.into_rows_result().map_err(unavailable)?;
+        let rows=self.session.query_unpaged("SELECT data,data_encoding,version FROM cluster_metadata_info WHERE metadata_partition=0 AND cluster_name=?",(name,)).await.map_err(driver_error)?.into_rows_result().map_err(unavailable)?;
         rows.maybe_first_row::<MetadataRow>()
             .map_err(unavailable)?
             .map(metadata)
@@ -111,7 +111,7 @@ impl ClusterMetadataStore for CassandraCluster {
  self.session.query_unpaged("INSERT INTO cluster_metadata_info (metadata_partition,cluster_name,data,data_encoding,version) VALUES (0,?,?,?,1) IF NOT EXISTS",(&r.cluster_name,&blob.data,encoding)).await
  }else{
  self.session.query_unpaged("UPDATE cluster_metadata_info SET data=?,data_encoding=?,version=? WHERE metadata_partition=0 AND cluster_name=? IF version=?",(&blob.data,encoding,r.version.wrapping_add(1),&r.cluster_name,r.version)).await
- }.map_err(unavailable)?;
+ }.map_err(driver_error)?;
         let row = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -132,7 +132,7 @@ impl ClusterMetadataStore for CassandraCluster {
                 (name,),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn get_cluster_members(
@@ -193,7 +193,7 @@ impl ClusterMetadataStore for CassandraCluster {
     async fn upsert_cluster_membership(&self, r: &UpsertClusterMembershipRequest) -> Result<()> {
         let ttl = i32::try_from(r.record_expiry.as_secs())
             .map_err(|e| PersistenceError::InvalidArgument(e.to_string()))?;
-        self.session.query_unpaged("INSERT INTO cluster_membership (membership_partition,host_id,rpc_address,rpc_port,role,session_start,last_heartbeat) VALUES (0,?,?,?,?,?,?) USING TTL ?",(host(&r.host_id)?,r.rpc_address,r.rpc_port as i16,r.role as i8,CqlTimestamp(r.session_start.timestamp_millis()),CqlTimestamp(time::now().timestamp_millis()),ttl)).await.map_err(unavailable)?;
+        self.session.query_unpaged("INSERT INTO cluster_membership (membership_partition,host_id,rpc_address,rpc_port,role,session_start,last_heartbeat) VALUES (0,?,?,?,?,?,?) USING TTL ?",(host(&r.host_id)?,r.rpc_address,r.rpc_port as i16,r.role as i8,CqlTimestamp(r.session_start.timestamp_millis()),CqlTimestamp(time::now().timestamp_millis()),ttl)).await.map_err(driver_error)?;
         Ok(())
     }
     async fn prune_cluster_membership(&self) -> Result<()> {

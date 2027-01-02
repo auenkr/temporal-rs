@@ -12,19 +12,23 @@ use tonic::Request;
 const CLASSIC: &str = "WaitReplication";
 const SHARDED: &str = "ShardedWaitReplication";
 
-struct Wait(Arc<dyn HistoryService>);
+pub(in crate::global) struct Wait(
+    pub(in crate::global) Arc<dyn HistoryService>,
+    pub(in crate::global) Option<String>,
+);
 
 /// Isolated registries for one activity pair. Never attach to stock pollers.
 pub fn registries(
     namespace: &str,
     history: Arc<dyn HistoryService>,
 ) -> Result<[(&'static str, Registry); 3], String> {
-    watermarks::read_registries(namespace, Arc::new(Wait(history)), CLASSIC, SHARDED)
+    watermarks::read_registries(namespace, Arc::new(Wait(history, None)), CLASSIC, SHARDED)
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct Params {
+    namespace: String,
     shard_count: i32,
     remote_cluster: String,
     allowed_lagging: i64,
@@ -114,14 +118,27 @@ impl Activities for Wait {
         }
         let params: Params = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
-        poll_status(
+        if let Some(remote) = &self.1
+            && (params.namespace != ctx.info.namespace || remote != &params.remote_cluster)
+        {
+            return Err(Error::application(
+                "migration wait scope mismatch",
+                "InvalidArgument",
+                true,
+            ));
+        }
+        let result = poll_status(
             &ctx,
             self.0.as_ref(),
             &params.remote_cluster,
             CallerInfo::system(caller_type::PREEMPTABLE),
             |shards| params.ready(shards),
         )
-        .await
+        .await;
+        if self.1.is_some() && ctx.cancel.is_cancelled() {
+            return Err(Error::canceled(None));
+        }
+        result
     }
 }
 

@@ -3,10 +3,13 @@ mod catchup;
 mod count;
 mod list;
 pub use catchup::Catchup;
+pub(super) use catchup::ScopedCatchup;
 mod metadata;
 mod seed;
+mod state;
 pub(super) use seed::SEED;
 pub use seed::Seed;
+pub use state::State;
 pub mod wait_handover;
 pub mod wait_replication;
 pub mod watermarks;
@@ -40,6 +43,13 @@ pub enum Reads {
 
 pub struct Bindings {
     pub(super) reads: Option<Reads>,
+    pub(super) watermarks: Option<Arc<dyn Activities>>,
+    pub(super) handover: Option<Arc<dyn Activities>>,
+    pub(super) catchup: Option<Arc<dyn Activities>>,
+    pub(super) wait_cluster: Option<String>,
+    pub(super) waits: Option<Arc<dyn Activities>>,
+    pub(super) state: Option<Arc<dyn Activities>>,
+    pub(super) control_id: Option<String>,
     pub(super) metadata: Option<Arc<dyn Activities>>,
     pub(super) seed: Option<Arc<dyn Activities>>,
     pub(super) target: Option<Arc<dyn Activities>>,
@@ -82,6 +92,13 @@ impl Bindings {
         }
         Ok(Self {
             reads: None,
+            watermarks: None,
+            waits: None,
+            state: None,
+            control_id: None,
+            handover: None,
+            catchup: None,
+            wait_cluster: None,
             metadata: None,
             seed: None,
             target: None,

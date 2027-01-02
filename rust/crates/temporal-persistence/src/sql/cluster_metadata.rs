@@ -164,7 +164,13 @@ impl ClusterMetadataStore for SqlClusterMetadataStore {
                     tx.exec(
                         "UPDATE cluster_metadata_info SET data = ?, data_encoding = ?, \
                          version = ? WHERE metadata_partition = ? AND cluster_name = ?",
-                        args![data, encoding, stored + 1, PARTITION, &request.cluster_name],
+                        args![
+                            data,
+                            encoding,
+                            stored.wrapping_add(1),
+                            PARTITION,
+                            &request.cluster_name
+                        ],
                     )
                     .await
                 }
@@ -192,15 +198,20 @@ impl ClusterMetadataStore for SqlClusterMetadataStore {
             .map_err(|e| convert_common_error("DeleteClusterMetadata", e))
     }
 
-    async fn get_cluster_members(
-        &self,
-        request: &GetClusterMembersRequest,
-    ) -> Result<GetClusterMembersResponse> {
-        if !matches!(request.next_page_token.len(), 0 | 16) {
+    fn validate_member_cursor(&self, token: &[u8]) -> Result<()> {
+        if !matches!(token.len(), 0 | 16) {
             return Err(PersistenceError::Internal(
                 "page token is corrupted.".into(),
             ));
         }
+        Ok(())
+    }
+
+    async fn get_cluster_members(
+        &self,
+        request: &GetClusterMembersRequest,
+    ) -> Result<GetClusterMembersResponse> {
+        self.validate_member_cursor(&request.next_page_token)?;
         let now = Utc::now();
         let mut sql = String::from(
             "SELECT host_id, rpc_address, rpc_port, role, session_start, last_heartbeat, \

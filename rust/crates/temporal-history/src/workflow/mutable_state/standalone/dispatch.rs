@@ -194,6 +194,8 @@ impl MutableState {
         retry: bool,
         due: Time,
     ) -> Result<()> {
+        let root: a::ActivityState = self.activity_data("")?;
+        let delay = crate::time::from_proto_duration(root.start_delay.as_ref());
         let transition = Some(VersionedTransition {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
@@ -212,10 +214,12 @@ impl MutableState {
                 stamp,
                 dispatch_reason: if retry {
                     a::DispatchReason::Retry
+                } else if delay > Duration::ZERO && root.first_attempt_started_time.is_none() {
+                    a::DispatchReason::StartDelay
                 } else {
                     a::DispatchReason::Immediate
                 } as i32,
-                start_delay_bucket: a::StartDelayBucket::None as i32,
+                start_delay_bucket: start_delay_bucket(delay),
             })
             .into(),
         );
@@ -254,5 +258,24 @@ impl MutableState {
         };
         self.add_task(self.new_task(due, TaskKind::Chasm(Box::new(task))));
         Ok(())
+    }
+}
+
+// Wire values for activitypb.StartDelayBucket, with Go's inclusive 30-day bound.
+fn start_delay_bucket(delay: Duration) -> i32 {
+    let ns = delay.as_nanos();
+    if ns <= 0 {
+        return a::StartDelayBucket::None as i32;
+    }
+    let seconds = ns / 1_000_000_000;
+    match seconds {
+        ..60 => 2,
+        60..600 => 3,
+        600..3600 => 4,
+        3600..21600 => 5,
+        21600..86400 => 6,
+        86400..604800 => 7,
+        _ if ns <= 2_592_000_000_000_000 => 8,
+        _ => 9,
     }
 }

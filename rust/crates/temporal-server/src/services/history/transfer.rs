@@ -137,11 +137,11 @@ impl Transfer {
                         .await
                     {
                         Ok(response) => response,
-                        Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                            api.child_already_exists(task).await?;
+                        Err(status) => {
+                            api.child_start_failed(task, ServiceError::from(status))
+                                .await?;
                             return Ok(());
                         }
-                        Err(status) => return Err(ServiceError::from(status).into()),
                     };
                     api.child_started(task, response.into_inner()).await?
                 }

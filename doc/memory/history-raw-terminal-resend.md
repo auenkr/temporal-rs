@@ -1163,3 +1163,433 @@ middle while pair 2 advanced. The disconnected Rust stream had no fresh wire
 ACK at the final outage sample. After restoration both readers covered their
 own tasks and both histories matched before and after relay reconnect. The
 11/5/5 retry chain, duplicate replay across ID reuse and drain also passed.
+
+## Eight unrelated delayed LOW workflows on the blocked shard pair
+
+Branch `t3/appointy-history-low-backlog` starts at batch 11
+`52050a59d6000f02494306739e541dd0c78eb695`. The opt-in `-first-progress-b8-`
+cases interleave one separate-pair control after the first of eight same-pair
+workflows. Each has a unique ID and termination reason. The relay withholds
+ordinary HIGH history. After both sequential handoffs, the source generates
+each LOW task once while the middle history is unavailable. The harness checks
+strictly increasing same-pair IDs, exact current histories, and independent
+wire and persisted reader coverage. Existing progress choices keep one probe
+per pair.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53145516770)
+at `8e5429f09a7128bccd29a968d0ec3ad7206b4536` passed both sender-first Go
+controls. Both Rust receivers timed out at 1/8 after 90 seconds. On 2→4 the
+last sample at 89777 ms still had cursor 3146005. On 4→2 the sample at
+89249 ms had cursor 3145971. Both saw the last task 4194311 and the separate
+reader at 4194305. Reconnecting after one success kept replaying the same
+unacknowledged prefix.
+
+[Focused verification](https://github.com/auenkr/temporal-rs/actions/runs/53146599363)
+at `3b5f11ffb65fd20c1c4bf770024c35cd481d8449` passed the two failing cases
+and eight additional cases. The two passing Go controls were retained from
+baseline. Entries give the first complete 8/8 observation in milliseconds
+after enqueue and the durable blocked cursor at that sample. These include
+polling, separate-pair coverage and history reads, so they are not individual
+import latencies. Roles are sender/receiver after replacement.
+
+| Final roles | First replacement | 2→4 ms / cursor | 4→2 ms / cursor |
+| --- | --- | --- | --- |
+| Go/Go | Sender | 3785 / 3145997 | 3620 / 3145971 |
+| Go/Go | Receiver | 1359 / 3145975 | 1432 / 3146041 |
+| Rust/Go | Sender | 2426 / 3146002 | 1346 / 3145971 |
+| Rust/Go | Receiver | 3796 / 3146021 | 1414 / 3145997 |
+| Go/Rust | Sender | 2425 / 3146024 | 2731 / 3145967 |
+| Go/Rust | Receiver | 2791 / 3145988 | 2608 / 3145971 |
+
+Rust now shares the existing two-second admission window across independent
+delayed snapshots in the same namespace, checking the deadline within batches
+and after namespace lookup. Success never extends the deadline. An in-flight
+write may finish. Further snapshots of the blocked workflow stay deferred.
+No new ACK is sent until normal redelivery succeeds. All 12 passing cases
+kept the blocked cursor at the missing middle while the separate reader
+covered 4194304. After restoration and again after reconnect, both readers
+covered every probe and all histories matched. The 11/5/5-event retry chain,
+links, ID reuse, duplicate replay and drain passed.
+
+This demonstrates progress for eight closed workflows behind one transient
+failure. A longer prefix than fits the window may still delay its tail. It
+does not establish unbounded fairness, concurrent ownership, multiple blocked
+workflows or progress across other task types.
+
+## Three independent unavailable LOW histories and a multi-window backlog
+
+The optional `-first-progress-m3-` cases extend the eight-workflow test on
+`24ba86dea312e5c0c068e8ff9a3925a6488519c5`. After both sequential handoffs,
+keep the retry middle unavailable and independently reject raw reads for two
+more terminated workflows on the same shard pair. Interleave 24 other closed
+workflows and one separate-pair control. A 125 ms delay on the first raw page
+of each successful same-pair probe requires at least three seconds of serial
+reads, longer than the unchanged two-second admission window. The source
+generates each probe once. The fixture never replays a probe to make progress.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53148963650)
+at `39b5102bdaba387ef936a0de92c5e266070c1812` passed the 2→4 sender-first Go
+control. The mixed case ending with a Rust receiver timed out. At 59037 ms
+only the separate-pair control was visible. The first additional blocked
+workflow had 30 failed reads and the second had zero. The receiver returned
+on the second Unavailable, so it repeatedly missed the rest of the queue.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/53149804164)
+at `37461bffa8319314eae443f7933a68872a759a75` passed all 11 remaining cases,
+including the previous failure. Rust holds the first error and deadline and
+tracks up to 32 failed workflow IDs within the validated namespace. Further
+runs of any blocked workflow wait for normal redelivery. Subsequent failures
+never extend the deadline. A full set, different namespace, non-delayed work
+or incompatible task stops lookahead. No new ACK is sent while blocked.
+
+First observed exact visibility of all 24 unaffected same-pair histories and
+the covered control, in milliseconds after enqueue. These are polling samples,
+not RPC latency measurements. The final roles are sender/receiver.
+
+| Final roles | First replacement | 2→4 ms | 4→2 ms |
+| --- | --- | --- | --- |
+| Go/Go | Sender | 2224 | 2339 |
+| Go/Go | Receiver | 2211 | 1167 |
+| Rust/Go | Sender | 1318 | 1162 |
+| Rust/Go | Receiver | 1255 | 2218 |
+| Go/Rust | Sender | 9941 | 10201 |
+| Go/Rust | Receiver | 8033 | 7359 |
+
+For each stage the fixture compares the maximum wire LOW and actual durable
+LOW scope against the earliest outstanding ID. First the retry middle pins
+progress. Restore it and require exact chain histories and current visibility
+while both additional workflows stay absent. The next ceiling is 4194304.
+Restore that workflow, require its exact current history and keep 4194317
+absent. Only then restore the last source. Durable progress may lag wire ACKs.
+For example, the 2→4 sender-first Rust receiver sampled durable LOW 3146257,
+3146258 and 3146258 across the stages, with final held wire LOW 4194317.
+The separate reader covered its own task at 4194305. Both extra sources had
+4–5 failed reads each for Rust receivers by the last held sample, versus 7–9
+for Go. The fixture fails above 100 per source during these stages.
+
+All 12 passing cases recovered all 26 same-pair probes through task 4194329,
+with durable progress at least 4194330 before and after relay reconnect.
+The retry chain retained exact 11/5/5 histories, links, current ownership,
+duplicate safety across ID reuse and pending-work drain. Rust visibility
+remained slower than Go. The 32-ID limit, unlimited backlog fairness, other
+task types and concurrent owners were not tested.
+
+## Delayed LOW imports across the 32-workflow boundary
+
+Use the sender-first 2→4 m3-n31a, n32a, n33a and n64a cases in the manual
+History early terminal resend workflow. Go is pinned at
+`6f1263af4e13f70502187053004d4680d582e043`. Each isolated test uses sequential
+owners. The control ends Go→Go and the mixed case ends Go→Rust. Count the
+retry chain's missing middle as one blocked workflow. Gate N−1 more source
+reads ahead of 24 healthy imports on the same shard pair. A separate pair
+supplies the 25th healthy probe. Successful probe reads have a 125 ms delay.
+Restore the middle, then the first half of the gated probes, then the rest.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53151674119)
+at `8faf89c744fbeb3fc88b0253d88de9aad4f983e3` passed all Go controls.
+Rust took 9365/5950 ms to observe all healthy probes at 31/32 and 6103/7324 ms
+for the first restored group. At 33 and 64 only the separate pair progressed
+within 60 seconds. Reconnecting at the tracking limit replayed the same prefix.
+
+[First attempt](https://github.com/auenkr/temporal-rs/actions/runs/53152694860)
+at `76bcd417d331245269c9199170c3e1ebad988dd5` reached the healthy tail at 64
+but stalled at 29/57 during partial restoration. Go often sends one task per
+frame. Joining only within a frame left those imports serial. The
+[64 pilot](https://github.com/auenkr/temporal-rs/actions/runs/53153796623)
+at `a396bb6be242b022ac17466cb4ac7b07b07d8218` passed after bounded read-ahead,
+including the focused test for duplicate inserts and retention through 1024 IDs.
+
+The stream retains 32 exact workflow IDs and two bits per overflow insertion
+in a fixed 8192-bit filter. No eviction can let a later run bypass a failed
+workflow. Collisions defer work until redelivery with a fresh seed. Read-ahead
+stops at 128 frames or 1 MiB encoded plus the frame crossing the threshold.
+This is not a heap-size bound. Check each original watermark and join at most
+eight distinct delayed workflows in one namespace and version. Wait for all
+writes before publishing progress. A failed group pins the ACK and starts
+the two-second lookahead window. In-flight writes can finish beyond it.
+
+[Remaining ten jobs](https://github.com/auenkr/temporal-rs/actions/runs/53154655465)
+at `c99e6464391bf21fa5e49f87916ceecc9cef9ef7` all passed. The table combines
+Go a (baseline) and b (first attempt at 64, remaining jobs otherwise), Rust c
+(pilot at 64, remaining jobs otherwise) and d (remaining jobs). Each pair
+lists individual observations in ms. Healthy measures first 25/25 after
+enqueue, before the minimum eight-second hold ends. Restored measures time
+from opening the first probe group until all expected histories match while
+the second group stays gated. Both include polling and verification.
+The final backlog timer starts after other waits and excludes part of recovery.
+
+| Blocked | Go healthy | Rust healthy | Go restored | Rust restored |
+| --- | --- | --- | --- | --- |
+| 31 | 1286 / 1114 | 2473 / 5205 | 2466 / 4528 | 4750 / 5552 |
+| 32 | 2152 / 1216 | 2681 / 4752 | 2330 / 4605 | 4966 / 5008 |
+| 33 | 1108 / 2164 | 4020 / 5031 | 3384 / 4550 | 5228 / 5101 |
+| 64 | 1121 / 1270 | 4916 / 4830 | 4630 / 3741 | 5340 / 6126 |
+
+All 16 comparison cases kept sampled durable LOW and maximum observed wire
+ACK at or below the earliest blocked task. The fixture checks every extra
+gate was hit, allows at most 100 failed reads per gated probe, and checks
+held runs are absent in executions and current_executions. After release,
+54/55/56/87 same-pair probes respectively matched and durable progress covered
+the final task before and after relay reconnect. The chain retained exact
+11/5/5 histories, duplicate replay safety, ID reuse and drain.
+
+Rust still trails Go. Two trials per size cannot characterize tail latency.
+A saturated filter, slower reads or a longer prefix than the lookahead window
+can still defer healthy work. This does not establish unbounded fairness,
+other shard mappings, simultaneous owners or other replication task types.
+
+## Profiling the 64-blocked healthy tail
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/53157160681)
+`affa403545ae479d15e7deb39319e70efcdc0338` ran two Rust bursts, two Rust
+wave cases, one Go burst and both Go wave cases. [Changed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53158111753)
+`c096915a58e118b284662e7a7889f87d025930a0` ran the second Go burst and
+both repetitions of each changed Rust case. All 12 passed with the same
+Go pin, sequential owners and 2→4 topology as above. Manual n64a selects
+the burst and n64wave selects four groups of six with four-second holds
+plus SQL and history checks between groups. Each sends 24 healthy tasks.
+
+For burst index 87, join the LOW profile lines on run ID. The following
+intervals in ms use the same runner's wall clock. Frame is generation request
+start to first relay observation. Read is first frame to end of the injected
+125 ms delay, including queueing and any replay. Observation is delay end to
+the first exact 25/25 sample, including source work, writes and polling.
+Healthy uses the existing timer starting after generation returns, so it
+differs slightly from the sum. Restored uses the stage 2 timer above.
+
+| Receiver | Frame | Read | Observation | Healthy | Restored |
+| --- | --- | --- | --- | --- | --- |
+| Go | 4 / 3 | 128 / 128 | 1090 / 1093 | 1218 / 1221 | 4709 / 4719 |
+| Rust before | 1736 / 19 | 1655 / 4688 | 521 / 589 | 3906 / 5290 | 5789 / 4775 |
+| Rust after | 8 / 9 | 1041 / 905 | 292 / 420 | 1335 / 1332 | 5646 / 5147 |
+
+The baseline closed after six and five healthy reads respectively. Reopen
+cost 1778 and 1729 ms, before the final frame in one case and after it in
+the other. Empty lane updates broke up queued groups during live traffic.
+With an existing blocked ACK, validate and consume those updates while
+building the same bounded group. No task-bearing frame is skipped. No new
+timer, retry, concurrency, buffer or checkpoint changes. The first changed
+burst showed delay completions clustered in groups of 1, 8, 8 and 7.
+Keep the reconnect cadence unchanged to avoid increasing retries elsewhere.
+Go still starts the final read much sooner. The roughly one-second sampling
+interval masks much of that difference. Partial recovery showed no clear gain.
+
+Every wave run observed 6/6, 12/12 and 18/18 before the next arrival and
+25/25 including the separate control before releasing the middle. Changed
+Rust opened streams 21–24 at 15:27:26.660, 30.665, 34.687 and 38.693 UTC
+in wavejoin. Healthy times after the last wave were 1183/1212 ms Go,
+1240/1247 ms Rust before and 1272/1275 ms Rust after. Restored times were
+5733/5819, 5035/5216 and 5472/5324 ms respectively. Changed wave cases
+reached eight failed reads at most per extra gate by partial recovery.
+All cases passed ACK bounds, the 100-read guard, exact chain order and
+histories, ID reuse, duplicate replay, drain and 87/87 before and after
+reconnect. These finite synthetic tests leave long outages, filter saturation,
+larger histories, other task mixes, real network variance and concurrent
+ownership changes unverified. Empty updates still require validation and
+actual intervening tasks still break groups.
+
+## Delayed LOW deadline starvation and complete catch-up
+
+The receiver audit found a reproducible availability gap in the supported
+forced LOW path. The stream pinned Unavailable but immediately exited on
+DeadlineExceeded. The same blocked prefix could prevent all later unrelated
+imports. Prioritize this over widening snapshot ownership rules because it
+stalls otherwise supported histories and needs no new persistence semantics.
+
+[Baseline and pinned Go controls](https://github.com/auenkr/temporal-rs/actions/runs/53159290873)
+at `e834a5e2a172ed913f2c625b03860b61b786b866` used the preceding sender-first
+2→4 sequential replacement cases with the same Go pin. Manual n64wavedl
+returns DeadlineExceeded on even gated probe indices, Unavailable on the
+others and the retry middle. The unchanged Rust receiver logged repeated
+independent read deadlines about two seconds apart. It saw 0/6, 0/12 and
+0/18 while wire and durable LOW stayed at 3147111. Both Go controls saw
+6/6, 12/12 and 18/18. Ordinary n64wave passed on both receivers.
+
+[Changed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53160162923)
+at `925eba0ca369c6c83169a540ce04ee4b3f8554c2` passed both deadline trials and
+the ordinary control. Treat a delayed snapshot service deadline as an
+unknown outcome. Block its workflow across run IDs and retain the original
+error for stream replay. Only independent delayed IDs can proceed within
+the existing two-second window, eight-write group and bounded read-ahead.
+No extra RPC attempts or ACKs are issued by the error handler. The change
+also covers service deadlines during apply. The experiment injected read
+deadlines only, with no claim of testing a lost commit response.
+
+Times in ms for the mixed-error cases, in trial order. First healthy is the
+first exact local history observed among six, sampled about every 150 ms.
+It and healthy read start at the first healthy enqueue and the latter
+includes the four-wave schedule. Read means the last successful nonempty
+terminal source page observed per cohort before cover, measured at the
+relay before forwarding. Each restored cohort starts at its own release.
+Cover includes fresh ACK, persisted progress and exact local histories.
+Drain adds retry-chain verification, duplicate replay, ID reuse and pending
+work checks. The subsequent reconnect is outside these timers.
+
+| Interval | Go | Rust |
+| --- | --- | --- |
+| First healthy | 219 / 198 | 1944 / 423 |
+| Last healthy read | 13452 / 13207 | 14147 / 13564 |
+| First restored group read | 3614 / 4986 | 4011 / 4976 |
+| Final restored group read | 4217 / 4931 | 3701 / 4555 |
+| Final release to cover | 6872 / 6705 | 7158 / 7314 |
+| Final release to drain | 7757 / 7455 | 7882 / 8178 |
+| Middle release to drain | 13884 / 16686 | 17491 / 15523 |
+| First healthy enqueue to drain | 36428 / 38753 | 39005 / 37822 |
+
+Rust saw all 6, 12 and 18 at the successive holds. Maximum failed reads
+per extra gate at partial recovery were 9/8 versus Go 12/13, within 100.
+Both Rust trials covered 4194390 durably at 4194391 and verified 87/87
+before and after reconnect with exact 11/5/5 retry histories. Ordinary
+control final-release drain was 8605 ms Go, 7810 ms Rust before and 8626 ms
+Rust after. First visibility remains variable and these samples do not
+establish a throughput or latency guarantee.
+
+Remaining receiver gaps include isolated lanes, non-forced or non-LOW
+workflow snapshots, legacy mapped Verify DLQ and unsupported mapped task
+kinds. Remote snapshot import also rejects some competing owners, forks,
+mixed pending work and successor chains. These require separate fixtures
+and validation. Real network partitions, simultaneous owners and unbounded
+backlogs remain outside this sequential loopback experiment.
+
+## Failed and canceled roots first delivered after failback
+
+[Focused Actions comparison](https://github.com/auenkr/temporal-rs/actions/runs/53163051556)
+passed both paths at `4b76b202302daedea1ec98b546e1ac341e2e693a`. Use the
+two manual n64wavedlshape options with the same Go pin as above
+(`6f1263af4e13f70502187053004d4680d582e043`).
+
+Go SyncWorkflowState in service/history/ndc/workflow_state_replicator.go
+checks completed execution state before handling existing or missing
+executions. A failed or canceled status can still be a completed execution.
+Rust already validates these task batches in RootBatch but excluded them
+from delayed_root when the peer had just ceased to be active. This blocked
+ordinary terminal workflows even though they needed no ancestry repair.
+
+Allow a missing first-attempt root closed by failure (five events), direct
+cancellation (five) or requested cancellation (six). Retain forced LOW
+source identity, immediate prior namespace epoch, no current owner, batch
+and task link checks. Exclude linked, forked, scheduled, retry, child,
+pending-work and update cases from the new path. Check start ancestry,
+a populated failure and no successor. Existing retry-chain rules still apply.
+
+The 2→4 sender-first loopback fixture withholds ordinary HIGH history and
+closes each shape twice on private queues, once behind a source gate
+(indices 2–4) and once in the healthy tail (64–66). The control replaces Go
+with Go. The mixed path replaces the Rust sender with Go and the Go receiver
+with Rust, waiting for each old process to exit first. On both paths:
+
+- The three wave holds saw 6/6, 12/12 and 18/18 with mixed DeadlineExceeded
+  and Unavailable gates. Rust wire and durable LOW stayed at 3147136, Go
+  at 3147123. Partial recovery reached 57/57 with a ceiling of 4194336.
+  Rust wire/durable were 4194329/4194313 and Go 4194336/4194304. Maximum
+  failed reads per extra gate were 8 and 12 respectively (limit 100).
+- All 87 same-pair histories matched through 4194390. Durable next was
+  4194391 before reconnect and 4194391 Rust or 4194395 Go afterward.
+- Direct duplicate delivery of all six captured LOW snapshots left execution,
+  current, history-tree and history-node row versions unchanged. Each had
+  one execution and one current owner at the expected next event ID.
+  Current histories matched the originals again after relay reconnect.
+  The separate retry chain passed exact 11/5/5, duplicate, reuse and drain checks.
+
+This run did not exercise longer canceled histories, arbitrary retries,
+competing owners or pending work in the new shapes. Handover publication
+was untouched. Its separate [marker comparison](https://github.com/auenkr/temporal-rs/actions/runs/53161392086)
+is recorded in history-namespace-handover.md.
+
+## Delayed cancellation after workflow tasks, timers and activities
+
+Select either n64wavedlshapework case in History early terminal resend.
+The 2→4 sequential sender-first replacements, Go pin
+`6f1263af4e13f70502187053004d4680d582e043`, and deadline gates are the same
+as the preceding comparison. The new cases use a private UUID task queue
+per execution and suppress ordinary HIGH history and activity sync for
+the synthetic probes so only forced LOW can install the missing run.
+
+[First run](https://github.com/auenkr/temporal-rs/actions/runs/53164533599)
+at `25f43a64b589a4885a580b17c1afec101dfa4c0c` caught a stale activity
+transfer for schedule 13 when the final snapshot had no pending rows.
+Go lost its setup stream before the comparison. Use closed-snapshot rebuild
+even when the pending maps are empty. Ordinary event replay can dispatch
+activity work before it sees the completion. Also withhold probe activity
+sync on the isolated relay. [Both cases passed](https://github.com/auenkr/temporal-rs/actions/runs/53165734886)
+at `7a16f4ded901f781a4c6eeb18a7e3da4edf3bc95`.
+
+[Extended verification](https://github.com/auenkr/temporal-rs/actions/runs/53166551617)
+at `86ea0d482512e7e26ed9e3f9b539fe0a0e96c753` passed both cases plus
+the Rust timer identity, start-link and count rejection test. The Go
+control and Rust receiver both saw the following behind gates and in
+healthy traffic before and after reconnect.
+
+- A forced intervening workflow task, fired timer, completed activity,
+  cancellation request and canceled close yielded 20 events. The variant
+  starting one more timer and scheduling a queued activity in the closing
+  batch yielded 22. Validation follows task/batch links, request state and
+  work counts across pages. These observed lengths are not admission rules.
+- Exact current histories, execution identity, canceled status, next event,
+  request flag, work counts, no buffered events or scheduled workflow task,
+  and protobuf-equal pending activity and timer maps matched. SQL insert
+  triggers recorded no activity transfer, activity timeout, retry timer or
+  user timer for those runs. Duplicate RPCs on both sides of reconnect
+  left execution, current, history tree and history node row versions intact.
+- Both saw 6/6, 12/12 and 18/18 through the wave holds. At partial recovery
+  the ceiling was 4194336. Rust wire/durable LOW was 4194329/4194313 and
+  Go 4194336/4194316. Maximum failed reads per extra gate were 8 and 12.
+  Both covered all 87 same-pair histories through 4194390 with durable next
+  4194391 before reconnect and 4194395 afterward. The separate 11/5/5
+  retry chain passed duplicate, reuse and drain checks.
+
+The new path is limited to forced, unlinked, first-attempt canceled roots
+from the immediately preceding owner. It handles sequential work cycles
+and final-batch pending timers and unstarted activities. It does not cover
+arbitrary parallel completions, already running pending activities, earlier
+unresolved work, child or cron chains, competing owners, or all task types.
+The SQL checks target stale activity and user-timer work, not every internal
+queue insertion. No shared Worker or receiver retry behavior changed.
+
+## Delayed cancellation with parallel results and earlier unresolved work
+
+Use the n64wavedlshapeworkp sender-first options for pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` and the sequential mixed path.
+The [baseline comparison](https://github.com/auenkr/temporal-rs/actions/runs/53167946943)
+at `b92ae8636251c5e06daa11936d5bddfaaa3b87c0` passed Go and reproduced
+Rust rejecting the parallel schedule as invalid cancellation history.
+Rust stalled at 8/25 with all 63 extra gates observed. The [changed Rust
+run](https://github.com/auenkr/temporal-rs/actions/runs/53168848553) at
+`0fbbc85620e8706fd6740b68c926de8ae1c66c0e` passed the same workload and
+both focused delayed_cancel_ tests. Go was not repeated after the Rust-only
+change. The final commit applies the runner's formatting and restores manual
+dispatch with the two additional opt-in choices.
+
+The probes each use private activity queues. Complete the second activity
+before the first while the next workflow task is pending, then request
+cancellation. Cases 7 and 69 produced 23 events. Cases 8 and 70 also retained
+a first-attempt transient activity start with a heartbeat, an unstarted
+activity and an earlier timer, producing 26 events. One pair was gated and
+one followed the 64 blocked workflows. The relay suppresses HIGH history
+and activity sync for these synthetic workflows.
+
+CancelReplay tracks the schedules awaiting results by event ID. Reuse the
+parallel activity validator to check attempts and both links of each result.
+Retain the actual workflow task schedule across results and cancellation.
+Unresolved rows must match their original task batch and version. A transient
+start requires a retry policy, worker identity, valid request UUID, ordered
+schedule/start/heartbeat/close timestamps and heartbeat details. Reject a
+start in the closing batch. Rebuild without dispatch and compare the complete
+pending maps before writing. Count pending work across batches.
+
+Both Go and changed Rust saw 6/6, 12/12 and 18/18 during the wave holds.
+At partial recovery both reached 57/57 under the 4194336 ceiling. Go wire
+and durable LOW were 4194307/4194307, Rust 4194329/3147664. Peak failed reads
+per extra gate were 12 and 8 respectively. Both covered all 87 same-pair
+histories through 4194390 with durable next 4194391 before and after relay
+reconnect. Direct duplicate delivery on both sides of reconnect retained
+exact histories, current ownership, unchanged SQL row versions and equal
+activity and timer protobufs. Insert triggers saw no activity transfer,
+activity retry/timeout or user timer for those runs. The retry chain still
+passed exact 11/5/5, ID reuse and drain checks.
+
+Scope remains forced delayed standalone canceled roots. Results are paired
+start/completion batches before the next workflow task starts. Buffered
+parallel completions during a running task, pending retries or backoff,
+starts without heartbeat evidence and competing owners are not covered.
+The trigger checks are limited to the listed task types.

@@ -8,6 +8,9 @@ use rustls::{
     },
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
+use scylla::authentication::{
+    AuthError, AuthenticatorProvider, AuthenticatorSession, PlainTextAuthenticator,
+};
 use scylla::client::{execution_profile::ExecutionProfile, session_builder::SessionBuilder};
 use scylla::statement::{Consistency, SerialConsistency};
 use scylla::{
@@ -121,14 +124,65 @@ fn verified_tls(tls: &Tls) -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(client))
 }
 
+/// What gocql accepts if `allowedAuthenticators` is empty.
+const AUTHENTICATORS: [&str; 10] = [
+    "org.apache.cassandra.auth.PasswordAuthenticator",
+    "com.instaclustr.cassandra.auth.SharedSecretAuthenticator",
+    "com.datastax.bdp.cassandra.auth.DseAuthenticator",
+    "io.aiven.cassandra.auth.AivenAuthenticator",
+    "com.ericsson.bss.cassandra.ecaudit.auth.AuditPasswordAuthenticator",
+    "com.amazon.helenus.auth.HelenusAuthenticator",
+    "com.ericsson.bss.cassandra.ecaudit.auth.AuditAuthenticator",
+    "com.scylladb.auth.SaslauthdAuthenticator",
+    "com.scylladb.auth.TransitionalAuthenticator",
+    "com.instaclustr.cassandra.auth.InstaclustrPasswordAuthenticator",
+];
+
+/// Sends the password only to a server that names an approved authenticator.
+struct Approved {
+    allowed: Vec<String>,
+    password: PlainTextAuthenticator,
+}
+
+impl Approved {
+    fn new(config: &Cassandra) -> Self {
+        Self {
+            allowed: if config.allowed_authenticators.is_empty() {
+                AUTHENTICATORS.map(String::from).to_vec()
+            } else {
+                config.allowed_authenticators.clone()
+            },
+            password: PlainTextAuthenticator::new(config.user.clone(), config.password.clone()),
+        }
+    }
+}
+
+#[async_trait]
+impl AuthenticatorProvider for Approved {
+    async fn start_authentication_session(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(Option<Vec<u8>>, Box<dyn AuthenticatorSession>), AuthError> {
+        if !self.allowed.iter().any(|allowed| allowed == name) {
+            return Err(format!("unexpected authenticator {name:?}"));
+        }
+        self.password.start_authentication_session(name).await
+    }
+}
+
 pub async fn connect(config: &Cassandra) -> Result<Arc<Session>> {
     let settings = config
         .consistency
         .as_ref()
         .and_then(|store| store.default.as_ref());
-    if !config.allowed_authenticators.is_empty() || config.address_translator.is_some() {
+    // Go ignores a translator without a name too. The configuration template has one.
+    if config
+        .address_translator
+        .as_ref()
+        .is_some_and(|translator| !translator.translator.is_empty())
+    {
         return Err(PersistenceError::Unimplemented(
-            "Cassandra authenticator filters and address translation".into(),
+            "Cassandra address translation".into(),
         ));
     }
     let consistency = match settings
@@ -234,8 +288,9 @@ pub async fn connect(config: &Cassandra) -> Result<Arc<Session>> {
     } else if !config.datacenter.is_empty() {
         builder = builder.host_filter(Arc::new(DcHostFilter::new(config.datacenter.clone())));
     }
-    if !config.user.is_empty() || !config.password.is_empty() {
-        builder = builder.user(&config.user, &config.password);
+    // Like Go, half a login is none.
+    if !config.user.is_empty() && !config.password.is_empty() {
+        builder = builder.authenticator_provider(Arc::new(Approved::new(config)));
     }
     let session = builder.build().await.map_err(unavailable)?;
     session
@@ -267,4 +322,31 @@ pub async fn connect(config: &Cassandra) -> Result<Arc<Session>> {
         )));
     }
     Ok(Arc::new(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn password_goes_to_approved_authenticators_only() {
+        let mut config = Cassandra {
+            user: "user".into(),
+            password: "secret".into(),
+            ..Default::default()
+        };
+        let standard = "org.apache.cassandra.auth.PasswordAuthenticator";
+        let start = async |config: &Cassandra, name: &str| {
+            Approved::new(config)
+                .start_authentication_session(name)
+                .await
+                .map(|(response, _)| response)
+        };
+        let login = Ok(Some(b"\0user\0secret".to_vec()));
+        assert_eq!(start(&config, standard).await, login);
+        assert!(start(&config, "example.Other").await.is_err());
+        config.allowed_authenticators = vec!["example.Other".into()];
+        assert_eq!(start(&config, "example.Other").await, login);
+        assert!(start(&config, standard).await.is_err());
+    }
 }

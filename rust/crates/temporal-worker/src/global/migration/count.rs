@@ -47,6 +47,34 @@ impl Bindings {
             if matches!(self.reads, Some(Reads::Lists | Reads::CountsAndLists)) {
                 register(list);
             }
+            if let Some(provider) = &self.watermarks {
+                let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {
+                    "GetMaxReplicationTaskIDs"
+                } else {
+                    "ShardedGetMaxReplicationTaskIDs"
+                };
+                self.activity(default, name, provider);
+                self.activity(&mut registry, name, provider);
+            }
+            for (provider, classic, sharded) in [
+                (&self.waits, "WaitReplication", "ShardedWaitReplication"),
+                (&self.handover, "WaitHandover", "ShardedWaitHandover"),
+                (&self.catchup, "WaitCatchup", "ShardedWaitCatchup"),
+                (
+                    &self.state,
+                    "UpdateNamespaceState",
+                    "ShardedUpdateNamespaceState",
+                ),
+            ] {
+                let Some(provider) = provider else { continue };
+                let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {
+                    classic
+                } else {
+                    sharded
+                };
+                self.activity(default, name, provider);
+                self.activity(&mut registry, name, provider);
+            }
             if let Some(provider) = &self.metadata {
                 self.activity(default, metadata, provider);
                 self.activity(&mut registry, metadata, provider);

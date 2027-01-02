@@ -14,7 +14,7 @@ use temporal_persistence::types::*;
 use temporal_persistence::{DataBlob, PersistenceError, Result};
 use uuid::Uuid;
 
-use super::{namespace, unavailable};
+use super::{driver_error, namespace, unavailable};
 
 const META: &str = "temporal-namespace-metadata";
 const ADD: &str = "INSERT INTO namespaces (namespaces_partition,id,name,detail,detail_encoding,notification_version,is_global_namespace) VALUES (0,?,?,?,?,?,?) IF NOT EXISTS";
@@ -74,7 +74,12 @@ impl CassandraMetadata {
             .session
             .query_unpaged("SELECT name FROM namespaces_by_id WHERE id=?", (id,))
             .await
-            .map_err(|error| unavailable(format!("{NAMESPACE_ID_QUERY}{error}")))?;
+            .map_err(|error| match driver_error(error) {
+                PersistenceError::Unavailable(msg) => {
+                    unavailable(format!("{NAMESPACE_ID_QUERY}{msg}"))
+                }
+                other => other,
+            })?;
         let rows = result.into_rows_result().map_err(unavailable)?;
         Ok(rows
             .maybe_first_row::<(String,)>()
@@ -87,7 +92,7 @@ impl CassandraMetadata {
             .session
             .query_unpaged(format!("{SELECT} AND name=?"), (name,))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let rows = result.into_rows_result().map_err(unavailable)?;
         rows.maybe_first_row::<Record>().map_err(unavailable)
     }
@@ -99,7 +104,7 @@ impl CassandraMetadata {
                 (id, name),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
 
@@ -115,7 +120,7 @@ impl CassandraMetadata {
                 (name, id),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         self.remove_index(id, name).await
     }
 }
@@ -142,7 +147,7 @@ impl MetadataStore for CassandraMetadata {
                 (id, &r.name),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if !committed(reserved)? && self.by_id(id).await?.as_ref() != Some(&r.name) {
             return Err(PersistenceError::NamespaceAlreadyExists(r.id.clone()));
         }
@@ -162,7 +167,7 @@ impl MetadataStore for CassandraMetadata {
             .session
             .batch(&batch, (values, advance(version)?))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if committed(result)? {
             return Ok(());
         }
@@ -219,7 +224,7 @@ impl MetadataStore for CassandraMetadata {
             .session
             .batch(&batch, (values, advance(r.notification_version)?))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if !committed(result)? {
             return Err(unavailable("UpdateNamespace conditional failure"));
         }
@@ -248,7 +253,7 @@ impl MetadataStore for CassandraMetadata {
                 (&u.name, id),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let mut batch = Batch::default();
         batch.append_statement(ADD);
         batch.append_statement(Statement::new(format!("{REMOVE} IF id=?")));
@@ -265,7 +270,7 @@ impl MetadataStore for CassandraMetadata {
             .session
             .batch(&batch, (values, (&r.previous_name, id), version))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         if !committed(result)? {
             return Err(unavailable("RenameNamespace conditional failure"));
         }
@@ -304,7 +309,7 @@ impl MetadataStore for CassandraMetadata {
                 .session
                 .query_single_page(query, (), state)
                 .await
-                .map_err(unavailable)?;
+                .map_err(driver_error)?;
             let rows = result.into_rows_result().map_err(unavailable)?;
             let mut skipped = 0;
             for row in rows.rows::<Record>().map_err(unavailable)? {

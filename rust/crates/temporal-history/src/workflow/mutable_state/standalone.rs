@@ -74,6 +74,55 @@ fn heartbeat_timer() -> u32 {
     temporal_chasm::type_id::generate_type_id("activity.heartbeatTimer")
 }
 
+// Match CHASM validateAndNormalizeTimeouts after merging an operator mask.
+// Standalone activities have no enclosing workflow run deadline.
+fn normalize_standalone_timeouts(
+    options: &mut ActivityOptions,
+    id: &str,
+    activity_type: &str,
+) -> Result<()> {
+    use crate::time::from_proto_duration;
+    for (name, timeout) in [
+        (
+            "ScheduleToCloseTimeout",
+            &mut options.schedule_to_close_timeout,
+        ),
+        (
+            "ScheduleToStartTimeout",
+            &mut options.schedule_to_start_timeout,
+        ),
+        ("StartToCloseTimeout", &mut options.start_to_close_timeout),
+        ("HeartbeatTimeout", &mut options.heartbeat_timeout),
+    ] {
+        temporal_common::timestamp::validate_and_cap(timeout.as_mut())
+            .map_err(|err| Error::invalid_argument(format!("invalid {name}: {err}")))?;
+    }
+    let total = from_proto_duration(options.schedule_to_close_timeout.as_ref());
+    let mut start = from_proto_duration(options.start_to_close_timeout.as_ref());
+    let mut pickup = from_proto_duration(options.schedule_to_start_timeout.as_ref());
+    if !total.is_zero() {
+        let limit = |value: Duration| {
+            if value.is_zero() {
+                total
+            } else {
+                value.min(total)
+            }
+        };
+        start = limit(start);
+        pickup = limit(pickup);
+    } else if start.is_zero() {
+        return Err(Error::invalid_argument(format!(
+            "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={id} ActivityType={activity_type}"
+        )));
+    }
+    let heartbeat = from_proto_duration(options.heartbeat_timeout.as_ref());
+    options.schedule_to_close_timeout = Some(to_proto_duration(total));
+    options.schedule_to_start_timeout = Some(to_proto_duration(pickup));
+    options.start_to_close_timeout = Some(to_proto_duration(start));
+    options.heartbeat_timeout = Some(to_proto_duration(heartbeat.min(start)));
+    Ok(())
+}
+
 impl MutableState {
     pub(crate) fn import_standalone(
         &mut self,
@@ -292,7 +341,9 @@ impl MutableState {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
         });
-        let eager = start.request_eager_execution;
+        let delay = crate::time::from_proto_duration(start.start_delay.as_ref());
+        let dispatch = crate::time::add(time_value(now.as_ref()), delay);
+        let eager = start.request_eager_execution && delay == Duration::ZERO;
         let token = Token {
             namespace_id: key.namespace_id,
             run_id: key.run_id.clone(),
@@ -323,6 +374,7 @@ impl MutableState {
                 activity_type: start.activity_type.clone(),
                 task_queue: start.task_queue,
                 schedule_time: now,
+                start_delay: start.start_delay,
                 first_attempt_started_time: now.filter(|_| eager),
                 eager_execution_accepted: eager,
                 status: if eager {
@@ -348,7 +400,7 @@ impl MutableState {
                 stamp: 1,
                 started_stamp: i32::from(eager),
                 started_time: now.filter(|_| eager),
-                dispatch_time: now,
+                dispatch_time: Some(to_proto_timestamp(dispatch)),
                 start_request_id: if eager {
                     start.request_id
                 } else {
@@ -381,11 +433,15 @@ impl MutableState {
         if !eager {
             self.schedule_standalone_timer(
                 pickup_timer(),
-                time_value(now.as_ref()),
+                dispatch,
                 start.schedule_to_start_timeout,
                 1,
             )?;
-            self.enqueue_standalone_dispatch(1, false)?;
+            if delay > Duration::ZERO {
+                self.persist_standalone_dispatch(1, false, dispatch)?;
+            } else {
+                self.enqueue_standalone_dispatch(1, false)?;
+            }
             return Ok(None);
         }
         let started = time_value(now.as_ref());
@@ -639,7 +695,13 @@ impl MutableState {
                 .and_then(|details| details.failure),
             last_started_time: attempt.started_time,
             schedule_time: root.schedule_time,
-            execution_time: root.schedule_time,
+            execution_time: root.schedule_time.map(|t| {
+                to_proto_timestamp(crate::time::add(
+                    time_value(Some(&t)),
+                    crate::time::from_proto_duration(root.start_delay.as_ref()),
+                ))
+            }),
+            start_delay: root.start_delay,
             eager_execution_accepted: root.eager_execution_accepted,
             schedule_to_close_timeout: root.schedule_to_close_timeout,
             schedule_to_start_timeout: root.schedule_to_start_timeout,
@@ -729,7 +791,7 @@ impl MutableState {
         self.enqueue_activity_visibility()
     }
 
-    pub(crate) fn update_paused_options(
+    pub(crate) fn update_standalone_options(
         &mut self,
         request: &wf::UpdateActivityExecutionOptionsRequest,
         merge: impl FnOnce(&mut ActivityOptions) -> Result<()>,
@@ -760,12 +822,20 @@ impl MutableState {
                 )
                 .into());
             }
-            if root.status() != Phase::Paused || request.restore_original {
+            if !matches!(root.status(), Phase::Paused | Phase::Started) || request.restore_original
+            {
                 return Err(Error::NotPorted(
-                    "expected paused standalone options update",
+                    "expected paused or started standalone options update",
                 ));
             }
             merge(&mut options)?;
+            normalize_standalone_timeouts(
+                &mut options,
+                &request.activity_id,
+                root.activity_type
+                    .as_ref()
+                    .map_or("", |kind| kind.name.as_str()),
+            )?;
             let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
             attempt.stamp = attempt
                 .stamp
@@ -773,6 +843,30 @@ impl MutableState {
                 .ok_or_else(|| Error::internal("stamp overflow"))?;
             root.task_queue.clone_from(&options.task_queue);
             root.priority.clone_from(&options.priority);
+            root.heartbeat_timeout = options.heartbeat_timeout;
+            root.start_to_close_timeout = options.start_to_close_timeout;
+            root.schedule_to_close_timeout = options.schedule_to_close_timeout;
+            root.schedule_to_start_timeout = options.schedule_to_start_timeout;
+            if root.status() == Phase::Started {
+                // Preserve started_stamp for the worker token. Old timers use the
+                // previous stamp and cannot expire the edited attempt.
+                let started = time_value(attempt.started_time.as_ref());
+                let heartbeat = started.max(time_value(
+                    self.standalone_info(false)?.last_heartbeat_time.as_ref(),
+                ));
+                self.schedule_standalone_timer(
+                    start_timer(),
+                    started,
+                    root.start_to_close_timeout,
+                    attempt.stamp,
+                )?;
+                self.schedule_standalone_timer(
+                    heartbeat_timer(),
+                    heartbeat,
+                    root.heartbeat_timeout,
+                    attempt.stamp,
+                )?;
+            }
             if !request.request_id.is_empty() {
                 root.last_update_options_request_id
                     .clone_from(&request.request_id);
@@ -964,8 +1058,10 @@ impl MutableState {
                 return Ok(WriteResult::Applied);
             }
             Update::Pause(req) => {
-                if root.status() != Phase::Scheduled || attempt.current_retry_interval.is_none() {
-                    return Err(Error::NotPorted("pause outside standalone retry"));
+                if root.status() != Phase::Scheduled {
+                    return Err(Error::NotPorted(
+                        "pause outside scheduled standalone activity",
+                    ));
                 }
                 root.last_pause_state = Some(a::ActivityPauseState {
                     pause_time: now,
@@ -984,16 +1080,13 @@ impl MutableState {
                 return Ok(WriteResult::Applied);
             }
             Update::Unpause(req) => {
-                let reset = attempt.count == 1
-                    && attempt.dispatch_time.is_none()
-                    && attempt.last_failure_details.is_some();
+                let retry = attempt.current_retry_interval.is_some();
                 if root.status() != Phase::Paused
-                    || (attempt.current_retry_interval.is_none() && !reset)
                     || req
                         .jitter
                         .is_some_and(|jitter| jitter != Default::default())
                 {
-                    return Err(Error::NotPorted("expected paused retry without jitter"));
+                    return Err(Error::NotPorted("expected paused activity without jitter"));
                 }
                 if !req.request_id.is_empty() {
                     root.last_unpause_request_id = req.request_id;
@@ -1009,10 +1102,16 @@ impl MutableState {
                 self.activity_node("", Some(archetype()), &root);
                 self.activity_node("LastAttempt", None, &attempt);
                 self.enqueue_activity_visibility()?;
+                self.schedule_standalone_timer(
+                    pickup_timer(),
+                    due.max(resume),
+                    root.schedule_to_start_timeout,
+                    attempt.stamp,
+                )?;
                 if due > resume {
-                    self.persist_standalone_dispatch(attempt.stamp, true, due)?;
+                    self.persist_standalone_dispatch(attempt.stamp, retry, due)?;
                 } else {
-                    self.enqueue_standalone_dispatch(attempt.stamp, !reset)?;
+                    self.enqueue_standalone_dispatch(attempt.stamp, retry)?;
                 }
                 return Ok(WriteResult::Applied);
             }

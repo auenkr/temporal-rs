@@ -121,24 +121,7 @@ pub fn list_info(
         .as_ref()
         .map(|i| i.recent_actions.clone())
         .unwrap_or_default();
-    for b in &invoker.buffered_starts {
-        if b.run_id.is_empty() {
-            continue;
-        }
-        recent.push(ScheduleActionResult {
-            schedule_time: b.actual_time,
-            actual_time: b.start_time,
-            start_workflow_result: Some(WorkflowExecution {
-                workflow_id: b.workflow_id.clone(),
-                run_id: b.run_id.clone(),
-            }),
-            start_workflow_status: b
-                .completed
-                .as_ref()
-                .map_or(WorkflowExecutionStatus::Running as i32, |c| c.status),
-        });
-    }
-    recent.sort_by_key(|a| from_proto_timestamp(a.actual_time.as_ref()));
+    merge_recent(invoker, &mut recent);
     recent.drain(..recent.len().saturating_sub(5));
     let state = schedule.state.as_ref();
     Ok(Some(ScheduleListInfo {
@@ -184,7 +167,7 @@ pub fn describe_hourly(
         && isolated_hourly(&schedule);
     let updated = s.info.as_ref().and_then(|i| i.update_time).is_some()
         && schedule.state.as_ref().is_some_and(|v| v.paused)
-        && invoker.buffered_starts.is_empty();
+        && (invoker.buffered_starts.is_empty() || active::pending(ctx, root).is_ok());
     if (period.is_none() && !isolated && !updated)
         || s.closed
         || s.sentinel
@@ -203,15 +186,30 @@ pub fn describe_hourly(
     let window = active::catchup_window(policy, ctx.scheduler_tweakables());
     policy.catchup_window = Some(to_proto_duration(window));
     let mut info = s.info.clone().unwrap_or_default();
+    merge_recent(invoker, &mut info.recent_actions);
+    info.recent_actions
+        .drain(..info.recent_actions.len().saturating_sub(10));
+    info.running_workflows.extend(
+        invoker
+            .buffered_starts
+            .iter()
+            .filter(|b| !b.run_id.is_empty() && b.completed.is_none())
+            .map(|b| WorkflowExecution {
+                workflow_id: b.workflow_id.clone(),
+                run_id: b.run_id.clone(),
+            }),
+    );
     info.state_size_bytes = size;
     info.future_action_times = generator.future_action_times.clone();
     // Before the first generator task, compute the same UTC boundaries without a write.
-    if let Some(period) = period {
+    if period.is_some() || updated {
         info.buffer_size = invoker
             .buffered_starts
             .iter()
             .filter(|b| b.run_id.is_empty())
             .count() as i64;
+    }
+    if let Some(period) = period {
         if fresh && info.future_action_times.is_empty() {
             info.future_action_times = active::upcoming(s, period, ctx.now())?;
         }
@@ -263,6 +261,30 @@ pub fn describe_hourly(
             ),
         },
     )
+}
+
+fn merge_recent(
+    invoker: &temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::InvokerState,
+    recent: &mut Vec<ScheduleActionResult>,
+) {
+    for b in &invoker.buffered_starts {
+        if b.run_id.is_empty() {
+            continue;
+        }
+        recent.push(ScheduleActionResult {
+            schedule_time: b.actual_time,
+            actual_time: b.start_time,
+            start_workflow_result: Some(WorkflowExecution {
+                workflow_id: b.workflow_id.clone(),
+                run_id: b.run_id.clone(),
+            }),
+            start_workflow_status: b
+                .completed
+                .as_ref()
+                .map_or(WorkflowExecutionStatus::Running as i32, |c| c.status),
+        });
+    }
+    recent.sort_by_key(|a| from_proto_timestamp(a.actual_time.as_ref()));
 }
 
 #[cfg(test)]

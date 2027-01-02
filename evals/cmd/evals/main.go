@@ -41,6 +41,8 @@ func main() {
 		err = historyContinuity(os.Stdin, os.Stdout)
 	case "reader-readiness":
 		err = readerReadinessCommand(args, os.Stdin, os.Stdout, os.Stderr)
+	case "session-loss-worker":
+		err = sessionLossWorker(args)
 	case "timer-effect-worker":
 		err = runTimerEffectWorker(args)
 	case "global-restore":
@@ -1107,6 +1109,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if (s.Name == "history_time_write" || s.Name == "history_options" || s.Name == "history_reactivation_concurrent" || s.Name == "history_options_continue") && s.Status == report.Passed {
 			readBack := writes.ReadBack
 			readers := []string{impl["history"], cluster.Go}
+			if s.Name == "history_time_write" && os.Getenv("TIME_REBUILD") == "true" {
+				readers = []string{cluster.Rust, cluster.Go}
+				if impl["history"] == cluster.Rust {
+					readers = []string{cluster.Go, cluster.Rust}
+				}
+				readBack = writes.Rebuild
+			}
 			if s.Name == "history_options_continue" {
 				readBack = chain.Step
 				if os.Getenv("OPTIONS_SWAP") == "true" {
@@ -1180,6 +1189,10 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 	}
 	if scenario.Name == "scheduler_closed_target" {
 		timeout = 12 * time.Minute
+	}
+	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {
+		// A second default checkpoint interval and graceful replacement.
+		timeout += 2 * time.Minute
 	}
 	if scenario.Name == "scheduler_transfer_limit" || scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" || scenario.Name == "scheduler_timer_allow_all" || scenario.Name == "scheduler_delivery_retry" || scenario.Name == "scheduler_delivery_lost_ack" || scenario.Name == "scheduler_delivery_terminal" || scenario.Name == "scheduler_delivery_repeated" {
 		timeout = 5 * time.Minute

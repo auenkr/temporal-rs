@@ -1,0 +1,12 @@
+name: History namespace handover
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  markers:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      fixture: history-handover

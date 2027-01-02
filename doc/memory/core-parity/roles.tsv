@@ -1,0 +1,6 @@
+role	go_default	rust_cli_default	go_service	rust_selector	rust_service	admission
+frontend	True	True	go/service/frontend/service.go	rust/crates/temporal-server/src/services/mod.rs:15	rust/crates/temporal-server/src/services/frontend.rs	entry
+internal-frontend	False	False	go/service/frontend/service.go	rust/crates/temporal-server/src/services/mod.rs:16	rust/crates/temporal-server/src/services/frontend.rs	entry
+history	True	True	go/service/history/service.go	rust/crates/temporal-server/src/services/mod.rs:17	rust/crates/temporal-server/src/services/history.rs	entry
+matching	True	True	go/service/matching/service.go	rust/crates/temporal-server/src/services/mod.rs:18	rust/crates/temporal-server/src/services/matching.rs	entry
+worker	True	True	go/service/worker/service.go	rust/crates/temporal-server/src/services/mod.rs:27	rust/crates/temporal-server/src/services/worker.rs	isolated batch selector or feature + scope

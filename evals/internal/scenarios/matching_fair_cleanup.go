@@ -41,6 +41,22 @@ type fairCleanup struct {
 }
 
 func (f *fairCleanup) weight(key string) float32 {
+	if key == liveKey {
+		return 0.125
+	}
+	if f.eviction != nil && f.eviction.overload && key == "fresh" {
+		// Use the other probe weight in each trial.
+		if f.eviction.victim == "tie-036" {
+			return 2
+		}
+		return 4
+	}
+	if f.eviction != nil && f.eviction.victim != "" && key == f.eviction.victim {
+		if key == "tie-036" {
+			return 4
+		}
+		return 2
+	}
 	if f.eviction != nil && key == "promoted" {
 		return 0.5
 	}
@@ -62,6 +78,22 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 	} else if b.fair.restore && len(b.runs) >= batchTasks+3 {
 		key = "delta" // new key with the same weight as amber
 	}
+	run, err := b.submitFair(ctx, id, key)
+	if err != nil {
+		return err
+	}
+	b.fair.keys[id] = key
+	b.runs = append(b.runs, run)
+	if b.streaming() && len(b.runs) > b.initialCount()+b.refillCount() {
+		return nil
+	}
+	if b.fair.eviction != nil && (len(b.runs) >= counterLimit || b.streaming() && (len(b.runs) == 1 || len(b.runs) == counterLimit-1)) {
+		return b.waitForEvictionWrite(ctx, id)
+	}
+	return nil
+}
+
+func (b *reconnectBatch) submitFair(ctx context.Context, id, key string) (client.WorkflowRun, error) {
 	res, err := b.env.Client.WorkflowService().StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: b.env.Namespace, WorkflowId: id, RequestId: uuid.NewString(),
 		WorkflowType: &common.WorkflowType{Name: "completeWorkflow"}, TaskQueue: &tq.TaskQueue{Name: b.queue},
@@ -69,14 +101,9 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 		Priority: &common.Priority{FairnessKey: key, FairnessWeight: b.fair.weight(key)},
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	b.fair.keys[id] = key
-	b.runs = append(b.runs, b.env.Client.GetWorkflow(ctx, id, res.RunId))
-	if b.fair.eviction != nil && len(b.runs) >= counterLimit {
-		return b.waitForEvictionWrite(ctx, id)
-	}
-	return nil
+	return b.env.Client.GetWorkflow(ctx, id, res.RunId), nil
 }
 
 func (f *fairCleanup) checkAck(phase string, info *persistence.TaskQueueInfo) error {
@@ -113,6 +140,11 @@ func (f *fairCleanup) checkAck(phase string, info *persistence.TaskQueueInfo) er
 			return fmt.Errorf("%s expected three persisted counters %v at zero ack, got %v ack=%v", phase, want, entries, ack)
 		}
 		fmt.Printf("fair persisted phase=%s counters=%v\n", phase, got)
+	}
+	if phase == "late-stop" || phase == "late-rejoin" {
+		if err := f.checkLateCheckpoint(phase, info, ack); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("fair checkpoint phase=%s ack=%v max=%v\n", phase, ack, f.last)
 	if ack.less(f.ack) || f.last.less(ack) {
@@ -207,10 +239,13 @@ func (b *reconnectBatch) fairSnapshot(ctx context.Context, pending map[string]cl
 		}
 	}
 	keyCount := 3
-	if f.restore && (f.eviction == nil || !f.eviction.load) {
+	if b.streaming() && f.eviction.late != nil {
+		keyCount = 2
+	} else if f.restore && (f.eviction == nil || !f.eviction.load) {
 		keyCount = 4
 	}
-	refilled := len(pending) == b.initialCount()-refillAfter+b.refillCount() && len(b.runs) > b.initialCount()
+	// The drain crosses the same pending count again after overload.
+	refilled := len(pending) == b.initialCount()-refillAfter+b.refillCount() && len(b.runs) == b.initialCount()+b.refillCount()
 	if refilled && len(refillKeys) != keyCount {
 		return 0, 0, fmt.Errorf("missing refill keys %v", refillKeys)
 	}

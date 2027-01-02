@@ -260,14 +260,22 @@ impl AdminHandler {
         };
         let Some(role_equals) = ServiceType::from_i64(request.role.into()) else {
             // No member has a role that does not exist.
+            if !request.next_page_token.is_empty() {
+                self.parts
+                    .database
+                    .remote_clusters()
+                    .manager
+                    .validate_member_cursor(&request.next_page_token)
+                    .map_err(ServiceError::from)?;
+            }
             return Ok(ListClusterMembersResponse::default());
         };
-        let within = request.last_heartbeat_within;
+        let within =
+            temporal_common::timestamp::from_proto_duration(request.last_heartbeat_within.as_ref())
+                .to_std();
         let after = request.session_started_after_time;
         let members = GetClusterMembersRequest {
-            last_heartbeat_within: within
-                .and_then(|within| within.try_into().ok())
-                .filter(|within: &std::time::Duration| !within.is_zero()),
+            last_heartbeat_within: (!within.is_zero()).then_some(within),
             // Go ignores an invalid address, too.
             rpc_address_equals: request.rpc_address.parse::<IpAddr>().ok(),
             host_id_equals,

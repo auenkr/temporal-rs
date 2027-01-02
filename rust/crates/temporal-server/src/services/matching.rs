@@ -121,7 +121,7 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
 use temporal_common::clock::RealTimeSource;
 use temporal_namespace_store::SearchAttributes;
 use temporal_persistence_visibility::{
-    ManagerConfig, ManagerParams, new_manager,
+    ManagerConfig, ManagerParams, new_manager_with_dynamic_config,
     query::ChasmMapper,
     store::{ChasmRegistry, SearchAttributeSources},
 };
@@ -153,7 +153,12 @@ async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, Tran
         None,
         shared.namespaces.clone(),
         provider.clone(),
-        "",
+        shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .elasticsearch
+            .map_or_else(String::new, |es| es.visibility_index().to_owned()),
     ));
     let params = ManagerParams {
         attributes: SearchAttributeSources {
@@ -174,7 +179,7 @@ async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, Tran
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    let manager = new_manager(persistence, &params, &limits)
+    let manager = new_manager_with_dynamic_config(persistence, &params, &limits, config)
         .await
         .map_err(|e| e.to_string())?;
     let translator = Translator {

@@ -938,6 +938,8 @@ async fn sql_conflict_rollback() {
     base.signal_requested_ids.insert("after".into());
     base.tasks = task(41);
     std::fs::write(dir.join("rollback.ready"), []).unwrap();
+    user_data_boundary(&store, &dir).await;
+    metadata_boundaries(&store, &dir).await;
     for (step, version) in [i64::MIN, 0, 3, 2, 2, 2].into_iter().enumerate() {
         let gate = dir.join((100 + step).to_string());
         wait_for_gate(&gate.with_extension("start")).await;
@@ -1162,5 +1164,122 @@ async fn check_concrete_listing(store: SqlExecutionStore, dir: &std::path::Path)
         let actual = serde_json::json!([direct.go_type_name(), direct.to_string()]);
         std::fs::write(gate.with_extension("json"), actual.to_string()).unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
+}
+
+async fn user_data_boundary(store: &SqlExecutionStore, dir: &std::path::Path) {
+    use super::user_data;
+    let ns = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    wait_for_gate(&dir.join("241.start")).await;
+    for (step, version) in [i64::MAX, i64::MAX, i64::MAX, i64::MIN]
+        .into_iter()
+        .enumerate()
+    {
+        let mut request = UpdateTaskQueueUserDataRequest {
+            namespace_id: ns.into(),
+            ..Default::default()
+        };
+        for (name, expected) in [("a-rust", 1), ("z-rust", version)] {
+            request.updates.insert(
+                name.into(),
+                TaskQueueUserDataUpdate {
+                    version: expected,
+                    user_data: DataBlob::proto3([2]),
+                    build_ids_added: vec!["new".into()],
+                    build_ids_removed: vec!["old".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        if step >= 2 {
+            request.updates.remove("a-rust");
+        }
+        if step == 3 {
+            let update = request.updates.get_mut("z-rust").unwrap();
+            update.build_ids_added = vec!["final".into()];
+            update.build_ids_removed = vec!["new".into()];
+            update.user_data = DataBlob::proto3([3]);
+        }
+        let result = user_data::update(&store.db, &mut request).await;
+        let conflict = step == 0 || step == 2;
+        if conflict {
+            assert!(matches!(result, Err(PersistenceError::ConditionFailed(_))));
+        } else {
+            result.unwrap();
+        }
+        for (name, update) in request.updates {
+            assert_eq!(update.applied, !conflict);
+            assert_eq!(update.conflicting, conflict && name == "z-rust");
+        }
+        std::fs::write(dir.join(format!("{}.done", 241 + step)), []).unwrap();
+        if step != 3 {
+            wait_for_gate(&dir.join(format!("{}.start", 242 + step))).await;
+        }
+    }
+}
+
+async fn metadata_boundaries(store: &SqlExecutionStore, dir: &std::path::Path) {
+    use super::cluster_metadata::SqlClusterMetadataStore;
+    use super::namespace::SqlMetadataStore;
+    use super::nexus::SqlNexusEndpointStore;
+    use crate::store::{ClusterMetadataStore, MetadataStore, NexusEndpointStore};
+
+    let namespaces = SqlMetadataStore::new(store.db.clone());
+    let clusters = SqlClusterMetadataStore::new(store.db.clone());
+    let endpoints = SqlNexusEndpointStore::new(store.db.clone());
+    let id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    for kind in 0..3 {
+        for step in 0..5 {
+            let gate = dir.join((250 + kind * 10 + step).to_string());
+            wait_for_gate(&gate.with_extension("start")).await;
+            let version = match step {
+                0 if kind != 2 => i64::MAX - 1,
+                0 | 1 => i64::MAX,
+                2 | 3 => i64::MIN,
+                _ => i64::MIN + 1,
+            };
+            let blob = DataBlob::proto3([20 + step as u8]);
+            std::fs::write(gate.with_extension("ready"), []).unwrap();
+            let result = match kind {
+                0 => {
+                    namespaces
+                        .update_namespace(&UpdateNamespaceRequest {
+                            id: id.into(),
+                            name: "boundary".into(),
+                            namespace: blob,
+                            notification_version: version,
+                            is_global: false,
+                        })
+                        .await
+                }
+                1 => clusters
+                    .save_cluster_metadata(&SaveClusterMetadataRequest {
+                        cluster_name: "boundary".into(),
+                        cluster_metadata: blob,
+                        version,
+                    })
+                    .await
+                    .map(|saved| assert!(saved)),
+                _ => {
+                    endpoints
+                        .create_or_update_nexus_endpoint(
+                            version,
+                            &NexusEndpoint {
+                                id: id.into(),
+                                version: if step == 0 { version - 1 } else { version },
+                                data: blob,
+                            },
+                        )
+                        .await
+                }
+            };
+            let outcome = match result {
+                Ok(()) => "ok",
+                Err(PersistenceError::Unavailable(_)) => "stale",
+                Err(e) => panic!("unexpected metadata error: {e}"),
+            };
+            std::fs::write(gate.with_extension(outcome), []).unwrap();
+            std::fs::write(gate.with_extension("done"), []).unwrap();
+        }
     }
 }

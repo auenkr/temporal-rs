@@ -2,7 +2,6 @@ use std::{
     collections::BTreeMap,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -30,9 +29,6 @@ use temporal_proto::temporal::{
 };
 use temporal_searchattribute::{TypeMap, Value, VisibilityStore};
 use tokio::task::JoinSet;
-
-/// Go gives a shadow read the deadline of the request, which is not known here.
-const SHADOW_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Call<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -129,13 +125,22 @@ impl DualManager {
         let (manager, shadow) = self.read_from(namespace);
         if self.shadow_read.get() {
             let (shadow, request) = (shadow.clone(), request.clone());
+            // Go derives this context from the manager: it has the deadline of the request, if any,
+            // but the end of the request does not cancel it.
+            let deadline = scope::deadline();
             let read = async move {
+                let call = call(&*shadow, &request);
                 // The result does not matter.
-                let _ = tokio::time::timeout(SHADOW_READ_TIMEOUT, call(&*shadow, &request)).await;
+                match deadline {
+                    Some(deadline) => drop(tokio::time::timeout_at(deadline, call).await),
+                    None => drop(call.await),
+                }
             };
             let mut reads = self.shadow_reads();
             while reads.try_join_next().is_some() {}
-            reads.spawn(scope::scope(scope::current(), read));
+            reads.spawn(scope::with_deadline(deadline, || {
+                scope::scope(scope::current(), read)
+            }));
         }
         call(&**manager, request).await
     }
@@ -258,6 +263,10 @@ impl VisibilityManager for DualManager {
             m.count_chasm_executions(r)
         })
         .await
+    }
+
+    fn stores(&self) -> Option<[Arc<dyn VisibilityManager>; 2]> {
+        Some([self.primary.clone(), self.secondary.clone()])
     }
 
     async fn add_search_attributes(&self, search_attributes: &TypeMap) -> Result<()> {

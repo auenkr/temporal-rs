@@ -1,4 +1,4 @@
-//! Matching RPCs. Methods without a port return the generated UNIMPLEMENTED status.
+//! Matching service RPC handlers.
 
 mod telemetry;
 
@@ -290,11 +290,20 @@ impl MatchingService for Handler {
             .request
             .and_then(|r| r.response)
             .ok_or_else(|| Status::invalid_argument("missing Nexus response"))?;
-        self.engine.respond_nexus(
-            &r.namespace_id,
-            &r.task_id,
-            dispatch_nexus_task_response::Outcome::Response(response),
-        )?;
+        self.engine
+            .respond_nexus(
+                &r.namespace_id,
+                &r.task_id,
+                dispatch_nexus_task_response::Outcome::Response(response),
+            )
+            .inspect_err(|_| {
+                self.missed_response(
+                    &r.namespace_id,
+                    r.task_queue.as_ref(),
+                    TaskQueueType::Nexus,
+                    "RespondNexusTaskCompleted",
+                );
+            })?;
         Ok(Response::new(Default::default()))
     }
 
@@ -320,7 +329,15 @@ impl MatchingService for Handler {
             .or_else(|| failure.failure.map(Outcome::Failure))
             .ok_or_else(|| Status::invalid_argument("missing Nexus error or failure"))?;
         self.engine
-            .respond_nexus(&r.namespace_id, &r.task_id, outcome)?;
+            .respond_nexus(&r.namespace_id, &r.task_id, outcome)
+            .inspect_err(|_| {
+                self.missed_response(
+                    &r.namespace_id,
+                    r.task_queue.as_ref(),
+                    TaskQueueType::Nexus,
+                    "RespondNexusTaskFailed",
+                );
+            })?;
         Ok(Response::new(Default::default()))
     }
     async fn query_workflow(
@@ -368,7 +385,15 @@ impl MatchingService for Handler {
         self.engine
             .queries
             .deliver(&r.namespace_id, &r.task_id, result)
-            .map_err(|_| Error::not_found("query task not found, or already expired"))?;
+            .map_err(|_| {
+                self.missed_response(
+                    &r.namespace_id,
+                    r.task_queue.as_ref(),
+                    TaskQueueType::Workflow,
+                    "RespondQueryTaskCompleted",
+                );
+                Error::not_found("query task not found, or already expired")
+            })?;
         Ok(Response::new(Default::default()))
     }
     async fn add_workflow_task(
