@@ -15,6 +15,9 @@ use temporal_workflow::{Completion, Heartbeat, HistoryPages, Responder, Run, Wor
 #[derive(Default)]
 struct Trace {
     permanent: bool,
+    lost: bool,
+    committed: Vec<String>,
+    acknowledged: usize,
     lines: Vec<String>,
     reads: usize,
     deletes: usize,
@@ -41,6 +44,9 @@ impl HistoryService for Queue {
         let r = req.into_inner();
         let k = r.dlq_key.unwrap();
         let mut q = self.trace();
+        if q.lost && q.reads == 2 {
+            assert_eq!(q.deletes, 2);
+        }
         q.lines.push(format!(
             "read {} {} {} size={} token={}",
             k.task_category,
@@ -79,6 +85,11 @@ impl HistoryService for Queue {
         let r = req.into_inner();
         let k = r.dlq_key.unwrap();
         let mut q = self.trace();
+        if q.lost {
+            let (through, acknowledged, writes) = if q.deletes < 2 { (2, 3, 4) } else { (3, 4, 5) };
+            assert_eq!(r.inclusive_max_task_metadata.as_ref().unwrap().message_id, through);
+            assert_eq!((q.acknowledged, q.committed.len()), (acknowledged, writes));
+        }
         q.lines.push(format!(
             "delete {} {} {} through={}",
             k.task_category,
@@ -88,7 +99,14 @@ impl HistoryService for Queue {
         ));
         q.deletes += 1;
         if q.deletes == 1 {
+            if q.lost {
+                q.lines.push("deleted 3 reply lost".into());
+            }
             return Err(Status::unavailable("retry delete"));
+        }
+        if q.lost && q.deletes == 2 {
+            q.lines.push("delete replay 0".into());
+            return Ok(Response::new(DeleteDlqTasksResponse::default()));
         }
         Ok(Response::new(DeleteDlqTasksResponse {
             messages_deleted: 1,
@@ -113,6 +131,15 @@ impl AdminService for Queue {
             ));
         }
         let mut q = self.trace();
+        if q.lost {
+            q.committed.push(row.clone());
+            if q.dials == 1 && q.shards.len() == 1 {
+                assert_eq!(q.deletes, 0);
+                q.lines.push("committed 2/2 replies 1/2".into());
+                return Err(Status::unavailable("lost reply"));
+            }
+            q.acknowledged += 1;
+        }
         q.shards.push(row);
         if q.dials == 1 && q.shards.len() == 2 {
             if q.permanent {
@@ -149,10 +176,34 @@ impl Responder for Offline {
     }
 }
 
-async fn compare(compat: bool, permanent: bool) -> Vec<String> {
+fn registries(q: &Arc<Queue>, key: &Key) -> (&'static str, Arc<Registry>, Registry) {
+    let admin = q.clone();
+    let source: Dial = Arc::new(move |cluster| {
+        assert_eq!(cluster, "from");
+        let mut trace = admin.trace();
+        trace.dials += 1;
+        trace.lines.push(format!("dial {cluster}"));
+        trace.shards.clear();
+        Ok(admin.clone())
+    });
+    let decoy: Dial = Arc::new(|_| panic!("dialed target Admin"));
+    let mut routes = std::collections::BTreeMap::from([("to".into(), decoy)]);
+    let mut default = Registry::new();
+    default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
+    assert!(register_routed(&mut default, key.clone(), "to", q.clone(), &routes).is_err());
+    routes.insert("from".into(), source);
+    assert!(register_routed(&mut default, key.clone(), "from", q.clone(), &routes).is_err());
+    assert_eq!(default.workflow_names().count() + default.activity_names().count(), 0);
+    let (queue, dedicated) = register_routed(&mut default, key.clone(), "to", q.clone(), &routes).unwrap();
+    assert!(register_routed(&mut default, key.clone(), "to", q.clone(), &routes).is_err());
+    (queue, Arc::new(default), dedicated)
+}
+
+async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
     let q = Arc::new(Queue(
         Mutex::new(Trace {
             permanent,
+            lost,
             ..Default::default()
         }),
         if compat {
@@ -161,31 +212,20 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
             caller_type::PREEMPTABLE
         },
     ));
-    let admin = q.clone();
-    let dlq = Arc::new(Dlq {
-        history: q.clone(),
-        admin: Arc::new(move |cluster| {
-            let mut trace = admin.trace();
-            trace.dials += 1;
-            trace.lines.push(format!("dial {cluster}"));
-            trace.shards.clear();
-            Ok(admin.clone())
-        }),
-    });
-    let mut default = Registry::new();
-    default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
-    let (queue, dedicated) = register_scoped(&mut default, dlq.clone(), key()).unwrap();
-    assert!(register_scoped(&mut default, dlq, key()).is_err());
+    let mut scope_key = key();
+    if lost { scope_key.task_category_id = 3; }
+    let (queue, default, dedicated) = registries(&q, &scope_key);
     assert_eq!(
         default.workflow_names().collect::<Vec<_>>(),
         [WORKFLOW_TYPE]
     );
     assert_eq!(dedicated.workflow_names().count(), 0);
-    for registry in [&default, &dedicated] {
+    for registry in [default.as_ref(), &dedicated] {
         assert_eq!(registry.activity_names().count(), 3);
         for name in ACTIVITY_NAMES {
             for field in 0..3 {
                 let mut params = merge_params();
+                params.key = scope_key.clone();
                 match field {
                     0 => params.key.source_cluster.push('x'),
                     1 => params.key.target_cluster.push('x'),
@@ -203,12 +243,11 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
         }
     }
     assert!(q.0.lock().unwrap().lines.is_empty());
-    let default = Arc::new(default);
     let handlers = if compat { default.as_ref() } else { &dedicated };
     let params = WorkflowParams {
         workflow_type: TYPE_MERGE.into(),
         merge_params: MergeParams {
-            key: key(),
+            key: scope_key.clone(),
             max_message_id: 3,
             batch_size: 3,
         },
@@ -261,7 +300,7 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
             previous_started_event_id: previous,
             started_event_id,
             history: Some(h::History {
-                events: std::mem::take(&mut events),
+                events: if lost { events.clone() } else { std::mem::take(&mut events) },
             }),
             ..Default::default()
         };
@@ -276,6 +315,9 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
             response,
             pages: Box::new(Offline),
         };
+        if lost {
+            run = Run::new(registries(&q, &scope_key).1, Default::default());
+        }
         let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
             panic!("no workflow response")
         };
@@ -330,6 +372,11 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
         }
         .into();
         let result = loop {
+            let fresh;
+            let handlers = if lost {
+                fresh = registries(&q, &scope_key);
+                if compat { fresh.1.as_ref() } else { &fresh.2 }
+            } else { handlers };
             match handlers
                 .dispatch_for_test(ctx.clone(), a.input.clone())
                 .await
@@ -397,6 +444,15 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
         });
     }
     let mut lines = q.0.lock().unwrap().lines.clone();
+    if lost {
+        let mut writes = q.0.lock().unwrap().committed.clone();
+        writes.sort();
+        assert_eq!(writes.len(), 5);
+        assert_eq!(writes[0], writes[1]);
+        assert_eq!(writes[2], writes[3]);
+        lines.extend(writes);
+        return lines;
+    }
     for json in [r#""AP+A""#, "null", "[0,255,128]"] {
         let mut token = value::json(&0);
         token.data = json.as_bytes().to_vec().into();
@@ -416,9 +472,9 @@ async fn compare(compat: bool, permanent: bool) -> Vec<String> {
 #[tokio::test]
 async fn isolated_dlq_activities() {
     let mut lines = Vec::new();
-    for permanent in [false, true] {
-        let dedicated = compare(false, permanent).await;
-        assert_eq!(dedicated, compare(true, permanent).await);
+    for (permanent, lost) in [(false, false), (true, false), (false, true)] {
+        let dedicated = compare(false, permanent, lost).await;
+        assert_eq!(dedicated, compare(true, permanent, lost).await);
         lines.extend(dedicated);
     }
     if let Some(dir) = std::env::var_os("QUEUE_RESULTS") {

@@ -126,6 +126,34 @@ pub struct Dlq {
     pub admin: Dial,
 }
 
+/// Bind one queue to the History service of its holder and the Admin
+/// dialer of its source. The owner supplies trusted cluster bindings.
+/// Only the selected dialer is retained and it runs once per enqueue
+/// attempt, so a transient dial failure can be retried by the activity.
+pub fn register_routed(
+    default: &mut Registry,
+    key: Key,
+    local_cluster: &str,
+    history: Arc<dyn HistoryService>,
+    admins: &std::collections::BTreeMap<String, Dial>,
+) -> Result<(&'static str, Registry), &'static str> {
+    if key.target_cluster != local_cluster {
+        return Err("DLQ target must match the local History cluster");
+    }
+    let source = key.source_cluster.clone();
+    let dial = admins
+        .get(&source)
+        .ok_or("no Admin route for DLQ source")?
+        .clone();
+    let admin: Dial = Arc::new(move |cluster| {
+        if cluster != source {
+            return Err(ServiceError::not_found("Admin outside DLQ scope"));
+        }
+        dial(cluster)
+    });
+    register_scoped(default, Arc::new(Dlq { history, admin }), key)
+}
+
 /// For the default queue of the system worker.
 pub fn register_workflow(registry: &mut Registry) {
     registry.workflow(WORKFLOW_TYPE, run);
