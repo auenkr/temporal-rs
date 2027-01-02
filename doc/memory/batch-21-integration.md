@@ -9,7 +9,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
 | Child retry delivery and bounded child cron, `t3/history-child-cron-clocks`, production Rust and evals, needs batch 20, contains 421122b95 (run [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849)) | d9193c88f45135c6392d610425cc91572d70ec2e | 8273f783f3b0669c42bbb6a8d619e322d6a5194a | 3f72d67e9 | [53287012421](https://github.com/auenkr/temporal-rs/actions/runs/53287012421) |
-| DLQ workflow driver handoff, `t3/worker-dlq-driver-handoff`, tests and evals only, needs batch 20 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 57f6be3cdf9380bd721f279490ce7aa015eea8bf | 57f6be3cd | [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022) |
+| DLQ workflow driver handoff and server-backed replacement, `t3/worker-dlq-server`, tests and evals only, needs batch 20, contains 57f6be3cd (run [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022)) | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | a10e3e007722c833e0e813bf570d02cb974cf87a | af22eb3e0 | [53289318594](https://github.com/auenkr/temporal-rs/actions/runs/53289318594) |
 | Nexus lost responses and concurrent callbacks, `t3/nexus-concurrent-callbacks`, evals only, needs batch 20, contains 1b8e30deb (run [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) at 6cf0c2dfc) | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 10225779cac645ee8ae6ce87d90b66c8b4da328c | 452324168 | [53287413732](https://github.com/auenkr/temporal-rs/actions/runs/53287413732) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
 | Parent-close controller loss, `t3/worker-parent-recovery`, evals only, needs batch 20 | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 680f10177e2d03002cfbf7a48745fa9cdbd6fdf7 | 083727029 | [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) |
@@ -22,8 +22,10 @@ after the tested commit. Batch 20 has not touched these files since the base, so
 merges into the frozen commit without conflicts.
 
 The DLQ base is the DLQ tip in batch 20. That source changes Rust test modules,
-evals, one workflow and a note, no production code. It also merges into the frozen
-commit without conflicts, and the workflow keeps its manual trigger only.
+evals, one workflow and two notes, no production code. Apply one delta from the base,
+which includes the earlier driver handoff tip. Only a note changed after the tested
+commit. It also merges into the frozen commit without conflicts, and the workflow
+keeps its manual trigger only.
 
 The Nexus base is the Nexus tip in batch 20. That source changes evals, one
 workflow and a note, and only the note changed after the tested commit. It merges
@@ -97,10 +99,35 @@ batch 20 and eight driver handoffs: PostgreSQL and MySQL, both alternating order
 (`gr` and `rg`), each with a merge and a purge. Read from the artifact:
 
 - `gr-` and `rg-` traces for both databases, 23 lines each, all four equal
-- 92 process records in `workers.log`: 40 from batch 20's comparison, and ten for
-  each merge and three for each purge here
+- 144 process records in `workers.log`: 40 from batch 20's comparison, 52 from these
+  driver handoffs and 52 from the server cases below. That is ten for each merge and
+  three for each purge
 - a final replay by the other language for each case, which makes no SQL call
 - an empty `format.patch`
+
+The same run must pass `TestDLQServer`, which does not replace the driver handoffs.
+Eight subtests: PostgreSQL and MySQL, `gr` and `rg`, each with a merge and a purge.
+Read from the artifact:
+
+- Eight `evals-dlq-*.pb` histories and eight `verified identities` lines in
+  `server.log`. Workflow tasks alternate between `dlq-go` and `dlq-rust`: seven per
+  merge and two per purge. Activity attempts are `[1 3 3 1 1 1]` per merge and `[3]`
+  per purge. The fixture rejects failed or timed out workflow tasks and timed out
+  activities
+- 24 `server activity=` lines, four per merge and two per purge. The interval the
+  server scheduled must be within 5 ms of 100 then 120 ms for re-enqueue, and 100
+  then 200 ms for delete. The source run was at most 0.013 ms off. That no attempt
+  starts more than 1 ms early is checked but not logged
+- Progress of each merge goes from 0 to `last=2 count=3` at step 3 and `last=3 count=4`
+  at the end. Each purge ends with `last=2 count=0`
+- `sgr-` and `srg-` effects for both databases, 23 lines each, equal to the four
+  driver traces. Each merge has ten writes: messages 0, 1 and 2 three times, 3 once
+- Preservation: message 4 is the only one left after a merge and message 3 after a
+  purge. The `verify` step fails otherwise and prints nothing for it. It also fails if
+  a purge wrote anything or a process ID repeats within a case
+
+`server_task` is a new ignored Rust test. It is a child process of this comparison and
+cannot run alone. Count it in the ignored test list as covered here.
 
 `history-raw-terminal` with the unequal readiness selection that batch 20 uses, ending
 in `n64wavedlshapeworkp-2to4`, for Rust across Rust
@@ -233,6 +260,21 @@ the process exits and the other language continues from a journal.
 - One supervisor and orderly exits are assumed. The write at the destination and
   the journal entry are separate transactions. A crash between them, two owners at
   once and exactly-once delivery are not covered.
+
+## What the server-backed DLQ replacement shows
+
+Here a pinned Go `temporaltest` server owns history, retry timers and Matching. The
+workflow side alternates between Go and Rust on each workflow task, and the activity
+side alternates on each attempt.
+
+- Rust takes part through a relay in the test. The supervisor polls, passes the task
+  to a fresh Rust process and sends the completion back. It clears the eager activity
+  preference, because the relay has no activity slot. Rust polling, paging, sticky
+  caches and worker shutdown are not exercised.
+- Lost replies are injected after the SQL commit and reported to the server as
+  failures. No worker crashes and no activity times out.
+- The server is Go with SQLite and is never replaced. The destinations are synthetic
+  tables, not a real DLQ. Concurrent owners and partitions are not covered.
 
 ## Deferred
 
