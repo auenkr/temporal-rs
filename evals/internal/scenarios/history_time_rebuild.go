@@ -366,10 +366,15 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 			}
 			slices.Sort(tasks)
 			wantUser := wid == "pendingTimer" || wid == "clockOverdue" || wid == "clockOffset" || key == "clockRetryElapsed-next"
-			wantBackoff := key == "clockRetryPending-next"
+			// Full refresh and timeout restart both regenerate start tasks.
+			// Both rows must point at the same run and physical deadline.
+			wantBackoff := 0
+			if key == "clockRetryPending-next" {
+				wantBackoff = 2
+			}
 			wantForward := wid == "pendingForward"
 			if (wantUser && user != 1) || (!wantUser && user != 0) ||
-				(wantBackoff && backoff != 1) || (!wantBackoff && backoff != 0) ||
+				backoff != wantBackoff ||
 				(wantForward && forward != 1) || (!wantForward && forward != 0) {
 				return fmt.Errorf("unexpected timers %s %v", wid, tasks)
 			}
