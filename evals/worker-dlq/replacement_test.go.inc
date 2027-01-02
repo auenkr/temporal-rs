@@ -29,6 +29,7 @@ import (
 )
 
 type replacement struct {
+	history HistoryClient
 	onDelivery func(context.Context)
 	Mode, Op   string
 	Attempt    int
@@ -58,6 +59,13 @@ func (r *replacement) GetDLQTasks(ctx context.Context, req *history.GetDLQTasksR
 	if r.onDelivery != nil {
 		r.onDelivery(ctx)
 	}
+	if r.history != nil {
+		page, err := r.history.GetDLQTasks(ctx, req)
+		if err == nil {
+			r.rpc("read", fmt.Sprint(len(page.DlqTasks)))
+		}
+		return page, err
+	}
 	k := req.DlqKey
 	ids := r.rpc("read", fmt.Sprint(k.TaskCategory), k.SourceCluster, k.TargetCluster, fmt.Sprint(req.PageSize), fmt.Sprintf("%x", req.NextPageToken))
 	page := &history.GetDLQTasksResponse{}
@@ -76,6 +84,13 @@ func (r *replacement) GetDLQTasks(ctx context.Context, req *history.GetDLQTasksR
 func (r *replacement) DeleteDLQTasks(ctx context.Context, req *history.DeleteDLQTasksRequest, _ ...grpc.CallOption) (*history.DeleteDLQTasksResponse, error) {
 	if r.onDelivery != nil {
 		r.onDelivery(ctx)
+	}
+	if r.history != nil {
+		result, err := r.history.DeleteDLQTasks(ctx, req)
+		if err == nil && r.rpc("delete", fmt.Sprint(result.MessagesDeleted)) == "lost" {
+			return nil, serviceerror.NewUnavailable("lost delete reply")
+		}
+		return result, err
 	}
 	k := req.DlqKey
 	reply := r.rpc("delete", fmt.Sprint(k.TaskCategory), k.SourceCluster, k.TargetCluster, fmt.Sprint(req.InclusiveMaxTaskMetadata.MessageId))

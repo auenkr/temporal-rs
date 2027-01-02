@@ -3,6 +3,7 @@ package dlq
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -14,8 +15,11 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+	hs "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/sdk"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // This executable owns only workflow tasks. The supervisor starts the
@@ -82,7 +86,13 @@ func TestDLQServerActivity(t *testing.T) {
 	// Hold the single execution slot until Stop prevents another poll. The
 	// SDK drains both the destination calls and its normal result submission.
 	started := make(chan struct{})
-	r := &replacement{Mode: os.Getenv("DLQ_MODE")}
+	endpoint, err := netip.ParseAddrPort(os.Getenv("DLQ_HISTORY_ADDR"))
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", endpoint.Addr().String())
+	conn, err := grpc.NewClient("passthrough:///"+endpoint.String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	r := &replacement{Mode: os.Getenv("DLQ_MODE"), history: hs.NewHistoryServiceClient(conn)}
 	r.onDelivery = func(delivery context.Context) {
 		info := activity.GetInfo(delivery)
 		if info.WorkflowExecution.ID != id || info.WorkflowExecution.RunID != run || info.ActivityID != a.ActivityId || info.ActivityType.Name != a.ActivityType.Name || info.Attempt != a.Attempt {

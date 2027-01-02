@@ -3,11 +3,13 @@ use super::*;
 use prost::Message;
 use std::{env, fs, path::PathBuf, process::Command, time::Instant};
 use temporal_proto::temporal::server::api::common::v1::HistoryDlqKey;
+use temporal_proto::temporal::server::api::historyservice::v1::history_service_client::HistoryServiceClient;
+use temporal_rpc::client::{Connection, Options, Target};
 
 fn env_var(name: &str) -> String {
     env::var(name).unwrap()
 }
-struct Destination(CancellationToken);
+struct Destination(CancellationToken, Option<Connection>);
 fn rpc(op: &str, args: Vec<String>) -> String {
     let reply = Command::new("python3")
         .arg(env_var("DLQ_DEST"))
@@ -44,6 +46,11 @@ impl HistoryService for Destination {
         req: Request<GetDlqTasksRequest>,
     ) -> Result<Response<HistoryPage>, Status> {
         self.0.cancel();
+        if let Some(conn) = &self.1 {
+            let page = HistoryServiceClient::new(conn.clone()).get_dlq_tasks(req).await?;
+            rpc("read", vec![page.get_ref().dlq_tasks.len().to_string()]);
+            return Ok(page);
+        }
         let r = req.into_inner();
         let mut args = history_args(r.dlq_key.unwrap(), i64::from(r.page_size));
         args.push(hex(&r.next_page_token));
@@ -77,6 +84,13 @@ impl HistoryService for Destination {
         req: Request<DeleteDlqTasksRequest>,
     ) -> Result<Response<DeleteDlqTasksResponse>, Status> {
         self.0.cancel();
+        if let Some(conn) = &self.1 {
+            let result = HistoryServiceClient::new(conn.clone()).delete_dlq_tasks(req).await?;
+            if rpc("delete", vec![result.get_ref().messages_deleted.to_string()]) == "lost" {
+                return Err(Status::unavailable("lost delete reply"));
+            }
+            return Ok(result);
+        }
         let r = req.into_inner();
         let reply = rpc(
             "delete",
@@ -118,9 +132,13 @@ impl AdminService for Source {
         Ok(Response::new(AddTasksResponse::default()))
     }
 }
-fn dedicated(stop: CancellationToken) -> Registry {
+fn dedicated(stop: CancellationToken, history: Option<Connection>) -> Registry {
     let mut k = key();
     k.task_category_id = 3;
+    if history.is_some() {
+        k.source_cluster = format!("from-{}-{}", env_var("DLQ_OWNER"), env_var("DLQ_MODE"));
+    }
+    let cluster = k.source_cluster.clone();
     let admin_stop = stop.clone();
     let source: Dial =
         Arc::new(move |cluster| Ok(Arc::new(Source(cluster.into(), admin_stop.clone()))));
@@ -128,8 +146,8 @@ fn dedicated(stop: CancellationToken) -> Registry {
         &mut Registry::new(),
         k,
         "to",
-        Arc::new(Destination(stop)),
-        &std::collections::BTreeMap::from([("from".into(), source)]),
+        Arc::new(Destination(stop, history)),
+        &std::collections::BTreeMap::from([(cluster, source)]),
     )
     .unwrap();
     assert_eq!(queue, DLQ_ACTIVITY_TASK_QUEUE);
@@ -143,7 +161,7 @@ async fn sql_child() {
     let mut ctx = context();
     ctx.info.activity_type = env_var("DLQ_ACTIVITY");
     ctx.info.attempt = env_var("DLQ_ATTEMPT").parse().unwrap();
-    let reg = dedicated(CancellationToken::new());
+    let reg = dedicated(CancellationToken::new(), None);
     let bytes = STANDARD.decode(env_var("DLQ_INPUT")).unwrap();
     let input = Payloads::decode(&bytes[..]).unwrap();
     let reply = match reg.dispatch_for_test(ctx, Some(input)).await.unwrap() {
@@ -322,7 +340,6 @@ async fn server_poll() {
         enums::v1::WorkflowExecutionStatus,
         workflowservice::v1::{DescribeWorkflowExecutionRequest, QueryWorkflowRequest},
     };
-    use temporal_rpc::client::{Connection, Options, Target};
     use temporal_workflow::worker::{self, Frontend, WorkerConfig, WorkflowCache};
     use tokio::time::{Duration as WallTime, sleep, timeout};
 
@@ -383,7 +400,11 @@ async fn server_poll() {
         // The first destination call stops polling while the only slot is
         // held. Allow remaining shards and the normal response RPC to drain.
         let stop = CancellationToken::new();
-        let reg = dedicated(stop.clone());
+        let history = env_var("DLQ_HISTORY_ADDR").parse::<std::net::SocketAddrV4>().unwrap();
+        assert_eq!(*history.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(history.port(), 0);
+        let conn = Connection::new(Target::Host(history.to_string()), Options::default()).unwrap();
+        let reg = dedicated(stop.clone(), Some(conn));
         let mut config = WorkerConfig::new(&ns, DLQ_ACTIVITY_TASK_QUEUE, "dlq-activity-r");
         config.workflow_pollers = 0;
         config.activity_pollers = 1;
