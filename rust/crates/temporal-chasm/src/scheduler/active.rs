@@ -1010,7 +1010,10 @@ pub(super) mod tests {
                     assert!(requests(&ctx.as_context(), root).is_err());
                     let recorded = handle_completion(ctx, root, completion);
                     let inv = ctx.component(root, INVOKER)?.unwrap();
-                    Ok((recorded, ctx.data(inv)?.buffered_starts[0].completed.is_some()))
+                    Ok((
+                        recorded,
+                        ctx.data(inv)?.buffered_starts[0].completed.is_some(),
+                    ))
                 })
                 .unwrap();
             match stage {
