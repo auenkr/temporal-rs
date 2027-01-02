@@ -28,7 +28,14 @@ import (
 )
 
 func CallbackHandoff(original string) Scenario {
-	return callbackScenario("callback_handoff", original, false)
+	return Scenario{Name: "callback_handoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+		for _, name := range []string{"callback_handoff", "callback_idle"} {
+			if err := callbackScenario(name, original, false).Run(ctx, env); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		return nil
+	}}
 }
 
 func CallbackTimer(original string) Scenario {
@@ -171,6 +178,23 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		}
 		close(ready)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
+		idle := name == "callback_idle"
+		before, after := int64(3), int64(4)
+		if idle {
+			// Finish the first task without commands before handing the idle run
+			// to the signal writer. No SDK poller owns this queue yet.
+			task, err := env.pollWorkflow(ctx, queue)
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), execution) {
+				return fmt.Errorf("initial callback task %v: %v", task.GetWorkflowExecution(), err)
+			}
+			_, err = env.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: "transfer-eval",
+			})
+			if err != nil {
+				return err
+			}
+			before, after = 5, 7
+		}
 		open, err := inspectNodes(ctx, id, run, len(callbacks))
 		if err != nil {
 			return err
@@ -196,7 +220,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 				}
 				return nil
 			}
-			if err := read(3); err != nil {
+			if err := read(before); err != nil {
 				return err
 			}
 			req := &historyservice.SignalWorkflowExecutionRequest{NamespaceId: id, SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
@@ -209,11 +233,11 @@ func callbackScenario(name, original string, retry bool) Scenario {
 					return fmt.Errorf("callback signal %s pass %d: %v %v", original, pass, r, err)
 				}
 				first = r
-				if err := read(4); err != nil {
+				if err := read(after); err != nil {
 					return err
 				}
 			}
-			fmt.Printf("callback signal on %s next=4 after duplicate request\n", original)
+			fmt.Printf("callback signal on %s next=%d after duplicate request\n", original, after)
 			return nil
 		}
 		if err := checkOpen(); err != nil {
@@ -223,10 +247,10 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		if err != nil {
 			return err
 		}
-		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != 3 || guarded.next != 4 || open.nodeBytes != guarded.nodeBytes || attempts.Load() != 0 || successes.Load() != 0 {
+		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != before || guarded.next != after || open.nodeBytes != guarded.nodeBytes || attempts.Load() != 0 || successes.Load() != 0 {
 			return fmt.Errorf("callback handoff failed ownership or persisted state check for %s", start.RunId)
 		}
-		if !retry {
+		if !retry && !idle {
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 				return err
 			}
@@ -322,10 +346,10 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		if err != nil {
 			return err
 		}
-		if closed.next != 7 || closed.nodeBytes == guarded.nodeBytes || closed.epoch <= guarded.epoch {
+		if closed.next != after+3 || closed.nodeBytes == guarded.nodeBytes || closed.epoch <= guarded.epoch {
 			return fmt.Errorf("missing persisted callback transition for %s", start.RunId)
 		}
-		if err := rereadSignal(ctx, env.Namespace, id, run, original, closed, want, signalID); err != nil {
+		if err := rereadSignal(ctx, env.Namespace, id, run, original, closed, want, signalID, idle); err != nil {
 			return err
 		}
 		if retry {

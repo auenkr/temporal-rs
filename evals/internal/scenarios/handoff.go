@@ -410,10 +410,10 @@ func pollRun(ctx context.Context, ns string, run client.WorkflowRun, row storedR
 }
 
 func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want string) error {
-	return rereadSignal(ctx, namespace, ns, run, impl, row, want, "")
+	return rereadSignal(ctx, namespace, ns, run, impl, row, want, "", false)
 }
 
-func rereadSignal(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want, signalID string) error {
+func rereadSignal(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want, signalID string, idle bool) error {
 	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
@@ -496,8 +496,13 @@ func rereadSignal(ctx context.Context, namespace, ns string, run client.Workflow
 		}
 	}
 	wantTypes := []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED}
+	signalIndex := 2
+	if idle {
+		wantTypes = slices.Insert(wantTypes, 2, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED)
+		signalIndex = 4
+	}
 	if signalID != "" {
-		wantTypes = slices.Insert(wantTypes, 2, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+		wantTypes = slices.Insert(wantTypes, signalIndex, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
 	}
 	if len(events) != len(wantTypes) {
 		return fmt.Errorf("reread got %d events", len(events))
@@ -509,7 +514,7 @@ func rereadSignal(ctx context.Context, namespace, ns string, run client.Workflow
 	}
 	var got string
 	if signalID != "" {
-		signal := events[2].GetWorkflowExecutionSignaledEventAttributes()
+		signal := events[signalIndex].GetWorkflowExecutionSignaledEventAttributes()
 		if signal.GetRequestId() != signalID || signal.GetSignalName() != finishSignal || converter.GetDefaultDataConverter().FromPayloads(signal.GetInput(), &got) != nil || got != want {
 			return fmt.Errorf("incorrect persisted callback signal %v", signal)
 		}
