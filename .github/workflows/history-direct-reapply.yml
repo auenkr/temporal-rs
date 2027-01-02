@@ -40,7 +40,7 @@ on:
       nexus_rejections:
         type: choice
         description: Compare Nexus command failures, optionally with worker delivery
-        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss, delivery-recreate]
+        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss, delivery-recreate, delivery-backoff]
         default: 'false'
       child_pre:
         type: boolean
@@ -115,6 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        nexus_peers: ${{ fromJSON(inputs.nexus_rejections == 'delivery-backoff' && '["go","frontend","matching","both"]' || '[""]') }}
         fallback: ${{ fromJSON(inputs.nexus_rejections == 'delivery-recreate' && '["default","strict"]' || '[""]') }}
         child_version: ${{ fromJSON(inputs.child_swap && inputs.child_versions && (inputs.child_auto && '["auto","targeted"]' || '["targeted"]') || '[""]') }}
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
@@ -153,6 +154,7 @@ jobs:
       REAPPLY_NEXUS_CROSS: ${{ inputs.nexus_rejections == 'delivery-cross' || inputs.nexus_rejections == 'delivery-policy' || inputs.nexus_rejections == 'delivery-loss' || matrix.fallback != '' }}
       REAPPLY_NEXUS_POLICY: ${{ inputs.nexus_rejections == 'delivery-policy' || inputs.nexus_rejections == 'delivery-loss' || matrix.fallback != '' }}
       REAPPLY_NEXUS_RECREATE: ${{ matrix.fallback }}
+      REAPPLY_NEXUS_PEERS: ${{ matrix.nexus_peers }}
       REAPPLY_NEXUS_LOSS: ${{ inputs.nexus_rejections == 'delivery-loss' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
@@ -188,7 +190,7 @@ jobs:
           mkdir -p bin results
           go -C evals build -o ../bin/evals ./cmd/evals
           if [[ "$REAPPLY_NEXUS_REJECTIONS" == true ]]; then
-            test -z "$(gofmt -d evals/cmd/evals/history_reapply_nexus.go | tee /dev/stderr)"
+            test -z "$(gofmt -d evals/cmd/evals/history_reapply_nexus*.go | tee /dev/stderr)"
           fi
           flags=()
           if [[ "$REAPPLY_NEXUS_POLICY" == true ]]; then
@@ -256,6 +258,9 @@ jobs:
           if [[ "$REAPPLY_NEXUS_RECREATE" == strict ]]; then
             printf '\nnexusoperation.enableEndpointNameFallback:\n  - value: false\n    constraints:\n      namespace: restore-nexus-strict\n' >> "$DYNAMIC_CONFIG"
           fi
+          if [[ -n "$REAPPLY_NEXUS_PEERS" ]]; then
+            printf '\ncomponent.nexusoperations.retryPolicy.initialInterval:\n  - value: 12s\n' >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$REAPPLY_UPDATE_CALLBACKS" == true ]]; then
             printf '\nhistory.enableUpdateCallbacks:\n  - value: true\nhistory.enableUpdateCallbackRequestIDMirroring:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           fi
@@ -266,7 +271,12 @@ jobs:
             printf '\nhistory.enableResetWorkflowRequestIdDeduplication:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
-          if [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
+          if [[ -n "$REAPPLY_NEXUS_PEERS" ]]; then
+            grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
+            for target in GO_SERVER RUST_SERVER; do
+              grep -Fx "Nexus backoff verified peers=$REAPPLY_NEXUS_PEERS target=$target" "$RESULTS/reapply.trace"
+            done
+          elif [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then
             grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
             if [[ "$REAPPLY_NEXUS_CROSS" == true ]]; then
               test "$(grep -c '^Nexus missing endpoint rejected ' "$RESULTS/reapply.trace")" = 2
@@ -444,7 +454,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-direct-reapply-${{ matrix.history }}${{ matrix.reset_id && format('-{0}', matrix.reset_id) || '' }}${{ matrix.fallback && format('-{0}', matrix.fallback) || '' }}
+          name: history-direct-reapply-${{ matrix.history }}${{ matrix.reset_id && format('-{0}', matrix.reset_id) || '' }}${{ matrix.fallback && format('-{0}', matrix.fallback) || '' }}${{ matrix.nexus_peers && format('-{0}', matrix.nexus_peers) || '' }}
           path: |
             results/reapply.trace
             results/reapply-target.json
@@ -454,4 +464,5 @@ jobs:
             results/child-net/*
             results/namespace-logs/active-reset-sdk-GO_SERVER.log
             results/namespace-logs/active-policy-RUST_SERVER.log
+            results/namespace-logs/active-nexus-*.log
           retention-days: 7
