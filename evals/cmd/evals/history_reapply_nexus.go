@@ -646,7 +646,8 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
 		finish := func() error { return post(name, "canceled", http.StatusOK) }
-		return nexusCancelCommands(ctx, test.phase, target, scheduled, read, sendCancel, ack, finish, empty, replace)
+		system := func() error { return nexusSystemCancel(ctx, db, sourceID, run.RunId) }
+		return nexusCancelCommands(ctx, test.phase, target, scheduled, read, sendCancel, ack, finish, empty, system, replace)
 	}
 	conflict := func() error {
 		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }

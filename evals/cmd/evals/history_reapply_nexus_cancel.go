@@ -6,15 +6,66 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
+	nexus "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/workflowservice/v1/workflowservicenexus"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
+// The History system registry has only a synchronous operation. A workflow
+// worker token does not add an asynchronous target to that registry.
+func nexusSystemCancel(ctx context.Context, db *workerCluster, ns, run string) error {
+	key := uuid.MustParse(run)
+	snapshot := func() (string, error) {
+		return db.sql(ctx, fmt.Sprintf(`SELECT shard_id,db_record_version,next_event_id,encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex')`, key[:]))
+	}
+	before, err := snapshot()
+	if err != nil {
+		return err
+	}
+	var shard int32
+	if _, err := fmt.Sscanf(before, "%d|", &shard); err != nil || shard <= 0 {
+		return fmt.Errorf("missing shard for %s: %v", run, err)
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := hs.NewHistoryServiceClient(conn)
+	service := workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName
+	for _, probe := range []struct{ service, operation, want string }{
+		{"test", "echo", `handler error (NOT_FOUND): service "test" not found`},
+		{service, "echo", `handler error (NOT_FOUND): operation "echo" not found`},
+		{service, "SignalWithStartWorkflowExecution", "handler error (NOT_IMPLEMENTED): not implemented"},
+	} {
+		for range 2 {
+			_, err := client.CancelNexusOperation(ctx, &hs.CancelNexusOperationRequest{
+				NamespaceId: ns, ShardId: shard,
+				Request: &nexus.CancelOperationRequest{Service: probe.service, Operation: probe.operation, OperationToken: "test-token"},
+			})
+			if status.Code(err) != codes.Unknown || status.Convert(err).Message() != probe.want {
+				return fmt.Errorf("system cancel want %s, got %v", probe.want, err)
+			}
+		}
+	}
+	after, err := snapshot()
+	if err != nil || before != after {
+		return fmt.Errorf("system cancellation changed workflow %s: %v", run, err)
+	}
+	fmt.Printf("Nexus system cancel unchanged run=%s calls=6\n", run)
+	return nil
+}
+
 func nexusCancelCommands(ctx context.Context, phase, target string, scheduled *history.NexusOperationScheduledEventAttributes,
-	read func() (*history.History, error), sendCancel, ack, finish, empty func() error, replace func(string, int) error) error {
+	read func() (*history.History, error), sendCancel, ack, finish, empty, system func() error, replace func(string, int) error) error {
 	started, requested, completed, count := 6, 10, 9, 12
 	if phase == "command-before" {
 		started, requested, completed, count = 7, 6, 4, 9
@@ -33,7 +84,13 @@ func nexusCancelCommands(ctx context.Context, phase, target string, scheduled *h
 		return err
 	}
 	checkSwap := func(h *history.History) error {
+		if err := system(); err != nil {
+			return err
+		}
 		if err := replace(target, len(h.Events)+1); err != nil {
+			return err
+		}
+		if err := system(); err != nil {
 			return err
 		}
 		after, err := read()
