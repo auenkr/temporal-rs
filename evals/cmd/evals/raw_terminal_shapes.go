@@ -30,6 +30,12 @@ func terminalProbe(i int) string {
 			return "backoff"
 		case 10, 72:
 			return "buffered"
+		case 11, 73:
+			return "commands"
+		case 12, 74:
+			return "no-beat"
+		case 13, 75:
+			return "timeout"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {

@@ -24,7 +24,7 @@ import (
 
 func cancelWorkKind(kind string) bool {
 	switch kind {
-	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered":
+	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered", "commands", "no-beat", "timeout":
 		return true
 	}
 	return false
@@ -63,11 +63,13 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
 	ids := []string{"complete"}
-	retry := kind == "backoff" || kind == "buffered"
+	buffered := kind == "buffered" || kind == "commands"
+	noBeat := kind == "no-beat" || kind == "timeout"
+	retry := kind == "backoff" || buffered || noBeat
 	if kind == "parallel" || kind == "inflight" || retry {
 		ids = append(ids, "second")
 	}
-	if kind == "buffered" {
+	if buffered {
 		ids = append(ids, "trigger")
 	}
 	if retry {
@@ -81,6 +83,9 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		cmd := activity(id)
 		if id == "retry" {
 			cmd.GetScheduleActivityTaskCommandAttributes().RetryPolicy.InitialInterval = durationpb.New(30 * time.Second)
+			if kind == "timeout" {
+				cmd.GetScheduleActivityTaskCommandAttributes().StartToCloseTimeout = durationpb.New(time.Second)
+			}
 		}
 		queue := proto.Clone(req.TaskQueue).(*taskqueue.TaskQueue)
 		queue.Name += "-" + id
@@ -104,7 +109,7 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			return nil, fmt.Errorf("cancel activity poll %s: %v", id, err)
 		}
 		tokens[id] = poll.TaskToken
-		if id == "running" || id == "retry" {
+		if id == "running" || (id == "retry" && !noBeat) {
 			if _, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
 				Namespace: req.Namespace, Identity: req.Identity, TaskToken: poll.TaskToken, Details: activityBeat(run, 1),
 			}); err != nil {
@@ -112,7 +117,22 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			}
 		}
 	}
-	if retry {
+	if kind == "timeout" {
+		if err := awaitRestoreFor(ctx, 8*time.Second, "start-to-close retry", func(ctx context.Context) error {
+			desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: req.Namespace, Execution: run})
+			if err != nil {
+				return err
+			}
+			for _, a := range desc.PendingActivities {
+				if a.ActivityId == "retry" && a.Attempt == 2 && a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() == api.TIMEOUT_TYPE_START_TO_CLOSE {
+					return nil
+				}
+			}
+			return fmt.Errorf("waiting for retry after timeout")
+		}); err != nil {
+			return nil, err
+		}
+	} else if retry {
 		prior := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{
 			ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "RetryProbe"},
 		}}
@@ -138,8 +158,12 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		}
 	}
 	if active != nil {
+		var work []*command.Command
+		if kind == "commands" {
+			work = []*command.Command{timer("flush", time.Minute), activity("flush")}
+		}
 		if _, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-			Namespace: req.Namespace, Identity: req.Identity, TaskToken: active.TaskToken,
+			Namespace: req.Namespace, Identity: req.Identity, TaskToken: active.TaskToken, Commands: work,
 		}); err != nil {
 			return nil, err
 		}
@@ -184,13 +208,17 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 		n, timers = 1, 1
 	case "parallel":
 		completed = 2
-	case "inflight", "backoff", "buffered":
+	case "inflight", "backoff", "buffered", "commands", "no-beat", "timeout":
 		n, timers, completed = 2, 1, 2
 		if kind != "inflight" {
 			n++
 		}
-		if kind == "buffered" {
+		if kind == "buffered" || kind == "commands" {
 			completed++
+		}
+		if kind == "commands" {
+			n++
+			timers++
 		}
 		if err := checkEarlierWork(probe, want, kind); err != nil {
 			return err
@@ -239,6 +267,7 @@ func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState, kind 
 	var results []string
 	var running, queued, timer, backoff bool
 	var flush int64
+	var flushTimer, flushActivity bool
 	for _, e := range probe.want.Events {
 		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
 			scheduled[e.EventId] = a.ActivityId
@@ -248,12 +277,30 @@ func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState, kind 
 			}
 			switch a.ActivityId {
 			case "retry":
-				backoff = row.GetAttempt() == 2 && row.StartedEventId == 0 && row.StartedTime == nil &&
-					row.RetryLastFailure.GetMessage() == probe.run.RunId && row.LastAttemptCompleteTime != nil &&
-					row.ScheduledTime.AsTime().After(state.ExecutionInfo.CloseTime.AsTime()) && proto.Equal(row.LastHeartbeatDetails, activityBeat(probe.run, 1))
+				if row == nil || row.ScheduledTime == nil || row.RetryExpirationTime == nil {
+					return fmt.Errorf("missing retry deadline")
+				}
+				due := row.ScheduledTime.AsTime()
+				closeTime := state.ExecutionInfo.CloseTime.AsTime()
+				decision := due.Add(-a.RetryPolicy.InitialInterval.AsDuration())
+				beat := proto.Equal(row.LastHeartbeatDetails, activityBeat(probe.run, 1)) && row.LastHeartbeatUpdateTime != nil
+				if kind == "timeout" || kind == "no-beat" {
+					beat = row.LastHeartbeatDetails == nil && row.LastHeartbeatUpdateTime == nil
+				}
+				evidence := row.RetryLastFailure.GetMessage() == probe.run.RunId && row.LastAttemptCompleteTime != nil &&
+					!decision.Before(row.LastAttemptCompleteTime.AsTime())
+				if kind == "timeout" {
+					evidence = row.RetryLastFailure.GetTimeoutFailureInfo().GetTimeoutType() == api.TIMEOUT_TYPE_START_TO_CLOSE &&
+						row.LastAttemptCompleteTime == nil && !decision.Before(e.EventTime.AsTime().Add(a.StartToCloseTimeout.AsDuration()))
+				}
+				backoff = row.Attempt == 2 && row.StartedEventId == 0 && row.StartedTime == nil && beat && evidence &&
+					!decision.After(closeTime) && due.After(closeTime) && !due.After(row.RetryExpirationTime.AsTime())
 				if !backoff {
 					return fmt.Errorf("missing retry backoff: %v", row)
 				}
+				fmt.Printf("LOW retry kind=%s decision=%s close=%s due=%s\n", kind, decision, closeTime, due)
+			case "flush":
+				flushActivity = flush != 0 && e.EventId == flush+2 && a.WorkflowTaskCompletedEventId == flush && row != nil && row.StartedEventId == 0
 			case "running":
 				running = row.GetStartedEventId() == server.TransientEventID && row.StartedTime != nil && row.LastHeartbeatUpdateTime != nil && proto.Equal(row.LastHeartbeatDetails, activityBeat(probe.run, 1))
 			case "queued":
@@ -263,12 +310,19 @@ func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState, kind 
 		if a := e.GetTimerStartedEventAttributes(); a != nil && a.TimerId == "earlier" {
 			timer = state.TimerInfos[a.TimerId].GetStartedEventId() == e.EventId
 		}
+		if a := e.GetTimerStartedEventAttributes(); a != nil && a.TimerId == "flush" {
+			flushTimer = flush != 0 && e.EventId == flush+1 && a.WorkflowTaskCompletedEventId == flush && state.TimerInfos[a.TimerId].GetStartedEventId() == e.EventId
+		}
 		if e.GetWorkflowTaskCompletedEventAttributes() != nil && len(results) == 1 {
 			flush = e.EventId
 		}
 		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
-			if kind == "buffered" && len(results) > 0 && (flush == 0 || e.EventId > flush+2 || len(results) != 1) {
-				return fmt.Errorf("expected both transient starts immediately after task completion")
+			offset := int64(0)
+			if kind == "commands" {
+				offset = 2
+			}
+			if (kind == "buffered" || kind == "commands") && len(results) > 0 && (flush == 0 || e.EventId <= flush+offset || e.EventId > flush+offset+2 || len(results) != 1) {
+				return fmt.Errorf("expected both transient starts immediately after task commands")
 			}
 			started[e.EventId] = a.ScheduledEventId
 		}
@@ -280,7 +334,10 @@ func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState, kind 
 		}
 	}
 	order := "second,complete"
-	if kind == "buffered" {
+	if kind == "commands" && (!flushTimer || !flushActivity) {
+		return fmt.Errorf("missing linked flush commands")
+	}
+	if kind == "buffered" || kind == "commands" {
 		order = "trigger," + order
 	}
 	if !running || !queued || !timer || backoff != (kind != "inflight") || strings.Join(results, ",") != order {
