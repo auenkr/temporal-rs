@@ -242,12 +242,20 @@ func checkHandoffReady(ctx context.Context, env *Env, original string, run func(
 		env.Cluster.ReconcileSchedulerHandoff = false
 		env.Cluster.DropSchedulerReply = false
 	}()
-	// blocked asks for every schedule, and proves that handOver refuses.
+	// blocked asks for every schedule, and proves that handOver refuses. A
+	// reply covers one schedule and all unresolved records, so a schedule with
+	// a recorded start is ready while another one still waits for its run.
 	blocked := func(c schedulerpb.SchedulerServiceClient, unresolved int) error {
 		for _, t := range targets {
 			unrecorded := 0
 			if t.state == startPending {
 				unrecorded = 1
+			}
+			if unrecorded+unresolved == 0 {
+				if ready, err := t.askReady(ctx, c); err != nil || ready == "" {
+					return fmt.Errorf("%s: recorded start is not ready: %q %v", t.kind, ready, err)
+				}
+				continue
 			}
 			if err := t.wantBlocked(ctx, c, fmt.Sprintf("unrecorded=%d unresolved=%d mismatched=0", unrecorded, unresolved)); err != nil {
 				return err
