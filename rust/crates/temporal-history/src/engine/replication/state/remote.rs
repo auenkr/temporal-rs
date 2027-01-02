@@ -158,20 +158,17 @@ impl RootBatch {
     ) -> Result<()> {
         match (attrs.attempt, attrs.last_failure.as_ref(), policy) {
             (1, None, _) => Ok(()),
-            (2, Some(failure), Some(policy))
-                if (policy.maximum_attempts == 0 || policy.maximum_attempts >= attrs.attempt)
-                    && application_failure(Some(failure))
-                    && is_retryable(Some(failure), &policy.non_retryable_error_types) =>
-            {
-                Ok(())
-            }
-            (3, Some(failure), Some(policy))
-                if heartbeat
-                    && (policy.maximum_attempts == 0
-                        || policy.maximum_attempts >= attrs.attempt)
-                    && matches!(failure.failure_info.as_ref(), Some(FailureInfo::TimeoutFailureInfo(info))
-                        if info.timeout_type() == TimeoutType::Heartbeat && info.last_heartbeat_details.is_none())
-                    && is_retryable(Some(failure), &policy.non_retryable_error_types) =>
+            (attempt, Some(failure), Some(policy))
+                if attempt > 1
+                    && (policy.maximum_attempts == 0 || policy.maximum_attempts >= attempt)
+                    && is_retryable(Some(failure), &policy.non_retryable_error_types)
+                    && (application_failure(Some(failure))
+                        || (heartbeat && matches!(
+                            failure.failure_info.as_ref(),
+                            Some(FailureInfo::TimeoutFailureInfo(info))
+                                if info.timeout_type() == TimeoutType::Heartbeat
+                                    && info.last_heartbeat_details.is_none()
+                        ))) =>
             {
                 Ok(())
             }
@@ -4884,6 +4881,34 @@ mod tests {
         info.root_run_id = info.parent_run_id.clone();
         nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
         assert!(!valid_child_parent(&info, &nested));
+    }
+
+    #[test]
+    fn delayed_cancel_successful_sibling_checks_policy_instead_of_fixed_depth() {
+        use temporal_proto::temporal::api::failure::v1::TimeoutFailureInfo;
+        let policy = RetryPolicy {
+            maximum_attempts: 5,
+            ..Default::default()
+        };
+        let retry = |attempt, heartbeat| {
+            let start = ActivityTaskStartedEventAttributes {
+                attempt,
+                last_failure: Some(Failure {
+                    failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                        timeout_type: TimeoutType::Heartbeat as i32,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            RootBatch::check_attempt(&start, Some(&policy), heartbeat)
+        };
+        assert!(retry(2, true).is_ok());
+        assert!(retry(5, true).is_ok());
+        assert!(retry(1, true).is_err());
+        assert!(retry(6, true).is_err());
+        assert!(retry(2, false).is_err());
     }
 
     #[test]
