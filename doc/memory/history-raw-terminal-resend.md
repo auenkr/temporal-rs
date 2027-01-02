@@ -1762,3 +1762,8 @@ unchanged SQL versions survived duplicate delivery on both sides. The
 roots, two attempts, payload-bearing heartbeat expiry and bounded
 schedule budgets. This does not establish arbitrary retry depth,
 heartbeat expiry without details or simultaneous ownership.
+
+The mixed control 53264121363 on b653b3e4cc4ecb845f43178859c2ab69ab647882
+reached 6/6 and 12/12 but only 15/18, then timed out at 16/25 after
+63 blocked reads. Wire and durable LOW both held at 3149465, so the
+observed regression was stalled import without an unsafe ACK.
