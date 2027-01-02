@@ -1686,3 +1686,49 @@ These cases cover standalone forced LOW delayed canceled roots. Timeout
 support is limited to start-to-close on attempt one. Heartbeat timeouts,
 later timeouts, mixed signal flushes, newly started command activities,
 other command kinds and concurrent owners remain outside the comparison.
+
+## Repeated activity timeouts, retry cutoff and unclaimed expiry
+
+The two n64wavedlshapeworkp choices now include probes 14–16 behind gates
+and 76–78 in the healthy tail. The [Go control](https://github.com/auenkr/temporal-rs/actions/runs/53261171469)
+passed at `138c69ca8b0982944ec0c25fcf87b0d7772477d5` using pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. The [mixed baseline](https://github.com/auenkr/temporal-rs/actions/runs/53261174384)
+at the same commit stopped at 15/25 with `invalid completed activity attempt`.
+Both ACK samples stayed at 3148993. This first rejection masked the later
+cases. The [changed mixed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53261392996)
+at `c262263f51800605429053ef5382fab42b1a3cdd` passed the sequential 2→4
+sender-first comparison and all five focused delayed_cancel_ tests.
+
+Observe a pending retry and its due time via Describe before polling the
+next attempt on a private queue. Leave each claimed attempt unanswered.
+The one-second start-to-close timeout produces three distinct outcomes.
+
+- Exhaust three attempts. The final start carries the previous start-to-close
+  failure. Its timeout has the same cause and MaximumAttemptsReached.
+- On attempt two the ten-second next interval exceeds the eight-second
+  total budget. Go emits ScheduleToClose with Timeout before the deadline.
+  Both claimed cases had schedule/start/end 13/14/15 and 20 events.
+- Leave the retry unclaimed after observing backoff. The four-second
+  schedule-to-close deadline elapses. There is no final start, the timeout
+  links to schedule 13 with start ID zero and the history has 19 events.
+  Go checks the projected retry before scheduling it, so expiry here is
+  while awaiting pickup after backoff. The preceding case covers refusal
+  to enter a backoff that would extend past the deadline.
+
+CancelReplay checks timeout cause, policy, timestamps, event references
+and the next workflow task. Intermediate transient attempts are absent
+from history. Import validates bounds and the final attempt, while the
+source fixture observes individual retries. The one-second Describe
+sampling interval can miss a short backoff under runner load.
+
+Both lanes reached 6/6, 12/12 and 18/18 with wire and durable LOW at the
+held task (Go 3148963, Rust 3148993). At 57/57 under ceiling 4194336,
+Go wire/durable were 4194307/4194307 and Rust 4194329/3148994. Both saw
+87/87 with durable next 4194391 before reconnect and 4194395 after.
+Exact histories, empty pending maps, ownership and unchanged SQL versions
+survived duplicate replay on both sides of reconnect. Insert triggers saw
+no activity transfer, activity retry/timeout or user timer. The separate
+11/5/5 chain passed duplicate, reuse and drain checks. Scope remains
+forced delayed standalone canceled roots with a single activity in the
+timeout batch. Parallel timeout results, heartbeat timeouts, mixed failure
+causes and concurrent owners are outside this evidence.
