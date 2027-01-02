@@ -349,9 +349,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		swap := resetSwap{target: owner, nextID: next}
 		return swap.replace(suite, active, db, start, run.RunId, version)
 	}
-	emptyQueue := func(queue *wf.PollNexusTaskQueueRequest) error {
+	emptyQueue := func(queue *wf.PollNexusTaskQueueRequest, duration time.Duration) error {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
-		window := time.AfterFunc(2*time.Second, stop)
+		window := time.AfterFunc(duration, stop)
 		wrong, err := client.PollNexusTaskQueue(call, queue)
 		early := window.Stop()
 		stop()
@@ -360,12 +360,13 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		return nil
 	}
-	empty := func() error {
-		return emptyQueue(&wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+	observe := func(duration time.Duration) error {
+		return emptyQueue(&wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity}, duration)
 	}
+	empty := func() error { return observe(2 * time.Second) }
 	checkRetired := func() error {
 		for _, queue := range retired {
-			if err := emptyQueue(queue); err != nil {
+			if err := emptyQueue(queue, 2*time.Second); err != nil {
 				return err
 			}
 		}
@@ -606,7 +607,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	}
 	conflict := func() error {
 		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
-		if err := nexusConflict(ctx, db, run.RunId, name, cross, target, test, before, due, read, post, replace); err != nil {
+		if err := nexusConflict(ctx, db, run.RunId, name, cross, target, test, before, due, read, post, replace, observe); err != nil {
 			return err
 		}
 		if err := empty(); err != nil {
@@ -753,7 +754,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			return fmt.Errorf("early terminal event %v", event)
 		}
 		if event.GetNexusOperationFailedEventAttributes() != nil || event.GetNexusOperationCanceledEventAttributes() != nil {
-			if err := nexusTerminalFailure(event, scheduled, test.outcome, "test-token"); err != nil {
+			if err := nexusTerminalFailure(event, scheduled, test.outcome); err != nil {
 				return err
 			}
 			count++

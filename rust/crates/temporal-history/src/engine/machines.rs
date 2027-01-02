@@ -855,7 +855,7 @@ impl WorkflowApi {
             }
             lease => lease?,
         };
-        let Some((mut lease, operation)) = lease else {
+        let Some((mut lease, mut operation)) = lease else {
             return Err(Error::not_found("operation not found"));
         };
         let state = lease.state().expect("loaded");
@@ -868,8 +868,12 @@ impl WorkflowApi {
                 completion.start_time,
                 completion.links,
             )?;
+            // Go's cached operation reflects the start transition. Refresh our
+            // snapshot so an early failure carries the newly recorded token.
+            if completion.result.is_err() {
+                operation = hsm::data(state.machines(), &target.path)?;
+            }
         }
-        // Like Go the failure does not have the token of an operation that starts only now.
         match completion.result {
             Ok(result) => add_completed(state, &operation, result, Vec::new())?,
             Err(outcome) => add_unsuccessful(state, &operation, outcome)?,

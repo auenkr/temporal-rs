@@ -82,7 +82,7 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 	return nil
 }
 
-func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusOperationScheduledEventAttributes, state, token string) error {
+func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusOperationScheduledEventAttributes, state string) error {
 	cause := &failure.Failure{Message: "operation " + state}
 	if state == "canceled" {
 		cause.FailureInfo = &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{}}
@@ -91,7 +91,7 @@ func nexusTerminalFailure(event *history.HistoryEvent, scheduled *history.NexusO
 		Message: "nexus operation completed unsuccessfully", Cause: cause,
 		FailureInfo: &failure.Failure_NexusOperationExecutionFailureInfo{NexusOperationExecutionFailureInfo: &failure.NexusOperationFailureInfo{
 			Endpoint: scheduled.Endpoint, Service: "test", Operation: "echo", ScheduledEventId: 5,
-			OperationId: token, OperationToken: token,
+			OperationId: "test-token", OperationToken: "test-token",
 		}},
 	}
 	switch state {
@@ -124,7 +124,7 @@ func nexusTerminalState(ctx context.Context, db *workerCluster, run string, next
 }
 
 func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, owner string, test nexusLoss, before *history.History, due time.Time,
-	read func() (*history.History, error), post func(string, string, int) error, replace func(string, int) error) error {
+	read func() (*history.History, error), post func(string, string, int) error, replace func(string, int) error, observe func(time.Duration) error) error {
 	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
 	if err := post(worker, test.outcome, http.StatusBadRequest); err != nil {
 		return err
@@ -160,7 +160,7 @@ func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, 
 		if result.GetScheduledEventId() != 5 || result.GetRequestId() != scheduled.RequestId || !proto.Equal(result.GetResult(), scheduled.Input) {
 			return fmt.Errorf("unexpected success %v", result)
 		}
-	} else if err := nexusTerminalFailure(event, scheduled, test.outcome, "test-token"); err != nil {
+	} else if err := nexusTerminalFailure(event, scheduled, test.outcome); err != nil {
 		return err
 	}
 	verify := func() error {
@@ -195,10 +195,8 @@ func nexusConflict(ctx context.Context, db *workerCluster, run, source, worker, 
 	if !time.Now().Before(due) {
 		return fmt.Errorf("conflict takeover missed retry deadline %s", due)
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(time.Until(due) + time.Second):
+	if err := observe(time.Until(due) + 2*time.Second); err != nil {
+		return err
 	}
 	if err := verify(); err != nil {
 		return err
