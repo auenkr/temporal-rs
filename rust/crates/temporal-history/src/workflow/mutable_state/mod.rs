@@ -261,6 +261,8 @@ pub struct MutableState {
     current_version: i64,
     transition_history_enabled: bool,
     pub(crate) administrative_rebuild: bool,
+    replay_overdue_clock: bool,
+    last_clock_event_id: i64,
 
     // The database record that this state was loaded from.
     buffered_events_in_db: Vec<Stored<HistoryEvent>>,
@@ -357,6 +359,8 @@ impl MutableState {
             current_version,
             transition_history_enabled: settings.enable_transition_history,
             administrative_rebuild: false,
+            replay_overdue_clock: false,
+            last_clock_event_id: 0,
             buffered_events_in_db: Vec::new(),
             state_in_db: State::Void,
             next_event_id_in_db: FIRST_EVENT_ID,
@@ -983,29 +987,46 @@ fn check_ported(
             .fast_forward_info
             .as_ref()
             .is_some_and(|f| f.target_time.is_some());
+        let child = !info.parent_workflow_id.is_empty()
+            && info.parent_namespace_id == info.namespace_id
+            && !info.parent_run_id.is_empty()
+            && info.parent_run_id != record.execution_state.run_id
+            && info.parent_initiated_id > 0
+            && info.first_execution_run_id == record.execution_state.run_id;
+        let offset_only = child
+            && ts.initial_skipped_duration.is_some()
+            && ts.initial_skipped_duration == ts.accumulated_skipped_duration
+            && ts.session_skip_count == 0
+            && ts.fast_forward_info.is_none()
+            && ts.config.as_ref().is_none_or(time_skipping::inert_config);
         if settings.time_skipping_enabled
             && !namespace.is_global()
             && !info.first_execution_run_id.is_empty()
-            && (ts.initial_skipped_duration.is_some()
-                == (info.first_execution_run_id != record.execution_state.run_id))
+            && (child
+                || (info.parent_workflow_id.is_empty()
+                    && ts.initial_skipped_duration.is_some()
+                        == (info.first_execution_run_id != record.execution_state.run_id)))
             && (Duration::ZERO
                 ..=crate::time::from_proto_duration(ts.accumulated_skipped_duration.as_ref()))
                 .contains(&crate::time::from_proto_duration(
                     ts.initial_skipped_duration.as_ref(),
                 ))
-            && (bounded || cleared)
-            && ts
-                .fast_forward_info_last_update_versioned_transition
-                .is_some()
+            && (offset_only
+                || ((bounded || cleared)
+                    && ts
+                        .fast_forward_info_last_update_versioned_transition
+                        .is_some()))
             && (Duration::ZERO..=settings.max_skip).contains(&crate::time::from_proto_duration(
                 ts.accumulated_skipped_duration.as_ref(),
             ))
             && info.cron_schedule.is_empty()
             && (!info.has_retry_policy || info.retry_maximum_attempts > 0)
-            && info.parent_workflow_id.is_empty()
             && info.sub_state_machines_by_type.is_empty()
             && record.activity_infos.is_empty()
-            && record.child_execution_infos.is_empty()
+            && record
+                .child_execution_infos
+                .values()
+                .all(|c| c.namespace_id == info.namespace_id)
             && record.request_cancel_infos.is_empty()
             && record.signal_infos.is_empty()
             && ts.session_skip_count >= 0

@@ -13,6 +13,8 @@ import (
 	tq "go.temporal.io/api/taskqueue/v1"
 	workflow "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
+	sdk "go.temporal.io/sdk/workflow"
 	enums "go.temporal.io/server/api/enums/v1"
 	h "go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
@@ -20,6 +22,77 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
+
+func clockParent(ctx sdk.Context, child string) error {
+	opts := sdk.ChildWorkflowOptions{WorkflowID: child, WorkflowRunTimeout: 24 * time.Hour}
+	if child == "clockQueued" {
+		opts.TaskQueue = "unpolled-" + child
+	} else if err := sdk.Sleep(ctx, time.Minute); err != nil {
+		return err
+	}
+	return sdk.ExecuteChildWorkflow(sdk.WithChildOptions(ctx, opts), timerWorkflow, 40*time.Minute).Get(ctx, nil)
+}
+
+// Each writer creates its own parent and child histories. Repair twice
+// after replacement and twice more after restoring the original writer.
+func (w *HistoryTimeWrites) writeClockChildren(ctx context.Context, e *Env) error {
+	svc := e.Client.WorkflowService()
+	for _, child := range []string{"clockOverdue", "clockOffset", "clockQueued"} {
+		input, err := converter.GetDefaultDataConverter().ToPayloads(child)
+		if err != nil {
+			return err
+		}
+		window := 30 * time.Minute
+		if child == "clockOverdue" {
+			window = time.Minute + 10*time.Second
+		}
+		parent := "parent-" + child
+		start, err := svc.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+			Namespace: e.Namespace, WorkflowId: parent, RequestId: uuid.NewString(), Input: input,
+			WorkflowType: &common.WorkflowType{Name: "clockParent"}, TaskQueue: &tq.TaskQueue{Name: taskQueue},
+			WorkflowRunTimeout: durationpb.New(24 * time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+			TimeSkippingConfig: &common.TimeSkippingConfig{Enabled: true, DisablePropagation: child == "clockOffset",
+				FastForwardConfig: &common.FastForwardConfig{Id: "child", Duration: durationpb.New(window), EnableFastForwardPropagation: true}},
+		})
+		if err != nil {
+			return err
+		}
+		w.runs[parent] = start.RunId
+		err = eventually(ctx, 25*time.Second, func() error {
+			r, err := svc.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: e.Namespace, Execution: &common.WorkflowExecution{WorkflowId: child}})
+			events := r.GetHistory().GetEvents()
+			if err != nil || len(events) < 2 {
+				return fmt.Errorf("waiting for %s: %v", child, err)
+			}
+			first := events[0].GetWorkflowExecutionStartedEventAttributes()
+			last := events[len(events)-1]
+			switch child {
+			case "clockOverdue":
+				prop := first.GetTimeSkippingStatePropagation()
+				if !events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() ||
+					last.GetTimerStartedEventAttributes() == nil ||
+					time.Now().Add(prop.GetInitialSkippedDuration().AsDuration()).Before(prop.GetFastForwardTargetTime().AsTime()) {
+					return fmt.Errorf("waiting for inherited deadline %v", events)
+				}
+			case "clockOffset":
+				if last.GetTimerStartedEventAttributes() == nil {
+					return fmt.Errorf("waiting for offset timer %v", events)
+				}
+			case "clockQueued":
+				if !events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() ||
+					last.GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("waiting for child schedule %v", events)
+				}
+			}
+			w.runs[child] = first.GetFirstExecutionRunId()
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // Use Go to author real options events. The Rust live options RPC is separate.
 func (w *HistoryTimeWrites) writeClockOptions(ctx context.Context, e *Env) error {
@@ -81,6 +154,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 	defer conn.Close()
 	id := ns.NamespaceInfo.Id
 	cases := []string{"waitWorkflow", "timerWorkflow", "pendingTimer", "pendingForward", "continue", "continue-next", "retry", "retry-next"}
+	cases = append(cases, "clockOverdue", "clockOffset", "clockQueued")
 	if w.runs["clockReplace"] != "" {
 		cases = append(cases, "clockReplace", "clockClear")
 	}
@@ -89,7 +163,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 		inherited := key != wid
 		var count int32 = 1
 		switch key {
-		case "pendingForward", "clockClear":
+		case "pendingForward", "clockClear", "clockOffset":
 			count = 0
 		case "continue-next":
 			count = 3
@@ -104,7 +178,42 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 			return fmt.Errorf("initial history: %v", err)
 		}
 		events := history.History.Events
-		if strings.HasPrefix(key, "clock") {
+		child := w.runs["parent-"+wid] != ""
+		if child {
+			first := events[0].GetWorkflowExecutionStartedEventAttributes()
+			parent := first.GetParentWorkflowExecution()
+			if parent.GetWorkflowId() != "parent-"+wid || parent.GetRunId() != w.runs["parent-"+wid] {
+				return fmt.Errorf("wrong parent for %s: %v", wid, parent)
+			}
+			pr, err := svc.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: e.Namespace, Execution: parent})
+			if err != nil || len(pr.GetNextPageToken()) != 0 {
+				return fmt.Errorf("parent history %s: %v", wid, err)
+			}
+			initiated, started := 0, 0
+			for _, event := range pr.GetHistory().GetEvents() {
+				if a := event.GetStartChildWorkflowExecutionInitiatedEventAttributes(); a != nil {
+					initiated++
+					if a.WorkflowId != wid || event.EventId != first.ParentInitiatedEventId || !proto.Equal(a.TimeSkippingStatePropagation, first.TimeSkippingStatePropagation) ||
+						!proto.Equal(a.GetTimeSkippingConfig().GetFastForwardConfig(), first.GetTimeSkippingConfig().GetFastForwardConfig()) {
+						return fmt.Errorf("child clock changed during transfer %s: %v -> %v", wid, a, first)
+					}
+				}
+				if a := event.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+					started++
+					if !proto.Equal(a.WorkflowExecution, ex) || a.InitiatedEventId != first.ParentInitiatedEventId {
+						return fmt.Errorf("wrong child link %s: %v", wid, a)
+					}
+				}
+			}
+			rows, err := repairRows(ctx, id, run, `SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid'`)
+			if err != nil || rows != "1" || initiated != 1 || started != 1 || first.GetTimeSkippingConfig().GetEnabled() {
+				return fmt.Errorf("child %s rows=%s initiated=%d started=%d start=%v err=%v", wid, rows, initiated, started, first, err)
+			}
+			if wid != "clockOffset" && !proto.Equal(events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetTargetTime(), first.GetTimeSkippingStatePropagation().GetFastForwardTargetTime()) {
+				return fmt.Errorf("wrong inherited skip target %s", wid)
+			}
+		}
+		if strings.HasPrefix(key, "clock") && !child {
 			if len(events) != 7+int(count) || !events[4].GetWorkflowExecutionOptionsUpdatedEventAttributes().GetTimeSkippingConfigUpdated() ||
 				events[5].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes() == nil || !events[6].GetWorkflowExecutionOptionsUpdatedEventAttributes().GetTimeSkippingConfigUpdated() ||
 				(count == 1 && events[7].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes() == nil) {
@@ -133,7 +242,16 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 			a, b := before.info.TimeSkippingInfo, after.info.TimeSkippingInfo
 			target := b.GetFastForwardInfo().GetTargetTime().AsTime().Add(-30 * time.Minute)
 			valid := !target.Before(start.Add(-time.Second)) && !target.After(time.Now().Add(time.Second))
-			if inherited {
+			if child {
+				first := events[0].GetWorkflowExecutionStartedEventAttributes()
+				prop := first.GetTimeSkippingStatePropagation()
+				valid = after.info.ParentRunId == w.runs["parent-"+wid] && after.info.ParentWorkflowId == "parent-"+wid &&
+					after.info.ParentInitiatedId == first.GetParentInitiatedEventId() && after.info.FirstExecutionRunId == ex.RunId &&
+					prop != nil && prop.InitialSkipCount == 0 && proto.Equal(prop.InitialSkippedDuration, b.GetInitialSkippedDuration()) &&
+					proto.Equal(prop.FastForwardTargetTime, b.GetFastForwardInfo().GetTargetTime()) &&
+					(wid == "clockQueued" || prop.InitialSkippedDuration.AsDuration() > 50*time.Second) &&
+					(wid != "clockOffset" || (b.GetConfig() == nil && b.GetFastForwardInfo() == nil))
+			} else if inherited {
 				first := events[0].GetWorkflowExecutionStartedEventAttributes()
 				prop := first.GetTimeSkippingStatePropagation()
 				valid = first.GetContinuedExecutionRunId() == w.runs[wid] && after.info.FirstExecutionRunId == w.runs[wid] &&
@@ -171,6 +289,13 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 				tasks = append(tasks, task.TaskType.String())
 				if task.TaskType == enums.TASK_TYPE_USER_TIMER {
 					user++
+					if child {
+						timer := events[len(events)-1]
+						due := timer.EventTime.AsTime().Add(timer.GetTimerStartedEventAttributes().GetStartToFireTimeout().AsDuration()).Add(-b.AccumulatedSkippedDuration.AsDuration())
+						if !task.GetVisibilityTime().AsTime().Equal(due.Add(time.Millisecond).Truncate(time.Millisecond)) {
+							return fmt.Errorf("child timer %v expected %v", &task, due)
+						}
+					}
 				}
 				if task.TaskType == enums.TASK_TYPE_TIMESKIPPING_TIMER {
 					forward++
@@ -182,8 +307,10 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 				}
 			}
 			slices.Sort(tasks)
-			if (wid == "pendingTimer" && user != 1) || (wid != "pendingTimer" && user != 0) ||
-				(wid == "pendingForward" && forward != 1) || (wid != "pendingForward" && forward != 0) {
+			wantUser := wid == "pendingTimer" || wid == "clockOverdue" || wid == "clockOffset"
+			wantForward := wid == "pendingForward"
+			if (wantUser && user != 1) || (!wantUser && user != 0) ||
+				(wantForward && forward != 1) || (!wantForward && forward != 0) {
 				return fmt.Errorf("unexpected timers %s %v", wid, tasks)
 			}
 			fmt.Printf("TIME_REBUILD %s pass=%d next=%d count=%d reached=%t stamp=%v tasks=%v\n", key, pass, after.next, b.SessionSkipCount, b.GetFastForwardInfo().GetHasReached(), b.FastForwardInfoLastUpdateVersionedTransition.GetTransitionCount(), tasks)

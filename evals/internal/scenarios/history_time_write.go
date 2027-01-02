@@ -68,6 +68,9 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 		if err := w.chains(ctx, e, true); err != nil {
 			return err
 		}
+		if err := w.writeClockChildren(ctx, e); err != nil {
+			return err
+		}
 		if os.Getenv("HISTORY_IMPL") == "go" {
 			return w.writeClockOptions(ctx, e)
 		}

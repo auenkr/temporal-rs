@@ -261,13 +261,16 @@ impl WorkflowApi {
             workflow_id: request.map_or_else(String::new, |r| r.workflow_id.clone()),
             run_id: run_id.to_owned(),
         };
+        let initial = input
+            .time_skipping_state_propagation
+            .and_then(|p| p.initial_skipped_duration);
         let mut state = MutableState::new(
             shard.clone(),
             (self.settings)(&input.namespace_id),
             namespace.clone(),
             &execution.workflow_id,
             run_id,
-            shard.now(),
+            crate::time::add(shard.now(), from_proto_duration(initial.as_ref())),
         );
         let event = state.add_workflow_execution_started(&execution, input)?;
         if let Some(signal) = signal {
