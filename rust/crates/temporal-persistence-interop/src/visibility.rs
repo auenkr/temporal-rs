@@ -157,6 +157,7 @@ impl Visibility {
             namespaces: Arc::new(TestNamespaces),
             chasm: Arc::new(TestRegistry),
             custom_store: None,
+            executions: None,
             metrics: Handler::noop(),
         };
         let config = ManagerConfig {

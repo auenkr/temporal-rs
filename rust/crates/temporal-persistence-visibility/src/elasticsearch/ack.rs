@@ -92,6 +92,16 @@ impl PendingWrites {
         }
     }
 
+    /// A later deletion makes these writes void. The store would answer with a version conflict,
+    /// which is a success.
+    pub(super) fn supersede(&mut self, requests: &[BulkRequest]) {
+        for request in requests {
+            if let Some(tx) = self.pending.remove(&request.acknowledgement_key) {
+                tx.send_replace(Some(true));
+            }
+        }
+    }
+
     /// Complete exactly the submitted batch. Pass None on a failed bulk call.
     /// Go resolves duplicate document IDs by greatest numeric status, first on ties.
     pub fn complete(&mut self, requests: &[BulkRequest], response: Option<&BulkResponse>) {

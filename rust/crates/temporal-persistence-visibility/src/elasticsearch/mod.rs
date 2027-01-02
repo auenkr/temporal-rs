@@ -1,6 +1,7 @@
 //! Opt-in Elasticsearch visibility writes and workflow listing.
 
 mod ack;
+mod evidence;
 mod http;
 mod keys;
 mod list;
@@ -15,6 +16,7 @@ pub use processor::{BulkFailure, BulkProcessor, BulkTransport, ProcessorConfig};
 
 pub use ack::{Acknowledgement, BulkResponse, PendingWrites};
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub use evidence::{Executions, Existence, Run};
 pub use http::HttpBulkTransport;
 pub use keys::{document_id, visibility_task_key};
 use serde_json::{Map, Value, json};

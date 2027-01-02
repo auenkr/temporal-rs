@@ -89,6 +89,7 @@ pub(super) async fn store(
         namespaces,
         metrics,
         custom_store: None,
+        executions: None,
         chasm: Arc::new(StandaloneRegistry(Arc::new(NoOtherArchetypes))),
     };
     let limits = ManagerConfig {

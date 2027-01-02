@@ -259,6 +259,13 @@ impl<F: ShardFactory> Controller<F> {
         ))
     }
 
+    /// The shard if this host has it now. Unlike `shard`, this never loads one.
+    pub fn loaded(&self, shard_id: i32) -> Option<Arc<F::Shard>> {
+        let shards = self.read();
+        let shard = shards.by_id.get(&shard_id);
+        shard.filter(|shard| shard.valid()).cloned()
+    }
+
     /// Returns the shard, which may not be acquired yet. Fails if another host should have it.
     pub fn shard(&self, shard_id: i32) -> Result<Arc<F::Shard>> {
         let start = Instant::now();

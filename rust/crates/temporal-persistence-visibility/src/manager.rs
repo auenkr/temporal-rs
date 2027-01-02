@@ -956,6 +956,7 @@ pub(crate) mod testing {
             namespaces: Arc::new(TestNamespaces),
             chasm: Arc::new(TestRegistry),
             custom_store: None,
+            executions: None,
             metrics,
         };
         let config = ManagerConfig {

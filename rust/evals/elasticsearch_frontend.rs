@@ -63,6 +63,7 @@ async fn serve_visibility() {
         namespaces: registry.clone(),
         chasm: Arc::new(Empty),
         custom_store: None,
+        executions: None,
         metrics: Handler::noop(),
     };
     let config = ManagerConfig {

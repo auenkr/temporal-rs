@@ -61,6 +61,7 @@ pub async fn workflow_handler(
         namespaces: shared.namespaces.clone(),
         chasm: Arc::new(StandaloneRegistry(chasm)),
         custom_store: None,
+        executions: None,
         metrics: shared.metrics.clone(),
     };
     let scheduler_fields = params
