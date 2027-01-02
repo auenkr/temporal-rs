@@ -257,10 +257,12 @@ async fn assemble(
         &shared.config.namespace_defaults.archival,
     )?;
     let matching = shared.matching().map_err(|e| e.to_string())?;
-    let heartbeat = heartbeat::notifier(matching.clone(), dynamic, shared.metrics.clone());
+    // Go takes the client of the shard here, which does not repeat requests.
+    let raw_matching = shared.raw_matching().map_err(|e| e.to_string())?;
+    let heartbeat = heartbeat::notifier(raw_matching.clone(), dynamic, shared.metrics.clone());
     let reset_versions = Arc::new(
         temporal_history::engine::reset_versions::ResetVersions::new(
-            matching,
+            matching.clone(),
             shared.history(),
             dynamic,
             &shared.metrics,
@@ -385,7 +387,8 @@ async fn assemble(
             .nexus_endpoint_manager()
             .map_err(|e| e.to_string())?,
         clients: shared.clients.clone(),
-        matching: shared.raw_matching().map_err(|e| e.to_string())?,
+        matching,
+        raw_matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
         task_queues: shared

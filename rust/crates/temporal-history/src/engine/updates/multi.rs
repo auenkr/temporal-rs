@@ -58,7 +58,7 @@ impl WorkflowApi {
     pub async fn execute_multi_operation(
         &self,
         input: api::ExecuteMultiOperationRequest,
-        client: &dyn MatchingService,
+        client: Matching<'_>,
     ) -> Result<api::ExecuteMultiOperationResponse> {
         let shard = self.shard()?;
         let namespace = Self::active_namespace(&shard, &input.namespace_id).await?;
@@ -94,7 +94,7 @@ impl WorkflowApi {
     async fn multi_attempt(
         &self,
         input: &api::ExecuteMultiOperationRequest,
-        client: &dyn MatchingService,
+        client: Matching<'_>,
         shard: &Arc<dyn ShardContext>,
         namespace: &Arc<Namespace>,
     ) -> Result<api::ExecuteMultiOperationResponse> {

@@ -24,6 +24,11 @@ pub(crate) fn deadline(headers: &MetadataMap, now: Time) -> Option<Time> {
     Some(add(now, timeout))
 }
 
+/// How long the caller still waits. Zero if it has given up.
+pub(crate) fn remaining(deadline: Option<Time>, now: Time) -> Option<std::time::Duration> {
+    deadline.map(|end| (end - now).to_std().unwrap_or_default())
+}
+
 /// Execution time is start time plus first workflow task backoff, including retries and cron.
 pub(crate) fn can_wait(execution: Option<&Timestamp>, deadline: Option<Time>) -> bool {
     deadline.is_some_and(|end| time_value(execution) <= end)
@@ -45,5 +50,10 @@ mod tests {
         assert!(can_wait(Some(&start), deadline(&headers, EPOCH)));
         headers.insert("grpc-timeout", "123456789S".parse().unwrap());
         assert_eq!(deadline(&headers, EPOCH), None);
+        assert_eq!(remaining(None, EPOCH), None);
+        let end = add(EPOCH, Duration::SECOND);
+        let second = std::time::Duration::from_secs(1);
+        assert_eq!(remaining(Some(end), EPOCH), Some(second));
+        assert_eq!(remaining(Some(EPOCH), end), Some(Default::default()));
     }
 }

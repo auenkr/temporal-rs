@@ -1,0 +1,199 @@
+name: Cassandra combined processes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CGO_ENABLED: "0"
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      - working-directory: rust
+        run: |
+          cargo fmt -p temporal-client -p temporal-history -p temporal-server --check
+          gofmt -d ../evals/cmd/evals/cassandra_*_test.go
+          test -z "$(gofmt -l ../evals/cmd/evals/cassandra_*_test.go)"
+      - if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-client -p temporal-history -p temporal-server --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo test --locked -p temporal-client -p temporal-history --lib
+      - if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo test --locked -p temporal-server
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          shared-key: cassandra-startup-live
+          cache-on-failure: true
+      - run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p bin
+          (cd go && go build -o ../bin/server ./cmd/server && go build -o ../bin/sql ./cmd/tools/sql)
+          (cd evals && go vet ./cmd/evals && go test -c -o ../bin/evals.test ./cmd/evals)
+          (cd rust && cargo build --locked -p temporal-server --bin temporal-server)
+          cp rust/target/debug/temporal-server bin/
+          tar -czf bin.tgz bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bin
+          path: bin.tgz
+          retention-days: 1
+
+  exchange:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        deployments:
+          - rust-combined rust-combined
+          - rust-combined go-combined
+          - go-combined rust-combined
+          - rust-combined go-separate
+          - go-frontend rust-frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16
+        ports: ["5432:5432"]
+        env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
+    env:
+      DEPLOYMENTS: ${{ matrix.deployments }}
+      OLD: ${{ matrix.old }}
+      REPLACEMENT: ${{ matrix.replacement }}
+      GO_SERVER: ${{ github.workspace }}/bin/server
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DYNAMIC_CONFIG: config/global-restore.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bin
+      - name: Start a disposable Cassandra
+        run: |
+          tar -xzf bin.tgz
+          mkdir -p results/namespace-logs
+          docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
+            -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:4.1
+          for _ in {1..60}; do
+            if docker exec cassandra cqlsh -e 'describe cluster' >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          docker exec cassandra cqlsh -e "CREATE KEYSPACE global_active WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
+          docker exec -i cassandra cqlsh -k global_active < go/schema/cassandra/temporal/schema.cql
+          docker exec cassandra cqlsh -k global_active -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('global_active','1.13');"
+          bin/sql --db visibility_active create
+          bin/sql --db visibility_active setup-schema -v 0.0
+          bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+      - name: Replace servers
+        working-directory: evals/cmd/evals
+        run: ../../../bin/evals.test -test.count=1 -test.timeout 25m -test.v -test.run '^TestCassandraCombined(Joins)?$'
+      - if: failure()
+        run: |
+          for log in results/namespace-logs/*.log; do echo "== $log"; grep -iE 'error|panic|warn|ring|member' "$log" | tail -15 | cut -c1-700; done
+
+  join:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        old: [go, rust]
+        replacement: [go, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16
+        ports: ["5432:5432"]
+        env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
+    env:
+      DEPLOYMENTS: ${{ matrix.deployments }}
+      OLD: ${{ matrix.old }}
+      REPLACEMENT: ${{ matrix.replacement }}
+      GO_SERVER: ${{ github.workspace }}/bin/server
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DYNAMIC_CONFIG: config/global-restore.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bin
+      - name: Start a disposable Cassandra
+        run: |
+          tar -xzf bin.tgz
+          mkdir -p results/namespace-logs
+          docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
+            -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:4.1
+          for _ in {1..60}; do
+            if docker exec cassandra cqlsh -e 'describe cluster' >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          docker exec cassandra cqlsh -e "CREATE KEYSPACE global_active WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
+          docker exec -i cassandra cqlsh -k global_active < go/schema/cassandra/temporal/schema.cql
+          docker exec cassandra cqlsh -k global_active -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('global_active','1.13');"
+          bin/sql --db visibility_active create
+          bin/sql --db visibility_active setup-schema -v 0.0
+          bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+      - name: Replace servers
+        working-directory: evals/cmd/evals
+        run: ../../../bin/evals.test -test.count=1 -test.timeout 25m -test.v -test.run '^TestCassandraCombined(Joins)?$'
+      - if: failure()
+        run: |
+          for log in results/namespace-logs/*.log; do echo "== $log"; grep -iE 'error|panic|warn|ring|member' "$log" | tail -15 | cut -c1-700; done

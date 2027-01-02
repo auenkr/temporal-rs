@@ -11,6 +11,7 @@ use temporal_dynamicconfig::{Collection, keys};
 use temporal_membership::{HostInfo, Monitor, RingpopMonitor, ServiceName};
 use temporal_namespace::{Metadata, Registry};
 use temporal_persistence::manager::ManagerFactory;
+use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService;
 use temporal_rpc::client::Target;
 use temporal_rpc::factory::{Dependencies, Factory};
 use temporal_rpc::tls::{ClientSide, TlsProvider};
@@ -159,6 +160,15 @@ impl Shared {
                 .map(|ns| ns.name().to_owned())
                 .ok_or_else(|| ServiceError::namespace_not_found(id))
         }))
+    }
+
+    /// The Frontend of this cluster. Repeats requests like Go's `FrontendClientProvider`.
+    pub fn frontend(&self) -> Arc<dyn WorkflowService> {
+        Arc::new(Retryable::new(
+            self.clients.frontend(),
+            policies::FRONTEND_CLIENT,
+            ServiceError::is_client_transient,
+        ))
     }
 
     /// The `services.<name>.rpc` section.

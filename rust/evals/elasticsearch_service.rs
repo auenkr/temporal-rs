@@ -14,7 +14,8 @@ use temporal_history::{
 use temporal_persistence::{Stored, types::GetHistoryTasksRequest};
 use temporal_persistence_visibility::{
     elasticsearch::{
-        BulkProcessor, BulkRequest, BulkResponse, BulkTransport, HttpBulkTransport, ProcessorConfig,
+        BulkFailure, BulkProcessor, BulkRequest, BulkResponse, BulkTransport, HttpBulkTransport,
+        ProcessorConfig,
     },
     store::SearchAttributeSources,
 };
@@ -51,7 +52,7 @@ struct Target {
 }
 #[async_trait]
 impl BulkTransport for Target {
-    async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
+    async fn submit(&self, batch: &[BulkRequest]) -> Result<BulkResponse, BulkFailure> {
         self.versions.lock().unwrap().extend(
             batch
                 .iter()

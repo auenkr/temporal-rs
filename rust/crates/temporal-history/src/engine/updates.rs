@@ -38,6 +38,13 @@ fn update_identity(
     Ok((request, id))
 }
 
+/// Takes speculative workflow tasks for as long as the caller of the update waits.
+#[derive(Clone, Copy)]
+pub struct Matching<'a> {
+    pub client: &'a dyn MatchingService,
+    pub deadline: Option<crate::time::Time>,
+}
+
 struct PendingUpdate {
     update: Arc<Update>,
     event_namespace: String,
@@ -94,7 +101,7 @@ fn schedule_speculative(state: &mut MutableState) -> Result<AddWorkflowTaskReque
 
 async fn add_to_matching(
     shard: &dyn ShardContext,
-    client: &dyn MatchingService,
+    client: Matching<'_>,
     request: &AddWorkflowTaskRequest,
 ) -> Result<()> {
     let mut rpc = tonic::Request::new(AddWorkflowTaskRequest {
@@ -102,7 +109,11 @@ async fn add_to_matching(
         ..request.clone()
     });
     temporal_common::headers::scope::propagate_current(rpc.metadata_mut());
-    let answer = client.add_workflow_task(rpc).await;
+    // The client does not start a further attempt that the caller would not wait for.
+    if let Some(left) = super::query_deadline::remaining(client.deadline, chrono::Utc::now()) {
+        rpc.set_timeout(left);
+    }
+    let answer = client.client.add_workflow_task(rpc).await;
     answer.map_err(ServiceError::from)?;
     Ok(())
 }
@@ -210,7 +221,7 @@ impl WorkflowApi {
     async fn dispatch_speculative(
         &self,
         shard: &dyn ShardContext,
-        client: &dyn MatchingService,
+        client: Matching<'_>,
         mut request: AddWorkflowTaskRequest,
         normal_queue: String,
     ) {
@@ -278,7 +289,7 @@ impl WorkflowApi {
     pub async fn update_workflow_execution(
         &self,
         req: api::UpdateWorkflowExecutionRequest,
-        client: &dyn MatchingService,
+        client: Matching<'_>,
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
         let input = req
             .request
@@ -378,7 +389,7 @@ impl WorkflowApi {
         shard: &Arc<dyn ShardContext>,
         lease: Lease,
         input: &public::UpdateWorkflowExecutionRequest,
-        client: &dyn MatchingService,
+        client: Matching<'_>,
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
         let (lease, pending) = self.prepare_update(shard.as_ref(), lease, input).await?;
         if pending.written {
@@ -393,7 +404,7 @@ impl WorkflowApi {
         &self,
         shard: &dyn ShardContext,
         pending: PendingUpdate,
-        client: &dyn MatchingService,
+        client: Matching<'_>,
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
         let PendingUpdate {
             update,
