@@ -24,7 +24,7 @@ import (
 
 func cancelWorkKind(kind string) bool {
 	switch kind {
-	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered", "commands", "no-beat", "timeout":
+	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered", "commands", "no-beat", "timeout", "exhausted", "cutoff", "expired":
 		return true
 	}
 	return false
@@ -63,6 +63,10 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
 	ids := []string{"complete"}
+	terminalTimeout := kind == "exhausted" || kind == "cutoff" || kind == "expired"
+	if terminalTimeout {
+		ids = []string{kind}
+	}
 	buffered := kind == "buffered" || kind == "commands"
 	noBeat := kind == "no-beat" || kind == "timeout"
 	retry := kind == "backoff" || buffered || noBeat
@@ -81,6 +85,16 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 	var schedules []*command.Command
 	for _, id := range ids {
 		cmd := activity(id)
+		if terminalTimeout {
+			a := cmd.GetScheduleActivityTaskCommandAttributes()
+			a.StartToCloseTimeout = durationpb.New(time.Second)
+			if kind == "cutoff" {
+				a.ScheduleToCloseTimeout = durationpb.New(8 * time.Second)
+				a.RetryPolicy.BackoffCoefficient = 10
+			} else if kind == "expired" {
+				a.ScheduleToCloseTimeout = durationpb.New(4 * time.Second)
+			}
+		}
 		if id == "retry" {
 			cmd.GetScheduleActivityTaskCommandAttributes().RetryPolicy.InitialInterval = durationpb.New(30 * time.Second)
 			if kind == "timeout" {
@@ -109,6 +123,11 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			return nil, fmt.Errorf("cancel activity poll %s: %v", id, err)
 		}
 		tokens[id] = poll.TaskToken
+		if terminalTimeout {
+			if err := awaitTerminalTimeout(ctx, client, req, run, queue, kind); err != nil {
+				return nil, err
+			}
+		}
 		if id == "running" || (id == "retry" && !noBeat) {
 			if _, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
 				Namespace: req.Namespace, Identity: req.Identity, TaskToken: poll.TaskToken, Details: activityBeat(run, 1),
@@ -185,7 +204,91 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 	if err != nil || len(want.GetEvents()) == 0 || want.Events[len(want.Events)-1].GetWorkflowExecutionCanceledEventAttributes() == nil {
 		return nil, fmt.Errorf("expected canceled history: %v", err)
 	}
+	if terminalTimeout {
+		if err := checkTerminalTimeout(want, kind); err != nil {
+			return nil, err
+		}
+	}
 	return want, nil
+}
+
+func awaitTerminalTimeout(ctx context.Context, client wf.WorkflowServiceClient, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, queue *taskqueue.TaskQueue, kind string) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	last := int32(3)
+	if kind != "exhausted" {
+		last = 2
+	}
+	for attempt := int32(2); attempt <= last; attempt++ {
+		var due time.Time
+		if err := awaitRestoreFor(ctx, 6*time.Second, "timeout backoff", func(ctx context.Context) error {
+			desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: req.Namespace, Execution: run})
+			if err != nil || len(desc.GetPendingActivities()) != 1 {
+				return fmt.Errorf("expected one pending timeout activity: %v", err)
+			}
+			a := desc.PendingActivities[0]
+			if a.ActivityId != kind || a.Attempt != attempt || a.NextAttemptScheduleTime == nil || a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() != api.TIMEOUT_TYPE_START_TO_CLOSE {
+				return fmt.Errorf("waiting for %s attempt %d: %v", kind, attempt, a)
+			}
+			due = a.NextAttemptScheduleTime.AsTime()
+			return nil
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("LOW timeout kind=%s attempt=%d due=%s\n", kind, attempt, due)
+		if kind == "expired" {
+			break // Leave the retry unclaimed across schedule-to-close.
+		}
+		poll, err := client.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: queue})
+		if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.ActivityId != kind || poll.Attempt != attempt || poll.StartedTime.AsTime().Before(due) {
+			return fmt.Errorf("wrong %s timeout retry %d: %v %v", kind, attempt, poll, err)
+		}
+	}
+	return awaitRestoreFor(ctx, 8*time.Second, "terminal timeout", func(ctx context.Context) error {
+		desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: req.Namespace, Execution: run})
+		if err != nil || len(desc.GetPendingActivities()) != 0 || desc.GetPendingWorkflowTask() == nil {
+			return fmt.Errorf("waiting for terminal %s: %v", kind, err)
+		}
+		return nil
+	})
+}
+
+func checkTerminalTimeout(h *history.History, kind string) error {
+	var schedule, start, end *history.HistoryEvent
+	for _, e := range h.Events {
+		switch e.EventType {
+		case api.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+			schedule = e
+		case api.EVENT_TYPE_ACTIVITY_TASK_STARTED:
+			if start != nil {
+				return fmt.Errorf("unexpected persisted intermediate attempt")
+			}
+			start = e
+		case api.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+			end = e
+		}
+	}
+	a := end.GetActivityTaskTimedOutEventAttributes()
+	if a == nil || schedule.GetActivityTaskScheduledEventAttributes().GetActivityId() != kind || a.ScheduledEventId != schedule.EventId || a.StartedEventId != start.GetEventId() || a.Failure.GetCause().GetTimeoutFailureInfo().GetTimeoutType() != api.TIMEOUT_TYPE_START_TO_CLOSE {
+		return fmt.Errorf("invalid %s timeout link: %v start=%v", kind, a, start)
+	}
+	expires := schedule.EventTime.AsTime().Add(schedule.GetActivityTaskScheduledEventAttributes().ScheduleToCloseTimeout.AsDuration())
+	wantType, state, attempt := api.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, api.RETRY_STATE_TIMEOUT, int32(2)
+	if kind == "exhausted" {
+		wantType, state, attempt = api.TIMEOUT_TYPE_START_TO_CLOSE, api.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, 3
+	}
+	if a.RetryState != state || a.Failure.GetTimeoutFailureInfo().GetTimeoutType() != wantType || (kind == "expired") != !end.EventTime.AsTime().Before(expires) {
+		return fmt.Errorf("wrong %s timeout outcome: %v expires=%s", kind, end, expires)
+	}
+	if kind == "expired" {
+		if start != nil {
+			return fmt.Errorf("unclaimed retry acquired a start")
+		}
+	} else if s := start.GetActivityTaskStartedEventAttributes(); s == nil || s.ScheduledEventId != schedule.EventId || s.Attempt != attempt || !proto.Equal(s.LastFailure, a.Failure.Cause) {
+		return fmt.Errorf("invalid final %s attempt: %v", kind, start)
+	}
+	fmt.Printf("LOW terminal timeout kind=%s schedule=%d start=%d end=%d state=%s expires=%s\n", kind, schedule.EventId, start.GetEventId(), end.EventId, state, expires)
+	return nil
 }
 
 // Record inserts so a fast queue processor cannot hide resurrected work.

@@ -36,6 +36,12 @@ func terminalProbe(i int) string {
 			return "no-beat"
 		case 13, 75:
 			return "timeout"
+		case 14, 76:
+			return "exhausted"
+		case 15, 77:
+			return "cutoff"
+		case 16, 78:
+			return "expired"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {
