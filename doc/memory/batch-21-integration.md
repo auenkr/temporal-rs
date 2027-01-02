@@ -8,15 +8,18 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
-| Child retry delivery, `t3/history-child-retry-delivery`, evals only, needs batch 20 | d9193c88f45135c6392d610425cc91572d70ec2e | 421122b951b8b32b3091b7623220195d8200e73d | 1f43db5a1 | [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849) |
+| Child retry delivery and bounded child cron, `t3/history-child-cron-clocks`, production Rust and evals, needs batch 20, contains 421122b95 (run [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849)) | d9193c88f45135c6392d610425cc91572d70ec2e | 8273f783f3b0669c42bbb6a8d619e322d6a5194a | 3f72d67e9 | [53287012421](https://github.com/auenkr/temporal-rs/actions/runs/53287012421) |
 | DLQ workflow driver handoff, `t3/worker-dlq-driver-handoff`, tests and evals only, needs batch 20 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 57f6be3cdf9380bd721f279490ce7aa015eea8bf | 57f6be3cd | [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022) |
 | Nexus lost responses, `t3/nexus-lost-response-recovery`, evals only, needs batch 20 | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 1b8e30deb984fc56eae31bd9bf00358538436ed1 | 6cf0c2dfc | [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
 | Parent-close controller loss, `t3/worker-parent-recovery`, evals only, needs batch 20 | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 680f10177e2d03002cfbf7a48745fa9cdbd6fdf7 | 083727029 | [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) |
 
-The child retry base is the History tip in batch 20. That source changes evals, one workflow
-and a note, no server code. Only the note changed after the tested commit. It
-merges into the frozen batch 20 commit without conflicts.
+The child clock base is the History tip in batch 20. Apply one delta from there, which
+includes the earlier retry delivery tip. Up to 421122b95 it changes only evals. The cron
+commit 3f72d67e9 also changes production Rust: `children.rs`, `mod.rs`, `start.rs` and
+`time_skipping.rs` in `temporal-history/src/workflow/mutable_state`. Only the note changed
+after the tested commit. Batch 20 has not touched these files since the base, so it
+merges into the frozen commit without conflicts.
 
 The DLQ base is the DLQ tip in batch 20. That source changes Rust test modules,
 evals, one workflow and a note, no production code. It also merges into the frozen
@@ -27,8 +30,8 @@ workflow and a note, and only the note changed after the tested commit. It merge
 into the frozen commit without conflicts. No two of the five sources share a file.
 
 The timer-free base is the replication tip in batch 20. Only its note changed after
-the tested commit. It is the only source here that changes production Rust. It
-conflicts with batch 20 in three hunks of
+the tested commit. It also changes production Rust, in other files than the child
+clocks, and conflicts with batch 20 in three hunks of
 `temporal-history/src/engine/replication/state/remote.rs`. Batch 20 changed that file
 after the base only through 1d85ab790, which ran rustfmt and removed one redundant
 `..Default::default()` in a test. To resolve:
@@ -53,10 +56,18 @@ removed. Keep `workflow_dispatch` only and take the `gofmt` line that adds
 
 `history-time` with `rebuild=true`, and once by default:
 
-- 144 repairs. Only 136 are `TIME_REBUILD` lines in the log: 64 per writer and 8
-  for options. The other 8 repair the two pending deliveries, twice each, once per
-  database. They print nothing, so their evidence is that the delivery check
-  after them passed.
+- 164 repairs. Only 136 are `TIME_REBUILD` lines in the log: 64 per writer and 8
+  for options. 8 repair the two pending deliveries, twice each, once per database.
+  20 are cron, 10 per chain: three first runs twice after the replacement, and two
+  pending successors twice when the first owner returns. These 28 print nothing.
+  Each cron repair fails the run if history, parent, first run ID, offset or target
+  changed, and the `TIME_DELIVERY` and `TIME_CRON` lines follow them.
+- Ten `TIME_CRON` lines, five per chain (Go, Rust, Go and Rust, Go, Rust), equal:
+  - `tickSuccess retry=false next=cron`, later `runs=2 parent=failed terminations=1`
+  - `tickFailure retry=true next=cron`, later `runs=3 parent=failed terminations=1`.
+    The retry comes before the next cron tick
+  - `tickExpiry parent=timeout tasks=0`
+  `parent=failed` is expected: the test terminates the child after its second tick.
 - Eight `TIME_DELIVERY` lines, four per writer, equal for Go and Rust:
   - `deliverySuccess events=5 completions=1 parent=WorkflowExecutionCompleted`. The
     retry has a real delay of 32 seconds, less the inherited skipped time. Its
@@ -65,6 +76,16 @@ removed. Keep `workflow_dispatch` only and take the `gofmt` line that adds
   - `deliveryExpiry events=2 completions=0 parent=WorkflowExecutionTimedOut`. The
     parent times out after 18 seconds, during the backoff, and its close policy
     terminates the child. Nothing more is delivered after the retry was due.
+
+The source ran only with `rebuild=true`. The default mode was not run with the new Rust
+code, so the combined run is its first and must pass. Full CI and the cron and child
+evals of the regression list are needed as well, because child starts with a cron
+schedule take changed checks.
+
+Cron scope is local children in the same namespace with an inherited fast-forward
+target that ends before the first tick. Offset-only cron, remote clocks, unbounded
+retries and timed root cron are still rejected. Calendar and DST boundaries and expiry
+of the child's own execution timeout are not covered.
 
 This closes the gap noted for batch 20, where rebuilt retry timers were not shown
 to fire. It checks the persisted outcome, not how often an internal timer was
