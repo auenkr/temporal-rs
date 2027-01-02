@@ -302,3 +302,38 @@ callback before that deadline. A worker-namespace request returns 400.
 passed `delivery-backoff` on the same code SHA. All 24 delayed completion
 cases still passed with the added checks for a scheduled retry timer before
 replacement and empty mutable-state timer groups after completion.
+
+## Committed callback with a lost HTTP response and History restart
+
+[Actions 53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421)
+passed `delivery-recovery` at `6cf0c2dfc7cdd22199ae8b71614ea270fcb294f7`
+from `2c6440e96455bb9f4f62263bbb80ed8876fbe279`, comparing pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` with Rust. All four Frontend
+and Matching combinations passed both History directions, start and cancel
+backoff, and failed, canceled and successful winners (48 cases). No Rust
+behavior change was needed.
+
+* The fixture recreates the same-name endpoint and replaces History during
+  durable backoff. It checks the original worker namespace is rejected (400).
+  A loopback proxy forwards the source namespace POST to the real Frontend,
+  waits for HTTP 200 and aborts the downstream response. The sender sees EOF.
+* Before killing History, the fixture reads the terminal history and checks
+  the SQL next event ID (9 or 13), absent operation subtree and empty timer
+  groups. It waits for SIGKILL termination before launching the other binary.
+  A fresh PID and higher shard range must preserve execution bytes and version.
+  The new owner handles an identical and two conflicting replays through
+  each of the unscoped and source namespace routes (288 total HTTP 404s).
+  Full history and terminal SQL checks run after each replay.
+* Decode `timer_tasks.data` as `TimerTaskInfo`. Match the run, state machine
+  timer type and retry deadline rounded to the next millisecond to exclude
+  schedule-to-close. The same positive task ID must exist before completion
+  and after restart and replays, still before the deadline. A private poll
+  spans the deadline plus two seconds. The fixture allows another 20 seconds
+  for the matching row to disappear, then checks history and SQL again before
+  and after a final sequential replacement. Only this mode sets the timer
+  checkpoint interval to 1s. This checks eventual removal, not default latency.
+
+The failure is on the public HTTP return path after Frontend success. History
+is the only process killed. This does not simulate a crash during commit,
+concurrent deliveries, Frontend failure or an external endpoint. Negative
+polls are bounded and use dedicated synthetic queues on the isolated runner.
