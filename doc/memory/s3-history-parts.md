@@ -893,3 +893,11 @@ No Rust service change was needed. This covers terminated one-level siblings
 in disposable local namespaces. It does not exercise concurrent reset and
 retention, scanner cleanup, real AWS, or a durable ownership fence. Keep
 writers quiescent during preflight. Stock Go does not enforce the result.
+
+[Full run 53257118986](https://github.com/auenkr/temporal-rs/actions/runs/53257118986)
+passed both the reset and existing restart suites at
+`2036cecaa88152c174ef69a7c248557726973039`. The strengthened reset checks
+decode the persisted current version-history token for each exact execution
+with History stopped. In all six cases the base tree UUID was the base run
+UUID. Both distinct leaf branch IDs referenced the root branch over [1,4).
+All four signals on each branch matched its own label in order.
