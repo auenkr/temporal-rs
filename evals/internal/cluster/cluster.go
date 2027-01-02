@@ -76,13 +76,12 @@ type process struct {
 }
 
 type Cluster struct {
-	// DropSchedulerReply only affects the next opt-in History process.
-	DropSchedulerReply      bool
-
 	// ReconcileSchedulerHandoff makes Rust History keep a durable record of
 	// starts that an earlier owner may have sent.
 	ReconcileSchedulerHandoff bool
 
+	// DropSchedulerReply only affects the next opt-in History process.
+	DropSchedulerReply      bool
 	LoseStartResponse       bool
 	SchedulerGrantDir       string
 	SchedulerGrantPostgres  bool
