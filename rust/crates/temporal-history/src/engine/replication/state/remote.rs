@@ -1496,21 +1496,30 @@ async fn retry_middle_start(
     Ok(start.clone())
 }
 
-async fn verify_retry_head(
+async fn verify_activity_head(
     remote: &dyn temporal_client::AdminClient,
     info: &WorkflowExecutionInfo,
     tail: &WorkflowExecutionStartedEventAttributes,
     version: i64,
 ) -> Result<()> {
-    let invalid = || Error::invalid_argument("invalid remote activity retry predecessor");
     let previous = &tail.continued_execution_run_id;
     let batches = predecessor_events(remote, info, previous, version).await?;
+    validate_activity_head(&batches, info, tail)
+}
+
+fn validate_activity_head(
+    batches: &[Vec<Stored<HistoryEvent>>],
+    info: &WorkflowExecutionInfo,
+    tail: &WorkflowExecutionStartedEventAttributes,
+) -> Result<()> {
+    let invalid = || Error::invalid_argument("invalid remote activity predecessor");
+    let previous = &tail.continued_execution_run_id;
     let (terminal, prior) = batches.split_last().ok_or_else(invalid)?;
     let first = prior.first().and_then(|b| b.first()).ok_or_else(invalid)?;
     let last = terminal.last().ok_or_else(invalid)?;
     let start = WorkflowExecutionStartedEventAttributes::of(first)?;
-    let close = WorkflowExecutionFailedEventAttributes::of(last)?;
     if start.workflow_id != info.workflow_id
+        || *previous != info.first_execution_run_id
         || start.original_execution_run_id != *previous
         || start.first_execution_run_id != *previous
         || !start.continued_execution_run_id.is_empty()
@@ -1520,11 +1529,11 @@ async fn verify_retry_head(
         || start.continued_failure.is_some()
         || !start.cron_schedule.is_empty()
         || start.retry_policy != tail.retry_policy
-        || close.failure != tail.continued_failure
     {
         return Err(invalid());
     }
-    // Validate the same single exhausted activity chain as local bootstrap.
+    // Reuse local replay for the entire activity prefix. Only the terminal
+    // task differs between a propagated retry and a workflow continuation.
     let mut phase = RootBatch::Start;
     let mut count = 0;
     let mut outstanding = std::collections::BTreeMap::new();
@@ -1539,16 +1548,41 @@ async fn verify_retry_head(
         )?;
         previous_event = batch.last();
     }
-    if phase != RootBatch::TaskCompletion
-        || count != 1
-        || !outstanding.is_empty()
-        || RootBatch::propagated_activity(
-            prior,
-            terminal,
-            last.event_id,
-            &tail.original_execution_run_id,
-        )? != RootBatch::Closed
-    {
+    if phase != RootBatch::TaskCompletion || count != 1 || !outstanding.is_empty() {
+        return Err(invalid());
+    }
+    let closed = match tail.initiator() {
+        ContinueAsNewInitiator::Retry => {
+            let close = WorkflowExecutionFailedEventAttributes::of(last)?;
+            if close.failure != tail.continued_failure {
+                return Err(invalid());
+            }
+            RootBatch::propagated_activity(
+                prior,
+                terminal,
+                last.event_id,
+                &tail.original_execution_run_id,
+            )?
+        }
+        ContinueAsNewInitiator::Workflow => {
+            let close = WorkflowExecutionContinuedAsNewEventAttributes::of(last)?;
+            if !direct_workflow_continuation(close, tail)
+                || prior.iter().flatten().any(|event| {
+                    event.event_type() == EventType::WorkflowExecutionSignaled
+                })
+            {
+                return Err(invalid());
+            }
+            phase.validate(
+                terminal,
+                WorkflowExecutionStatus::ContinuedAsNew,
+                last.event_id,
+                &tail.original_execution_run_id,
+            )?
+        }
+        _ => return Err(invalid()),
+    };
+    if closed != RootBatch::Closed {
         return Err(invalid());
     }
     Ok(())
@@ -3054,7 +3088,7 @@ impl WorkflowApi {
                 Err(error) => return Err(error),
                 Ok(owner)
                     if retry_head
-                        || (retry_middle && owner.run_id == info.new_execution_run_id) =>
+                        || ((retry_middle || continuation) && owner.run_id == info.new_execution_run_id) =>
                 {
                     let gap = owner.run_id != info.new_execution_run_id;
                     let record = shard
@@ -3064,14 +3098,23 @@ impl WorkflowApi {
                         })
                         .await?;
                     let tail = &record.state.execution_info;
+                    let attempt = if continuation {
+                        1
+                    } else if gap || retry_middle {
+                        3
+                    } else {
+                        2
+                    };
                     if record.state.execution_state.status() != WorkflowExecutionStatus::Completed
+                        || record.state.execution_state.state() != State::Completed
                         || tail.first_execution_run_id != info.first_execution_run_id
-                        || tail.attempt != if gap || retry_middle { 3 } else { 2 }
+                        || tail.attempt != attempt
+                        || (continuation && (tail.has_retry_policy || !tail.cron_schedule.is_empty()))
                         || (gap && limit != 3)
                         || !tail.new_execution_run_id.is_empty()
                         || tail.base_execution_info.is_some()
                     {
-                        return Err(Error::invalid_argument("invalid delayed retry owner"));
+                        return Err(Error::invalid_argument("invalid delayed activity owner"));
                     }
                     if gap {
                         let state = MutableState::from_record(
@@ -3856,6 +3899,25 @@ impl WorkflowApi {
                     namespace.failover_version(),
                 )
                 .await?;
+                if older && continuation {
+                    let key = WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
+                    let event = batches.last().and_then(|batch| batch.last())
+                        .ok_or_else(|| Error::invalid_argument("missing continuation close"))?;
+                    let close = WorkflowExecutionContinuedAsNewEventAttributes::of(event)?;
+                    let owner = backfill::checked_current_successor(
+                        shard.as_ref(),
+                        &key,
+                        &info.first_execution_run_id,
+                        last.version,
+                        None,
+                        |next| direct_workflow_continuation(close, next),
+                        |_, _, _, _| false,
+                    )
+                    .await?;
+                    if !matches!(owner, Some(backfill::Late::Continuation(id)) if id == info.new_execution_run_id) {
+                        return Err(Error::invalid_argument("delayed continuation owner mismatch"));
+                    }
+                }
                 if !older
                     && last.version != namespace.failover_version()
                     && !(delayed_root && (retry_head || retry_middle || continuation))
@@ -4105,10 +4167,13 @@ impl WorkflowApi {
             } else {
                 None
             };
-            // Keep the LOW task retryable until its non-current predecessor
-            // is durable. Never publish a continuation on start metadata alone.
+            // A later LOW task for this workflow may be serialized behind
+            // this one. Prove its history without installing or ACKing it.
             if continued_end && prior.is_none() {
-                return Err(Error::unavailable("missing delayed continuation root"));
+                if !workflow_initiated || start.continued_execution_run_id != info.first_execution_run_id {
+                    return Err(Error::invalid_argument("invalid delayed continuation root"));
+                }
+                verify_activity_head(remote.as_ref(), info, start, last.version).await?;
             }
             if delayed_root && retry_middle && prior.is_none() {
                 return Err(Error::unavailable("missing delayed retry root"));
@@ -4117,9 +4182,9 @@ impl WorkflowApi {
                 if info.attempt == 3 {
                     let middle =
                         retry_middle_start(remote.as_ref(), info, start, last.version).await?;
-                    verify_retry_head(remote.as_ref(), info, &middle, last.version).await?;
+                    verify_activity_head(remote.as_ref(), info, &middle, last.version).await?;
                 } else {
-                    verify_retry_head(remote.as_ref(), info, start, last.version).await?;
+                    verify_activity_head(remote.as_ref(), info, start, last.version).await?;
                 }
             }
             if indirect_update && prior.is_none() {
@@ -4537,6 +4602,77 @@ mod tests {
         incoming.attempt = 1;
         start.continued_execution_run_id = "other".into();
         assert!(!missing_timeout_retry(&incoming, &owner, &start));
+    }
+
+    #[test]
+    fn delayed_cancel_suite_proves_missing_activity_continuation() {
+        use temporal_proto::temporal::api::common::v1::ActivityType;
+
+        let info = WorkflowExecutionInfo {
+            workflow_id: "workflow".into(),
+            first_execution_run_id: "root".into(),
+            ..Default::default()
+        };
+        let mut tail = WorkflowExecutionStartedEventAttributes {
+            workflow_id: info.workflow_id.clone(),
+            first_execution_run_id: "root".into(),
+            continued_execution_run_id: "root".into(),
+            original_execution_run_id: "tail".into(),
+            initiator: ContinueAsNewInitiator::Workflow as i32,
+            attempt: 1,
+            ..Default::default()
+        };
+        let task = |id| event(id, WorkflowTaskScheduledEventAttributes::default());
+        let started = |id| event(id, WorkflowTaskStartedEventAttributes {
+            scheduled_event_id: id - 1,
+            ..Default::default()
+        });
+        let done = |id| event(id, WorkflowTaskCompletedEventAttributes {
+            scheduled_event_id: id - 2,
+            started_event_id: id - 1,
+            ..Default::default()
+        });
+        let mut batches = vec![
+            vec![event(1, WorkflowExecutionStartedEventAttributes {
+                workflow_id: info.workflow_id.clone(),
+                first_execution_run_id: "root".into(),
+                original_execution_run_id: "root".into(),
+                attempt: 1,
+                ..Default::default()
+            }), task(2)],
+            vec![started(3)],
+            vec![done(4), event(5, ActivityTaskScheduledEventAttributes {
+                activity_id: "work".into(),
+                activity_type: Some(ActivityType { name: "work".into() }),
+                workflow_task_completed_event_id: 4,
+                ..Default::default()
+            })],
+            vec![event(6, ActivityTaskStartedEventAttributes {
+                scheduled_event_id: 5,
+                attempt: 1,
+                ..Default::default()
+            }), event(7, ActivityTaskCompletedEventAttributes {
+                scheduled_event_id: 5,
+                started_event_id: 6,
+                ..Default::default()
+            }), task(8)],
+            vec![started(9)],
+            vec![done(10), event(11, WorkflowExecutionContinuedAsNewEventAttributes {
+                workflow_task_completed_event_id: 10,
+                new_execution_run_id: "tail".into(),
+                ..Default::default()
+            })],
+        ];
+        assert!(validate_activity_head(&batches, &info, &tail).is_ok());
+        tail.original_execution_run_id = "other".into();
+        assert!(validate_activity_head(&batches, &info, &tail).is_err());
+        tail.original_execution_run_id = "tail".into();
+        batches[3][0] = event(6, ActivityTaskStartedEventAttributes {
+            scheduled_event_id: 5,
+            attempt: 2,
+            ..Default::default()
+        });
+        assert!(validate_activity_head(&batches, &info, &tail).is_err());
     }
 
     #[test]
