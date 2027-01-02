@@ -228,7 +228,7 @@ jobs:
           - name: startup
             command: 'cargo test --locked -p temporal-server --lib -- startup::cluster:: services::history::executions::'
           - name: clippy
-            command: 'cargo clippy --locked -p temporal-common -p temporal-persistence-visibility-manager -p temporal-persistence-visibility -p temporal-frontend -p temporal-server -- -D warnings'
+            command: 'cargo clippy --locked -p temporal-common -p temporal-persistence-visibility-manager -p temporal-persistence-visibility -p temporal-frontend -p temporal-server -- -D warnings && cargo clippy --locked -p temporal-server --example reconcile_visibility -- -D warnings'
     name: checks (${{ matrix.name }})
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"

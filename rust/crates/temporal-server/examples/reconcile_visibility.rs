@@ -176,7 +176,7 @@ async fn reconcile(options: &Options) -> Result<bool, String> {
     };
 
     let (mut checked, mut missing, mut recovered, mut deleted) = (0, 0, 0, 0);
-    let mut next_page_token = vec![];
+    let mut next_page_token = Default::default();
     loop {
         let request = ListWorkflowExecutionsRequest {
             namespace: options.namespace.clone(),
