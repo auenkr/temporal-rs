@@ -258,7 +258,10 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
     let handlers = if compat { default.as_ref() } else { &dedicated };
     let params = WorkflowParams {
         workflow_type: if purge { TYPE_DELETE } else { TYPE_MERGE }.into(),
-        delete_params: DeleteParams { key: scope_key.clone(), max_message_id: 2 },
+        delete_params: DeleteParams {
+            key: scope_key.clone(),
+            max_message_id: 2,
+        },
         merge_params: MergeParams {
             key: scope_key.clone(),
             max_message_id: if sql.is_some() { 2 } else { 3 },
@@ -362,7 +365,15 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
             ));
             return lines;
         }
-        if step == if purge { 1 } else if sql.is_some() { 3 } else { 6 } {
+        if step
+            == if purge {
+                1
+            } else if sql.is_some() {
+                3
+            } else {
+                6
+            }
+        {
             assert!(matches!(
                 command,
                 C::CompleteWorkflowExecutionCommandAttributes(_)
@@ -370,7 +381,10 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
             if let Some(mode) = sql {
                 assert_eq!(progress.dlq_key, scope_key);
                 assert_eq!(progress.last_processed_message_id, 2);
-                timings.push(format!("{mode} last={} count={}",progress.last_processed_message_id, progress.number_of_messages_processed));
+                timings.push(format!(
+                    "{mode} last={} count={}",
+                    progress.last_processed_message_id, progress.number_of_messages_processed
+                ));
                 return timings;
             }
             q.0.lock().unwrap().lines.push(format!(
@@ -394,35 +408,43 @@ async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -
         }
         .into();
         let result = if let Some(mode) = sql {
-            Ok(replacement::dispatch(mode, &mut ctx, a.input.as_ref().unwrap(), policy, &mut timings))
-        } else { loop {
-            let fresh;
-            let handlers = if lost {
-                fresh = registries(&q, &scope_key);
-                if compat { fresh.1.as_ref() } else { &fresh.2 }
-            } else {
-                handlers
-            };
-            match handlers
-                .dispatch_for_test(ctx.clone(), a.input.clone())
-                .await
-                .unwrap()
-            {
-                Ok(output) => break Ok(output),
-                Err(err) if !err.is_retryable(&[]) => {
-                    assert!(permanent && step == 1);
-                    assert_eq!(err.application_info().unwrap().r#type, INVALID_REQUEST);
-                    break Err(err);
-                }
-                Err(err) => {
-                    assert!(
-                        err.is_retryable(&[]) && ctx.info.attempt < policy.maximum_attempts,
-                        "{err:?}"
-                    );
-                    ctx.info.attempt += 1;
+            Ok(replacement::dispatch(
+                mode,
+                &mut ctx,
+                a.input.as_ref().unwrap(),
+                policy,
+                &mut timings,
+            ))
+        } else {
+            loop {
+                let fresh;
+                let handlers = if lost {
+                    fresh = registries(&q, &scope_key);
+                    if compat { fresh.1.as_ref() } else { &fresh.2 }
+                } else {
+                    handlers
+                };
+                match handlers
+                    .dispatch_for_test(ctx.clone(), a.input.clone())
+                    .await
+                    .unwrap()
+                {
+                    Ok(output) => break Ok(output),
+                    Err(err) if !err.is_retryable(&[]) => {
+                        assert!(permanent && step == 1);
+                        assert_eq!(err.application_info().unwrap().r#type, INVALID_REQUEST);
+                        break Err(err);
+                    }
+                    Err(err) => {
+                        assert!(
+                            err.is_retryable(&[]) && ctx.info.attempt < policy.maximum_attempts,
+                            "{err:?}"
+                        );
+                        ctx.info.attempt += 1;
+                    }
                 }
             }
-        }};
+        };
         events.push(event(
             T::WorkflowTaskCompleted,
             E::WorkflowTaskCompletedEventAttributes(Default::default()),

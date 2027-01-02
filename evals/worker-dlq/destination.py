@@ -6,14 +6,14 @@ import time
 assert os.environ['GITHUB_ACTIONS'] == 'true'
 engine, owner, mode, operation, *args = sys.argv[1:]
 assert owner in ('go', 'rust') and mode in ('merge', 'purge')
-config = dict(host='127.0.0.1', user='fixture', password='fixture', database='fixture')
+config = dict(host='127.0.0.1', user='fixture', password='fixture')
 if engine == 'postgres':
     import psycopg
-    db = psycopg.connect(**config)
+    db = psycopg.connect(dbname='fixture', **config)
 else:
     assert engine == 'mysql'
     import pymysql
-    db = pymysql.connect(**config)
+    db = pymysql.connect(database='fixture', **config)
 c = db.cursor()
 # The comparisons run sequentially, with private tables for each scenario.
 prefix = owner + '_' + mode + '_'
