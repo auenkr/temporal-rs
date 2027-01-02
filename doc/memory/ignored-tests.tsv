@@ -1,0 +1,127 @@
+binary	test	executions	coverage	rerun	workflow	run	sha	date	ignore_reason
+archival	archive_sqlite_pages	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go filestore fixtures
+archival	cross_read_filters	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go filestore fixtures
+archival	cross_read_history	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go filestore fixtures
+archival	cross_read_visibility	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go filestore fixtures
+archival	interrupted_history_read	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go filestore fixtures
+archival	mixed_s3_pages	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires loopback S3 fixture and pinned Go cursors
+archival	mixed_visibility_resume	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go filestore fixtures
+archival	s3_time_prefixes	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go S3 parser fixtures
+delete_executions	chain_handoffs	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires both producer replies and mock successor tasks
+delete_executions	continue_run	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires pinned Go execution traces from delete-executions.yml
+delete_executions	failed	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires pinned Go execution traces from delete-executions.yml
+delete_executions	invalid	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires pinned Go execution traces from delete-executions.yml
+delete_executions	parallel	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires pinned Go execution traces from delete-executions.yml
+delete_executions	resumed	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires pinned Go execution traces from delete-executions.yml
+delete_executions	single	1	candidate	dispatch	delete-executions.yml	53229601377	5e5ea49fb	2027-01-02	requires pinned Go execution traces from delete-executions.yml
+delete_namespace_sequence	nexus::storage::postgres_validation	1	candidate	dispatch	worker-nexus-storage.yml	53229604578	5e5ea49fb	2027-01-02	isolated Actions PostgreSQL Nexus fixtures
+delete_namespace_sequence	parent_cases::capture	1	candidate	driver ignored-callers.yml	worker-delete-parent.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go mock workflow tasks
+delete_namespace_sequence	parent_cases::replay_both	1	candidate	driver ignored-callers.yml	worker-delete-parent.yml	53229594302	5e5ea49fb	2027-01-02	requires both command captures and synthetic histories
+delete_namespace_sequence	sql_lookup::postgres_lookup	1	candidate	driver ignored-callers.yml	worker-lookup-sql.yml	53229594302	5e5ea49fb	2027-01-02	disposable Actions PostgreSQL with pinned Go lookup trace
+go_allocation	compare_go_allocation	1	candidate	dispatch	worker-compat.yml	53229607127	5e5ea49fb	2027-01-02	worker-compat.yml generates namespace allocations with Go
+go_compat	all_message_types_round_trip	1	every-ci	ci	ci.yml	53229593590	5e5ea49fb	2027-01-02	needs messages from evals/cmd/protodiff
+go_compat	behaves_like_go	1	candidate	dispatch	searchattribute-compat.yml	53229603774	5e5ea49fb	2027-01-02	needs the cases of the Go program, see searchattribute-compat.yml
+go_compat	mutable_state_matches_go	1	candidate	dispatch	history-compat.yml	53229601529	5e5ea49fb	2027-01-02	needs the output of the reference program
+go_compat	named_cases_match_go	1	every-ci	ci	ci.yml	53229593590	5e5ea49fb	2027-01-02	needs messages from evals/cmd/protodiff
+go_compat	same_as_go	1	candidate	dispatch	schedule-compat.yml	53229603636	5e5ea49fb	2027-01-02	schedule-compat.yml generates the cases with Go
+go_compat	validates_like_go	1	candidate	dispatch	validation.yml	53229603964	5e5ea49fb	2027-01-02	needs the output of the Go reference program
+go_registration	compare_go_registration	1	candidate	dispatch	worker-compat.yml	53229607127	5e5ea49fb	2027-01-02	worker-compat.yml captures the pinned Go client's outbound history requests
+go_schedule_buffer	compare_go_schedule_buffer	1	candidate	dispatch	worker-compat.yml	53229607127	5e5ea49fb	2027-01-02	worker-compat.yml generates buffer decisions with Go
+history_retention	history_retention_matches_go	1	candidate	dispatch	worker-history-retention.yml	53229609057	5e5ea49fb	2027-01-02	requires the pinned Go history scavenger fixtures
+history_retention_live	live_retention	1	candidate	dispatch	worker-history-retention-live.yml	53229608965	5e5ea49fb	2027-01-02	only the disposable scanner workflow supplies the seeded run
+interop	draining	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	go_cluster	1	candidate	dispatch	client-interop.yml	53229599342	5e5ea49fb	2027-01-02	needs a Temporal server and its database
+interop	go_joins_rust	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	gradual_changes	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	hanging_nodes_return	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	large_membership	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	leaving_crashing_and_restarting	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	network_partition	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node and network namespaces
+interop	real_server	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs a Temporal server and its database
+interop	rust_joins_go	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	separate_app_name	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+interop	tls	1	candidate	dispatch	membership-interop.yml	53229602395	5e5ea49fb	2027-01-02	needs the Go node
+lookup_producer	produce_lookup_history	1	candidate	driver ignored-callers.yml	worker-lookup-replay.yml	53229594302	5e5ea49fb	2027-01-02	isolated PostgreSQL Actions worker controlled by TestLookupReplay
+lookup_replay	replay_lookup_prefix	1	candidate	driver ignored-callers.yml	worker-lookup-replay.yml	53229594302	5e5ea49fb	2027-01-02	requires persisted Go local activity histories from Actions
+migration_catchup	paired	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go replay fixtures
+migration_classic	continuation	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_classic	failed	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_classic	fresh	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_classic	late	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_classic	namespace	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_classic	pages	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_classic	target	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_handover	active	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	cancel	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	double	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	high	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	lag	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	low	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	namespace	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	remote	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	reset	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_parent	continuation	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	fresh	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	late	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	maximum	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	minimum	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	namespace	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	ranges	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	rejected	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_parent	target	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	pinned Go offline command fixtures
+migration_handover	telemetry	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	timeout	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_handover	write	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go handover fixtures
+migration_sharded	paired	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go workflow task captures
+migration_user_data	dispatch_inventory	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go activity inventory
+migration_user_data	paired	1	candidate	driver ignored-callers.yml	worker-migration-registry.yml	53229594302	5e5ea49fb	2027-01-02	requires pinned Go workflow task captures
+reclaim_public	public_reclamation	1	candidate	dispatch	worker-batch-swap.yml	53229608934	5e5ea49fb	2027-01-02	requires public namespace deletion histories from isolated Actions
+reference	matches_go	1	candidate	dispatch	matching.yml	53229606566	5e5ea49fb	2027-01-02	needs cases from the Go server
+reference	messages_match_go	1	candidate	dispatch	common-compat.yml	53229601348	5e5ea49fb	2027-01-02	needs cases from the Go server
+reference	numbers_match_go	1	candidate	dispatch	common-compat.yml	53229601348	5e5ea49fb	2027-01-02	needs cases from the Go server
+reference	output_matches_go	1	candidate	dispatch	common-compat.yml	53229601348	5e5ea49fb	2027-01-02	needs cases from the Go server
+reference	routing_matches_go	1	candidate	dispatch	common-compat.yml	53229601348	5e5ea49fb	2027-01-02	needs cases from the Go server
+reference	settings_match_go	1	candidate	dispatch	common-compat.yml	53229601348	5e5ea49fb	2027-01-02	needs cases from the Go server
+release_limiter	compare_release_limiter	1	candidate	dispatch	history-compat.yml	53229601529	5e5ea49fb	2027-01-02	needs the Go executor trace generated by history-compat.yml
+temporal_chasm	hsm::tests::go_steps	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the recording from evals/chasm
+temporal_chasm	live::tests::go_transactions	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the Go tree fixture from evals/chasm
+temporal_chasm	nexus_operation::tests::go_transactions	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the Go fixture from evals/chasm
+temporal_chasm	registry::tests::go_registry	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the Go registry fixture from evals/chasm
+temporal_chasm	request_ids::tests::go_request_ids	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the Go node fixture from evals/chasm
+temporal_chasm	scheduler::active::tests::a_ready_start_does_not_expire_as_in_go	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go scheduler deadline fixtures
+temporal_chasm	scheduler::active::tests::generator_misses_the_same_actions_as_go	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go scheduler catch-up fixtures
+temporal_chasm	scheduler::completion::tests::completion_precedes_start_response_across_reload	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go early scheduler callback fixtures
+temporal_chasm	scheduler::invoker::tests::record_then_restart_and_replay_go_results	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go scheduler invoker fixtures
+temporal_chasm	scheduler::listing::tests::describe_resolves_persisted_policies_like_go	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go scheduler describe fixtures
+temporal_chasm	scheduler::retry::tests::go_starts_are_tried_again_and_dropped_as_in_go	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go scheduler retry fixtures
+temporal_chasm	tree::requests::tests::go_request_node	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go tree from evals/chasm
+temporal_chasm	tree::tests::go_partitioned_snapshot	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	requires Go snapshots from evals/chasm
+temporal_chasm	workflow::tests::go_transactions	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the Go fixture from evals/chasm
+temporal_history	engine::delete::archival::tests::archive_task_guards	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires pinned Go history fixtures
+temporal_history	queues::service::tests::close_checkpoint_window	1	candidate	dispatch	queue-checkpoints.yml	53229603665	5e5ea49fb	2027-01-02	requires TestCloseCheckpointWindow from queue-checkpoints.yml
+temporal_history	shard::keys::tests::compare_go_task_keys	1	candidate	dispatch	shard-compat.yml	53229603834	5e5ea49fb	2027-01-02	shard-compat.yml generates vectors with Go's taskKeyManager
+temporal_history	shard::tests::executors::archive_task_guards_on_shard	1	candidate	dispatch	history-archival.yml	53229601446	5e5ea49fb	2027-01-02	requires disposable archival directory
+temporal_history	shard::tests::queues::restart::checkpoint_owner	1	candidate	dispatch	queue-checkpoints.yml	53229603665	5e5ea49fb	2027-01-02	run by queue-checkpoints.yml with Go between owners
+temporal_history	shard::tests::queues::sequences::sequences_match_go	1	candidate	dispatch	queue-checkpoints.yml	53229603665	5e5ea49fb	2027-01-02	run by queue-checkpoints.yml with sequences from Go
+temporal_history	workflow::mutable_state::tests::transaction::handoff::go_callback_handoff	1	candidate	dispatch	history-chasm-handoff.yml	53229601546	5e5ea49fb	2027-01-02	Go callback lifecycle from evals/history/handoff
+temporal_history	workflow::mutable_state::tests::transaction::handoff::go_callback_mutations	1	candidate	dispatch	history-chasm-handoff.yml	53229601546	5e5ea49fb	2027-01-02	Go callback mutations from evals/history/handoff
+temporal_history	workflow::mutable_state::tests::transaction::handoff::go_multi_callback_handoff	1	candidate	dispatch	history-chasm-handoff.yml	53229601546	5e5ea49fb	2027-01-02	Go multi-callback state from evals/history/handoff
+temporal_history	workflow::mutable_state::tests::transaction::handoff::go_root_handoff	1	candidate	dispatch	history-chasm-handoff.yml	53229601546	5e5ea49fb	2027-01-02	Go workflow root from evals/history/handoff
+temporal_matching	backlog::tests::interop::node	1	candidate	dispatch	matching.yml	53229606566	5e5ea49fb	2027-01-02	started by backlog_interop_test.go
+temporal_nexus	client::tests::calls_handlers_like_go	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs a recording of the Go executors
+temporal_nexus	client::tests::completion_failures_like_go	1	candidate	dispatch	chasm.yml	53229598899	5e5ea49fb	2027-01-02	needs the Go completion client recording
+temporal_persistence	sql::reset_signal_tests::mysql_continue_as_new_rollback	1	candidate	dispatch	persistence.yml	53229612536	5e5ea49fb	2027-01-02	requires disposable MySQL with the pinned Go schema
+temporal_persistence	sql::reset_signal_tests::postgres_creation_conflicts	1	candidate	dispatch	persistence.yml	53229612408	5e5ea49fb	2027-01-02	requires disposable PostgreSQL with the pinned Go schema
+temporal_persistence	sql::reset_signal_tests::sql_conflict_rollback	1	candidate	dispatch	persistence.yml	53229612716	5e5ea49fb	2027-01-02	requires disposable SQL fixtures and pinned Go
+temporal_persistence	sql::reset_signal_tests::sql_stale_writes	1	candidate	dispatch	persistence.yml	53229611339	5e5ea49fb	2027-01-02	requires the disposable SQL schema and pinned Go writer
+temporal_server	services::frontend::workflows::tests::registered_business_ids	1	candidate	dispatch	persistence.yml	53229611339	5e5ea49fb	2027-01-02	requires the pinned Go visibility_aliases.go output
+temporal_worker	batcher::tests::ledger_pending_targets	1	candidate	dispatch	worker-closing-checkpoint.yml	53229606146	5e5ea49fb	2027-01-02	requires the evals batch ledger coordinator
+temporal_worker	deployment::workflow::controller::tests::pinned_bounds	1	candidate	dispatch	deployment-provision-live.yml	53229609256	5e5ea49fb	2027-01-02	requires pinned Go no-sync vectors
+temporal_worker	deployment::workflow::controller::tests::resize_bounds	1	candidate	dispatch	deployment-provision-live.yml	53229609757	5e5ea49fb	2027-01-02	requires pinned rate-based results
+temporal_worker	global::isolation::scanner_age::transient_handoff	1	candidate	dispatch	worker-history-retention.yml	53229609057	5e5ea49fb	2027-01-02	paired with pinned Go heartbeat files on disposable Actions
+temporal_worker	global::migration::wait_handover::tests::live_markers	1	candidate	driver live-markers.yml	live-markers.yml	53229594312	5e5ea49fb	2027-01-02	disposable three-cluster Actions fixture only
+temporal_worker	global::migration::wait_replication::tests::heartbeat::transport	1	candidate	dispatch	worker-wait-heartbeat.yml	53229606250	5e5ea49fb	2027-01-02	isolated Actions only
+temporal_worker	global::migration::wait_replication::tests::live::read	1	candidate	dispatch	worker-wait-replication-live.yml	53229606351	5e5ea49fb	2027-01-02	disposable Actions History only
+temporal_worker	global::migration::watermarks::tests::live::read	1	candidate	dispatch	worker-watermarks-live.yml	53229606301	5e5ea49fb	2027-01-02	disposable Actions History only
+temporal_worker	replicator::tests::seed_batch_replay	2	candidate	dispatch	seed-replay.yml	53229608651	5e5ea49fb	2027-01-02	requires the PostgreSQL seed replay Actions process harness
+temporal_worker	replicator::tests::seed_processor_replay	2	candidate	dispatch	seed-replay.yml	53229608651	5e5ea49fb	2027-01-02	requires the seed replay Actions fixtures and output directory
