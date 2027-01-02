@@ -304,3 +304,35 @@ timed root cron remain guarded. This exercise covers a target expiring before
 the first tick, not calendar or DST boundaries, multi-tick active skipping,
 or expiry of the child's own overall execution timeout. The classic scheduler
 is separate and unchanged.
+
+## Child cron across UTC calendar boundaries and execution expiry
+
+[Run 53289169720](https://github.com/auenkr/temporal-rs/actions/runs/53289169720/job/165029421164)
+passed at `6af334bb41dcde4e3e0e1cab8021e1400ddd371a` from base
+`8273f783f3b0669c42bbb6a8d619e322d6a5194a`, with pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Seven Rust tests, the existing
+164 repairs and both new calendar histories per writer passed. Each database
+used one History owner at a time, Go → Rust → Go or Rust → Go → Rust.
+
+Go `workflow/task_generator.go` regenerates an already-created chain execution
+timeout after an offset change. Rust previously regenerated only the run
+timeout. Reuse the chain task constructor with the first run ID and empty run
+ID. A run timeout can hide the missing chain timer. Before replacement the
+fixture decodes SQL timer rows and checks exactly one chain timer at the
+logical expiration minus accumulated skip, with the persistence millisecond
+tick. Stale rows from older offsets have other deadlines.
+
+`history_time_calendar.go` starts a minute cron near 23:58:30 UTC. Two full
+backoff skips deliver the 23:59 and midnight ticks. A partial third skip stops
+at the inherited target about eight seconds after midnight. The year boundary
+chain expires during the third backoff (125-second lifetime, three runs). The
+leap-day chain crosses February 29 into March 1, delivers tick three after
+the return swap and expires during backoff four (185 seconds, four runs).
+Each completed run has one on-time workflow task and an incrementing result.
+Each final run has zero workflow tasks and no successor. Each parent records
+one child start and one child timeout and fails. The year case is read again
+after the missed tick to check that the terminal history remains stable.
+
+These cases preserve the original chain deadline through service swaps.
+Administrative rebuild restarts timeouts, so the calendar cases intentionally
+avoid it. UTC minute schedules do not cover named-zone DST transitions.
