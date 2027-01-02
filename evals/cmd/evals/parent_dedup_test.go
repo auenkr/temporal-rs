@@ -112,7 +112,7 @@ func TestParentRequestReplay(t *testing.T) {
 		}
 	}
 	replay("before")
-	successors:=[]parentSuccessor{prepareSuccessor(t,ctx,cli,cases[0].request,"continue"),prepareSuccessor(t,ctx,cli,cases[0].request,"reuse")}
+	successors := []parentSuccessor{prepareSuccessor(t, ctx, cli, cases[0].request, "continue"), prepareSuccessor(t, ctx, cli, cases[0].request, "reuse")}
 	before := c.PIDs()
 	_, e = verifyBinary(before["history"], bins[first])
 	require.NoError(t, e)
@@ -125,7 +125,9 @@ func TestParentRequestReplay(t *testing.T) {
 	require.NoError(t, e)
 	t.Logf("History replacement %s -> %s pids %v -> %v", first, second, before, after)
 	replay("after")
-	for _,s:=range successors{s.counterexample(t,ctx,cli)}
+	for _, s := range successors {
+		s.counterexample(t, ctx, cli)
+	}
 	// A new current run is a hard boundary. Do not replay a prior ID into it.
 	old := cases[2]
 	other := proto.Clone(old.request).(*ws.SignalWithStartWorkflowExecutionRequest)
@@ -170,7 +172,7 @@ func (g *recoveryGate) retryMissing(t *testing.T, ctx context.Context, cli clien
 	require.False(t, g.retry(ctx, g.decision, g.decision.proof, revision))
 	// The slot started empty and has exactly one synthetic producer. Even a
 	// closed current execution is ambiguous here and must go to reconciliation.
-	require.True(t,vacantParentSlot(ctx,cli.WorkflowService(),ns,id,routeID))
+	require.True(t, vacantParentSlot(ctx, cli.WorkflowService(), ns, id, routeID))
 	require.True(t, g.retry(ctx, g.decision, fresh, revision))
 	require.False(t, g.retry(ctx, g.decision, fresh, revision))
 	g.decision.proof = fresh
