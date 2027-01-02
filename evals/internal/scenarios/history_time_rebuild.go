@@ -36,6 +36,11 @@ func clockParent(ctx sdk.Context, child string) error {
 		interval := 20 * time.Minute
 		if child == "clockRetryElapsed" {
 			interval = 3 * time.Second
+		} else if child == "clockRetryExpires" {
+			// The child skips about 29 minutes before its first task. A
+			// 20-minute retry would exceed its remaining execution lifetime.
+			opts.WorkflowExecutionTimeout = 40 * time.Minute
+			opts.WorkflowRunTimeout = 40 * time.Minute
 		}
 		opts.RetryPolicy = &temporal.RetryPolicy{InitialInterval: interval, BackoffCoefficient: 1, MaximumAttempts: 2}
 		return sdk.ExecuteChildWorkflow(sdk.WithChildOptions(ctx, opts), timeChainWorkflow, "childRetry", false).Get(ctx, nil)
@@ -47,7 +52,7 @@ func clockParent(ctx sdk.Context, child string) error {
 // after replacement and twice more after restoring the original writer.
 func (w *HistoryTimeWrites) writeClockChildren(ctx context.Context, e *Env) error {
 	svc := e.Client.WorkflowService()
-	for _, child := range []string{"clockOverdue", "clockOffset", "clockQueued", "clockRetryPending", "clockRetryElapsed"} {
+	for _, child := range []string{"clockOverdue", "clockOffset", "clockQueued", "clockRetryPending", "clockRetryElapsed", "clockRetryExpires"} {
 		input, err := converter.GetDefaultDataConverter().ToPayloads(child)
 		if err != nil {
 			return err
@@ -77,6 +82,11 @@ func (w *HistoryTimeWrites) writeClockChildren(ctx context.Context, e *Env) erro
 			first := events[0].GetWorkflowExecutionStartedEventAttributes()
 			last := events[len(events)-1]
 			switch child {
+			case "clockRetryExpires":
+				failure := last.GetWorkflowExecutionFailedEventAttributes()
+				if failure.GetRetryState() != api.RETRY_STATE_TIMEOUT || failure.GetNewExecutionRunId() != "" || first.GetAttempt() != 1 {
+					return fmt.Errorf("waiting for expired retry %v", events)
+				}
 			case "clockRetryPending", "clockRetryElapsed":
 				if first.GetAttempt() != 2 || first.GetInitiator() != api.CONTINUE_AS_NEW_INITIATOR_RETRY ||
 					first.GetContinuedExecutionRunId() != first.GetFirstExecutionRunId() ||
@@ -182,7 +192,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 	id := ns.NamespaceInfo.Id
 	cases := []string{"waitWorkflow", "timerWorkflow", "pendingTimer", "pendingForward", "continue", "continue-next", "retry", "retry-next"}
 	cases = append(cases, "clockOverdue", "clockOffset", "clockQueued")
-	cases = append(cases, "clockRetryPending", "clockRetryPending-next", "clockRetryElapsed", "clockRetryElapsed-next")
+	cases = append(cases, "clockRetryPending", "clockRetryPending-next", "clockRetryElapsed", "clockRetryElapsed-next", "clockRetryExpires")
 	if w.runs["clockReplace"] != "" {
 		cases = append(cases, "clockReplace", "clockClear")
 	}
@@ -207,7 +217,6 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 		}
 		events := history.History.Events
 		child := w.runs["parent-"+wid] != ""
-		retryChild := strings.HasPrefix(wid, "clockRetry")
 		if child {
 			first := events[0].GetWorkflowExecutionStartedEventAttributes()
 			parent := first.GetParentWorkflowExecution()
@@ -236,7 +245,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 			}
 			rows, err := repairRows(ctx, id, run, `SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid'`)
 			wantRows := "1"
-			if retryChild {
+			if w.runs[wid+"-next"] != "" {
 				wantRows = "2"
 			}
 			if err != nil || rows != wantRows || initiated != 1 || started != 1 || first.GetTimeSkippingConfig().GetEnabled() {
