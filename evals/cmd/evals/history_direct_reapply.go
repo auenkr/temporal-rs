@@ -309,6 +309,18 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		if peers != "" {
 			return nexusBackoff(ctx, active, db, name, ns, workers[1], peers)
 		}
+		if os.Getenv("REAPPLY_NEXUS_CANCEL") == "true" {
+			for _, phase := range []string{"before", "after", "late"} {
+				for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+					test := nexusLoss{phase: "command-" + phase}
+					if err := nexusDeliveryCase(ctx, active, db, name, ns, name, target, false, false, test); err != nil {
+						return fmt.Errorf("Nexus cancel phase=%s target=%s: %w", phase, target, err)
+					}
+					fmt.Printf("Nexus cancel verified phase=%s target=%s\n", phase, target)
+				}
+			}
+			return nil
+		}
 		for _, worker := range workers {
 			for _, buffered := range []bool{false, true} {
 				for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {

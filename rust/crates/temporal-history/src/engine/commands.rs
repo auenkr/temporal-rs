@@ -442,8 +442,26 @@ impl Commands<'_> {
         let path = nexus::operation_path(id);
         let cause = Cause::BadRequestCancelNexusOperationAttributes;
         let buffered = self.state.has_buffered_nexus_terminal(id);
-        if !buffered && hsm::node(self.state.machines(), &path).is_err() {
-            return Err(Error::NotPorted("unresolved Nexus operation").into());
+        match hsm::data(self.state.machines(), &path) {
+            Ok(operation) if !buffered && !nexus::is_open(&operation) => {
+                return Err(fail(
+                    cause,
+                    format!(
+                        "requested cancelation for an already complete operation with scheduled event ID of {id}"
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(hsm::Error::NotFound(_)) if buffered => {}
+            Err(hsm::Error::NotFound(_)) => {
+                return Err(fail(
+                    cause,
+                    format!(
+                        "requested cancelation for a non-existing or already completed operation with scheduled event ID of {id}"
+                    ),
+                ));
+            }
+            Err(error) => return Err(Error::from(error).into()),
         }
         let (event, batch) = self.state.add_nexus_event(
             NexusOperationCancelRequestedEventAttributes {
@@ -565,18 +583,7 @@ impl Commands<'_> {
             (
                 Type::RequestCancelNexusOperation,
                 Some(Attributes::RequestCancelNexusOperationCommandAttributes(attrs)),
-            ) => {
-                let id = attrs.scheduled_event_id;
-                if !self.buffered && (id <= 1 || id >= self.state.next_event_id()) {
-                    return Err(fail(
-                        Cause::BadRequestCancelNexusOperationAttributes,
-                        format!(
-                            "requested cancelation for a non-existing or already completed operation with scheduled event ID of {id}"
-                        ),
-                    ));
-                }
-                self.cancel_nexus(id).map(Some)
-            }
+            ) => self.cancel_nexus(attrs.scheduled_event_id).map(Some),
             (kind, _) => Err(missing_attributes(kind, self.buffered)),
         }
     }

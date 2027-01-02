@@ -40,7 +40,7 @@ on:
       nexus_rejections:
         type: choice
         description: Compare Nexus command failures, optionally with worker delivery
-        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss, delivery-recreate, delivery-backoff, delivery-conflict, delivery-recovery, delivery-concurrent]
+        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss, delivery-recreate, delivery-backoff, delivery-conflict, delivery-recovery, delivery-concurrent, delivery-cancel]
         default: 'false'
       child_pre:
         type: boolean
@@ -158,6 +158,7 @@ jobs:
       REAPPLY_NEXUS_CONFLICT: ${{ inputs.nexus_rejections == 'delivery-conflict' || inputs.nexus_rejections == 'delivery-recovery' || inputs.nexus_rejections == 'delivery-concurrent' }}
       REAPPLY_NEXUS_RECOVERY: ${{ inputs.nexus_rejections == 'delivery-recovery' || inputs.nexus_rejections == 'delivery-concurrent' }}
       REAPPLY_NEXUS_CONCURRENT: ${{ inputs.nexus_rejections == 'delivery-concurrent' }}
+      REAPPLY_NEXUS_CANCEL: ${{ inputs.nexus_rejections == 'delivery-cancel' }}
       REAPPLY_NEXUS_LOSS: ${{ inputs.nexus_rejections == 'delivery-loss' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
@@ -294,6 +295,13 @@ jobs:
                 else
                   grep -Fx "Nexus backoff verified peers=$REAPPLY_NEXUS_PEERS target=$target outcome=$outcome" "$RESULTS/reapply.trace"
                 fi
+              done
+            done
+          elif [[ "$REAPPLY_NEXUS_CANCEL" == true ]]; then
+            grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
+            for target in GO_SERVER RUST_SERVER; do
+              for phase in before after late; do
+                grep -Fx "Nexus cancel verified phase=$phase target=$target" "$RESULTS/reapply.trace"
               done
             done
           elif [[ "$REAPPLY_NEXUS_DELIVERY" == true ]]; then

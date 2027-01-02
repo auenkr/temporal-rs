@@ -300,16 +300,23 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION, Attributes: &command.Command_ScheduleNexusOperationCommandAttributes{
 		ScheduleNexusOperationCommandAttributes: &command.ScheduleNexusOperationCommandAttributes{Endpoint: endpoint, Service: "test", Operation: "echo", Input: payload, ScheduleToCloseTimeout: durationpb.New(time.Minute)},
 	}}
-	complete := func(cmd *command.Command) error {
-		_, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: start.Identity, Commands: []*command.Command{cmd}})
+	complete := func(cmd ...*command.Command) error {
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: start.Identity, Commands: cmd})
 		return err
 	}
-	if err := complete(schedule); err != nil {
+	cancelCommand := &command.Command{CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &command.Command_RequestCancelNexusOperationCommandAttributes{
+		RequestCancelNexusOperationCommandAttributes: &command.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: 5},
+	}}
+	commands := []*command.Command{schedule}
+	if test.phase == "command-before" {
+		commands = append(commands, cancelCommand)
+	}
+	if err := complete(commands...); err != nil {
 		return fmt.Errorf("schedule: %w", err)
 	}
 	before, err := fullLocalHistory(ctx, client, name, run)
 	deny := strings.HasPrefix(target, "deny-")
-	if err != nil || len(before.GetEvents()) < 5 || (!deny && len(before.Events) != 5) {
+	if err != nil || len(before.GetEvents()) < 5 || (!deny && len(before.Events) != 4+len(commands)) {
 		return fmt.Errorf("schedule history %v: %v", before, err)
 	}
 	scheduled := before.Events[4].GetNexusOperationScheduledEventAttributes()
@@ -515,6 +522,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		return err
 	}
+	commandCase := strings.HasPrefix(test.phase, "command-")
 	var callback string
 	for attempt := 1; attempt <= 2; attempt++ {
 		job, err := pollNexus()
@@ -527,7 +535,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 				callback = value
 			}
 		}
-		if attempt == 1 && !synchronous && test.conflict != "cancel" {
+		if attempt == 1 && !synchronous && test.conflict != "cancel" && !commandCase {
 			if err := retry(job); err != nil {
 				return err
 			}
@@ -551,7 +559,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil {
 			return err
 		}
-		if test.conflict == "cancel" {
+		if test.conflict == "cancel" || commandCase {
 			break
 		}
 		if synchronous {
@@ -616,6 +624,29 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			return fmt.Errorf("callback %s %s: HTTP %d, want %d", req.URL.Path, outcome, resp.StatusCode, want)
 		}
 		return nil
+	}
+	if commandCase {
+		sendCancel := func() error {
+			task, err = poll()
+			if err != nil {
+				return err
+			}
+			return complete(cancelCommand)
+		}
+		ack := func() error {
+			job, err := pollNexus()
+			if err != nil || job.GetRequest().GetCancelOperation().GetOperationToken() != "test-token" {
+				return fmt.Errorf("cancel poll %v: %v", job.GetRequest(), err)
+			}
+			_, err = client.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
+				Namespace: workerName, Identity: worker.Identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
+				Response: &nexus.Response{Variant: &nexus.Response_CancelOperation{CancelOperation: &nexus.CancelOperationResponse{}}},
+			})
+			return err
+		}
+		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
+		finish := func() error { return post(name, "canceled", http.StatusOK) }
+		return nexusCancelCommands(ctx, test.phase, target, scheduled, read, sendCancel, ack, finish, empty, replace)
 	}
 	conflict := func() error {
 		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
@@ -684,9 +715,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			return err
 		}
 	}
-	if err := complete(&command.Command{CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &command.Command_RequestCancelNexusOperationCommandAttributes{
-		RequestCancelNexusOperationCommandAttributes: &command.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: 5},
-	}}); err != nil {
+	if err := complete(cancelCommand); err != nil {
 		return fmt.Errorf("cancel command: %w", err)
 	}
 	if (test.phase == "cancel" && test.recreate != "default") || test.phase == "deny-cancel" {
