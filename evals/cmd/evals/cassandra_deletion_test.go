@@ -444,10 +444,13 @@ func TestCassandraNamespaceDeletion(t *testing.T) {
 	// Go alone, without an interruption.
 	reference := r.populate("evals-"+uuid.NewString(), ids, 5)
 	r.enqueue(system, reference, 3*time.Second)
+	// Right after an outage a server of Go may find no fresh heartbeat but its
+	// own, and then it never joins the others.
+	r.heard(restored, "frontend", "history", "matching")
 	last, _, _ := r.deleter("go", reference)
-	require.NoError(t, system.GetWorkflow(ctx, reference.parent(), "").Get(ctx, nil))
 	wait, stop = context.WithTimeout(ctx, 3*time.Minute)
 	defer stop()
+	require.NoError(t, system.GetWorkflow(wait, reference.parent(), "").Get(wait, nil))
 	require.NoError(t, system.GetWorkflow(wait, reference.reclaim(), "").Get(wait, &result))
 	require.Equal(t, reclaimresources.ReclaimResourcesResult{DeleteSuccessCount: len(ids), NamespaceDeleted: true}, result)
 	r.gone(reference)
