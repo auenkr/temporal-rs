@@ -15,10 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 	batchpb "go.temporal.io/api/batch/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -32,29 +35,36 @@ func startupTick(workflow.Context) error { return nil }
 func (r *cassandraCombined) workerRefusals() {
 	r.t.Helper()
 	const other = "not verified in the Rust server: Cassandra with parts of the Worker"
-	env := r.c.env
-	defer func() { r.c.env = env }()
 	for _, test := range []struct{ name, binary, variable, reason string }{
 		{"ordinary", os.Getenv("RUST_SERVER"), "", "not implemented in the Rust server: worker"},
 		{"global", os.Getenv("RUST_WORKER"), "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=other", other},
 		{"replication", os.Getenv("RUST_WORKER"), "TEMPORAL_WORKER_NAMESPACE_REPLICATION=true", other},
 	} {
-		r.c.env = slices.Clone(env)
+		var variables []string
 		if test.variable != "" {
-			r.c.env = append(r.c.env, test.variable)
+			variables = append(variables, test.variable)
 		}
-		attempt, cancel := context.WithTimeout(r.ctx, time.Minute)
-		label := "refused-" + test.name
-		server, err := r.c.launch(attempt, test.binary, label, "worker")
-		require.NoError(r.t, err)
-		err = server.Wait()
-		require.NoError(r.t, attempt.Err(), "%s kept running", test.name)
-		cancel()
-		require.Error(r.t, err, test.name)
-		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", r.c.name+"-"+label+".log"))
-		require.NoError(r.t, err)
-		require.Contains(r.t, string(log), test.reason, test.name)
+		r.refused(test.name, test.binary, test.reason, variables...)
 	}
+}
+
+// refused starts a Worker with more variables, which must exit for a reason.
+func (r *cassandraCombined) refused(name, binary, reason string, variables ...string) {
+	r.t.Helper()
+	env := r.c.env
+	defer func() { r.c.env = env }()
+	r.c.env = append(slices.Clone(env), variables...)
+	attempt, cancel := context.WithTimeout(r.ctx, time.Minute)
+	defer cancel()
+	label := "refused-" + name
+	server, err := r.c.launch(attempt, binary, label, "worker")
+	require.NoError(r.t, err)
+	err = server.Wait()
+	require.NoError(r.t, attempt.Err(), "%s kept running", name)
+	require.Error(r.t, err, name)
+	log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", r.c.name+"-"+label+".log"))
+	require.NoError(r.t, err)
+	require.Contains(r.t, string(log), reason, name)
 }
 
 // startedBy returns who started the tasks of the latest run of a workflow.
@@ -215,7 +225,19 @@ func TestCassandraWorker(t *testing.T) {
 		t.Logf("the Worker %s, process %d, is gone after %d actions", owner, cmd.Process.Pid, actions)
 	}
 
-	require.NoError(t, schedule.Pause(ctx, client.SchedulePauseOptions{Note: "done"}))
+	// Frontend asks the scheduler of History first, which only has a placeholder
+	// for this ID. Go then turns to the workflow. Rust's History answers as if the
+	// schedule was about to change, whatever the database is, so that Frontend
+	// gives up. Send the workflow what Frontend would have sent.
+	patch := &schedulepb.SchedulePatch{Pause: "done"}
+	_, err = r.c.workflow.PatchSchedule(ctx, &wf.PatchScheduleRequest{Namespace: ns, ScheduleId: "ticks", RequestId: uuid.NewString(), Patch: patch})
+	if roles == "rust" {
+		require.Equal(t, codes.Unavailable, status.Code(err), "the gap is closed, expect no error: %v", err)
+		require.ErrorContains(t, err, "schedule is a sentinel")
+		t.Logf("scheduler dependency: %v", err)
+		err = sdk.SignalWorkflow(ctx, scheduler, "", "patch", patch)
+	}
+	require.NoError(t, err)
 	var ticks []time.Time
 	require.NoError(t, awaitRestore(ctx, "all actions listed", func(ctx context.Context) error {
 		state, err := schedule.Describe(ctx)

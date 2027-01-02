@@ -1,4 +1,4 @@
-name: Cassandra ring, lost replies and Worker
+name: Cassandra ring, lost replies, Worker and namespace deletion
 
 on:
   workflow_dispatch:
@@ -34,16 +34,23 @@ jobs:
       # Ordinary builds are checked by cassandra-combined.yml.
       - if: ${{ !cancelled() }}
         working-directory: rust
-        run: cargo clippy --locked -p temporal-server --features worker-batch --all-targets -- -D warnings
+        run: |
+          for features in worker-batch eval-live-reclaim; do
+            cargo clippy --locked -p temporal-server --features "$features" --all-targets -- -D warnings
+          done
       - if: ${{ !cancelled() }}
         working-directory: rust
         run: |
-          for features in "" worker-batch; do
+          check() {
+            cargo test --locked -p temporal-server --features "$1" --lib "$2" | tee out
+            grep -q '^test result: ok. 1 passed' out
+          }
+          for features in "" worker-batch eval-live-reclaim; do
             for name in startup::persistence::tests::cassandra services::worker::selection_tests; do
-              cargo test --locked -p temporal-server --features "$features" --lib "$name" | tee out
-              grep -q '^test result: ok. 1 passed' out
+              check "$features" "$name"
             done
           done
+          check eval-live-reclaim services::worker::live_reclaim::tests
 
   build:
     runs-on: ubuntu-24.04
@@ -75,6 +82,12 @@ jobs:
           cp rust/target/debug/temporal-server bin/
           (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features worker-batch)
           cp rust/target/debug/temporal-server bin/temporal-worker
+          # Workers of the evals that only delete one namespace, from a queue of its own.
+          (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features eval-live-reclaim)
+          cp rust/target/debug/temporal-server bin/temporal-reclaim
+          echo '{"Replace":{}}' > "$RUNNER_TEMP/live.json"
+          (cd go && bash ../evals/worker/testdata/reclaim-overlay.sh && go build -overlay "$RUNNER_TEMP/live.json" -o ../bin/server-reclaim ./cmd/server)
+          git -C go diff --exit-code
           tar -czf bin.tgz bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -88,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [Ring, LostReply, Worker]
+        test: [Ring, LostReply, Worker, Schedule, DeletionGo, DeletionRust]
         first: [go, rust]
         second: [go, rust]
     runs-on: ubuntu-24.04
@@ -102,7 +115,11 @@ jobs:
     env:
       GO_SERVER: ${{ github.workspace }}/bin/server
       RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
-      RUST_WORKER: ${{ github.workspace }}/bin/temporal-worker
+      GO_WORKER: ${{ github.workspace }}/bin/${{ startsWith(matrix.test, 'Deletion') && 'server-reclaim' || 'server' }}
+      RUST_WORKER: ${{ github.workspace }}/bin/${{ startsWith(matrix.test, 'Deletion') && 'temporal-reclaim' || 'temporal-worker' }}
+      # The Workers that delete a namespace accept no other stores.
+      CASSANDRA_KEYSPACE: ${{ startsWith(matrix.test, 'Deletion') && 'temporal_worker_eval' || 'global_active' }}
+      CASSANDRA_VISIBILITY: ${{ startsWith(matrix.test, 'Deletion') && 'temporal_worker_eval_visibility' || 'visibility_active' }}
       RESULTS: ${{ github.workspace }}/results
       SQL_PLUGIN: postgres12
       SQL_HOST: 127.0.0.1
@@ -121,11 +138,11 @@ jobs:
       - run: |
           tar -xzf bin.tgz
           mkdir -p results/namespace-logs
-          bin/sql --db visibility_active create
-          bin/sql --db visibility_active setup-schema -v 0.0
-          bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+          bin/sql --db "$CASSANDRA_VISIBILITY" create
+          bin/sql --db "$CASSANDRA_VISIBILITY" setup-schema -v 0.0
+          bin/sql --db "$CASSANDRA_VISIBILITY" update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
       - name: Start three Cassandra nodes
-        if: matrix.test == 'Ring'
+        if: matrix.test == 'Ring' || startsWith(matrix.test, 'Deletion')
         env:
           SEED: 172.29.48.11
           HISTORY_RF3: "true"
@@ -139,7 +156,7 @@ jobs:
           echo "NODE=m1-db1" >> "$GITHUB_ENV"
           echo "REPLICATION={'class':'SimpleStrategy','replication_factor':3}" >> "$GITHUB_ENV"
       - name: Start one Cassandra node
-        if: matrix.test != 'Ring'
+        if: matrix.test != 'Ring' && !startsWith(matrix.test, 'Deletion')
         run: |
           docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
             -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:4.1
@@ -151,9 +168,9 @@ jobs:
           echo "REPLICATION={'class':'NetworkTopologyStrategy','datacenter1':1}" >> "$GITHUB_ENV"
       - name: Create the schema
         run: |
-          docker exec "$NODE" cqlsh -e "CREATE KEYSPACE global_active WITH replication = $REPLICATION;"
-          docker exec -i "$NODE" cqlsh -k global_active < go/schema/cassandra/temporal/schema.cql
-          docker exec "$NODE" cqlsh -k global_active -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('global_active','1.13');"
+          docker exec "$NODE" cqlsh -e "CREATE KEYSPACE $CASSANDRA_KEYSPACE WITH replication = $REPLICATION;"
+          docker exec -i "$NODE" cqlsh -k "$CASSANDRA_KEYSPACE" < go/schema/cassandra/temporal/schema.cql
+          docker exec "$NODE" cqlsh -k "$CASSANDRA_KEYSPACE" -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('$CASSANDRA_KEYSPACE','1.13');"
       - name: Lose and regain the quorum, and replace the process
         if: matrix.test == 'Ring'
         working-directory: evals/cmd/evals
@@ -176,6 +193,21 @@ jobs:
           ROLES: ${{ matrix.first }}
           WORKERS: ${{ matrix.first }} ${{ matrix.second }} ${{ matrix.first }}
         run: ../../../bin/evals.test -test.count=1 -test.timeout 23m -test.v -test.run '^TestCassandraWorker$'
+      - name: Pause a schedule of History
+        if: matrix.test == 'Schedule'
+        working-directory: evals/cmd/evals
+        env:
+          OLD: ${{ matrix.first }}
+          REPLACEMENT: ${{ matrix.second }}
+        run: ../../../bin/evals.test -test.count=1 -test.timeout 15m -test.v -test.run '^TestCassandraSchedulePause$'
+      - name: Delete a namespace
+        if: startsWith(matrix.test, 'Deletion')
+        working-directory: evals/cmd/evals
+        env:
+          ROLES: ${{ matrix.test == 'DeletionGo' && 'go' || 'rust' }}
+          WORKERS: ${{ matrix.first }} ${{ matrix.second }}
+          RPC_QUORUM: "true"
+        run: ../../../bin/evals.test -test.count=1 -test.timeout 28m -test.v -test.run '^TestCassandraNamespaceDeletion$'
       - if: failure()
         run: |
           for log in results/namespace-logs/*.log; do echo "== $log"; grep -iE 'error|panic|warn|ring|member' "$log" | tail -15 | cut -c1-700; done

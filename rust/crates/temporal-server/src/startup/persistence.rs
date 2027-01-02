@@ -65,10 +65,10 @@ fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
 /// `doc/memory/cassandra-startup.md`.
 pub(super) fn reject_unverified(config: &Config, names: &[ServiceName]) -> Result<(), String> {
     let env = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
-    reject(config, names, worker::is_batch_only(env))
+    reject(config, names, worker::is_scoped(env))
 }
 
-fn reject(config: &Config, names: &[ServiceName], batch_only: bool) -> Result<(), String> {
+fn reject(config: &Config, names: &[ServiceName], scoped_worker: bool) -> Result<(), String> {
     let MainStore::Cassandra(settings) = main_store(&config.persistence)? else {
         return Ok(());
     };
@@ -92,7 +92,7 @@ fn reject(config: &Config, names: &[ServiceName], batch_only: bool) -> Result<()
         && names.iter().all(|name| known.contains(name))
         && (names.len() == 1 || has(ServiceName::History) && has(ServiceName::Matching));
     let worker = names == [ServiceName::Worker];
-    let gap = if worker && !batch_only {
+    let gap = if worker && !scoped_worker {
         "parts of the Worker other than the batcher and the scheduler of a namespace"
     } else if !worker && !verified {
         "services other than Frontend, History, Matching, or History and Matching with or without \

@@ -22,7 +22,7 @@ import (
 )
 
 // cassandraCluster has the configuration of a cluster with its stores in the
-// keyspace global_active. It does not start servers.
+// keyspace CASSANDRA_KEYSPACE. It does not start servers.
 func cassandraCluster(t *testing.T) *restoreCluster {
 	t.Helper()
 	check := func(err error) {
@@ -45,11 +45,11 @@ func cassandraCluster(t *testing.T) *restoreCluster {
             cassandra:
                 hosts: 127.0.0.1
                 port: 9042
-                keyspace: global_active
+                keyspace: `+getenv("CASSANDRA_KEYSPACE", "global_active")+`
         visibility:`+visibility), 0600))
 	c.env, err = serverEnvironment()
 	check(err)
-	c.env = append(c.env, "VISIBILITY_DBNAME=visibility_active", "GOMAXPROCS=2")
+	c.env = append(c.env, "VISIBILITY_DBNAME="+getenv("CASSANDRA_VISIBILITY", "visibility_active"), "GOMAXPROCS=2")
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	check(err)
 	c.workflow = wf.NewWorkflowServiceClient(c.conn)

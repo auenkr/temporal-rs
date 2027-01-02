@@ -1,10 +1,6 @@
 # New schedules are workflows of the Worker. By default History runs them itself.
 history.enableCHASMSchedulerCreation:
   - value: false
-# Ordinary builds of the Rust History cannot be asked for a change of a schedule,
-# not even to learn that it is a workflow.
-history.enableCHASMSchedulerRouting:
-  - value: false
 frontend.MaxConcurrentBatchOperationPerNamespace:
   - value: 10
 system.clusterMetadataRefreshInterval:

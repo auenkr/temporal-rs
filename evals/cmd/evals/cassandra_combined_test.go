@@ -66,7 +66,7 @@ func startCombined(t *testing.T, ctx context.Context) *cassandraCombined {
 		}
 	})
 	cluster := gocql.NewCluster("127.0.0.1")
-	cluster.Keyspace = "global_active"
+	cluster.Keyspace = getenv("CASSANDRA_KEYSPACE", "global_active")
 	cluster.NumConns = 1
 	cluster.Timeout = 2 * time.Second
 	r.db, err = cluster.CreateSession()
@@ -97,7 +97,10 @@ func (r *cassandraCombined) launch(process string) (*exec.Cmd, []string) {
 	require.True(r.t, ok, process)
 	services := strings.Split(names, "+")
 	binary := map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}[version]
-	if process == "rust:worker" {
+	switch process {
+	case "go:worker":
+		binary = getenv("GO_WORKER", binary)
+	case "rust:worker":
 		// Ordinary builds have no Worker.
 		binary = os.Getenv("RUST_WORKER")
 	}
