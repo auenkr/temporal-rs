@@ -153,6 +153,32 @@ timer. The queued and overdue children retained one skip and the offset-only
 child retained zero. Both service replacement sequences verified executable
 and PID changes.
 
+## Live local child clocks
+
+The follow-up from `52594c3d9` uses both writers for the three child
+cases above. In pinned Go, `AddStartChildWorkflowExecutionInitiatedEvent`
+captures the clock before the parent becomes blocked on a pending child.
+`transfer_queue_active_task_executor.go` takes the propagation from that
+event. Rust `history_request` already adds the propagated offset to its
+input time for expiration and backoff, so pass physical shard time there.
+Compute the child's logical start separately from the same initial offset.
+Never take a fresh copy of the parent's clock at transfer retry time.
+
+`findNextSkipTarget` excludes run expiration until the first task. For a
+child without backoff the inherited target remains eligible during the
+initial commit. Go shares the start config until commit, so disabling
+the session also changes the persisted start event. Keep the initiation
+config unchanged. Compare its fast-forward config, propagation, parent
+link and child run ID with child history. Count child starts and execution
+rows across replacements, then check freshly generated timer rows and
+unchanged events across each pair of repairs. These checks do not inject
+a lost transfer reply or test forced duplicate delivery.
+
+Time-skipping child starts are limited to same-namespace local workflows
+with a parent clock, bounded propagated fast-forward or positive offset.
+Child retry policies, cron, delayed starts, unbounded enabled clocks and
+remote clock writes remain guarded. Options writes still use Go only.
+
 ## Other boundaries
 
 * ActivityPropertiesModifiedExternally and WorkflowPropertiesModifiedExternally
@@ -167,3 +193,12 @@ and PID changes.
   or transition-tracked branches and non-discardable tails. These are separate
   ownership and reapplication problems. Do not broaden the replay event
   match to accept them.
+
+[Run 53263906326](https://github.com/auenkr/temporal-rs/actions/runs/53263906326/job/164948895085)
+passed at `1fe523270ebba16ed49e2ee90133530611042383` against Go
+`6f1263af4e13f70502187053004d4680d582e043`. Six Rust tests and 96 repairs
+passed. All 24 child repairs matched in Go → Rust → Go and Rust → Go → Rust.
+Overdue, offset-only and queued next IDs were 7, 6 and 4 with counts 1, 0
+and 1. Only the first two had a user timer and all had two run timeouts.
+[Earlier run](https://github.com/auenkr/temporal-rs/actions/runs/53261645495)
+stopped at formatting, before the build.
