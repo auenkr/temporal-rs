@@ -69,6 +69,7 @@ type gapRelay struct {
 	probeOpen         [2]atomic.Bool
 	probeHits         [64]atomic.Int64
 	latePredecessors  sync.Map
+	ancestryOpen      atomic.Bool
 	retryReplay       atomic.Pointer[retryReplay]
 	replaced          atomic.Bool
 	updateQueue       *updateQueueProbe
@@ -236,6 +237,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if r.rejectSnapshot.Swap(false) {
 			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
 		}
+		_, late := r.latePredecessors.Load(req.GetExecution().GetRunId())
 		if r.reverseReport != nil && os.Getenv("RAW_MULTI_BLOCK") == "true" {
 			id := req.GetExecution().GetWorkflowId()
 			if suffix, found := strings.CutPrefix(id, "outage-progress-"); found {
@@ -244,9 +246,16 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if err != nil || i < 0 {
 					return status.Error(codes.InvalidArgument, "invalid outage index")
 				}
-				// Hold the bounded snapshot import, leaving ancestry-only
-				// reads available to prove the successor's missing link.
-				if _, late := r.latePredecessors.Load(req.Execution.RunId); late && req.EndEventId > 0 {
+				// Lose the predecessor entirely, then restore ancestry reads
+				// before releasing its separately gated snapshot import.
+				if late && r.probeOpen[0].Load() && !r.ancestryOpen.Load() {
+					r.reverseReport(rawReport{Kind: "missing-history", Run: req.Execution.RunId, ID: req.EndEventId})
+					if req.EndEventId == 0 {
+						return status.Error(codes.NotFound, "predecessor history not visible")
+					}
+					return status.Error(codes.Unavailable, "predecessor history unavailable")
+				}
+				if late && req.EndEventId > 0 {
 					i++
 				}
 				if gate := lowProbeGate(i); gate >= 0 && i < len(r.probeHits) && !r.probeOpen[gate].Load() {
@@ -315,6 +324,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if late && req.EndEventId == 0 && err == nil && len(page.GetNextPageToken()) == 0 && len(page.GetHistoryBatches()) > 0 {
+			r.reverseReport(rawReport{Kind: "ancestry-read", Run: req.Execution.RunId})
+		}
 		if r.reverseReport != nil && os.Getenv("RAW_LOW_WAVES") == "true" && req.EndEventId > 0 && err == nil && len(page.GetNextPageToken()) == 0 && len(page.GetHistoryBatches()) > 0 && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "outage-progress-") {
 			r.reverseReport(rawReport{Kind: "probe-read", Run: req.Execution.RunId, ID: time.Now().UnixMilli()})
 		}

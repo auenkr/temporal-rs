@@ -460,11 +460,73 @@ func (r *rawProcess) checkEarlyOwner(ctx context.Context, tail *rawBootstrap, ca
 	return nil
 }
 
+func (r *rawProcess) restoreContinuationHistory(ctx context.Context, source *restoreCluster) error {
+	tail, head := r.probes[32], r.probes[33]
+	proving := os.Getenv("RAW_SWAP_TO_RUST") == "true"
+	blocked := head
+	if proving {
+		blocked = tail
+	}
+	frame, ok := r.probeIDs.Load(blocked.run.RunId)
+	if !ok {
+		return fmt.Errorf("missing continuation LOW frame")
+	}
+	ceiling := frame.(*rawReport).ID
+	err := awaitRestoreFor(ctx, 60*time.Second, "LOW predecessor history outage observed", func(call context.Context) error {
+		samples, _, err := r.sampleAll(call, source, false)
+		if err != nil {
+			return err
+		}
+		low, hits := r.maxLow.Load(), r.missing.Load()
+		if low > ceiling || samples[0].low > ceiling || samples[0].low <= 0 || hits > 100 {
+			source.terminal.unsafe.Store(true)
+		}
+		if source.terminal.unsafe.Load() {
+			return fmt.Errorf("unsafe predecessor history outage")
+		}
+		if _, ok := r.probeRead.Load(tail.run.RunId); !ok || hits < 2 {
+			return fmt.Errorf("waiting for successor read and predecessor retries, hits=%d", hits)
+		}
+		if run := r.missRun.Load(); run == nil || *run != head.run.RunId {
+			return fmt.Errorf("outage did not affect the expected predecessor")
+		}
+		if proving {
+			if err := head.absent(call); err != nil {
+				return err
+			}
+		} else {
+			rows, err := head.rows(call)
+			if err != nil || rows != "0|0|0" {
+				return fmt.Errorf("predecessor visible during outage %q: %v", rows, err)
+			}
+			got, err := fullLocalHistory(call, tail.receiver.workflow, tail.name, tail.lookupProbe())
+			if err != nil || !proto.Equal(got, tail.want) {
+				return fmt.Errorf("missing exact successor during outage: %v", err)
+			}
+			if err := r.checkEarlyOwner(call, tail, true); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("LOW missing predecessor hits=%d proving=%t wire=%d durable=%d ceiling=%d\n", hits, proving, low, samples[0].low, ceiling)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	_, err = r.input.Write([]byte{8})
+	return err
+}
+
 // Release in queue order. A successful read alone is insufficient evidence
 // of recovery: require exact local visibility while the next gate stays shut.
 func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, middle int64) error {
 	started := time.Now()
 	for stage, release := range []byte{4, 6, 7} {
+		if stage == 2 && terminalProbe(32) == "continued" {
+			if err := r.restoreContinuationHistory(ctx, source); err != nil {
+				return err
+			}
+		}
 		stageStart := time.Now()
 		err := awaitRestoreFor(ctx, 60*time.Second, fmt.Sprintf("LOW restoration stage %d", stage), func(call context.Context) error {
 			samples, _, err := r.sampleAll(call, source, false)
@@ -552,7 +614,12 @@ func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, 
 				return fmt.Errorf("waiting for middle retry")
 			}
 			if stage == 2 && terminalProbe(32) == "continued" {
-				if err := r.checkEarlyOwner(call, r.probes[32], true); err != nil {
+				if os.Getenv("RAW_SWAP_TO_RUST") == "true" {
+					if proof := r.proof.Load(); proof == nil || *proof != r.probes[33].run.RunId {
+						return fmt.Errorf("waiting for restored predecessor proof")
+					}
+				}
+				if err := r.checkEarlyOwner(call, r.probes[32], r.ownerMark == ""); err != nil {
 					return err
 				}
 			}

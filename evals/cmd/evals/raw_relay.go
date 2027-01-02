@@ -94,6 +94,8 @@ func runRawRelay(args []string) error {
 						relay.middleRestored.Store(true)
 					case 6, 7:
 						relay.probeOpen[release[0]-6].Store(true)
+					case 8:
+						relay.ancestryOpen.Store(true)
 					case 5:
 						relay.replaced.Store(true)
 						report(rawReport{Kind: "swap-ready", Stream: relay.streams.Load()})
@@ -177,6 +179,9 @@ type rawProcess struct {
 	probeHits sync.Map
 	probeRead sync.Map
 	ownerMark string
+	missing   atomic.Int32
+	missRun   atomic.Pointer[string]
+	proof     atomic.Pointer[string]
 	firstWave int64
 	released  [3]int64
 	senderPID int
@@ -309,6 +314,14 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				}
 			case "middle-unavailable":
 				r.failed.Store(&event)
+			case "missing-history":
+				r.missRun.CompareAndSwap(nil, &event.Run)
+				if event.Run != *r.missRun.Load() || (event.ID == 0) != (os.Getenv("RAW_SWAP_TO_RUST") == "true") {
+					p.unsafe.Store(true)
+				}
+				r.missing.Add(1)
+			case "ancestry-read":
+				r.proof.Store(&event.Run)
 			case "probe-unavailable":
 				r.probeHits.Store(event.Run, event.ID)
 			case "middle-restored":
