@@ -63,7 +63,7 @@ jobs:
         run: |
           python3 -m pip install 'psycopg[binary]==3.2.9' 'PyMySQL[rsa]==1.1.2'
           for engine in postgres mysql; do
-            for owner in go rust; do
+            for owner in go rust sgr srg; do
               for mode in merge purge; do
                 python3 "$DLQ_DEST" "$engine" "$owner" "$mode" init
               done
@@ -77,6 +77,7 @@ jobs:
         run: |
           cp ../evals/worker-dlq/activities_test.go.inc service/worker/dlq/eval_activities_test.go
           cp ../evals/worker-dlq/replacement_test.go.inc service/worker/dlq/eval_replacement_test.go
+          cp ../evals/worker-dlq/server_worker_test.go.inc service/worker/dlq/eval_server_worker_test.go
           go test -c -o "$RUNNER_TEMP/dlq.test" -tags disable_grpc_modules,test_dep -vet=off ./service/worker/dlq
           "$RUNNER_TEMP/dlq.test" -test.v -test.run '^TestIsolatedDLQActivities$' | tee "$QUEUE_RESULTS/go.log"
           cat "$QUEUE_RESULTS/go.txt"
@@ -123,6 +124,24 @@ jobs:
             diff -u "gr-$engine.txt" "rg-$engine.txt"
           done
           diff -u gr-postgres.txt gr-mysql.txt
+      - name: Replace workflow workers on pinned Temporal and compare server retries
+        working-directory: go
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cp ../evals/worker-dlq/server_test.go.inc temporaltest/eval_dlq_test.go
+          go test -vet=off -count=1 -v -timeout=18m -run '^TestDLQServer$' ./temporaltest | tee "$QUEUE_RESULTS/server.log"
+          cd "$QUEUE_RESULTS"
+          test "$(find . -name 'evals-dlq-*.pb' | wc -l)" = 8
+          for engine in postgres mysql; do
+            for owner in sgr srg; do
+              for mode in merge purge; do
+                python3 "$DLQ_DEST" "$engine" "$owner" "$mode" verify >> "$owner-$engine.txt" 2>> workers.log
+              done
+              diff -u "gr-$engine.txt" "$owner-$engine.txt"
+            done
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

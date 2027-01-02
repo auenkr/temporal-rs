@@ -5,9 +5,9 @@ import time
 
 assert os.environ['GITHUB_ACTIONS'] == 'true'
 engine, owner, mode, operation, *args = sys.argv[1:]
-assert owner in ('go', 'rust', 'gr', 'rg') and mode in ('merge', 'purge')
+assert owner in ('go', 'rust', 'gr', 'rg', 'sgr', 'srg') and mode in ('merge', 'purge')
 handoff = owner in ('gr', 'rg')
-two_pages = handoff and mode == 'merge'
+two_pages = (handoff or owner in ('sgr', 'srg')) and mode == 'merge'
 config = dict(host='127.0.0.1', user='fixture', password='fixture')
 if engine == 'postgres':
     import psycopg
