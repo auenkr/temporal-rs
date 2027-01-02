@@ -1924,3 +1924,46 @@ timer dispatch was observed for the pair. This covers direct two-run
 workflow continuation with one retried activity, sequential owners and
 predecessor-first delivery. It does not establish successor-first
 recovery, longer continuation chains, cron or overlapping owners.
+
+## Integrating both orders of delayed activity continuation (2027-01-02)
+
+Use the cumulative branch `t3/low-linked-tail-first` from
+`0aefe340c7895180da85f7cfb477b97d87014c19`. The predecessor-first slice
+ends at `c96f55d47934e3f615e43a006f900a5ebf2e147a` and is required by the
+successor-first changes. If that slice is already integrated, apply only
+the range after it. Keep the Rust remote snapshot checks and suppression
+of stale activity dispatch together with both evaluation pairs, their
+relay gates, SQL checks and this evidence. Control and CI refs are not
+additional integration commits. The predecessor-first controls above
+are Go 53290351030 and patched Rust 53293517941. The new comparison also
+runs those probes (25, 26) alongside the opposite order (32, 33).
+
+On control `6ee524af6719a0f9840a7981589aae1e9b7d7d63`, pinned Go
+53309002695 reached 57/57 with wire and durable LOW at the withheld
+predecessor task 4194336. The successor was already current and both
+predecessor SQL counts were zero. Its current row retained xmin and ctid
+through import, duplicate replay and reconnect. Rust 53309005896 stopped
+at 56/57, wire and durable LOW 4194335, repeatedly reporting `missing
+delayed continuation root`. Waiting for local predecessor state blocks
+its own later task on a serialized workflow. Hold the bounded predecessor
+import separately from ancestry reads. Only a bounded final page counts
+as delivery. Reuse the versioned raw predecessor reader and activity
+replay validator to prove the link without writing the missing run.
+When its task arrives, verify the completed current successor, its start
+and the close link before inserting the predecessor without ownership.
+
+Patched Rust `a4d989f9f1592a7c4e11ededce4b66bb18ca0154` passed
+53309013170 including 11 selected tests. At 57/57 wire LOW was 4194329
+and durable LOW 4194321, both below 4194336. The early owner row stayed
+`12152|(4,8)` across late insertion and both duplicate checks. Go and
+Rust reached 87/87 at durable next 4194391 then 4194395 after reconnect.
+Both orders preserved exact 11-event non-current and 5-event current
+histories, run links, empty pending activity and timer maps, no buffered
+events or pending workflow task, and no stale activity or user timer
+dispatch. Rerun `history-raw-terminal.yml` with `unequal_readiness`
+`low-bootstrap-completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source-both-sender-first-progress-m3-n64wavedlshapeworkp-2to4`
+and the corresponding `go-go-source` control after integration.
+Scope is two direct runs after one successful activity retry with
+sequential owners. The predecessor snapshot is delayed while remote
+ancestry is readable. This does not establish longer continuation chains,
+concurrent owners, missing source history or general cron recovery.
