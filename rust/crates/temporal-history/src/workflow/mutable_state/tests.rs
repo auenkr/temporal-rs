@@ -887,6 +887,7 @@ fn time_skipping_child_retry_stops_at_inherited_deadline() {
     let next = state.next_event_id();
     state.advance_time().unwrap();
     state.advance_time().unwrap();
+    state.flush_buffered_events();
     assert_eq!(state.next_event_id(), next + 1);
     assert_eq!(state.skipped(), Duration::from_secs(30));
     let ts = state.execution_info.time_skipping_info.as_ref().unwrap();
