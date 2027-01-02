@@ -44,7 +44,8 @@ const (
 
 func startupActivityOptions(ctx workflow.Context) workflow.Context {
 	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 2 * time.Minute,
+		// Cassandra can lose and regain its quorum in between.
+		StartToCloseTimeout: 7 * time.Minute,
 		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 3},
 	})
 }
@@ -304,13 +305,15 @@ func startupScenario(t *testing.T, ctx context.Context, c *restoreCluster, sdk c
 	}))
 	parent, err := sdk.ExecuteWorkflow(ctx, options(parentID), startupParent, false, targetID)
 	require.NoError(t, err)
+	// Get follows the chain and changes the run ID of parent.
+	firstRun := parent.GetRunID()
 	// The same ID meets the current row of the run that is open.
 	_, err = sdk.ExecuteWorkflow(ctx, options(parentID), startupParent, false, targetID)
 	require.ErrorAs(t, err, new(*serviceerror.WorkflowExecutionAlreadyStarted))
 
 	queue := &taskqueuepb.TaskQueue{Name: name + "-standalone"}
 	standalone, err := c.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{Namespace: ns, ActivityId: name, RequestId: uuid.NewString(), Identity: "startup",
-		ActivityType: &commonpb.ActivityType{Name: "standalone"}, TaskQueue: queue, StartToCloseTimeout: durationpb.New(4 * time.Minute)})
+		ActivityType: &commonpb.ActivityType{Name: "standalone"}, TaskQueue: queue, StartToCloseTimeout: durationpb.New(9 * time.Minute)})
 	require.NoError(t, err)
 	poll, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -340,18 +343,18 @@ func startupScenario(t *testing.T, ctx context.Context, c *restoreCluster, sdk c
 	require.True(t, proto.Equal(payload, described.GetOutcome().GetResult()), "%v", described)
 
 	release <- struct{}{}
-	resume := &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: parentID, RunId: parent.GetRunID()}, SignalName: "resume", RequestId: uuid.NewString(), Identity: "startup"}
+	resume := &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: parentID, RunId: firstRun}, SignalName: "resume", RequestId: uuid.NewString(), Identity: "startup"}
 	// Both the activity and the timer have to be over, so that the signal is
 	// the only write that is left.
 	require.NoError(t, awaitRestore(ctx, name+" waits for its signal", func(ctx context.Context) error {
-		events, err := startupEvents(ctx, sdk, parentID, parent.GetRunID())
+		events, err := startupEvents(ctx, sdk, parentID, firstRun)
 		if err == nil && (!slices.Contains(events, "TimerFired") || strings.Count(strings.Join(events, " "), "ActivityTaskCompleted") != 2) {
 			err = fmt.Errorf("still has %v", events)
 		}
 		if err != nil {
 			return err
 		}
-		info, err := sdk.DescribeWorkflowExecution(ctx, parentID, parent.GetRunID())
+		info, err := sdk.DescribeWorkflowExecution(ctx, parentID, firstRun)
 		if err == nil && info.GetPendingWorkflowTask() != nil {
 			err = errors.New("workflow task is open")
 		}
@@ -370,7 +373,7 @@ func startupScenario(t *testing.T, ctx context.Context, c *restoreCluster, sdk c
 			return err
 		}
 		next = info.GetWorkflowExecutionInfo().GetExecution().GetRunId()
-		if next == parent.GetRunID() {
+		if next == firstRun {
 			return errors.New("first run is still current")
 		}
 		return nil
@@ -401,7 +404,7 @@ func startupScenario(t *testing.T, ctx context.Context, c *restoreCluster, sdk c
 	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, info.GetWorkflowExecutionInfo().GetStatus())
 
 	result := map[string][]string{}
-	for label, run := range map[string][2]string{"first": {parentID, parent.GetRunID()}, "second": {parentID, next}, "child": {parentID + "-child", ""}, "target": {targetID, ""}} {
+	for label, run := range map[string][2]string{"first": {parentID, firstRun}, "second": {parentID, next}, "child": {parentID + "-child", ""}, "target": {targetID, ""}} {
 		result[label], err = startupEvents(ctx, sdk, run[0], run[1])
 		require.NoError(t, err)
 		t.Logf("%s %s: %v", name, label, result[label])
@@ -512,7 +515,7 @@ func startupRefusals(t *testing.T, ctx context.Context, c restoreCluster, config
 		services               []string
 	}{
 		{"worker", "", "", "not implemented in the Rust server: worker", []string{"worker"}},
-		{"combined", "", "", refused + "services other than", []string{"history", "matching"}},
+		{"combined", "", "", refused + "services other than", []string{"frontend", "matching"}},
 		{"all", "", "", "not implemented in the Rust server: worker", nil},
 		{"global", "enableGlobalNamespace: false", "enableGlobalNamespace: true", refused + "global namespaces", []string{"history"}},
 		{"quorum", "consistency: local_quorum", "consistency: quorum", refused + "a consistency", []string{"frontend"}},
