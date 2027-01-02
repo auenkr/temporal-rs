@@ -4,6 +4,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use temporal_proto::temporal::server::api::historyservice::v1::{
     InvokeStateMachineMethodRequest, InvokeStateMachineMethodResponse,
 };
@@ -27,7 +28,7 @@ pub trait RemoteMethod: Send + Sync {
         reference: Option<StateMachineRef>,
         input: Self::Input,
     ) -> Result<Self::Output, Status>;
-    fn serialize_output(&self, output: Self::Output) -> Result<Vec<u8>, String>;
+    fn serialize_output(&self, output: Self::Output) -> Result<Bytes, String>;
 }
 
 // Erase only the complete method, keeping its codecs and executor type-checked.
@@ -37,7 +38,7 @@ trait Dispatch: Send + Sync {
         &self,
         engine: &dyn Engine,
         request: InvokeStateMachineMethodRequest,
-    ) -> Result<Vec<u8>, Status>;
+    ) -> Result<Bytes, Status>;
 }
 
 #[async_trait]
@@ -46,7 +47,7 @@ impl<M: RemoteMethod> Dispatch for M {
         &self,
         engine: &dyn Engine,
         request: InvokeStateMachineMethodRequest,
-    ) -> Result<Vec<u8>, Status> {
+    ) -> Result<Bytes, Status> {
         let name = request.method_name;
         let input = self.deserialize_input(&request.input).map_err(|err| {
             Status::unknown(format!(

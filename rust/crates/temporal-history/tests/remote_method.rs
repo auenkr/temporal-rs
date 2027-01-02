@@ -2,6 +2,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use temporal_history::handler::remote::{Registry, RemoteMethod};
 use temporal_history::shard::{Engine, TaskMap};
 use temporal_history::tasks::WorkflowKey;
@@ -55,11 +56,11 @@ impl RemoteMethod for Method {
         Ok(input)
     }
 
-    fn serialize_output(&self, output: u8) -> Result<Vec<u8>, String> {
+    fn serialize_output(&self, output: u8) -> Result<Bytes, String> {
         if output == 2 {
             return Err("bad output".into());
         }
-        Ok(vec![0, output, 255])
+        Ok(Bytes::from(vec![0, output, 255]))
     }
 }
 
@@ -86,11 +87,11 @@ async fn registry_contract() {
                 ..Default::default()
             }),
             method_name: name.into(),
-            input,
+            input: input.into(),
         };
         let (code, message, output) = match registry.execute(&engine, request).await {
             Ok(response) => (0, String::new(), response.output),
-            Err(status) => (status.code() as i32, status.message().to_owned(), vec![]),
+            Err(status) => (status.code() as i32, status.message().to_owned(), Bytes::new()),
         };
         let calls = engine.0.load(Ordering::Relaxed);
         let hex: String = output.iter().map(|byte| format!("{byte:02x}")).collect();
