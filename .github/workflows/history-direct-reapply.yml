@@ -40,7 +40,7 @@ on:
       nexus_rejections:
         type: choice
         description: Compare Nexus command failures, optionally with worker delivery
-        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss, delivery-recreate, delivery-backoff, delivery-conflict, delivery-recovery, delivery-concurrent, delivery-cancel]
+        options: ['false', 'true', delivery, delivery-cross, delivery-policy, delivery-loss, delivery-recreate, delivery-backoff, delivery-conflict, delivery-recovery, delivery-concurrent, delivery-cancel, delivery-standalone]
         default: 'false'
       child_pre:
         type: boolean
@@ -115,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nexus_peers: ${{ fromJSON((inputs.nexus_rejections == 'delivery-backoff' || inputs.nexus_rejections == 'delivery-conflict' || inputs.nexus_rejections == 'delivery-recovery' || inputs.nexus_rejections == 'delivery-concurrent') && '["go","frontend","matching","both"]' || '[""]') }}
+        nexus_peers: ${{ fromJSON((inputs.nexus_rejections == 'delivery-backoff' || inputs.nexus_rejections == 'delivery-conflict' || inputs.nexus_rejections == 'delivery-recovery' || inputs.nexus_rejections == 'delivery-concurrent' || inputs.nexus_rejections == 'delivery-standalone') && '["go","frontend","matching","both"]' || '[""]') }}
         fallback: ${{ fromJSON(inputs.nexus_rejections == 'delivery-recreate' && '["default","strict"]' || '[""]') }}
         child_version: ${{ fromJSON(inputs.child_swap && inputs.child_versions && (inputs.child_auto && '["auto","targeted"]' || '["targeted"]') || '[""]') }}
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
@@ -159,6 +159,7 @@ jobs:
       REAPPLY_NEXUS_RECOVERY: ${{ inputs.nexus_rejections == 'delivery-recovery' || inputs.nexus_rejections == 'delivery-concurrent' }}
       REAPPLY_NEXUS_CONCURRENT: ${{ inputs.nexus_rejections == 'delivery-concurrent' }}
       REAPPLY_NEXUS_CANCEL: ${{ inputs.nexus_rejections == 'delivery-cancel' }}
+      REAPPLY_NEXUS_STANDALONE: ${{ inputs.nexus_rejections == 'delivery-standalone' }}
       REAPPLY_NEXUS_LOSS: ${{ inputs.nexus_rejections == 'delivery-loss' }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
@@ -258,11 +259,13 @@ jobs:
           set -euo pipefail
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
-          printf '\nhistory.enableTransitionHistory:\n  - value: %s\n' "$REAPPLY_UPDATE_DELIVERY" >> "$DYNAMIC_CONFIG"
+          transition_history=$REAPPLY_UPDATE_DELIVERY
+          if [[ "$REAPPLY_NEXUS_STANDALONE" == true ]]; then transition_history=true; fi
+          printf '\nhistory.enableTransitionHistory:\n  - value: %s\n' "$transition_history" >> "$DYNAMIC_CONFIG"
           if [[ "$REAPPLY_NEXUS_RECREATE" == strict ]]; then
             printf '\nnexusoperation.enableEndpointNameFallback:\n  - value: false\n    constraints:\n      namespace: restore-nexus-strict\n' >> "$DYNAMIC_CONFIG"
           fi
-          if [[ -n "$REAPPLY_NEXUS_PEERS" ]]; then
+          if [[ -n "$REAPPLY_NEXUS_PEERS" && "$REAPPLY_NEXUS_STANDALONE" != true ]]; then
             printf '\ncomponent.nexusoperations.retryPolicy.initialInterval:\n  - value: 12s\n' >> "$DYNAMIC_CONFIG"
           fi
           if [[ "$REAPPLY_UPDATE_CALLBACKS" == true ]]; then
@@ -278,7 +281,14 @@ jobs:
             printf '\nhistory.enableResetWorkflowRequestIdDeduplication:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
-          if [[ -n "$REAPPLY_NEXUS_PEERS" ]]; then
+          if [[ "$REAPPLY_NEXUS_STANDALONE" == true ]]; then
+            grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
+            for target in GO_SERVER RUST_SERVER; do
+              for phase in before after closed late; do
+                grep -Fx "Standalone cancel verified peers=$REAPPLY_NEXUS_PEERS target=$target phase=$phase" "$RESULTS/reapply.trace"
+              done
+            done
+          elif [[ -n "$REAPPLY_NEXUS_PEERS" ]]; then
             grep -Fx 'Nexus rejection histories unchanged=4' "$RESULTS/reapply.trace"
             for target in GO_SERVER RUST_SERVER; do
               for outcome in failed canceled succeeded; do

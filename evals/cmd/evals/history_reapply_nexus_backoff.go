@@ -54,6 +54,23 @@ func nexusBackoff(ctx context.Context, active *restoreCluster, db *workerCluster
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("REAPPLY_NEXUS_STANDALONE") == "true" {
+		for _, phase := range []string{"before", "after", "closed", "late"} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if _, err := verifyBinary(active.frontend.Process.Pid, frontend); err != nil {
+					return err
+				}
+				if _, err := verifyBinary(active.peers[1].Process.Pid, matching); err != nil {
+					return err
+				}
+				if err := standaloneCancelCase(ctx, active, db, worker, target, phase); err != nil {
+					return fmt.Errorf("standalone peers=%s target=%s phase=%s: %w", peers, target, phase, err)
+				}
+				fmt.Printf("Standalone cancel verified peers=%s target=%s phase=%s\n", peers, target, phase)
+			}
+		}
+		return nil
+	}
 	for _, state := range []string{"failed", "canceled", "succeeded"} {
 		if _, err := verifyBinary(active.frontend.Process.Pid, frontend); err != nil {
 			return err
