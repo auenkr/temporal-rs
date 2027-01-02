@@ -14,7 +14,7 @@ formatting.
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
 | Replication retries and parallel timeouts, contains 7161a4548, 9939759bc, da4209919 and 51e15683c | 5e5ea49fb | 9b108d8241eb3ce3bb6fa43033ce40368098b33c | f25ec36f5, Go control c51fb16d3 | 53280526660, 53280276880 |
-| Nexus endpoint fallback and callbacks, contains a0224fe8c and 70177dbc3 | 5e5ea49fb | bf3384c279d3addae84750df02a15f21e25b875f | b74eff68a | 53266197016 |
+| Nexus endpoint fallback and callbacks, contains bf3384c27, a0224fe8c and 70177dbc3 | 5e5ea49fb | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 2a62d5444 | 53275325769, 53279303567 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild and live child clocks, contains 52594c3d9 | 5e5ea49fb | f0fb49a462f92e0a9b820aa16e0f8422347e14a1 | 1fe523270 | 53263906326 |
 | Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
@@ -44,6 +44,13 @@ with any other source here.
   standby until the workflow closes. The source changed the fixture that
   `callback_retry`, `callback_multi`, `callback_timer` and `callback_start`
   share, but ran only `callback_handoff`.
+
+## Early Nexus callbacks
+
+Rust now puts the operation token and the legacy operation ID into the failure
+when an unsuccessful callback arrives before the operation has started, as Go
+does. Before, both were missing from that event. Concurrent callbacks, process
+crashes, TLS, denied authorization and external URLs are not tested.
 
 ## Parallel timeouts and standby restarts
 
@@ -168,6 +175,10 @@ Multi-node clusters with lagging replicas are not tested. See
 - Live markers (standby and both), with a pinned driver
 - `namespace-smoke` with `global_restore=true` and `frontend_bootstrap=true`. The
   `bootstrap-pair` job must succeed. `history-readiness` always skips it
+- `history-direct-reapply` with `delivery-conflict`: 48 cases, callbacks that
+  arrive during start or cancellation backoff, then an identical and two
+  conflicting replays. Each of the four jobs must report 12 distinct
+  `Nexus conflict verified` cases
 - `history-direct-reapply` with `delivery-backoff`: 24 cases, failed, canceled and
   successful callbacks in both handoff directions for four peer pairings. Each
   of the four jobs must print six `Nexus backoff verified` lines
