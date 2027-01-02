@@ -2,7 +2,7 @@ name: Sequential isolated parent-close replacement
 on:
   workflow_dispatch:
   push:
-    branches: [t3/worker-parent-sequential, t3/worker-parent-routing, t3/worker-parent-rust-history, t3/worker-parent-recovery]
+    branches: [t3/worker-parent-sequential, t3/worker-parent-routing, t3/worker-parent-rust-history, t3/worker-parent-recovery, t3/worker-parent-ack]
 permissions:
   contents: read
 jobs:
@@ -56,7 +56,7 @@ jobs:
           test "$(cat results/pin)" = 6f1263af4e13f70502187053004d4680d582e043
           python3 evals/worker-readiness/parent_fixture.py
           git -C go diff > results/fixture.patch
-          gofmt -w evals/cmd/evals/parent_{sequential,routing,recovery}_test.go
+          gofmt -w evals/cmd/evals/parent_{sequential,routing,recovery,ack}_test.go
           go -C evals test -mod=readonly -c -o ../bin/hosts.test ./cmd/evals
           go -C go build -o "$GO_SERVER" ./cmd/server
           go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -89,6 +89,9 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/hosts.test -test.v -test.timeout=6m -test.run '^TestParentSequential$' 2>&1 | tee "$RESULTS/live.log"
             grep -F -- '--- PASS: TestParentSequential' "$RESULTS/live.log"
+            if [[ "$EVALS_SCENARIO" == parent_routing ]]; then
+              test "$(grep -hxF 'synthetic lost parent signal acknowledgement' "$RESULTS"/*-history-*.log | wc -l)" = 1
+            fi
             sed -n 's/^.*TRACE /TRACE /p' "$RESULTS/live.log" > "$RESULTS/trace"
             test -s "$RESULTS/trace"
             diff -u "$root/go_go/trace" "$RESULTS/trace"

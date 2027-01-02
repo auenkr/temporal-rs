@@ -111,7 +111,10 @@ async fn send(
     let namespace = temporal_common::primitives::SYSTEM_LOCAL_NAMESPACE.to_owned();
     #[cfg(feature = "eval-parent-routing")]
     let namespace = if remote_from.is_none() {
-        routing::authorize(&batch, count).await?
+        match routing::authorize(&batch, count).await? {
+            routing::Decision::Send(name) => name,
+            routing::Decision::Committed => return Ok(()),
+        }
     } else {
         namespace
     };
@@ -149,6 +152,11 @@ async fn send(
     )
     .await
     .map_err(|_| ServiceError::deadline_exceeded("parent close policy signal deadline"))??;
+    #[cfg(feature = "eval-parent-routing")]
+    if remote_from.is_none() && std::env::var("PARENT_DROP_ACK").as_deref() == Ok("1") {
+        eprintln!("synthetic lost parent signal acknowledgement");
+        return Err(ServiceError::unavailable("synthetic lost parent signal acknowledgement"));
+    }
     Ok(())
 }
 

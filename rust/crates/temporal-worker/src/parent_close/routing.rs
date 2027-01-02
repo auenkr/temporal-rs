@@ -51,7 +51,12 @@ fn scoped(batch: &Batch, name: &str) -> bool {
         })
 }
 
-pub(super) async fn authorize(batch: &Batch, count: i64) -> Result<String, ServiceError> {
+pub(super) enum Decision {
+    Send(String),
+    Committed,
+}
+
+pub(super) async fn authorize(batch: &Batch, count: i64) -> Result<Decision, ServiceError> {
     let held = || ServiceError::unavailable("isolated parent dispatch withheld");
     let (name, gate) = route().ok_or_else(held)?;
     if count != 1 || !scoped(batch, &name) {
@@ -74,7 +79,8 @@ pub(super) async fn authorize(batch: &Batch, count: i64) -> Result<String, Servi
             .await
             .map_err(|_| held())?;
         match reply.status().as_u16() {
-            204 => return Ok(name),
+            204 => return Ok(Decision::Send(name)),
+            208 => return Ok(Decision::Committed),
             403 | 409 => tokio::time::sleep(Duration::from_millis(100)).await,
             _ => return Err(held()),
         }

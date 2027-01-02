@@ -70,6 +70,7 @@ if os.getenv('EVALS_SCENARIO') == 'parent_routing':
         response,err:=transport.Do(probe)
         if err != nil { return serviceerror.NewUnavailable("parent gate offline") }
         response.Body.Close()
+        if response.StatusCode==http.StatusAlreadyReported { return nil }
         if response.StatusCode==http.StatusNoContent { break }
         select {
         case <-ctx.Done():return serviceerror.NewUnavailable("parent handoff pending")
@@ -81,3 +82,10 @@ if os.getenv('EVALS_SCENARIO') == 'parent_routing':
     signalCtx, cancel := context.WithTimeout(ctx, signalTimeout)''')
     replace(client, '''sdkClient := c.sdkClientFactory.GetSystemClient()
 	_, err := sdkClient.SignalWithStartWorkflow''', '''_, err = sdkClient.SignalWithStartWorkflow''')
+    replace(client, '''processorWFTypeName, nil)
+	return err''', '''processorWFTypeName, nil)
+    if err == nil && os.Getenv("PARENT_DROP_ACK")=="1" {
+        fmt.Println("synthetic lost parent signal acknowledgement")
+        return serviceerror.NewUnavailable("synthetic lost parent signal acknowledgement")
+    }
+    return err''')

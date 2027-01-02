@@ -87,7 +87,7 @@ func TestParentSequential(t *testing.T) {
 	var gate recoveryGate
 	serviceEnv := map[string][]string{}
 	if routing {
-		serviceEnv["history"] = []string{"PARENT_GATE=" + gate.listen(t), "PARENT_NAMESPACE=" + ns}
+		serviceEnv["history"] = []string{"PARENT_GATE=" + gate.listen(t), "PARENT_NAMESPACE=" + ns,"PARENT_DROP_ACK=1"}
 	}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: peerBins, ServiceEnv: serviceEnv})
 	require.NoError(t, err)
@@ -194,7 +194,7 @@ func TestParentSequential(t *testing.T) {
 			require.NoError(t, e)
 			require.NoError(t, canary.Get(ctx, nil))
 			var identities []string
-			for _, event := range read(&common.WorkflowExecution{WorkflowId: canary.GetID(), RunId: canary.GetRunID()}, "canary-"+strings.ReplaceAll(owner, ":", "-")) {
+			for _, event := range read(&common.WorkflowExecution{WorkflowId: canary.GetID(), RunId: canary.GetRunID()}, "canary-"+strings.ReplaceAll(owner, ":", "-")+"-"+canary.GetRunID()) {
 				if x := event.GetWorkflowTaskCompletedEventAttributes(); x != nil {
 					identities = append(identities, x.Identity)
 				}
@@ -252,7 +252,7 @@ func TestParentSequential(t *testing.T) {
 		require.Equal(t, id, d.NamespaceInfo.Id)
 		require.True(t, gate.grant(t, current))
 		require.False(t, gate.grant(t, current))
-		t.Log("TRACE history released after fresh queue canary")
+		gate.beforeSend(t,ctx,cli,func()string{return probe(recovered)},ns,id)
 		require.Eventually(t, func() bool {
 			d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
 			if e != nil {
@@ -275,7 +275,9 @@ func TestParentSequential(t *testing.T) {
 		a := d.PendingActivities[0]
 		return a.Attempt == 2 && strings.Contains(a.GetLastFailure().GetMessage(), "synthetic lost parent reply")
 	}, 70*time.Second, 100*time.Millisecond)
-	if !routing {
+	if routing {
+		gate.afterCommit(t,ctx,cli,proc,ns,id)
+	} else {
 		stop()
 		require.Len(t, read(proc, "pending"), 7)
 		start(second, "7249", "6949")
@@ -288,7 +290,9 @@ func TestParentSequential(t *testing.T) {
 	require.Equal(t, peers, c.PIDs())
 	var owners []string
 	var attempts []int32
-	for _, e := range read(proc, "after") {
+	after:=read(proc,"after")
+	if routing {require.Len(t,after,12);require.Equal(t,gate.receiptEvent(t),after[1].EventId);require.NotNil(t,after[1].GetWorkflowExecutionSignaledEventAttributes())}
+	for _, e := range after {
 		t.Logf("TRACE processor %s", e.EventType)
 		if x := e.GetWorkflowTaskStartedEventAttributes(); x != nil {
 			owners = append(owners, x.Identity)

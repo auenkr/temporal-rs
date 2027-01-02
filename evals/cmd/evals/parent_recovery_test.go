@@ -84,16 +84,20 @@ func TestParentController(t *testing.T) {
 			w.WriteHeader(403)
 			return
 		}
-		g.exited = phase == "authorized"
+		if phase=="receipted" || phase=="closed" {
+			if updateOne(ctx,db,`UPDATE eval_parent_handoff SET acknowledgements=acknowledgements+1 WHERE epoch=$1 AND handoff=$2 AND phase IN ('receipted','closed') AND issued=1 AND receipt_run<>'' AND receipt_event>0`,epoch,handoff){
+				w.WriteHeader(http.StatusAlreadyReported);return
+			}
+		}
+		g.exited = phase == "authorized" || phase=="resuming"
 		if g.exclusive() {
-			// One SQL claim per permission. An old process, stale generation, closed
-			// grant or duplicate request cannot mint a second successful decision.
-			tag, e := db.ExecContext(ctx, `UPDATE eval_parent_handoff SET phase='claimed',claims=claims+1 WHERE epoch=$1 AND handoff=$2 AND phase='authorized' AND next_pid=$3 AND proof<>'' AND claims=0`, epoch, handoff, g.next)
-			if e == nil {
-				if n, e := tag.RowsAffected(); e == nil && n == 1 {
-					w.WriteHeader(204)
-					return
-				}
+			// The first controller dies after claim commit, before a send permit
+			// can leave the process. Only the new epoch can resume this claim.
+			if phase=="authorized" && updateOne(ctx,db,`UPDATE eval_parent_handoff SET phase='claimed',claims=1 WHERE epoch=$1 AND handoff=$2 AND phase='authorized' AND next_pid=$3 AND proof<>'' AND claims=0`,epoch,handoff,g.next){
+				<-ctx.Done();return
+			}
+			if phase=="resuming" && updateOne(ctx,db,`UPDATE eval_parent_handoff SET phase='issued',issued=1 WHERE epoch=$1 AND handoff=$2 AND phase='resuming' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=0`,epoch,handoff,g.next){
+				w.WriteHeader(http.StatusNoContent);return
 			}
 		}
 		_, _ = db.ExecContext(ctx, `UPDATE eval_parent_handoff SET denied=denied+1 WHERE epoch=$1 AND handoff=$2`, epoch, handoff)
@@ -108,7 +112,9 @@ func (g *recoveryGate) listen(t *testing.T) string {
  singleton boolean PRIMARY KEY CHECK(singleton), epoch bigint NOT NULL DEFAULT 0, handoff text NOT NULL DEFAULT '',
  parent_id text NOT NULL DEFAULT '',run_id text NOT NULL DEFAULT '',expected jsonb NOT NULL DEFAULT '{}',
  previous_pid int NOT NULL DEFAULT 0,next_pid int NOT NULL DEFAULT 0,phase text NOT NULL DEFAULT 'uncertain',
- proof text NOT NULL DEFAULT '',denied int NOT NULL DEFAULT 0,claims int NOT NULL DEFAULT 0 CHECK(claims BETWEEN 0 AND 1))`)
+ proof text NOT NULL DEFAULT '',denied int NOT NULL DEFAULT 0,claims int NOT NULL DEFAULT 0 CHECK(claims BETWEEN 0 AND 1),
+ issued int NOT NULL DEFAULT 0 CHECK(issued BETWEEN 0 AND claims), receipt_run text NOT NULL DEFAULT '',
+ receipt_event bigint NOT NULL DEFAULT 0, acknowledgements int NOT NULL DEFAULT 0)`)
 	require.NoError(t, err)
 	_, err = g.db.Exec(`INSERT INTO eval_parent_handoff(singleton) VALUES(true)`)
 	require.NoError(t, err)
@@ -207,7 +213,7 @@ func (g *recoveryGate) blocked(t *testing.T, ctx context.Context, cli client.Cli
 	require.NoError(t, g.db.QueryRow(`SELECT denied FROM eval_parent_handoff`).Scan(&baseline))
 	require.Eventually(t, func() bool {
 		var n int
-		return g.db.QueryRow(`SELECT denied FROM eval_parent_handoff WHERE epoch=$1 AND claims=0`, g.decision.epoch).Scan(&n) == nil && n > baseline
+		return g.db.QueryRow(`SELECT denied FROM eval_parent_handoff WHERE epoch=$1 AND issued=0`, g.decision.epoch).Scan(&n) == nil && n > baseline
 	}, 45*time.Second, 50*time.Millisecond, phase)
 	_, err := cli.DescribeWorkflowExecution(ctx, routeID, "")
 	var missing *serviceerror.NotFound
@@ -215,7 +221,7 @@ func (g *recoveryGate) blocked(t *testing.T, ctx context.Context, cli client.Cli
 	t.Logf("TRACE history held %s", phase)
 }
 func (g *recoveryGate) finish(t *testing.T) {
-	g.change(t, `UPDATE eval_parent_handoff SET phase='closed' WHERE phase='claimed' AND claims=1 AND epoch=2`)
+	g.change(t, `UPDATE eval_parent_handoff SET phase='closed' WHERE phase='receipted' AND claims=1 AND issued=1 AND epoch=4 AND acknowledgements>0`)
 	var raw string
 	require.NoError(t, g.db.QueryRow(`SELECT row_to_json(h)::text FROM eval_parent_handoff h`).Scan(&raw))
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "handoff.json"), []byte(raw), 0600))
