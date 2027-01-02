@@ -1,6 +1,6 @@
 # Batch 17 integration evidence
 
-Batch 16 was promoted: `origin/main` is `0172717ce4c1ad338dd45c739a0288d63419e658`. Batch 17 branch `wip/combined-0172717ce` is `b30c85025f76c244d0481cfb34bd6f2cc56eaa74`, tree `a562c8c2fef571d456ddb83c2ff5d79e74a08264`, Go `6f1263af4e13f70502187053004d4680d582e043`. It is a fast-forward of main. This note is outside the candidate.
+Batch 17 was promoted on 2027-01-02 by a normal fast-forward of main from `0172717ce4c1ad338dd45c739a0288d63419e658` (batch 16). Its branch `wip/combined-0172717ce` and main are `b30c85025f76c244d0481cfb34bd6f2cc56eaa74`, tree `a562c8c2fef571d456ddb83c2ff5d79e74a08264`, Go `6f1263af4e13f70502187053004d4680d582e043`. This note is outside the candidate.
 
 ## Integration boundaries
 
