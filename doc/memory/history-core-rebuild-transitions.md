@@ -269,3 +269,38 @@ This tests parent expiry during a live backoff. The separate `clockRetryExpires`
 fixture covers the child's own execution budget, since Go declines a retry
 that would start after that deadline. The checks cover persisted workflow
 delivery and parent outcome, without counting internal timer dequeue attempts.
+
+## Bounded local child cron after History replacement
+
+[Run 53287012421](https://github.com/auenkr/temporal-rs/actions/runs/53287012421/job/165022660950)
+passed at `3f72d67e999f67169323c3f9329d115b63fdb99d` from base
+`421122b951b8b32b3091b7623220195d8200e73d` against Go
+`6f1263af4e13f70502187053004d4680d582e043`. Seven Rust tests and 164 repairs
+passed. Twenty repairs cover cron. Each replacement rebuilt three initial
+runs twice and each returning owner rebuilt two pending successors twice.
+Go → Rust → Go and Rust → Go → Rust yielded the same five observations each.
+
+* Go `common/util.go` sets the initial cron initiator and computes the first
+  delay in virtual time. `common/backoff/cron.go` computes the next tick from
+  the previous execution time and rounds the delay up to whole seconds.
+  `workflow/task_generator.go` chooses cron before retry for timers regenerated
+  by a skip. Ordinary refresh uses the start event initiator instead.
+* The workflow task completion handler tries retry first on failure. A cron
+  successor resets attempt to one and keeps the parent's initiation identity,
+  first run ID, offset, count and target. A replayed predecessor lacks the
+  shard-local parent clock. Require it on initial live transfer and validate
+  successor ancestry separately.
+* `history_time_cron.go` uses `@every 40s` with a 16-second inherited target.
+  On success the next tick carried a completion result. On failure a three-
+  second retry ran before cron resumed with the prior failure. Neither first
+  nor second ticks fired early. Explicit termination after the second tick
+  produced one parent termination notification and parent failure in both
+  chains, with two and three child rows respectively. A third parent's
+  18-second timeout terminated its child before any workflow task.
+
+Scope is local same-namespace child workflow cron with an inherited bounded
+fast-forward target. Offset-only cron, remote clocks, unbounded retries and
+timed root cron remain guarded. This exercise covers a target expiring before
+the first tick, not calendar or DST boundaries, multi-tick active skipping,
+or expiry of the child's own overall execution timeout. The classic scheduler
+is separate and unchanged.
