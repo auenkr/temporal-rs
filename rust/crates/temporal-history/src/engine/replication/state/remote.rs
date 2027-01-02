@@ -4306,7 +4306,10 @@ impl WorkflowApi {
                 &execution.create_request_id,
                 batches,
                 NewRun::default(),
-                (pending_work || outgoing.is_some() || delayed_work).then_some(&snapshot),
+                // A continued run has already consumed its activity result.
+                // Replaying the schedule must not enqueue another transfer.
+                (pending_work || outgoing.is_some() || delayed_work || continuation)
+                    .then_some(&snapshot),
             )?;
             if signaled {
                 for id in &snapshot.signal_requested_ids {
