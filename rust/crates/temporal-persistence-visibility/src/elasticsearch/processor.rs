@@ -303,7 +303,9 @@ async fn worker(
                 } else {
                     batch.push(request, confirmed);
                 }
-                if !config.actions.is_some_and(|n| batch.requests.len() >= n.get())
+                if !config
+                    .actions
+                    .is_some_and(|n| batch.requests.len() >= n.get())
                     && !config.bytes.is_some_and(|n| bytes >= n.get())
                 {
                     continue;
@@ -325,9 +327,9 @@ async fn worker(
                 Err(batch) => batch,
             };
             kept = batch.requests.len();
-            bytes = config.bytes.map_or(0, |_| {
-                batch.requests.iter().map(|r| r.ndjson().len()).sum()
-            });
+            bytes = config
+                .bytes
+                .map_or(0, |_| batch.requests.iter().map(|r| r.ndjson().len()).sum());
         }
         if let Some(tx) = barrier {
             let _ = tx.send(());
@@ -351,8 +353,8 @@ async fn confirm(
     if batch.oldest().is_none_or(|oldest| now - oldest <= after) {
         return Ok(batch);
     }
-    let (mut old, rest) = batch
-        .partition(|request, confirmed| request.document.is_some() && now - confirmed > after);
+    let (mut old, rest) =
+        batch.partition(|request, confirmed| request.document.is_some() && now - confirmed > after);
     let answer = time::timeout(DELIVERY, transport.existing(&old.requests)).await;
     let found = match answer.unwrap_or(Err(BulkFailure::Undelivered)) {
         Ok(found) => found,

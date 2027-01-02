@@ -650,6 +650,10 @@ def tombstone_case(kind, first, second):
                     lost, version = retain(doc, switch)
                     other = helper('start', wid, 'reused', 2) if reuse else None
                     assert other != doc
+                    if attempt % 2 and reuse:
+                        # Rust takes its workers in turn. With two of them, one more write in between
+                        # moves the deletion to the worker without the kept write.
+                        helper('start', f'{wid}-between', 'started', 1)
                     apart = delete(doc, lost)
                     print(db, language, role, 'attempt', attempt, 'deletion by another worker', apart, flush=True)
                     deadline = time.monotonic() + (wait if apart else 0)
