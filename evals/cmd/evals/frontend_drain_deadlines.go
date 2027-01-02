@@ -53,7 +53,7 @@ func (g *drainGroup) persisted(ctx context.Context, db *sql.DB, nsID uuid.UUID, 
 func (g *drainGroup) heartbeat(ctx context.Context, first, peer wf.WorkflowServiceClient) error {
 	beat := proto.CloneOf(g.req.WorkerHeartbeat)
 	beat.Status = enums.WORKER_STATUS_RUNNING
-	if _, err := first.RecordWorkerHeartbeat(ctx, &wf.RecordWorkerHeartbeatRequest{Namespace: g.req.Namespace, Identity: g.key, WorkerHeartbeat: []*workerpb.WorkerHeartbeat{beat}}); err != nil {
+	if _, err := first.RecordWorkerHeartbeat(ctx, &wf.RecordWorkerHeartbeatRequest{Namespace: g.req.Namespace, Identity: g.req.Identity, WorkerHeartbeat: []*workerpb.WorkerHeartbeat{beat}}); err != nil {
 		return err
 	}
 	r, err := peer.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: g.req.Namespace, WorkerInstanceKey: g.key})

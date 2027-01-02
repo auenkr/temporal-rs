@@ -183,6 +183,11 @@ impl Context {
         self.extensions.get()
     }
 
+    /// `None` if the caller sent no credentials.
+    pub(crate) fn claims(&self) -> Option<&temporal_common::authorization::Claims> {
+        self.info()?.claims.as_ref()
+    }
+
     fn deadline(&self) -> Option<DateTime<Utc>> {
         self.info()?.deadline
     }
@@ -217,10 +222,6 @@ impl Context {
 }
 
 impl WorkflowHandler {
-    pub(crate) fn attribute_sources(&self) -> &Translator {
-        &self.search_attributes
-    }
-
     /// Without this, Nexus operations cannot be started.
     pub fn with_endpoint_registry(mut self, registry: Arc<EndpointRegistry>) -> Self {
         self.endpoint_registry = Some(registry);

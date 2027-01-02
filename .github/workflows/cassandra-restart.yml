@@ -2,8 +2,6 @@ name: Cassandra restart after quorum loss
 
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/cassandra-namespace-deletion]
 
 permissions:
   contents: read
