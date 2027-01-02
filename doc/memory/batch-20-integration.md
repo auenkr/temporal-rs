@@ -13,7 +13,7 @@ formatting.
 
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
-| Replication retries and parallel timeouts, contains 9939759bc, da4209919 and 51e15683c | 5e5ea49fb | 7161a4548864f287d035bfce097a6d3120e4a325 | 226622668 | 53264597851 |
+| Replication retries and parallel timeouts, contains 7161a4548, 9939759bc, da4209919 and 51e15683c | 5e5ea49fb | 9b108d8241eb3ce3bb6fa43033ce40368098b33c | f25ec36f5, Go control c51fb16d3 | 53280526660, 53280276880 |
 | Nexus endpoint fallback and callbacks, contains a0224fe8c and 70177dbc3 | 5e5ea49fb | bf3384c279d3addae84750df02a15f21e25b875f | b74eff68a | 53266197016 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild and live child clocks, contains 52594c3d9 | 5e5ea49fb | f0fb49a462f92e0a9b820aa16e0f8422347e14a1 | 1fe523270 | 53263906326 |
@@ -49,9 +49,11 @@ with any other source here.
 
 - Parallel timeouts: Rust now imports delayed LOW history in which several
   activities time out together on their second attempt. Before, import stalled at
-  16/25 without an unsafe ACK. Covered only for standalone canceled root
-  workflows, two attempts, and heartbeat timeouts that carry details. Other
-  shapes are still rejected.
+  16/25 without an unsafe ACK. Covered for standalone root workflows that were
+  canceled, completed or failed, with a queued activity left over and heartbeat
+  timeouts that carry details. Attempts go up to two, or three for a heartbeat
+  timeout in completed and failed workflows. Completed and failed workflows with
+  no activity left, deeper retries and concurrent owners are not compared.
 - Standby wait: the range changes two eval files and a note, no server code. The
   three tested commits have the same eval files as the tip. Two of them, a8c139768
   and 4f3a52252, also add one workflow each, which the range leaves out. Run
@@ -160,8 +162,9 @@ Multi-node clusters with lagging replicas are not tested. See
 ## Checks for the combined candidate
 
 - `history-raw-terminal` with the unequal readiness case of the replication
-  source, and its Go control. Each must reach 87/87 and print both
-  `parallel-timeouts` and `buffered-timeouts`
+  source, and its Go control. Each must reach 87/87 before and after
+  reconnect, and print six lines each for `parallel-timeouts` and
+  `buffered-timeouts` (canceled), `completed-timeouts` and `failed-timeouts`
 - Live markers (standby and both), with a pinned driver
 - `namespace-smoke` with `global_restore=true` and `frontend_bootstrap=true`. The
   `bootstrap-pair` job must succeed. `history-readiness` always skips it
