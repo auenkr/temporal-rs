@@ -87,6 +87,7 @@ pub fn shard_controller(
         &shared.metrics,
     ))
 }
+mod executions;
 mod nexus_cancel;
 mod queues;
 mod replication;
@@ -209,7 +210,9 @@ async fn assemble(
     };
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
-    let (visibility, translator) = background::visibility(shared, target).await?;
+    let executions = Arc::new(executions::ShardExecutions::default());
+    let (visibility, translator) =
+        background::visibility(shared, target, executions.clone()).await?;
     let search_attributes = translator.provider.clone();
     let search = Arc::new(temporal_history::engine::HistorySearchAttributes::new(
         dynamic,
@@ -358,6 +361,7 @@ async fn assemble(
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
+    executions.follow(&controller);
     schedulers.follow_shards(controller.shard_count(), count)?;
     let (health, reporter) = health_reporter();
     // Query the very same in-process health service exposed on the listener.

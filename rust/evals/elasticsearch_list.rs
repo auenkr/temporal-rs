@@ -39,6 +39,7 @@ async fn public(
         namespaces: Arc::new(Registry),
         chasm: Arc::new(Registry),
         custom_store: None,
+        executions: None,
         metrics: Handler::noop(),
     };
     let config = ManagerConfig {

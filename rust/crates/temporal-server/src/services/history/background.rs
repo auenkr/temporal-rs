@@ -37,6 +37,7 @@ impl ChasmRegistry for Workflows {
 pub(super) async fn visibility(
     shared: &Shared,
     target: Option<(&str, super::ElasticsearchVisibility)>,
+    executions: Arc<super::executions::ShardExecutions>,
 ) -> Result<
     (
         Arc<dyn VisibilityManager>,
@@ -73,6 +74,7 @@ pub(super) async fn visibility(
         namespaces: shared.namespaces.clone(),
         chasm: Arc::new(Workflows),
         custom_store: None,
+        executions: Some(executions.clone()),
         metrics: shared.metrics.clone(),
     };
     let limits = ManagerConfig {
@@ -108,7 +110,7 @@ pub(super) async fn visibility(
         };
         let search = temporal_persistence_visibility::elasticsearch::new_workflow_manager(
             index.into(),
-            target.processor,
+            target.processor.with_executions(Some(executions)),
             target.ack_timeout,
             target.http,
             &params,

@@ -162,6 +162,7 @@ async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, Tran
         namespaces: shared.namespaces.clone(),
         chasm: Arc::new(WorkflowExecutions),
         custom_store: None,
+        executions: None,
         metrics: shared.metrics.clone(),
     };
     let limits = ManagerConfig {

@@ -12,6 +12,7 @@ use std::{
 use async_trait::async_trait;
 use flate2::{Compression, write::GzEncoder};
 use reqwest::{Client, Method, StatusCode, Url, header};
+use serde::Deserialize;
 use serde_json::json;
 use temporal_common::go;
 use temporal_persistence::{PersistenceError as E, Result};
@@ -201,6 +202,51 @@ impl BulkTransport for HttpBulkTransport {
             attempt += 1;
         }
     }
+
+    /// Reads by ID see every acknowledged write, without a refresh.
+    async fn existing(&self, batch: &[BulkRequest]) -> Result<Vec<bool>, BulkFailure> {
+        use BulkFailure::{Refused, Undelivered};
+        let ids: Vec<_> = batch
+            .iter()
+            .map(|r| json!({"_index": r.index, "_id": r.id}))
+            .collect();
+        let body = json!({"docs": ids});
+        let query = Some("_source=false");
+        let sent = self.send(Method::POST, &["_mget"], query, Some(&body), "lookup");
+        let (status, bytes) = sent.await.map_err(|_| Undelivered)?;
+        if !status.is_success() {
+            let passing = status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                );
+            return Err(if passing { Undelivered } else { Refused });
+        }
+        let answer: Lookup = serde_json::from_slice(&bytes).map_err(|_| Undelivered)?;
+        if answer.docs.len() != batch.len() {
+            return Err(Undelivered);
+        }
+        let found = |(doc, request): (Found, &BulkRequest)| match doc.error {
+            Some(e) if e["type"] == "index_not_found_exception" => Ok(false),
+            None if doc.id == request.id => Ok(doc.found),
+            _ => Err(Undelivered),
+        };
+        answer.docs.into_iter().zip(batch).map(found).collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct Lookup {
+    docs: Vec<Found>,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    #[serde(rename = "_id")]
+    id: String,
+    #[serde(default)]
+    found: bool,
+    error: Option<serde_json::Value>,
 }
 
 impl HttpBulkTransport {

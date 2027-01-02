@@ -863,7 +863,7 @@ func operate(action, ns string, args []string) {
 
 // Backfill through the same task generation that `tdbg workflow refresh-tasks` uses.
 func refresh(docs []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	conn := dial("7234")
 	defer conn.Close()
@@ -1002,7 +1002,7 @@ func startWorkflow(id, value, count string) {
 	request := &frontend.StartWorkflowExecutionRequest{
 		Namespace: "local", WorkflowId: id, WorkflowType: &api.WorkflowType{Name: "visibility-eval"},
 		TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
-		Identity:  "visibility-eval", RequestId: "visibility-start-" + id,
+		Identity:  "visibility-eval", RequestId: "visibility-start-" + id + "-" + value,
 		SearchAttributes: &api.SearchAttributes{IndexedFields: map[string]*api.Payload{
 			"EvalRoute": sadefs.MustEncodeValue(value, enum.INDEXED_VALUE_TYPE_KEYWORD),
 			"EvalCount": sadefs.MustEncodeValue(number, enum.INDEXED_VALUE_TYPE_INT),

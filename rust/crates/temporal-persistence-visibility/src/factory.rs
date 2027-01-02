@@ -44,6 +44,8 @@ pub struct ManagerParams {
     pub namespaces: Arc<dyn Namespaces>,
     pub chasm: Arc<dyn ChasmRegistry>,
     pub custom_store: Option<Arc<dyn CustomStoreFactory>>,
+    /// Only in History, which is the only writer.
+    pub executions: Option<Arc<dyn crate::elasticsearch::Executions>>,
     pub metrics: Handler,
 }
 
@@ -228,7 +230,8 @@ async fn elasticsearch_manager(
                 .to_std(),
         },
         Arc::new(http.clone()),
-    );
+    )
+    .with_executions(params.executions.clone());
     Ok(new_workflow_manager(
         es.visibility_index().into(),
         processor,

@@ -68,6 +68,10 @@ impl BulkTransport for Target {
         println!("Elasticsearch bulk {response:?}");
         response
     }
+
+    async fn existing(&self, batch: &[BulkRequest]) -> Result<Vec<bool>, BulkFailure> {
+        self.http.existing(batch).await
+    }
 }
 struct Startup {
     controller: Mutex<Option<Arc<ShardController>>>,
