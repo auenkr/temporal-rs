@@ -1,6 +1,6 @@
 # Batch 20 integration queue
 
-Status on 2027-01-02: frozen at `1d85ab790e720c250755d7950880e110693db78e` on
+Status on 2027-01-02: fully verified, see [Result](#result). Frozen at `1d85ab790e720c250755d7950880e110693db78e` on
 `wip/combined-58960e410`, with the ten sources below. Not promoted. It starts at
 main `58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386` (batch 19, promoted). Later work
 goes to the next batch. Only fixes for failures found in verification may change
@@ -35,7 +35,7 @@ unformatted code. 1d85ab790 fixes both and changes no production logic. Run
 53287471881 on `wip/preflight-1d85ab790` repeated the whole preflight, pinned to
 that commit, and passed all five jobs.
 
-Full verification of 1d85ab790 is running: 73 runs, not yet evaluated. The 65
+Full verification of 1d85ab790 took 73 runs. The 65
 dispatched ones are in [batch-20.list](batch-verification/batch-20.list), all run IDs
 in [batch-20.ids](batch-verification/batch-20.ids). The other eight come from pinned
 drivers: `wip/focused-batch20` 0b32466ba, `wip/ignored-batch20` a6550685b and
@@ -45,6 +45,55 @@ candidate, so that runs of one concurrency group do not cancel each other.
 Three earlier preflights (53284154460, 53284426072, 53284578070)
 were cancelled when the branch moved on. In the last one the audit and the feature
 Clippy jobs had already passed at f8a846138.
+
+## Result
+
+All 73 runs succeeded on their first attempt: 274 jobs passed and 58 were skipped
+by their conditions.
+
+* [Full CI](https://github.com/auenkr/temporal-rs/actions/runs/53290520984): 2294 tests passed, 0 failed, 130 ignored.
+* All 130 ignored executions (128 distinct tests) ran and passed.
+  [ignored-tests.tsv](ignored-tests.tsv) has the run for each. Two are new:
+  `legacy_ramp::tests::compare_go_ramp` and `dlq::tests::comparison::replacement::sql_child`.
+  Six tests are child processes whose output is not in the log. Their parents passed:
+  `TestBacklogInterop`, the 32 cases of `ledger.py`, `TestLookupReplay`,
+  `TestHistoryRetentionLive`, `TestWaitReplicationLive` and `TestWatermarksLive`.
+* Early terminal resend: [Rust receiver](https://github.com/auenkr/temporal-rs/actions/runs/53290543757) and [Go control](https://github.com/auenkr/temporal-rs/actions/runs/53290543715)
+  each reached 87/87 before and after reconnect, with six attempt lines and four
+  `duplicate unchanged` lines for each of the six kinds. The Rust job ran eight `delayed_cancel_` tests.
+* Nexus callbacks: [conflict](https://github.com/auenkr/temporal-rs/actions/runs/53290545434) 48 cases, [backoff](https://github.com/auenkr/temporal-rs/actions/runs/53290545825) 24 cases,
+  [recreate](https://github.com/auenkr/temporal-rs/actions/runs/53290546271) 12 cases in each of its two jobs (default and strict).
+* [Time skipping with rebuild](https://github.com/auenkr/temporal-rs/actions/runs/53290546546): 136 repairs, 40 of them child retries.
+  [Default mode](https://github.com/auenkr/temporal-rs/actions/runs/53290546561) passed too.
+* [Namespace bootstrap](https://github.com/auenkr/temporal-rs/actions/runs/53290544630): both writers and `bootstrap-pair` passed.
+* [Planned handoffs and drains](https://github.com/auenkr/temporal-rs/actions/runs/53290520440): 69 jobs, among them 12 handoffs,
+  10 sequential, 20 with running activities and 20 with due retries.
+* [Cassandra ring, lost replies, Worker and namespace deletion](https://github.com/auenkr/temporal-rs/actions/runs/53290528972): 26 jobs.
+  [Cassandra combined processes](https://github.com/auenkr/temporal-rs/actions/runs/53290526729): 11 jobs.
+* [Elasticsearch](https://github.com/auenkr/temporal-rs/actions/runs/53290520182): all 21 jobs. [History import](https://github.com/auenkr/temporal-rs/actions/runs/53290547482): four orders and `verify-import`.
+* [History readiness](https://github.com/auenkr/temporal-rs/actions/runs/53290520257): the standby restart waited four times, as intended.
+  [With offline_stamps](https://github.com/auenkr/temporal-rs/actions/runs/53290543549) passed. [Live markers](https://github.com/auenkr/temporal-rs/actions/runs/53290521335) passed for standby and both.
+* [DLQ](https://github.com/auenkr/temporal-rs/actions/runs/53290520684): Go and Rust traces of 42 equal lines, four equal SQL traces of
+  27 lines, 24 waits at or above their minimum, and 40 distinct processes.
+* [Parent close](https://github.com/auenkr/temporal-rs/actions/runs/53290520714): six equal routing traces and three equal retry traces.
+  [Parent queue composition](https://github.com/auenkr/temporal-rs/actions/runs/53290520733): Go and Rust output is equal.
+  [Registration and build audit](https://github.com/auenkr/temporal-rs/actions/runs/53290520695) passed.
+* Scheduler and callback scenarios, [S3 restart](https://github.com/auenkr/temporal-rs/actions/runs/53290520692): all passed.
+* Every `format.patch` is empty.
+
+No log contains a failed test or an Actions error. All but one record the candidate
+SHA. The exception is the `sdk` job of Worker compatibility, which has no checkout,
+as in batch 19. The runs have 108 artifacts (1.92 GB): all match the SHA-256
+digests GitHub reports.
+
+### Remaining limits
+
+* After a time skip, neither main nor this batch rewrites the timer for the
+  execution timeout of a whole chain. The first batch 21 source fixes that.
+* `evals/internal/scenarios/scheduler_missing_target.go` and
+  `scheduler-registration-lookup.md` still say that Rust cannot signal workflows
+  with callbacks. This batch fixes that (`44522a689`), so both remarks are stale.
+* The offline handoff source stays deferred, see below.
 
 ## Sources
 
