@@ -260,6 +260,7 @@ pub struct MutableState {
     /// Failover version of new events and transitions.
     current_version: i64,
     transition_history_enabled: bool,
+    pub(crate) administrative_rebuild: bool,
 
     // The database record that this state was loaded from.
     buffered_events_in_db: Vec<Stored<HistoryEvent>>,
@@ -355,6 +356,7 @@ impl MutableState {
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
+            administrative_rebuild: false,
             buffered_events_in_db: Vec::new(),
             state_in_db: State::Void,
             next_event_id_in_db: FIRST_EVENT_ID,
@@ -965,6 +967,22 @@ fn check_ported(
         if namespace.is_global() && time_skipping::inert(ts) {
             return Ok(());
         }
+        // Clearing an options session retains the virtual clock and the
+        // transition stamp that invalidates the old fast-forward task.
+        let cleared = ts.config.is_none()
+            && ts.session_skip_count == 0
+            && ts.fast_forward_info.is_none()
+            && ts.accumulated_skipped_duration.is_some();
+        let bounded = ts.config.as_ref().is_some_and(|c| {
+            c.max_session_skip_count > 0
+                && c.fast_forward_config.as_ref().is_some_and(|f| {
+                    let duration = crate::time::from_proto_duration(f.duration.as_ref());
+                    !f.id.is_empty() && duration > Duration::ZERO && duration <= settings.max_skip
+                })
+        }) && ts
+            .fast_forward_info
+            .as_ref()
+            .is_some_and(|f| f.target_time.is_some());
         if settings.time_skipping_enabled
             && !namespace.is_global()
             && !info.first_execution_run_id.is_empty()
@@ -975,20 +993,7 @@ fn check_ported(
                 .contains(&crate::time::from_proto_duration(
                     ts.initial_skipped_duration.as_ref(),
                 ))
-            && ts.config.as_ref().is_some_and(|c| {
-                c.max_session_skip_count > 0
-                    && c.fast_forward_config.as_ref().is_some_and(|f| {
-                        !f.id.is_empty()
-                            && crate::time::from_proto_duration(f.duration.as_ref())
-                                > Duration::ZERO
-                            && crate::time::from_proto_duration(f.duration.as_ref())
-                                <= settings.max_skip
-                    })
-            })
-            && ts
-                .fast_forward_info
-                .as_ref()
-                .is_some_and(|f| f.target_time.is_some())
+            && (bounded || cleared)
             && ts
                 .fast_forward_info_last_update_versioned_transition
                 .is_some()
@@ -1004,7 +1009,7 @@ fn check_ported(
             && record.request_cancel_infos.is_empty()
             && record.signal_infos.is_empty()
             && ts.session_skip_count >= 0
-            && ts.config.as_ref().is_some_and(|c| {
+            && ts.config.as_ref().is_none_or(|c| {
                 ts.session_skip_count <= c.max_session_skip_count
                     && (!c.enabled
                         || (ts.session_skip_count < c.max_session_skip_count

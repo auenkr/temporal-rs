@@ -435,6 +435,21 @@ async fn lists_cluster_members() {
     assert_eq!(sent.host_id_equals.unwrap().len(), 16);
     assert!(sent.role_equals == ServiceType::Matching);
 
+    list(ListClusterMembersRequest {
+        last_heartbeat_within: Some(prost_types::Duration {
+            seconds: i64::MAX,
+            nanos: 0,
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let sent = peers.sent::<GetClusterMembersRequest>();
+    assert_eq!(
+        sent.last_heartbeat_within,
+        Some(std::time::Duration::from_nanos(i64::MAX as u64))
+    );
+
     let response = list(ListClusterMembersRequest {
         host_id: "x".into(),
         ..Default::default()

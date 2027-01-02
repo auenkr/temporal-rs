@@ -11,6 +11,13 @@ pub enum Action {
     Register(u32),
     /// Caller has positively confirmed termination of the reserved child.
     Stopped,
+    /// External process owner has joined the old supervisor and positively
+    /// reaped this child. Clear only its reservation, never release the epoch.
+    ResolveReaped {
+        owner: String,
+        epoch: i64,
+        pid: u32,
+    },
     Release,
     /// Explicit intervention after joining the prior supervisor and its child.
     Recover {
@@ -52,6 +59,28 @@ impl Session {
 
     async fn transition(&mut self, action: Action) -> Result<&'static str, sqlx::Error> {
         let sql = match action {
+            Action::ResolveReaped { owner, epoch, pid } => {
+                let resolved = sqlx::query(
+                    r#"
+                    UPDATE eval_admission SET child_pending=false, child_pid=NULL
+                     WHERE singleton AND owner=$1 AND epoch=$2 AND epoch>0
+                       AND child_pending AND child_pid=$3 AND child_pid>0
+                       AND backend IS NOT NULL AND NOT EXISTS (
+                           SELECT FROM pg_stat_activity WHERE pid=eval_admission.backend)
+                       AND NOT EXISTS (SELECT FROM eval_ecs_claims)
+                    "#,
+                )
+                .bind(owner)
+                .bind(epoch)
+                .bind(i64::from(pid))
+                .execute(&mut self.db)
+                .await?;
+                return Ok(if resolved.rows_affected() == 1 {
+                    "ok"
+                } else {
+                    "denied"
+                });
+            }
             Action::Acquire => {
                 "UPDATE eval_admission SET owner=$1, epoch=epoch+1, backend=pg_backend_pid() WHERE singleton AND NOT child_pending AND owner IS NULL AND NOT EXISTS (SELECT FROM eval_ecs_claims) RETURNING epoch"
             }

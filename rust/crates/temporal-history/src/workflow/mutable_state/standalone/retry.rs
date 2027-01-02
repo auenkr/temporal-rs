@@ -115,7 +115,7 @@ impl MutableState {
         }
     }
 
-    pub(crate) fn standalone_retry_due(&self, fire: Time) -> Result<bool> {
+    pub(crate) fn standalone_dispatch_due(&self, fire: Time) -> Result<bool> {
         if !self.is_running()
             || self.activity_data::<a::ActivityState>("")?.status() != Phase::Scheduled
         {
@@ -123,7 +123,7 @@ impl MutableState {
         }
         let attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
         let due = time_value(attempt.dispatch_time.as_ref());
-        if attempt.current_retry_interval.is_none() || due > fire {
+        if due > fire {
             return Ok(false);
         }
         let Some(Attributes::ComponentAttributes(attrs)) =
@@ -143,12 +143,16 @@ impl MutableState {
         };
         let dispatch = a::ActivityDispatchTask::decode(data.data.as_ref())
             .map_err(|err| Error::internal(err.to_string()))?;
-        if dispatch.stamp != attempt.stamp || dispatch.dispatch_reason() != a::DispatchReason::Retry
-        {
+        let reason = if attempt.current_retry_interval.is_some() {
+            a::DispatchReason::Retry
+        } else {
+            a::DispatchReason::StartDelay
+        };
+        if dispatch.stamp != attempt.stamp || dispatch.dispatch_reason() != reason {
             return Ok(false);
         }
         if self.now() < due {
-            return Err(Error::unavailable("standalone retry not due"));
+            return Err(Error::unavailable("standalone dispatch not due"));
         }
         Ok(true)
     }

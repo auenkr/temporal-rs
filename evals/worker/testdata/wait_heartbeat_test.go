@@ -30,7 +30,10 @@ import (
 const waitNS = "evals-migration-wait"
 
 func waitProbe(ctx workflow.Context, q, name string) error {
-	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: q, ActivityID: "wait", StartToCloseTimeout: 30 * time.Second, HeartbeatTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+	return waitAttempt(ctx, q, name, 1, 15*time.Second)
+}
+func waitAttempt(ctx workflow.Context, q, name string, attempts int32, heartbeat time.Duration) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: q, ActivityID: "wait", WaitForCancellation: true, StartToCloseTimeout: 30 * time.Second, HeartbeatTimeout: heartbeat, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts}})
 	return workflow.ExecuteActivity(ctx, name, map[string]any{"Namespace": waitNS, "RemoteCluster": "remote", "ShardCount": 1, "WaitForTaskIds": map[string]int64{"1": 7}, "AllowedLagging": 9, "AllowedLaggingTasks": 2}).Get(ctx, nil)
 }
 func waitRow(t *testing.T, ctx context.Context, run client.WorkflowRun) *persistence.ActivityInfo {
@@ -96,6 +99,7 @@ func TestWaitHeartbeat(t *testing.T) {
 	const queue = "evals-wait-driver"
 	driver := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true, DisableEagerActivities: true})
 	driver.RegisterWorkflow(waitProbe)
+	driver.RegisterWorkflow(waitAttempt)
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
 	for _, side := range []string{"go", "rust"} {
@@ -189,5 +193,121 @@ func TestWaitHeartbeat(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s.json", side)), data, 0600))
 		})
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	waitTransitions(t, ctx, cli, queue, nsID, nonce)
+}
+
+func waitTransitions(t *testing.T, ctx context.Context, cli client.Client, queue, nsID, nonce string) {
+	for _, pair := range [][2]string{{"go", "rust"}, {"rust", "go"}} {
+		for _, phase := range []string{"timeout", "cancel", "sender"} {
+			if !t.Run(pair[0]+"-"+phase, func(t *testing.T) {
+				dir := t.TempDir()
+				launch := func(side, role string) *exec.Cmd {
+					cmd := exec.CommandContext(ctx, os.Getenv("GO_PROBE"), "-test.v", "-test.run", "^TestWaitHeartbeatWorker$")
+					if side == "rust" {
+						cmd = exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "global::migration::wait_replication::tests::heartbeat::transport", "--nocapture")
+					}
+					cmd.Env = append(os.Environ(), "RESULTS="+dir, "WAIT_PHASE="+role, "WAIT_NS_ID="+nsID, "WAIT_NONCE="+nonce)
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					require.NoError(t, cmd.Start())
+					t.Cleanup(func() {
+						if cmd.ProcessState == nil {
+							_ = cmd.Process.Kill()
+							_ = cmd.Wait()
+						}
+					})
+					return cmd
+				}
+				kill := func(cmd *exec.Cmd) {
+					require.NoError(t, cmd.Process.Kill())
+					require.Error(t, cmd.Wait())
+					require.Equal(t, -1, cmd.ProcessState.ExitCode())
+				}
+				stop := func(cmd *exec.Cmd, side string) {
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "stop-live-"+side), nil, 0600))
+					require.NoError(t, cmd.Wait())
+				}
+				owner := launch(pair[0], phase)
+				attempts := int32(1)
+				if phase == "sender" {
+					attempts = 2
+				}
+				q, name := primitives.MigrationActivityTQ, "WaitReplication"
+				if pair[0] == "rust" {
+					q, name = primitives.MigrationShardedActivityTQ, "ShardedWaitReplication"
+				}
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "evals-wait-" + uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 40 * time.Second}, waitAttempt, q, name, attempts, 4*time.Second)
+				require.NoError(t, err)
+				require.Eventually(t, func() bool {
+					d, e := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+					if e != nil || len(d.PendingActivities) != 1 {
+						return false
+					}
+					a := d.PendingActivities[0]
+					return a.Attempt == 1 && a.LastWorkerIdentity == "wait-"+pair[0] && a.LastHeartbeatTime != nil && a.LastStartedTime != nil && a.LastHeartbeatTime.AsTime().After(a.LastStartedTime.AsTime())
+				}, 12*time.Second, 100*time.Millisecond)
+				row := waitRow(t, ctx, run)
+				require.NotNil(t, row)
+				require.NotNil(t, row.LastHeartbeatUpdateTime)
+				require.Empty(t, row.LastHeartbeatDetails.GetPayloads())
+				switch phase {
+				case "cancel":
+					require.NoError(t, cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()))
+					require.True(t, temporal.IsCanceledError(run.Get(ctx, nil)))
+					stop(owner, pair[0])
+				case "timeout":
+					require.Error(t, run.Get(ctx, nil))
+					kill(owner)
+				case "sender":
+					kill(owner)
+					next := launch(pair[1], "receiver")
+					require.NoError(t, run.Get(ctx, nil))
+					stop(next, pair[1])
+				}
+				it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var started int64
+				var terminal int
+				for it.HasNext() {
+					e, err := it.Next()
+					require.NoError(t, err)
+					if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+						require.Zero(t, started)
+						started = e.EventId
+						require.Equal(t, row.ScheduledEventId, a.ScheduledEventId)
+						require.Equal(t, attempts, a.Attempt)
+						require.Equal(t, "wait-"+pair[attempts-1], a.Identity)
+						if attempts == 2 {
+							require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+						}
+					}
+					if a := e.GetActivityTaskTimedOutEventAttributes(); a != nil {
+						require.Equal(t, "timeout", phase)
+						require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, a.Failure.GetTimeoutFailureInfo().GetTimeoutType())
+						require.Equal(t, started, a.StartedEventId)
+						terminal++
+					}
+					if a := e.GetActivityTaskCanceledEventAttributes(); a != nil {
+						require.Equal(t, "cancel", phase)
+						require.Equal(t, started, a.StartedEventId)
+						terminal++
+					}
+					if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
+						require.Equal(t, "sender", phase)
+						require.Equal(t, started, a.StartedEventId)
+						terminal++
+					}
+				}
+				require.Positive(t, started)
+				require.Equal(t, 1, terminal)
+				require.Nil(t, waitRow(t, ctx, run))
+				t.Logf("wait transition=%s sender=%s final=%s attempt=%d", phase, pair[0], pair[attempts-1], attempts)
+			}) {
+				t.FailNow()
+			}
+		}
 	}
 }

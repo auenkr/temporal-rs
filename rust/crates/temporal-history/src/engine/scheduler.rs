@@ -46,7 +46,7 @@ pub(crate) enum Operation<'a> {
     Trigger(&'a str, i32),
     Create(&'a SchedulerMigrationState, &'a str),
     Describe(&'a mut DescribeScheduleResponse),
-    Update(&'a public::UpdateScheduleRequest),
+    Update(temporal_chasm::scheduler::Change<'a>),
     Times(
         &'a public::ListScheduleMatchingTimesRequest,
         &'a mut public::ListScheduleMatchingTimesResponse,
@@ -123,6 +123,13 @@ impl WorkflowApi {
                     return pointer.release();
                 }
                 if let Operation::Update(request) = op {
+                    if sentinel
+                        && matches!(request, temporal_chasm::scheduler::Change::Patch { .. })
+                    {
+                        return Err(Error::unavailable(
+                            "schedule is a sentinel; please retry after sentinel expires",
+                        ));
+                    }
                     if sentinel {
                         return Err(Error::not_found(format!(
                             "scheduler not found for ID: {id}"
@@ -220,6 +227,9 @@ impl WorkflowApi {
                 }
                 let repeated = state.has_request_id(&request_id);
                 if let Operation::Describe(response) = op {
+                    if closed && !sentinel {
+                        return Err(ServiceError::failed_precondition("schedule closed").into());
+                    }
                     if sentinel || !running {
                         return Err(Error::not_found(format!(
                             "scheduler not found for ID: {id}"
@@ -499,7 +509,7 @@ impl WorkflowApi {
             );
         }
         #[cfg(not(feature = "eval-scheduler-chain"))]
-        let SchedulerDispatch::Starts(mut pending) = dispatch;
+        let SchedulerDispatch::Starts(pending) = dispatch;
         #[cfg(feature = "eval-scheduler-chain")]
         let mut pending = match dispatch {
             SchedulerDispatch::Starts(starts) => starts,
@@ -557,6 +567,7 @@ impl WorkflowApi {
                     .release();
             }
         };
+        #[cfg(feature = "eval-scheduler-chain")]
         if let Some(tracked) = pending.pop_if(|r| !r.completion_callbacks.is_empty()) {
             #[cfg(feature = "eval-scheduler-chain")]
             if c.destination.is_empty() {
@@ -592,12 +603,6 @@ impl WorkflowApi {
             .then(|| state.scheduler_attempt(&tracked.request_id))
             .transpose()?;
             lease.release()?;
-            #[cfg(not(feature = "eval-scheduler-chain"))]
-            {
-                drop(tracked);
-                return Err(Error::NotPorted("tracked scheduler transfer"));
-            }
-            #[cfg(feature = "eval-scheduler-chain")]
             return self
                 .dispatch_tracked_start(&shard, task, c, tracked, frontend, retry)
                 .await;
@@ -1247,4 +1252,177 @@ fn stale_rejection_is_one_log_record() {
         log.0,
         format!("{expected}Shard engine stopped\n").as_bytes()
     );
+}
+
+tokio::task_local! {pub(super) static REGISTRATION: String;}
+pub(crate) fn admitted(id: &str) -> bool {
+    REGISTRATION
+        .try_with(|current| current == id)
+        .unwrap_or(false)
+}
+
+// Reconstruct from the exact source run before taking the target pointer lock.
+// No process-local issuer state travels with a workflow start. The target's
+// normal current-execution condition and request ID handle concurrent delivery.
+impl WorkflowApi {
+    pub(super) async fn scheduler_registration(
+        &self,
+        input: &api::StartWorkflowExecutionRequest,
+    ) -> Result<Option<String>> {
+        use prost::Message;
+        use temporal_chasm::{component_ref::ComponentRef, scheduler::active};
+        use temporal_proto::temporal::{
+            api::{
+                common::v1::callback::Variant,
+                enums::v1::{TaskQueueKind, WorkflowIdConflictPolicy},
+            },
+            server::{
+                api::{
+                    enums::v1::WorkflowExecutionState,
+                    persistence::v1::chasm_node_metadata::Attributes,
+                },
+                chasm::lib::scheduler::proto::v1::{
+                    InvokerState, LastCompletionResult, SchedulerState,
+                },
+            },
+        };
+        let invalid = || Error::invalid_argument("scheduler registration mismatch");
+        let Some(r) = input.start_request.as_ref() else {
+            return Ok(None);
+        };
+        let [callback] = r.completion_callbacks.as_slice() else {
+            return Ok(None);
+        };
+        let Some(Variant::Nexus(nexus)) = &callback.variant else {
+            return Ok(None);
+        };
+        if nexus.url != temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+            || cfg!(feature = "eval-scheduler-start")
+        {
+            return Ok(None);
+        }
+        let token = crate::workflow::mutable_state::callbacks::scheduler_token(
+            &input.namespace_id,
+            &r.request_id,
+            &nexus.header,
+        )?;
+        let reference = ComponentRef::deserialize(&token.component_ref)?;
+        let key = &reference.key;
+        if key.business_id.is_empty() || uuid::Uuid::parse_str(&key.run_id).is_err() {
+            return Err(invalid());
+        }
+        // The server supplies its shared client bean. Use the local cluster's
+        // routed History client, including shard ownership redirects.
+        let history = self
+            .replication_clients
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("missing History client"))?
+            .history();
+        let query = api::DescribeMutableStateRequest {
+            namespace_id: key.namespace_id.clone(),
+            archetype_id: archetype(),
+            execution: Some(WorkflowExecution {
+                workflow_id: key.business_id.clone(),
+                run_id: key.run_id.clone(),
+            }),
+            skip_force_reload: false,
+        };
+        let response = history
+            .describe_mutable_state(tonic::Request::new(query))
+            .await
+            .map_err(ServiceError::from)?
+            .into_inner();
+        let state = response.database_mutable_state.ok_or_else(invalid)?;
+        let execution = state.execution_state.as_ref().ok_or_else(invalid)?;
+        let info = state.execution_info.as_ref().ok_or_else(invalid)?;
+        if execution.run_id != key.run_id
+            || execution.state() != WorkflowExecutionState::Running
+            || info.namespace_id != key.namespace_id
+            || info.workflow_id != key.business_id
+        {
+            return Err(invalid());
+        }
+        let component = |path: &str| match state
+            .chasm_nodes
+            .get(path)?
+            .metadata
+            .as_ref()?
+            .attributes
+            .as_ref()?
+        {
+            Attributes::ComponentAttributes(a) => Some(a),
+            _ => None,
+        };
+        let root = component("").ok_or_else(invalid)?;
+        let inv = component("Invoker").ok_or_else(invalid)?;
+        let execute = temporal_chasm::type_id::generate_type_id("scheduler.execute");
+        if root.type_id != archetype()
+            || inv.type_id != temporal_chasm::type_id::generate_type_id("scheduler.invoker")
+            || !inv.side_effect_tasks.iter().any(|t| {
+                t.type_id == execute
+                    && t.versioned_transition.is_some()
+                    && temporal_chasm::live::side_effect_category(t)
+                        == temporal_chasm::backend::SideEffectCategory::Transfer
+            })
+        {
+            return Err(invalid());
+        }
+        let data = |path: &str| {
+            state
+                .chasm_nodes
+                .get(path)
+                .and_then(|n| n.data.as_ref())
+                .map(|d| &d.data[..])
+                .ok_or_else(invalid)
+        };
+        let scheduler = SchedulerState::decode(data("")?).map_err(|_| invalid())?;
+        let invoker = InvokerState::decode(data("Invoker")?).map_err(|_| invalid())?;
+        let last =
+            LastCompletionResult::decode(data("LastCompletionResult")?).map_err(|_| invalid())?;
+        let mut starts = invoker
+            .buffered_starts
+            .iter()
+            .filter(|b| b.request_id == r.request_id);
+        let b = starts.next().ok_or_else(invalid)?;
+        if starts.next().is_some()
+            || !temporal_chasm::scheduler::retry::eligible(&invoker, b)
+            || !invoker.cancel_workflows.is_empty()
+            || !invoker.terminate_workflows.is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut request = active::tracked_request(&scheduler, b, key, Some(&last))?;
+        // Go structuredRef includes the execution watermark. Only accept a
+        // transition in this source history and reconstruct the full token.
+        if let Some(transition) = reference.execution_last_update {
+            temporal_chasm::transition_history::check_staleness(
+                &info.transition_history,
+                &transition,
+            )
+            .map_err(|_| invalid())?;
+            let mut checked = ComponentRef::root(key.clone(), archetype());
+            checked.execution_last_update = Some(transition);
+            request.completion_callbacks = vec![temporal_chasm::nexus::generate_callback(
+                checked.serialize(),
+                &b.request_id,
+                true,
+            )];
+        }
+        request.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::Fail);
+        request.task_queue.as_mut().ok_or_else(invalid)?.kind = TaskQueueKind::Normal as i32;
+        self.prepare_start(&request.namespace.clone(), &mut request)?;
+        let expected = api::StartWorkflowExecutionRequest {
+            namespace_id: key.namespace_id.clone(),
+            continued_failure: request.continued_failure.take(),
+            last_completion_result: request.last_completion_result.take(),
+            start_request: Some(request),
+            attempt: 1,
+            first_workflow_task_backoff: Some(Default::default()),
+            ..Default::default()
+        };
+        if &expected != input {
+            return Err(invalid());
+        }
+        Ok(Some(r.request_id.clone()))
+    }
 }

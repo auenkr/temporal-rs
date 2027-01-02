@@ -49,7 +49,7 @@ impl CassandraQueues {
             .session
             .batch(&batch, values)
             .await
-            .map_err(unavailable)?
+            .map_err(driver_error)?
             .into_rows_result()
             .map_err(unavailable)?;
         let specs = rows.column_specs();
@@ -102,7 +102,7 @@ impl NexusEndpointStore for CassandraQueues {
             .session
             .query_unpaged(query, (namespace(id)?,))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let (data, encoding, version) = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -170,7 +170,7 @@ impl NexusEndpointStore for CassandraQueues {
                     (Uuid::nil(),),
                 )
                 .await
-                .map_err(unavailable)?;
+                .map_err(driver_error)?;
             table_version = result
                 .into_rows_result()
                 .map_err(unavailable)?

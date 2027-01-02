@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +106,7 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster, hel
 		if err != nil {
 			return samples, false, err
 		}
+		samples[0].low = ids[2]
 		fmt.Printf("live reverse tiered pid=%d overall/high/low=%v target=%d ready=%t\n", r.cmd.Process.Pid, ids, r.targets[0], ready)
 		if held && rawSplitPriority() && samples[0].fresh {
 			wire := streams[0].positions.Load()
@@ -222,15 +224,60 @@ func (r *rawProcess) seedHealthy(ctx context.Context, standby, active *restoreCl
 	return r.waitAll(ctx, standby, true)
 }
 
+// Interleave the separate-shard control after the first blocked-pair probe.
+func probeLane(index int) int {
+	if index == 1 {
+		return 1
+	}
+	return 0
+}
+
+// The retry middle counts as one blocked workflow. Index 1 is the
+// separate-pair control. Restore the remaining prefix in two groups.
+func lowBlockCount() int {
+	n, _ := strconv.Atoi(os.Getenv("RAW_BLOCK_COUNT"))
+	return n
+}
+
+func lowProbeGate(i int) int {
+	if n := lowBlockCount(); n > 0 {
+		switch {
+		case i == 1 || i >= n:
+			return -1
+		case i <= n/2:
+			return 0
+		default:
+			return 1
+		}
+	}
+	if i == 0 || i == 14 {
+		return i / 14
+	}
+	return -1
+}
+
 // Prepare closed workflows while the source is active. Their ordinary HIGH
 // history is withheld, and no LOW import is requested until both swaps finish.
 func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluster) error {
 	b := r.bootstrap
+	count := 2
+	if os.Getenv("RAW_LOW_BACKLOG") == "true" {
+		count = 9
+	}
+	if os.Getenv("RAW_MULTI_BLOCK") == "true" {
+		count = max(3, lowBlockCount()) + 24
+	}
+	r.probes = make([]*rawBootstrap, count)
+	if os.Getenv("RAW_CANCEL_WORK") == "true" {
+		if err := observeCancelWork(ctx, b.receiver); err != nil {
+			return err
+		}
+	}
 	for i := range r.probes {
 		req := smokeStartRequest(b.name)
 		for {
-			req.WorkflowId = "outage-progress-" + uuid.NewString()
-			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(i) {
+			req.WorkflowId = fmt.Sprintf("outage-progress-%d-%s", i, uuid.NewString())
+			if farm.Fingerprint32([]byte(b.ns+"_"+req.WorkflowId))%4 == uint32(probeLane(i)) {
 				break
 			}
 		}
@@ -239,6 +286,14 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 			return err
 		}
 		run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+		if kind := terminalProbe(i); kind != "" {
+			want, err := closeTerminalProbe(ctx, source, req, run, kind)
+			if err != nil {
+				return err
+			}
+			r.probes[i] = &rawBootstrap{name: b.name, ns: b.ns, run: run, want: want, receiver: b.receiver}
+			continue
+		}
 		if _, err := source.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{
 			Namespace: b.name, WorkflowExecution: run, Reason: "independent LOW " + run.RunId,
 		}); err != nil {
@@ -256,9 +311,55 @@ func (r *rawProcess) seedOutageProbes(ctx context.Context, source *restoreCluste
 func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreCluster, held bool, blocked int64) error {
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	if held {
-		for _, probe := range r.probes {
+		for i, probe := range r.probes {
+			if os.Getenv("RAW_LOW_WAVES") == "true" && i > 64 && (i-64)%6 == 0 {
+				until := time.Now().Add(4 * time.Second)
+				if i == 70 {
+					for time.Now().Before(until) && local.Err() == nil {
+						visible := false
+						for _, p := range r.probes[64:i] {
+							got, err := fullLocalHistory(local, p.receiver.workflow, p.name, &commonpb.WorkflowExecution{WorkflowId: p.run.WorkflowId})
+							if err == nil && proto.Equal(got, p.want) {
+								fmt.Printf("LOW timing firstHealthyMs=%d\n", time.Now().UnixMilli()-r.firstWave)
+								visible = true
+								break
+							}
+						}
+						if visible {
+							break
+						}
+						time.Sleep(150 * time.Millisecond)
+					}
+				}
+				select {
+				case <-local.Done():
+					return local.Err()
+				case <-time.After(time.Until(until)):
+				}
+				samples, _, err := r.sampleAll(local, source, false)
+				if err != nil {
+					return err
+				}
+				visible := 0
+				for _, previous := range r.probes[64:i] {
+					got, err := fullLocalHistory(local, previous.receiver.workflow, previous.name, &commonpb.WorkflowExecution{WorkflowId: previous.run.WorkflowId})
+					if err == nil && proto.Equal(got, previous.want) {
+						visible++
+					}
+				}
+				fmt.Printf("LOW wave sent=%d visible=%d wire=%d durable=%d ceiling=%d\n", i-64, visible, r.maxLow.Load(), samples[0].low, blocked)
+				if r.maxLow.Load() > blocked || samples[0].low > blocked || samples[0].low <= 0 || r.recovered.Load() != nil || (i == 82 && visible < 6) {
+					return fmt.Errorf("unsafe or stalled LOW wave")
+				}
+			}
 			if err := probe.absent(local); err != nil {
 				return err
+			}
+			if lowBlockCount() == 64 && i >= 64 {
+				if i == 64 {
+					r.firstWave = time.Now().UnixMilli()
+				}
+				fmt.Printf("LOW profile generate index=%d run=%s ms=%d\n", i, probe.run.RunId, time.Now().UnixMilli())
 			}
 			generated, err := adminservice.NewAdminServiceClient(source.conn).GenerateLastHistoryReplicationTasks(local, &adminservice.GenerateLastHistoryReplicationTasksRequest{
 				Namespace: probe.name, Execution: probe.run, TargetClusters: []string{probe.receiver.name},
@@ -267,6 +368,9 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 				return fmt.Errorf("generate independent LOW: %v %v", generated, err)
 			}
 		}
+	}
+	if held && os.Getenv("RAW_MULTI_BLOCK") == "true" {
+		return r.staggerProbes(local, source, blocked)
 	}
 	started := time.Now()
 	return awaitRestore(local, "independent LOW progress", func(call context.Context) error {
@@ -278,43 +382,173 @@ func (r *rawProcess) checkOutageProbes(ctx context.Context, source *restoreClust
 			source.terminal.unsafe.Store(true)
 			return fmt.Errorf("unsafe independent progress blocked=%d low=%d persisted=%d", blocked, r.maxLow.Load(), samples[0].persisted)
 		}
-		samePending := false
+		sameVisible := 0
+		lastSame := r.task.Load()
 		for i, probe := range r.probes {
+			lane := probeLane(i)
 			var id int64
 			if observed, ok := r.probeIDs.Load(probe.run.RunId); ok {
 				event := observed.(*rawReport)
 				id = event.ID
-				if event.Shard != i+1 || id <= 0 || (i == 0 && id <= r.task.Load()) {
+				if event.Shard != lane+1 || id <= 0 || (lane == 0 && id <= lastSame) {
 					return fmt.Errorf("unexpected independent task pair=%d id=%d", event.Shard, id)
 				}
+				if lane == 0 {
+					lastSame = id
+				}
 			}
-			rows, err := probe.rows(call)
-			if err != nil {
-				return err
+			visible := true
+			if held || lowBlockCount() == 0 {
+				rows, err := probe.rows(call)
+				if err != nil {
+					return err
+				}
+				visible = rows != "0|0|0"
 			}
-			visible := rows != "0|0|0"
 			if visible {
 				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
 				if err != nil || !proto.Equal(got, probe.want) || id == 0 {
-					return fmt.Errorf("independent current history pair=%d id=%d: %v", i+1, id, err)
+					return fmt.Errorf("independent current history pair=%d id=%d: %v", lane+1, id, err)
+				}
+				if lane == 0 {
+					sameVisible++
 				}
 			}
-			s := samples[i]
-			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, i+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
-			if held && i == 0 && !visible {
-				// Still sample the healthy pair on this pass.
-				samePending = true
-			}
-			if (!held || i == 1) && (!visible || !s.ready(id)) {
-				return fmt.Errorf("waiting for independent pair %d", i+1)
+			s := samples[lane]
+			fmt.Printf("independent LOW outage=%t pair=%d elapsedMs=%d task=%d visible=%t ack=%d persisted=%d fresh=%t\n", held, lane+1, time.Since(started).Milliseconds(), id, visible, s.ack, s.persisted, s.fresh)
+			if (!held || lane == 1) && (!visible || !s.ready(id)) {
+				return fmt.Errorf("waiting for independent pair %d", lane+1)
 			}
 		}
-		if samePending {
-			return fmt.Errorf("unrelated same-shard workflow still blocked")
+		elapsed := time.Since(started)
+		fmt.Printf("LOW backlog held=%t visible=%d/%d elapsedMs=%d blocked=%d last=%d persisted=%d other=%d\n", held, sameVisible, len(r.probes)-1, elapsed.Milliseconds(), blocked, lastSame, samples[0].persisted, samples[1].persisted)
+		if sameVisible != len(r.probes)-1 {
+			return fmt.Errorf("same-shard progress %d/%d", sameVisible, len(r.probes)-1)
 		}
 		if held && time.Since(started) < 8*time.Second {
 			return fmt.Errorf("observing same-shard progress")
 		}
 		return nil
 	})
+}
+
+// Release in queue order. A successful read alone is insufficient evidence
+// of recovery: require exact local visibility while the next gate stays shut.
+func (r *rawProcess) staggerProbes(ctx context.Context, source *restoreCluster, middle int64) error {
+	started := time.Now()
+	for stage, release := range []byte{4, 6, 7} {
+		stageStart := time.Now()
+		err := awaitRestoreFor(ctx, 60*time.Second, fmt.Sprintf("LOW restoration stage %d", stage), func(call context.Context) error {
+			samples, _, err := r.sampleAll(call, source, false)
+			if err != nil {
+				return err
+			}
+			blocked, last := middle, middle
+			visible := 0
+			var waiting []string
+			var seen, maxHits int64
+			expected := len(r.probes)
+			for i, probe := range r.probes {
+				value, ok := r.probeIDs.Load(probe.run.RunId)
+				if !ok {
+					return fmt.Errorf("waiting for LOW task %d", i)
+				}
+				event := value.(*rawReport)
+				if event.Shard != probeLane(i)+1 || event.ID <= 0 || (i != 1 && event.ID <= last) {
+					return fmt.Errorf("wrong LOW task %d on pair %d", event.ID, event.Shard)
+				}
+				if i != 1 {
+					last = event.ID
+				}
+				if gate := lowProbeGate(i); gate >= 0 {
+					if count, ok := r.probeHits.Load(probe.run.RunId); ok {
+						seen++
+						maxHits = max(maxHits, count.(int64))
+					}
+					if stage <= gate+1 {
+						if stage > 0 && len(waiting) == 0 {
+							blocked = event.ID
+						}
+						expected--
+						id := uuid.MustParse(probe.run.RunId)
+						waiting = append(waiting, fmt.Sprintf("decode('%x','hex')", id[:]))
+						continue
+					}
+				}
+				got, err := fullLocalHistory(call, probe.receiver.workflow, probe.name, &commonpb.WorkflowExecution{WorkflowId: probe.run.WorkflowId})
+				if err == nil && proto.Equal(got, probe.want) {
+					if i == 1 && !samples[1].ready(event.ID) {
+						return fmt.Errorf("control pair not covered")
+					}
+					visible++
+				}
+			}
+			db := &workerCluster{restoreCluster: r.bootstrap.receiver}
+			rows, err := db.sql(call, fmt.Sprintf("SELECT (SELECT count(*) FROM executions WHERE run_id IN (%[1]s)), (SELECT count(*) FROM current_executions WHERE run_id IN (%[1]s))", strings.Join(waiting, ",")))
+			if err != nil {
+				return err
+			}
+			low := r.maxLow.Load()
+			fmt.Printf("LOW stagger stage=%d elapsedMs=%d stageMs=%d visible=%d/%d seen=%d maxHits=%d blocked=%d wireMax=%d durableLOW=%d last=%d other=%d ms=%d\n", stage, time.Since(started).Milliseconds(), time.Since(stageStart).Milliseconds(), visible, expected, seen, maxHits, blocked, low, samples[0].low, last, samples[1].persisted, time.Now().UnixMilli())
+			if rows != "0|0" || low > blocked || samples[0].low > blocked || samples[0].low <= 0 || maxHits > 100 {
+				source.terminal.unsafe.Store(true)
+			}
+			if source.terminal.unsafe.Load() {
+				return fmt.Errorf("unsafe staggered progress or excess retries")
+			}
+			if visible != expected || seen != int64(len(r.probes)-25) || time.Since(started) < 8*time.Second {
+				return fmt.Errorf("visible=%d/%d blocked reads=%d", visible, expected, seen)
+			}
+			b := r.bootstrap
+			if stage == 0 {
+				if r.recovered.Load() != nil {
+					return fmt.Errorf("middle restored prematurely")
+				}
+				return b.verifyFirst(call, true)
+			}
+			if r.recovered.Load() == nil {
+				return fmt.Errorf("waiting for middle retry")
+			}
+			for _, run := range []*rawBootstrap{b, b.middle, b.next} {
+				execution := run.run
+				if run == b.next {
+					execution = &commonpb.WorkflowExecution{WorkflowId: run.run.WorkflowId}
+				}
+				got, err := fullLocalHistory(call, b.receiver.workflow, b.name, execution)
+				if err != nil || !proto.Equal(got, run.want) {
+					return fmt.Errorf("waiting for recovered chain %s: %v", run.run.RunId, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := r.input.Write([]byte{release}); err != nil {
+			return err
+		}
+		r.released[stage] = time.Now().UnixMilli()
+	}
+	return nil
+}
+
+// All same-pair probes must have returned a nonempty terminal source page.
+// Report the last such read in each cohort separately from local visibility.
+func (r *rawProcess) reportCatchup() error {
+	var last [3]int64
+	for i, p := range r.probes {
+		if i == 1 {
+			continue
+		}
+		read, ok := r.probeRead.Load(p.run.RunId)
+		if !ok {
+			return fmt.Errorf("missing final source page for probe %d", i)
+		}
+		group := lowProbeGate(i) + 1
+		last[group] = max(last[group], read.(int64))
+	}
+	now := time.Now().UnixMilli()
+	fmt.Printf("LOW timing healthyReadMs=%d groupOneReadMs=%d groupTwoReadMs=%d finalReleaseToCoverMs=%d middleReleaseToCoverMs=%d\n",
+		last[0]-r.firstWave, last[1]-r.released[1], last[2]-r.released[2], now-r.released[2], now-r.released[0])
+	return nil
 }

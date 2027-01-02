@@ -8,6 +8,8 @@ if change == 'lag-stable':
     import visibility_lag
     raise SystemExit(0)
 if change == 'stable':
+    if os.getenv("DELAY_SOURCE_EXIT") == "true":
+        import delayed_source
     raise SystemExit(0)
 assert change in ('finish','reuse','replace','lag-new','lag-replace')
 edit(launcher,'cmd.Env = append(cmd.Env, "CANARY_BATCH_SWAP=true")',

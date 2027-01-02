@@ -12,6 +12,20 @@ impl HistoryService for Gated {
         req: Request<GetReplicationStatusRequest>,
     ) -> Result<Response<GetReplicationStatusResponse>, Status> {
         let n = self.0.fetch_add(1, Ordering::SeqCst);
+        match std::env::var("WAIT_PHASE").as_deref() {
+            Ok("cancel") => {
+                return History(Mutex::new(("lag", 0)))
+                    .get_replication_status(req)
+                    .await;
+            }
+            Ok("receiver") => {
+                return History(Mutex::new(("lag", 1)))
+                    .get_replication_status(req)
+                    .await;
+            }
+            Ok("sender" | "timeout") if n > 0 => return std::future::pending().await,
+            _ => {}
+        }
         assert!(n < 8);
         if n % 2 == 1 {
             let gate = self.1.join(format!("release-rust-{}", n / 2));
@@ -69,7 +83,7 @@ async fn transport() {
     let history = Arc::new(Gated(AtomicUsize::new(0), dir));
     let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    for (queue, registry) in registries(NS, history.clone()).unwrap() {
+    for (queue, registry) in crate::global::isolation::wait_queues(NS, history.clone()) {
         let mut config = WorkerConfig::new(NS, queue, "wait-rust");
         config.activity_pollers = 1;
         config.concurrent_activities = 1;
@@ -87,5 +101,9 @@ async fn transport() {
     while let Some(task) = tasks.join_next().await {
         task.unwrap().unwrap();
     }
-    assert_eq!(history.0.load(Ordering::SeqCst), 8);
+    match std::env::var("WAIT_PHASE").as_deref() {
+        Ok("receiver") => assert_eq!(history.0.load(Ordering::SeqCst), 1),
+        Ok("cancel") => assert!(history.0.load(Ordering::SeqCst) >= 2),
+        _ => assert_eq!(history.0.load(Ordering::SeqCst), 8),
+    }
 }

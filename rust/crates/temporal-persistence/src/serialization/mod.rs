@@ -333,3 +333,35 @@ pub fn encode_queue_metadata(metadata: &pb::QueueMetadata) -> Result<DataBlob> {
 
 #[cfg(test)]
 mod tests;
+
+// ChasmNode.metadata is a nested message. Treat its length-delimited wire
+// representation as bytes so Stored can preserve fields from newer servers.
+#[derive(Clone, PartialEq, Message)]
+struct PackedNode {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    metadata: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "2")]
+    data: Option<commonpb::DataBlob>,
+}
+
+pub fn pack_chasm_node(node: &crate::types::ChasmNode) -> Result<DataBlob> {
+    if let Some(blob) = &node.cassandra_blob {
+        return Ok(blob.clone());
+    }
+    if node.metadata.encoding_type != EncodingType::Proto3 {
+        return Err(unknown_encoding(node.metadata.encoding_type.as_str()));
+    }
+    Ok(encode(&PackedNode {
+        metadata: Some(node.metadata.data.clone()),
+        data: node.data.clone().map(Into::into),
+    }))
+}
+
+pub(crate) fn unpack_chasm_node(blob: &DataBlob) -> Result<crate::types::ChasmNode> {
+    let node: PackedNode = crate::wire::decode(blob)?;
+    Ok(crate::types::ChasmNode {
+        metadata: DataBlob::proto3(node.metadata.unwrap_or_default()),
+        data: node.data.map(TryInto::try_into).transpose()?,
+        cassandra_blob: None,
+    })
+}

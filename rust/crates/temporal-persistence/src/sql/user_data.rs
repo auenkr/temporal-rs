@@ -83,7 +83,8 @@ async fn update_one(
             args![
                 data,
                 encoding,
-                update.version + 1,
+                // Both Go plugins increment the signed version before the SQL CAS.
+                update.version.wrapping_add(1),
                 ns,
                 task_queue,
                 update.version

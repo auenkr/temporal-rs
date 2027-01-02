@@ -36,7 +36,7 @@ impl CassandraQueues {
                 (kind,),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let last = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -51,7 +51,7 @@ impl CassandraQueues {
             .session
             .query_unpaged(query, args)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         applied(result, "EnqueueMessage", "namespace replication")?;
         Ok(id)
     }
@@ -62,7 +62,7 @@ impl CassandraQueues {
             .session
             .query_unpaged(query, (kind,))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         let (levels, data, encoding, version) = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -100,7 +100,7 @@ impl CassandraQueues {
             .session
             .query_unpaged(query, args)
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         applied(result, "UpdateAckLevel", "namespace replication")
     }
 }
@@ -115,7 +115,7 @@ impl Queue for CassandraQueues {
             self.session
                 .query_unpaged(query, args)
                 .await
-                .map_err(unavailable)?;
+                .map_err(driver_error)?;
         }
         Ok(())
     }
@@ -127,7 +127,7 @@ impl Queue for CassandraQueues {
             .session
             .query_unpaged(format!("{MESSAGES} LIMIT ?"), (MAIN, last, max_count))
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         messages(result, MAIN)
     }
     async fn delete_messages_before(&self, id: i64) -> Result<()> {
@@ -137,7 +137,7 @@ impl Queue for CassandraQueues {
                 (MAIN, id),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn update_ack_level(&self, metadata: &QueueMetadata) -> Result<()> {
@@ -173,7 +173,7 @@ impl Queue for CassandraQueues {
                 (DLQ, id),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn range_delete_messages_from_dlq(&self, first: i64, last: i64) -> Result<()> {
@@ -183,7 +183,7 @@ impl Queue for CassandraQueues {
                 (DLQ, first, last),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(driver_error)?;
         Ok(())
     }
     async fn delete_unchanged_messages_from_dlq(&self, messages: &[QueueMessage]) -> Result<i64> {
@@ -196,7 +196,7 @@ impl Queue for CassandraQueues {
                 .session
                 .query_unpaged(query, args)
                 .await
-                .map_err(unavailable)?;
+                .map_err(driver_error)?;
             match applied(result, "DeleteUnchangedMessages", "namespace replication") {
                 Ok(()) => count += 1,
                 Err(PersistenceError::ConditionFailed(_)) => {}

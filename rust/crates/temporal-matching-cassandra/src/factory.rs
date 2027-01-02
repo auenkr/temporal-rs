@@ -6,11 +6,19 @@ use temporal_persistence::store::{
 
 pub struct CassandraFactory {
     session: Arc<Session>,
+    cluster_name: String,
 }
 
 impl CassandraFactory {
     pub fn new(session: Arc<Session>) -> Self {
-        Self { session }
+        Self::with_cluster(session, "")
+    }
+
+    pub fn with_cluster(session: Arc<Session>, cluster: &str) -> Self {
+        Self {
+            session,
+            cluster_name: cluster.into(),
+        }
     }
     fn store(&self, schema: Schema) -> Arc<CassandraQueues> {
         Arc::new(CassandraQueues::new(self.session.clone(), schema))
@@ -30,7 +38,10 @@ impl DataStoreFactory for CassandraFactory {
         Ok(self.store(Schema::Fair))
     }
     fn new_shard_store(&self) -> Result<Arc<dyn ShardStore>> {
-        Err(unsupported("shard store"))
+        Ok(Arc::new(shard::CassandraShards {
+            session: self.session.clone(),
+            cluster_name: self.cluster_name.clone(),
+        }))
     }
     fn new_metadata_store(&self) -> Result<Arc<dyn MetadataStore>> {
         Ok(Arc::new(metadata::CassandraMetadata::new(
@@ -38,7 +49,7 @@ impl DataStoreFactory for CassandraFactory {
         )))
     }
     fn new_execution_store(&self) -> Result<Arc<dyn ExecutionStore>> {
-        Err(unsupported("execution store"))
+        Ok(Arc::new(execution::Executions(self.session.clone())))
     }
     fn new_queue(&self, kind: i32) -> Result<Arc<dyn Queue>> {
         if kind != NAMESPACE_REPLICATION_QUEUE_TYPE {
@@ -47,7 +58,7 @@ impl DataStoreFactory for CassandraFactory {
         Ok(self.store(Schema::Classic))
     }
     fn new_queue_v2(&self) -> Result<Arc<dyn QueueV2>> {
-        Err(unsupported("queue v2"))
+        Ok(Arc::new(queue_v2::Queues(self.session.clone())))
     }
     fn new_cluster_metadata_store(&self) -> Result<Arc<dyn ClusterMetadataStore>> {
         Ok(Arc::new(cluster::CassandraCluster::new(

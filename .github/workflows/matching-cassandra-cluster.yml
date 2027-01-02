@@ -2,6 +2,16 @@ name: Matching Cassandra cluster metadata
 
 on:
   workflow_dispatch:
+    inputs:
+      shards:
+        description: Compare Cassandra shards, executions and queues with pinned Go
+        type: boolean
+        default: false
+      history:
+        description: With shards, exchange live History on one node, on three, or with replicas lost in flight
+        type: choice
+        options: [none, single, ring, live]
+        default: none
   push:
     branches: [t3/m1-cassandra-cluster]
 
@@ -11,10 +21,21 @@ permissions:
 jobs:
   cluster:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 55
+    env:
+      HISTORY_RF3: ${{ inputs.shards && (inputs.history == 'ring' || inputs.history == 'live') }}
+      HISTORY_LIVE_RF3: ${{ inputs.shards && inputs.history == 'live' }}
+      SEED: 172.29.48.11
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     services:
+      postgres:
+        image: ${{ inputs.shards && inputs.history != 'none' && 'postgres:16' || '' }}
+        ports: ["5432:5432"]
+        env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
       cassandra:
-        image: cassandra:4.1
+        image: ${{ (!inputs.shards || inputs.history == 'none' || inputs.history == 'single') && 'cassandra:4.1' || '' }}
         ports: ["9042:9042"]
         env:
           MAX_HEAP_SIZE: 1G
@@ -32,6 +53,7 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
       - name: Install pinned Go cluster tables
+        if: ${{ !inputs.shards }}
         env:
           CASSANDRA: ${{ job.services.cassandra.id }}
         run: |
@@ -40,17 +62,114 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-matching-cassandra --check
+          if [[ "${{ inputs.shards }}" != "true" ]]; then cargo fmt -p temporal-matching-cassandra --check; fi
           test -z "$(gofmt -l ../evals/matching/testdata/cassandra/cluster_test.go)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
+          cache-on-failure: true
       - working-directory: rust
+        if: ${{ !inputs.shards }}
         run: cargo build --locked -p temporal-matching-cassandra --example cluster_handoff
       - name: Cross-read metadata, CAS versions, page tokens and membership
+        if: ${{ !inputs.shards }}
         working-directory: go
         env:
           RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/cluster_handoff
         run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/matching/testdata/cassandra/cluster_test.go
       - working-directory: rust
+        if: ${{ !inputs.shards }}
         run: cargo clippy --locked -p temporal-matching-cassandra --all-targets -- -D warnings
+      - name: Install pinned Go execution schema
+        if: inputs.shards
+        env:
+          CASSANDRA: ${{ job.services.cassandra.id }}
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          rf=1
+          if [[ $HISTORY_RF3 == true ]]; then
+            RPC_QUORUM=true bash evals/matching/testdata/cassandra/ring.sh healthy
+            for n in 1 2 3; do
+              docker exec "m1-db$n" nodetool settimeout cascontention 8000
+              docker exec "m1-db$n" nodetool settimeout write 8000
+            done
+            CASSANDRA=m1-db1
+            rf=3
+          fi
+          docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':$rf};"
+          docker exec "$CASSANDRA" cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
+          docker exec -i "$CASSANDRA" cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
+      - if: inputs.shards
+        working-directory: rust
+        run: cargo build --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff --example queue_handoff --features eval-queue-interrupt
+      - name: Cross-read shard ownership and race conditional creation
+        if: inputs.shards
+        working-directory: go
+        env:
+          RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/shard_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/shard_test.go
+      - if: inputs.shards
+        working-directory: go
+        env:
+          RUST_EXECUTION: ${{ github.workspace }}/rust/target/debug/examples/execution_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/execution_test.go
+      - if: inputs.shards
+        working-directory: go
+        env:
+          RUST_QUEUES: ${{ github.workspace }}/rust/target/debug/examples/queue_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/queue_test.go
+      - if: ${{ !cancelled() && inputs.shards }}
+        working-directory: rust
+        run: |
+          cargo clippy --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff --example queue_handoff --features eval-queue-interrupt -- -D warnings
+          cargo fmt -p temporal-matching-cassandra --check
+          test -z "$(gofmt -l ../evals/history/testdata/cassandra/shard_test.go ../evals/history/testdata/cassandra/execution_test.go ../evals/history/testdata/cassandra/queue_test.go)"
+      - if: ${{ !cancelled() && inputs.shards }}
+        working-directory: rust
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: cargo check --locked -p temporal-server --lib
+      - name: Isolated History certification
+        if: inputs.shards && inputs.history != 'none'
+        env:
+          CASSANDRA: ${{ job.services.cassandra.id }}
+          CASSANDRA_CERT: isolated
+          GO_SERVER: ${{ github.workspace }}/bin/server
+          RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+          RESULTS: ${{ github.workspace }}/results
+          SQL_PLUGIN: postgres12
+          SQL_HOST: 127.0.0.1
+          SQL_PORT: "5432"
+          SQL_USER: temporal
+          SQL_PASSWORD: temporal
+          DYNAMIC_CONFIG: config/global-restore.yaml
+          CGO_ENABLED: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          mkdir -p bin results/namespace-logs
+          rf=1
+          if [[ $HISTORY_RF3 == true ]]; then CASSANDRA=m1-db1; rf=3; fi
+          docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE global_active WITH replication = {'class':'SimpleStrategy','replication_factor':$rf};"
+          docker exec -i "$CASSANDRA" cqlsh -k global_active < go/schema/cassandra/temporal/schema.cql
+          docker exec "$CASSANDRA" cqlsh -k global_active -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('global_active','1.13');"
+          (cd go && go build -o "$GO_SERVER" ./cmd/server && go build -o ../bin/sql ./cmd/tools/sql)
+          bin/sql --db visibility_active create
+          bin/sql --db visibility_active setup-schema -v 0.0
+          bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
+          (cd rust && cargo build --locked -p temporal-server --bin temporal-server)
+          if [[ $HISTORY_LIVE_RF3 == true ]]; then
+            (cd rust && cargo test --locked -p temporal-matching-cassandra --lib driver_errors_convert_like_go)
+            # Let the coordinator answer before the ten-second shard timer.
+            for n in 1 2 3; do
+              docker exec "m1-db$n" nodetool settimeout cascontention 3000
+              docker exec "m1-db$n" nodetool settimeout write 3000
+            done
+          fi
+          gofmt -d evals/cmd/evals/cassandra_{history,live}_test.go
+          cd evals
+          go test -count=1 -v -run '^TestCassandraHistoryCertification$' ./cmd/evals
+      - if: failure()
+        run: |
+          for log in results/namespace-logs/*.log; do echo "$log"; tail -12 "$log" | cut -c1-600; done

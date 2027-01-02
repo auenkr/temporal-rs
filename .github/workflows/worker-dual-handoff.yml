@@ -1,6 +1,23 @@
 name: Simultaneous Worker claims and journal outage
 on:
   workflow_dispatch:
+    inputs:
+      delay_source_exit:
+        description: Suspend the source through both database restarts before confirmed exit
+        type: boolean
+        default: false
+      inflight:
+        description: Hold one live cancellation through each outage and delay exit until restoration
+        type: boolean
+        default: false
+      lose_reply:
+        description: Discard the admitted cancellation success and allow only exact retries after restoration
+        type: boolean
+        default: false
+      loss_window:
+        description: Discard the original success and all exact retry replies for three seconds with both stores offline
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,6 +40,10 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       RESTORE_ORDER: ${{ matrix.restore }}
+      DELAY_SOURCE_EXIT: ${{ (inputs.delay_source_exit || inputs.inflight || inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
+      INFLIGHT: ${{ (inputs.inflight || inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
+      LOSE_REPLY: ${{ (inputs.lose_reply || inputs.loss_window) && 'true' || 'false' }}
+      LOSS_WINDOW: ${{ inputs.loss_window && 'true' || 'false' }}
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: clean
       MEMBERSHIP_CHANGE: ${{ matrix.change }}
@@ -63,15 +84,21 @@ jobs:
           launcher=producer/evals/cmd/canary-cluster/main.go
           grep -Fq "TEMPORAL_WORKER_BATCH_JOURNAL_URL=postgres://temporal:temporal@127.0.0.1:5432/canary_$ARM" "$launcher"
           sed -i "s@127.0.0.1:5432/canary_$ARM@127.0.0.1:55440/postgres@g" "$launcher"
-          # Allow eight seconds between targets in this two-outage fixture.
+          # Give the live source time to publish its checkpoint after the held reply.
+          rate=0.125
+          if [[ "$INFLIGHT" == true ]]; then rate=0.072; fi
           request=producer/evals/cmd/sdk-canary/batch_cancel.go
           grep -Fq "request.MaxOperationsPerSecond = 1.34" "$request"
-          sed -i "s/request.MaxOperationsPerSecond = 1\.34/request.MaxOperationsPerSecond = 0.125/" "$request"
+          sed -i "s/request.MaxOperationsPerSecond = 1\.34/request.MaxOperationsPerSecond = $rate/" "$request"
           # Extend only the end-to-end count observation, preserving nested waits.
           query=producer/evals/cmd/sdk-canary/batch_query.go
           grep -Fq "round:=1" "$query"
           sed -i '/round:=1/,/err := poll(ctx, func() error {/s/err := poll(ctx, func() error {/err := pollCounts(ctx, func() error {/' "$query"
           sed -n '/^func poll(ctx /,/^}/p' producer/evals/cmd/sdk-canary/main.go | sed 's/func poll(/func pollCounts(/;s/110\*time.Second/180*time.Second/' >> "$query"
+          if [[ "$LOSS_WINDOW" == true ]]; then
+            grep -Fq "180*time.Second" "$query"
+            sed -i '/^func pollCounts(/,/^}/s/180[*]time.Second/220*time.Second/' "$query"
+          fi
           mv evals "$RUNNER_TEMP/current-evals"
           mv producer/evals evals
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -96,7 +123,13 @@ jobs:
           gofmt -d evals/cmd/check-canary-sql/*.go >> results/format.patch
           go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
           git -C go diff --exit-code
-          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          overlay=()
+          if [[ "$INFLIGHT" == true ]]; then
+            python3 "$RUNNER_TEMP/current-evals/worker/testdata/inflight_overlay.py"
+            gofmt -w "$RUNNER_TEMP/flight.go"
+            overlay=(-overlay="$RUNNER_TEMP/flight.json")
+          fi
+          CGO_ENABLED=0 go -C go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -108,8 +141,10 @@ jobs:
           git diff --exit-code -- .
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
           rustfmt --check --edition 2024 crates/temporal-worker/examples/planned_handoff.rs
+          rustfmt --check --edition 2024 crates/temporal-worker/src/deployment/ecs_loopback/supervisor.rs evals/ecs_supervisor.rs
           cargo build --locked -p temporal-worker --example planned_handoff --features batch-journal,ecs-loopback-eval
           cargo build --locked -p temporal-server --features worker-batch,temporal-worker/batch-journal,temporal-worker/ecs-loopback-eval
+          cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib runtime::tests::
           cargo test --locked -p temporal-worker --features batch-journal,ecs-loopback-eval --lib --no-run --message-format=json-render-diagnostics | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/claims-path"
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
       - name: Exercise the runtime Worker against stock Go peers

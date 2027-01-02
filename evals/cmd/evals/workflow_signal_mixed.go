@@ -97,6 +97,80 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	if held && os.Getenv("EVALS_FRONTEND_MEMBERS") == "true" {
+		if err := pairedFrontendMembers(ctx, conn); err != nil {
+			return err
+		}
+		if os.Getenv("EVALS_MEMBER_PAGES") == "true" {
+			restart := func(survivor func(int) error) error {
+				old := cmd.Process.Pid
+				if err := stopRestoreServer(cmd); err != nil {
+					return err
+				}
+				cmd = nil
+				if survivor != nil {
+					if err := survivor(0); err != nil {
+						return err
+					}
+				}
+				replacement, err := second.launch(ctx, os.Getenv("NAMESPACE_FRONTEND"), "rust-restart", "frontend")
+				cmd = replacement
+				if err != nil {
+					return err
+				}
+				if old == cmd.Process.Pid {
+					return fmt.Errorf("Rust Frontend did not restart")
+				}
+				if err := c.WaitForFrontendPair(ctx); err != nil {
+					return err
+				}
+				if err := verify(); err != nil {
+					return err
+				}
+				if err := c.StopService("frontend"); err != nil {
+					return err
+				}
+				if survivor != nil {
+					if err := survivor(1); err != nil {
+						return err
+					}
+				}
+				if err := c.StartService(ctx, "frontend"); err != nil {
+					return err
+				}
+				if pids["frontend"] == c.PIDs()["frontend"] {
+					return fmt.Errorf("Go Frontend did not restart")
+				}
+				pids["frontend"] = c.PIDs()["frontend"]
+				return verify()
+			}
+			if os.Getenv("EVALS_SHUTDOWN_SESSION") == "true" {
+				if err := shutdownSessionPair(ctx, ns, api, c, restart); err != nil {
+					return err
+				}
+				return verify()
+			}
+			if os.Getenv("EVALS_SHUTDOWN_WORKER") == "true" {
+				if err := shutdownWorkerPair(ctx, ns, api, restart); err != nil {
+					return err
+				}
+				return verify()
+			}
+			if os.Getenv("EVALS_SDK_UPDATES") == "true" {
+				if err := sdkUpdateHandoff(ctx, ns, api, restart); err != nil {
+					return err
+				}
+				return verify()
+			}
+			if err := frontendMemberPages(ctx, ns, restart); err != nil {
+				return err
+			}
+			if err := pairedFrontendMembers(ctx, conn); err != nil {
+				return err
+			}
+		}
+		return verify()
+	}
 	if held && os.Getenv("EVALS_DESCRIBE_QUEUE") == "true" {
 		if os.Getenv("EVALS_GAP_HISTORY") == "true" {
 			matching := os.Getenv("EVALS_FIXED_MATCHING")
@@ -198,6 +272,9 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			return verify()
 		})
 	}
+	exit := held && os.Getenv("EVALS_SDK_UPDATE_HISTORY") == "true" && os.Getenv("EVALS_SDK_HISTORY_EXIT") == "true"
+	control := os.Getenv("EVALS_SDK_GO_CONTROL") == "true"
+	var afterReap func() error
 	var replace func(context.Context) error
 	if held && os.Getenv("EVALS_SWAP_ACCEPTED_HISTORY") == "true" {
 		replace = func(ctx context.Context) error {
@@ -206,7 +283,27 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 				next = cluster.Go
 			}
 			old := pids["history"]
-			if err := c.SwapHistory(ctx, next); err != nil {
+			if exit {
+				if err := verify(); err != nil {
+					return err
+				}
+				if control {
+					next = cluster.Go
+				}
+				pid, err := c.CrashCanaryService("history")
+				if err != nil || pid != old {
+					return fmt.Errorf("History SIGKILL pid=%d expected=%d: %v", pid, old, err)
+				}
+				fmt.Printf("SDK History reaped pid=%d impl=%s\n", pid, previous)
+				if afterReap != nil {
+					if err := afterReap(); err != nil {
+						return err
+					}
+				}
+				if err := c.StartStoppedHistory(ctx, next); err != nil {
+					return err
+				}
+			} else if err := c.SwapHistory(ctx, next); err != nil {
 				return err
 			}
 			after := c.PIDs()
@@ -222,6 +319,25 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			fmt.Printf("Accepted update History replacement %s->%s pid=%d->%d\n", previous, next, old, pids["history"])
 			return nil
 		}
+	}
+	if held && os.Getenv("EVALS_SDK_UPDATE_HISTORY") == "true" {
+		if replace == nil {
+			return fmt.Errorf("SDK History fixture requires sequential replacements")
+		}
+		if exit {
+			if err := sdkHistoryExit(ctx, ns, api, func(hook func() error) error {
+				afterReap = hook
+				defer func() { afterReap = nil }()
+				return replace(ctx)
+			}, control); err != nil {
+				return err
+			}
+			return verify()
+		}
+		if err := sdkUpdateHistory(ctx, ns, api, replace); err != nil {
+			return err
+		}
+		return verify()
 	}
 	scenario := "SignalWithStart"
 	if held {

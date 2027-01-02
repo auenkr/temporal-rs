@@ -11,7 +11,7 @@ use tonic::Request;
 const CLASSIC: &str = "GetMaxReplicationTaskIDs";
 const SHARDED: &str = "ShardedGetMaxReplicationTaskIDs";
 
-struct Reader(Arc<dyn HistoryService>);
+pub(in crate::global) struct Reader(pub(in crate::global) Arc<dyn HistoryService>);
 
 /// Use the same eval namespace and activity dispatch checks as the full binding.
 /// These partial registries must stay separate from stock queue pollers.

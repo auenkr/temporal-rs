@@ -166,6 +166,102 @@ impl Global {
         Ok(self)
     }
 
+    /// The unfiltered History snapshot is restricted to an explicitly named read group.
+    pub fn with_migration_watermarks(
+        mut self,
+        namespace: &str,
+        history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
+    ) -> Result<Self, String> {
+        let binding = self.migration.as_mut()
+            .filter(|b| self.namespace == namespace && b.reads.is_some() && b.watermarks.is_none())
+            .ok_or("migration watermarks require the same isolated read namespace and a single provider")?;
+        binding.watermarks = Some(Arc::new(migration::watermarks::Reader(history)));
+        Ok(self)
+    }
+
+    /// Allow a single status filter on the explicitly scoped watermark group.
+    pub fn with_migration_waits(
+        mut self,
+        namespace: &str,
+        remote: &str,
+        history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
+    ) -> Result<Self, String> {
+        let binding = self
+            .migration
+            .as_mut()
+            .filter(|b| self.namespace == namespace && b.watermarks.is_some() && b.waits.is_none())
+            .ok_or("migration waits require matching scoped watermarks and a single provider")?;
+        if remote.is_empty() || remote.trim() != remote {
+            return Err("migration waits require an explicit cluster filter".into());
+        }
+        binding.wait_cluster = Some(remote.into());
+        binding.handover = Some(Arc::new(migration::wait_handover::Wait(
+            history.clone(),
+            Some(remote.into()),
+            None,
+        )));
+        binding.waits = Some(Arc::new(migration::wait_replication::Wait(
+            history,
+            Some(remote.into()),
+        )));
+        Ok(self)
+    }
+
+    /// Only this opt-in group can change one other disposable namespace's state.
+    pub fn with_migration_state(
+        mut self,
+        scope: migration::State,
+        history:Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
+    ) -> Result<Self, String> {
+        let binding = self
+            .migration
+            .as_mut()
+            .filter(|b| {
+                b.state.is_none()
+                    && b.wait_cluster
+                        .as_deref()
+                        .is_some_and(|remote| scope.validate(&self.namespace, remote))
+            })
+            .ok_or(
+                "state updates require distinct pinned migration identities and matching waits",
+            )?;
+        binding.control_id = Some(scope.control_id.clone());
+        let scope = Arc::new(scope);
+        binding.handover = Some(Arc::new(migration::wait_handover::Wait(
+            history,
+            binding.wait_cluster.clone(),
+            Some(scope.clone()),
+        )));
+        binding.state = Some(scope);
+        Ok(self)
+    }
+
+    /// Pin the reference cluster separately from the cluster catching up.
+    pub fn with_migration_catchup(
+        mut self,
+        target: &str,
+        reader: migration::Catchup,
+    ) -> Result<Self, String> {
+        let binding = self
+            .migration
+            .as_mut()
+            .filter(|b| b.catchup.is_none())
+            .ok_or("catchup requires one scoped wait group")?;
+        let cluster = binding
+            .wait_cluster
+            .as_ref()
+            .ok_or("catchup requires a scoped wait cluster")?;
+        if target.is_empty() || target.trim() != target || target == cluster.as_str() {
+            return Err("catchup requires a distinct explicit target".into());
+        }
+        binding.catchup = Some(Arc::new(migration::ScopedCatchup {
+            reader,
+            cluster: cluster.clone(),
+            target: target.into(),
+        }));
+        Ok(self)
+    }
+
     /// Add local metadata to an isolated read group without registering migration workflows.
     pub fn with_migration_metadata(
         mut self,
@@ -383,7 +479,14 @@ impl NamespaceRuntime for Global {
         plan: WorkerPlan,
         stop: CancellationToken,
     ) -> Result<(), RuntimeError> {
-        if namespace.name() != self.namespace || plan.namespace != self.namespace {
+        if namespace.name() != self.namespace
+            || plan.namespace != self.namespace
+            || self
+                .migration
+                .as_ref()
+                .and_then(|b| b.control_id.as_deref())
+                .is_some_and(|id| id != namespace.id())
+        {
             return Err(RuntimeError::Fatal(
                 "unexpected global worker namespace".into(),
             ));

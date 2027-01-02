@@ -1,0 +1,122 @@
+# Classic History rebuild inventory
+
+Reviewed against Go 6f1263af4. The initial inventory at Rust 83404b1c6
+identified bounded time skipping as missing from administrative rebuild.
+
+## Bounded local clock replay
+
+Select `rebuild=true` in History time skipping. Each writer uses a separate
+PostgreSQL database and the clock-enabled local namespace. Stop History,
+replace it with the other implementation, rebuild twice, then swap back
+and repeat. The harness checks distinct PIDs and executables. Go Frontend
+and Matching stay fixed. The original history must remain identical, with
+one database version increment per repair and unchanged branch and next ID.
+
+* Only the fresh state allocated by administrative repair opts into local
+  bounded replay. Replay shares clock mutation with the active writer
+  without appending another transition. The final passive snapshot here
+  is a local database overwrite. The normal passive guard stays in place.
+* Go `service/history/workflow/mutable_state_rebuilder.go` calls
+  `ApplyWorkflowExecutionTimeSkippingTransitionedEvent` in `timeskipping.go`.
+  Reject absent time-skipping state or a missing target without the
+  disable flag. Derive skipped duration from recorded event time and
+  target. Go regenerates timer tasks on active transactions only.
+* Keep passive transaction and state sync guards in `transaction.rs` and
+  `state_sync.rs` until the corresponding comparisons establish that the
+  standby never dispatches a timer. Unbounded and inherited clocks require
+  separate evidence.
+
+[Run 53160074479](https://github.com/auenkr/temporal-rs/actions/runs/53160074479)
+passed at `8856423b20b3e8530e0ce4002b22b716d9c39422`. Both directions
+matched for the reached 30-minute target, the 10-minute timer that fired
+and closed first, and the 40-minute pending timer. The pending timer
+produced one new UserTimer per full repair. The fired timer produced
+only DeleteHistoryEvent. Go creates two WorkflowRunTimeout tasks on the
+open runs through task refresh and expiration refresh. Compare the new
+task multiset for each overwrite, not all historical queue rows.
+
+Go recomputes an unpropagated fast-forward target from current time at
+rebuild. Preserve recorded skipped duration independently of that target.
+Use physical shard time for the administrative rebuild timestamp.
+
+[Run 53161139246](https://github.com/auenkr/temporal-rs/actions/runs/53161139246)
+at `019af1cbd4db1bab737c68d03ade06701fcb74d7` passed four Rust tests but
+exposed an incorrect nanosecond assertion on the pending wake-up. Go
+`service/history/shard/task_key_generator.go` adds one millisecond then
+truncates to milliseconds for the persisted visibility time.
+
+[Run 53162350386](https://github.com/auenkr/temporal-rs/actions/runs/53162350386)
+passed at `90954f75f4b7daf86084625bd3d0803f1975bc33`. Four focused Rust
+tests passed, including rejection without clock state or target, and a
+disable-only event that neither appends history nor advances the clock.
+Go → Rust → Go and Rust → Go → Rust each performed 16 repairs across four
+workflows. Each pending fast-forward on the unpolled queue produced one
+TimeskippingTimer carrying the exact clock transition stamp and rounded
+deadline, with count zero and next event ID 3. No new user timer appeared
+for the already fired timer. The fixture checks pending tasks at persistence
+time and does not wait 30 minutes for the fast-forward wake-up.
+
+## Inherited starts and configuration sessions
+
+Go `workflow/timeskipping.go` initializes inherited clocks with the prior
+offset, session count and absolute target. The workflow start event already
+has a virtual timestamp. Do not add the offset to that event again.
+The local administrative path uses the existing bounded start validation
+and rejects missing predecessor IDs, missing first-run IDs and self-links.
+The history is the source of ancestry, with no lookup of a retained parent.
+
+Go `MutableStateImpl.ApplyWorkflowExecutionOptionsUpdatedEvent` uses the
+explicit update bit. A nil config without the bit means no change. With
+the bit it removes a previous config and clears the fast-forward target.
+Replacing a target starts a new session at the current virtual time,
+including the elapsed skips from previous sessions. Reset the count, keep
+the initial and accumulated durations, and let subsequent recorded events
+advance the clock. Do not regenerate timers for superseded targets.
+
+[Run 53163751222](https://github.com/auenkr/temporal-rs/actions/runs/53163751222)
+at `b2e136f6f45bff941cb253c3ff71bf12f3857e10` confirmed that Go rejects
+a specific run ID on PollWorkflowExecutionTimeSkipping. Poll by workflow ID
+and keep explicit run IDs for history, SQL and repair.
+
+[Run 53165552308](https://github.com/auenkr/temporal-rs/actions/runs/53165552308)
+at `3d8da68c0` passed inherited replay on Rust but rejected a Go options
+transition. Go shares the config pointer between the event and state until
+commit, so a completed session can already be marked disabled in its options
+event. [Run 53166708615](https://github.com/auenkr/temporal-rs/actions/runs/53166708615)
+at `654d951f8` confirmed those event contents and passed replacement, then
+exposed a load guard rejecting cleared clocks. A local cleared session has
+no config or target, count zero, a retained duration and a stamp to invalidate
+the old wake-up. Keep the normal offset, namespace and ancestry checks.
+
+[Run 53167770195](https://github.com/auenkr/temporal-rs/actions/runs/53167770195)
+passed at `e000623ef36cdb0a1784230b0ab9735a73fef047` against Go
+`6f1263af4e13f70502187053004d4680d582e043`. Four Rust tests and 72
+repairs passed. Eight cases per writer, twice on each successive owner,
+covered both Go → Rust → Go and Rust → Go → Rust. Continue-As-New ended
+with three skips and retry with four, including the three-minute backoff.
+Successors retained their original absolute target and initial offset.
+Each predecessor produced only a deletion timer. Event sequences remained
+identical across both repairs and owner changes.
+
+The additional eight repairs used Go-written option histories on both
+owners. After workflow task completion 4, options 5 and skip 6 precede
+options 7. Replacement adds skip 8, count one. Clear ends at 7, count zero.
+Neither recreates a fast-forward wake-up. Rust live options writes remain
+guarded. Parent-child inheritance, unbounded clocks and remote recovery
+remain outside this implementation. A propagated target already overdue
+at rebuild with subsequent recorded skips was not exercised.
+
+## Other boundaries
+
+* ActivityPropertiesModifiedExternally and WorkflowPropertiesModifiedExternally
+  return Unimplemented in both rebuilders. Unknown events still require a
+  recognized pending-item transition. Classic Nexus events, including failed
+  cancellation, have a replay handler in Rust.
+* `engine/reset/repair.rs` guards buffered events and component children.
+  A history-only rebuild cannot infer unflushed state. Preserve this guard.
+* `engine/replication.rs` guards partial batch overlap, missing predecessors,
+  competing continuations and non-current forks, bundled reset successors,
+  former-owner conflicts and failover redrive. Fork recovery rejects buffered
+  or transition-tracked branches and non-discardable tails. These are separate
+  ownership and reapplication problems. Do not broaden the replay event
+  match to accept them.

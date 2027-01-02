@@ -134,7 +134,7 @@ fn assert_read_only_dispatch(state: &MutableState, due: Time) {
     let request = state.standalone_dispatch(timer).unwrap().unwrap();
     assert_eq!(request.stamp, 2);
     for _ in 0..2 {
-        assert!(state.standalone_retry_due(due).unwrap());
+        assert!(state.standalone_dispatch_due(due).unwrap());
         assert_eq!(state.standalone_dispatch(timer).unwrap().unwrap(), request);
     }
     assert_eq!(state.chasm_nodes, nodes);
@@ -152,8 +152,8 @@ fn override_survives_policy_cap_and_due_replay() {
         Some(to_proto_timestamp(due))
     );
     assert!(!state.standalone_valid(1).unwrap());
-    assert!(!state.standalone_retry_due(NOW).unwrap());
-    assert!(state.standalone_retry_due(due).is_err());
+    assert!(!state.standalone_dispatch_due(NOW).unwrap());
+    assert!(state.standalone_dispatch_due(due).is_err());
     assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
     shard.seconds.store(60, Ordering::SeqCst);
     assert_read_only_dispatch(&state, due);
@@ -184,7 +184,7 @@ fn reset_replaces_backoff_with_one_immediate_dispatch() {
     for seconds in [60, 62] {
         shard.seconds.store(seconds, Ordering::SeqCst);
         let fire = NOW + chrono::Duration::seconds(seconds);
-        assert!(!state.standalone_retry_due(fire).unwrap());
+        assert!(!state.standalone_dispatch_due(fire).unwrap());
     }
     assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
 }
@@ -210,7 +210,7 @@ fn paused_reset_dispatches_once_on_reset_or_explicit_unpause() {
         assert_eq!(state.standalone_valid(4).unwrap(), !keep_paused);
         shard.seconds.store(62, Ordering::SeqCst);
         let fire = NOW + chrono::Duration::seconds(62);
-        assert!(!state.standalone_retry_due(fire).unwrap());
+        assert!(!state.standalone_dispatch_due(fire).unwrap());
         if keep_paused {
             assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
             state
@@ -234,7 +234,7 @@ fn paused_retry_waits_for_later_of_resume_and_backoff() {
         let due = NOW + chrono::Duration::minutes(1);
         shard.seconds.store(seconds, Ordering::SeqCst);
         if seconds > 60 {
-            assert!(!state.standalone_retry_due(due).unwrap());
+            assert!(!state.standalone_dispatch_due(due).unwrap());
         }
         state
             .apply_standalone(&token, Update::Unpause(Default::default()))
@@ -264,7 +264,7 @@ fn cancellation_fences_both_retry_timers() {
     for seconds in [60, 62] {
         shard.seconds.store(seconds, Ordering::SeqCst);
         let fire = NOW + chrono::Duration::seconds(seconds);
-        assert!(!state.standalone_retry_due(fire).unwrap());
+        assert!(!state.standalone_dispatch_due(fire).unwrap());
     }
     assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
 }
@@ -274,7 +274,7 @@ fn retry_at_schedule_to_close_deadline_is_terminal() {
     let (state, _) = after_failure(Duration::MINUTE);
     let outcome = state.standalone_outcome().unwrap().unwrap();
     assert_eq!(outcome.retry_state(), RetryState::Timeout);
-    assert!(!state.standalone_retry_due(NOW).unwrap());
+    assert!(!state.standalone_dispatch_due(NOW).unwrap());
     assert!(!state.insert_tasks().contains_key(&Category::TIMER));
 }
 
@@ -286,7 +286,7 @@ fn timeout_replay_cannot_schedule_a_second_retry() {
     shard.seconds.store(1, Ordering::SeqCst);
     assert!(state.expire_standalone(fire).unwrap());
     assert!(!state.expire_standalone(fire).unwrap());
-    assert!(!state.standalone_retry_due(fire).unwrap());
+    assert!(!state.standalone_dispatch_due(fire).unwrap());
     assert!(state.standalone_valid(2).unwrap());
     shard.seconds.store(2, Ordering::SeqCst);
     let due = NOW + chrono::Duration::seconds(2);
@@ -310,7 +310,7 @@ fn timeout_retry_deadline_preserves_distinct_attempt_and_outcome() {
         panic!("expected deadline failure");
     };
     assert_eq!(info.timeout_type(), TimeoutType::ScheduleToClose);
-    assert!(!state.standalone_retry_due(state.now()).unwrap());
+    assert!(!state.standalone_dispatch_due(state.now()).unwrap());
 }
 
 #[test]
@@ -427,4 +427,45 @@ fn standalone_visibility_fences_open_task_after_close() {
         base.search_attributes.unwrap().indexed_fields["TemporalLowCardinalityKeyword01"].data,
         r#""Terminated""#
     );
+}
+
+#[test]
+fn paused_delayed_start_fences_old_dispatch_and_anchors_pickup_to_resume() {
+    for resume in [30, 90] {
+        let (mut state, shard) = activity_state();
+        let request = StartActivityExecutionRequest {
+            request_id: "delayed".into(),
+            request_eager_execution: true,
+            start_delay: Some(to_proto_duration(Duration::MINUTE)),
+            schedule_to_start_timeout: Some(to_proto_duration(Duration::from_secs(5))),
+            ..Default::default()
+        };
+        assert!(state.create_standalone(request).unwrap().is_none());
+        assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+        let due = NOW + chrono::Duration::minutes(1);
+        assert!(state.standalone_dispatch_due(due).is_err());
+        let token = Token::default();
+        state
+            .apply_standalone(&token, Update::Pause(Default::default()))
+            .unwrap();
+        assert!(!state.standalone_valid(1).unwrap());
+        shard.seconds.store(resume, Ordering::SeqCst);
+        assert!(!state.standalone_dispatch_due(due).unwrap());
+        state
+            .apply_standalone(&token, Update::Unpause(Default::default()))
+            .unwrap();
+        assert!(!state.standalone_valid(1).unwrap());
+        assert!(state.standalone_valid(3).unwrap());
+        assert_eq!(
+            state.insert_tasks().contains_key(&Category::TRANSFER),
+            resume > 60
+        );
+        let dispatch = resume.max(60);
+        shard.seconds.store(dispatch, Ordering::SeqCst);
+        assert_eq!(state.standalone_dispatch_due(due).unwrap(), resume < 60);
+        assert!(!state.expire_standalone(state.now()).unwrap());
+        shard.seconds.store(dispatch + 5, Ordering::SeqCst);
+        assert!(state.expire_standalone(state.now()).unwrap());
+        assert!(!state.standalone_valid(3).unwrap());
+    }
 }

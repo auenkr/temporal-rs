@@ -702,6 +702,56 @@ fn reset_reapplies_only_matching_nexus_outcomes_once() {
 }
 
 #[test]
+fn time_skipping_rebuild_requires_clock_and_does_not_append() {
+    use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};
+    use temporal_proto::temporal::api::history::v1::{
+        WorkflowExecutionTimeSkippingTransitionedEventAttributes as Transition,
+        history_event::Attributes,
+    };
+    let (mut state, _) = run_after_first_task();
+    let event = |target_time, disabled_after_fast_forward| HistoryEvent {
+        event_time: Some(to_proto_timestamp(NOW)),
+        attributes: Some(
+            Attributes::WorkflowExecutionTimeSkippingTransitionedEventAttributes(Transition {
+                target_time,
+                disabled_after_fast_forward,
+                ..Default::default()
+            }),
+        ),
+        ..Default::default()
+    };
+    let disable = event(None, true);
+    state.administrative_rebuild = true;
+    assert!(state.replay_time_transition(&disable).is_err());
+    state.settings.time_skipping_enabled = true;
+    state.settings.max_skip = Duration::from_secs(100);
+    let config = TimeSkippingConfig {
+        enabled: true,
+        max_session_skip_count: 3,
+        fast_forward_config: Some(FastForwardConfig {
+            id: "rebuild".to_owned(),
+            duration: Some(to_proto_duration(Duration::from_secs(70))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.start_skipping(&config, None).unwrap();
+    let next = state.next_event_id();
+    state.administrative_rebuild = false;
+    assert!(state.replay_time_transition(&disable).is_err());
+    state.administrative_rebuild = true;
+    assert!(state.replay_time_transition(&event(None, false)).is_err());
+    state.replay_time_transition(&disable).unwrap();
+    assert!(state.replay_time_transition(&disable).is_err());
+    assert_eq!(state.next_event_id(), next);
+    assert_eq!(state.now(), NOW);
+    let ts = state.execution_info.time_skipping_info.as_ref().unwrap();
+    assert_eq!(ts.session_skip_count, 1);
+    assert!(ts.fast_forward_info.as_ref().unwrap().has_reached);
+    assert!(!ts.config.as_ref().unwrap().enabled);
+}
+
+#[test]
 fn time_skipping_bounds_and_physical_deadline() {
     use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
     use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};

@@ -78,6 +78,11 @@ pub trait MetadataStore: Send + Sync {
 
 #[async_trait]
 pub trait ClusterMetadataStore: Send + Sync {
+    /// Validate a cursor even when a filter rules out every known member.
+    /// Backends with opaque paging state leave validation to the driver.
+    fn validate_member_cursor(&self, _token: &[u8]) -> Result<()> {
+        Ok(())
+    }
     fn name(&self) -> &str;
     async fn list_cluster_metadata(
         &self,

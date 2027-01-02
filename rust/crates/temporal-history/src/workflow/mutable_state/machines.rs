@@ -23,6 +23,25 @@ use crate::history_builder::EventAttributes;
 use crate::tasks::TaskKind;
 
 impl MutableState {
+    pub(crate) fn has_buffered_nexus_terminal(&self, id: i64) -> bool {
+        use temporal_proto::temporal::api::history::v1::history_event::Attributes::*;
+        self.history
+            .buffered_events()
+            .any(|event| match &event.attributes {
+                Some(NexusOperationCompletedEventAttributes(attrs)) => {
+                    attrs.scheduled_event_id == id
+                }
+                Some(NexusOperationFailedEventAttributes(attrs)) => attrs.scheduled_event_id == id,
+                Some(NexusOperationCanceledEventAttributes(attrs)) => {
+                    attrs.scheduled_event_id == id
+                }
+                Some(NexusOperationTimedOutEventAttributes(attrs)) => {
+                    attrs.scheduled_event_id == id
+                }
+                _ => false,
+            })
+    }
+
     pub fn machines(&self) -> &Machines {
         &self.execution_info.sub_state_machines_by_type
     }

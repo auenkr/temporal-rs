@@ -454,3 +454,121 @@ async fn providers_stay_scoped_and_queue_names_are_unique() {
     assert!(actual.windows(2).all(|pair| pair[0] != pair[1]));
     assert!(global.with_restore(mock).is_err());
 }
+
+#[tokio::test]
+async fn watermark_reads_require_one_matching_scope() {
+    let name = "evals-migration-watermarks";
+    let mock = Arc::new(Offline);
+    let reads = || isolated(name).with_migration_counts(mock.clone()).unwrap();
+    assert!(
+        isolated(name)
+            .with_migration_watermarks(name, mock.clone())
+            .is_err()
+    );
+    assert!(
+        reads()
+            .with_migration_watermarks("evals-migration-other", mock.clone())
+            .is_err()
+    );
+    let base = reads();
+    let global = reads()
+        .with_migration_watermarks(name, mock.clone())
+        .unwrap();
+    let validate = |queues: &[(&str, Registry)]| {
+        queue_registration::validate(queues, global.migration.as_ref(), false)
+    };
+    validate(&global.queues(false)).unwrap();
+    assert!(validate(&base.queues(false)).is_err());
+    assert!(
+        queue_registration::validate(&global.queues(false), base.migration.as_ref(), false)
+            .is_err()
+    );
+    assert!(global.with_migration_watermarks(name, mock).is_err());
+}
+
+pub(super) fn wait_queues(
+    name: &str,
+    history: Arc<dyn HistoryService>,
+) -> Vec<(&'static str, Registry)> {
+    wait_queues_for(name, history, "remote")
+}
+
+pub(super) fn wait_queues_for(
+    name: &str,
+    history: Arc<dyn HistoryService>,
+    remote: &str,
+) -> Vec<(&'static str, Registry)> {
+    let reads = || {
+        isolated(name)
+            .with_migration_counts(Arc::new(Offline))
+            .unwrap()
+    };
+    let scoped = || {
+        reads()
+            .with_migration_watermarks(name, history.clone())
+            .unwrap()
+    };
+    assert!(
+        reads()
+            .with_migration_waits(name, "remote", history.clone())
+            .is_err()
+    );
+    assert!(
+        scoped()
+            .with_migration_waits("evals-migration-other", "remote", history.clone())
+            .is_err()
+    );
+    assert!(
+        scoped()
+            .with_migration_waits(name, "", history.clone())
+            .is_err()
+    );
+    let reader = || migration::Catchup {
+        frontend: Arc::new(Offline),
+        history: history.clone(),
+    };
+    let waits = || {
+        scoped()
+            .with_migration_waits(name, remote, history.clone())
+            .unwrap()
+    };
+    assert!(
+        scoped()
+            .with_migration_catchup("reference", reader())
+            .is_err()
+    );
+    assert!(waits().with_migration_catchup(remote, reader()).is_err());
+    assert!(waits().with_migration_catchup("", reader()).is_err());
+    let global = waits()
+        .with_migration_catchup("reference", reader())
+        .unwrap();
+    assert!(
+        waits()
+            .with_migration_catchup("reference", reader())
+            .unwrap()
+            .with_migration_catchup("another", reader())
+            .is_err()
+    );
+    let queues = global.queues(false);
+    queue_registration::validate(&queues, global.migration.as_ref(), false).unwrap();
+    assert!(
+        queue_registration::validate(&scoped().queues(false), global.migration.as_ref(), false)
+            .is_err()
+    );
+    assert!(
+        global
+            .with_migration_waits(name, "remote", history.clone())
+            .is_err()
+    );
+    queues
+        .into_iter()
+        .filter(|(q, _)| {
+            matches!(
+                *q,
+                DEFAULT_WORKER_TASK_QUEUE
+                    | MIGRATION_ACTIVITY_TASK_QUEUE
+                    | MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE
+            )
+        })
+        .collect()
+}

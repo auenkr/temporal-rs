@@ -1,0 +1,48 @@
+name: Core parity inventory
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - run: python3 evals/core-parity/audit.py inventory
+      - run: |
+          cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
+          cmp inventory/roles.tsv doc/memory/core-parity/roles.tsv
+          cp doc/memory/core-parity/chasm-manual/*.jsonl inventory/
+          python3 evals/core-parity/check_chasm.py inventory
+          python3 evals/core-parity/check_cross.py inventory
+          cp doc/memory/core-parity/chasm-manual/*.trace inventory/
+          python3 evals/core-parity/check_manual.py inventory
+          cmp inventory/methods.tsv doc/memory/core-parity/chasm-manual/methods.tsv
+          cp -r doc/memory/core-parity/chasm-tracked tracked
+          python3 evals/core-parity/check_chasm.py tracked
+          python3 evals/core-parity/check_cross.py tracked
+          python3 evals/core-parity/check_manual.py tracked
+          python3 evals/core-parity/check_tracked.py tracked
+          cmp tracked/methods.tsv doc/memory/core-parity/chasm-tracked/methods.tsv
+          cp -r doc/memory/core-parity/chasm-interval interval
+          python3 evals/core-parity/check_chasm.py interval
+          python3 evals/core-parity/check_cross.py interval
+          python3 evals/core-parity/check_manual.py interval
+          python3 evals/core-parity/check_tracked.py interval
+          python3 evals/core-parity/check_interval.py interval
+          cmp interval/methods.tsv doc/memory/core-parity/chasm-interval/methods.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: core-parity
+          path: inventory
+          if-no-files-found: error
+          retention-days: 30

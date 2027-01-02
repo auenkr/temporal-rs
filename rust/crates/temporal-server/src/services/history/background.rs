@@ -14,7 +14,7 @@ use temporal_history::queues::{Executable, ExecuteResponse, Executor, QueueOptio
 use temporal_history::shard::ShardContext;
 use temporal_history::tasks::{Category, Task, TaskKind};
 use temporal_persistence_visibility::{
-    ManagerConfig, ManagerParams, new_manager,
+    ManagerConfig, ManagerParams, new_manager_with_dynamic_config,
     query::ChasmMapper,
     store::{ChasmRegistry, SearchAttributeSources},
 };
@@ -58,7 +58,12 @@ pub(super) async fn visibility(
         None,
         shared.namespaces.clone(),
         provider.clone(),
-        "",
+        shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .elasticsearch
+            .map_or_else(String::new, |es| es.visibility_index().to_owned()),
     ));
     let mut params = ManagerParams {
         attributes: SearchAttributeSources {
@@ -89,9 +94,14 @@ pub(super) async fn visibility(
             .is_some()
         {
             Some(
-                new_manager(&shared.config.persistence, &params, &limits)
-                    .await
-                    .map_err(|e| e.to_string())?,
+                new_manager_with_dynamic_config(
+                    &shared.config.persistence,
+                    &params,
+                    &limits,
+                    config,
+                )
+                .await
+                .map_err(|e| e.to_string())?,
             )
         } else {
             None
@@ -117,7 +127,7 @@ pub(super) async fn visibility(
             search
         }
     } else {
-        new_manager(&shared.config.persistence, &params, &limits)
+        new_manager_with_dynamic_config(&shared.config.persistence, &params, &limits, config)
             .await
             .map_err(|e| e.to_string())?
     };
@@ -196,6 +206,41 @@ impl Background {
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
+            TaskKind::StateMachineTimer { .. } => api.process_machine_timers(task).await?,
+            TaskKind::StateMachineOutbound { info, .. }
+                if matches!(
+                    info.r#type.as_str(),
+                    "nexusoperations.Invocation" | "nexusoperations.Cancelation"
+                ) =>
+            {
+                let namespace = shard
+                    .services()
+                    .namespaces
+                    .by_id(&task.workflow_key.namespace_id)
+                    .await?;
+                if !namespace.is_active_in(&shard.current_cluster_name()) {
+                    return Err(TaskError::Retry);
+                }
+                let started = tokio::time::Instant::now();
+                if let Some(request) = api.load_nexus_request(task).await? {
+                    let outcome = super::nexus_cancel::dispatch(
+                        super::nexus_cancel::DispatchClients {
+                            workflow: true,
+                            matching: self.matching.as_ref(),
+                            endpoints: &self.endpoints,
+                            http: &self.callbacks.http,
+                        },
+                        &self.config,
+                        namespace.as_ref(),
+                        shard.as_ref(),
+                        self.authorizer.as_ref(),
+                        started,
+                        request.into_delivery()?,
+                    )
+                    .await?;
+                    api.save_workflow_nexus_delivery(task, outcome).await?;
+                }
+            }
             TaskKind::WorkflowTaskTimeout(_)
             | TaskKind::ActivityTimeout { .. }
             | TaskKind::TimeSkippingFastForward { .. }
@@ -228,6 +273,7 @@ impl Background {
                         .await?;
                     let outcome = super::nexus_cancel::dispatch(
                         super::nexus_cancel::DispatchClients {
+                            workflow: false,
                             matching: self.matching.as_ref(),
                             endpoints: &self.endpoints,
                             http: &self.callbacks.http,
