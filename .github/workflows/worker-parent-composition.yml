@@ -34,7 +34,7 @@ jobs:
           gofmt -w evals/worker-readiness/parent_test.go.inc
           cd rust
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-server/src/services/worker/isolated.rs
+          rustfmt --edition 2024 crates/temporal-server/src/services/worker/isolated.rs crates/temporal-worker/src/parent_close.rs
           git diff -- crates ../evals > "$QUEUE_RESULTS/format.patch"
       - name: Exercise the pinned Go processor with a recording SDK factory
         working-directory: go
@@ -52,10 +52,11 @@ jobs:
           cargo test --locked -p temporal-server --lib -- services::worker::isolated:: | tee "$QUEUE_RESULTS/server.log"
           grep -F 'parent_queue_lifecycle ... ok' "$QUEUE_RESULTS/server.log"
           grep -F 'exclusive_parent_scope ... ok' "$QUEUE_RESULTS/server.log"
-          cargo test --locked -p temporal-worker --lib -- global::isolation::parent_registration | tee "$QUEUE_RESULTS/registration.log"
-          grep -F '2 passed; 0 failed' "$QUEUE_RESULTS/registration.log"
+          cargo test --locked -p temporal-worker --lib -- global::isolation::parent_registration parent_close::isolated_tests:: | tee "$QUEUE_RESULTS/registration.log"
+          grep -F 'parent_scope_rejects_mixed_batch_before_history ... ok' "$QUEUE_RESULTS/registration.log"
+          grep -F '3 passed; 0 failed' "$QUEUE_RESULTS/registration.log"
           diff -u "$QUEUE_RESULTS/go.txt" "$QUEUE_RESULTS/rust.txt"
-          cargo clippy --locked -p temporal-server --lib --no-deps -- -D warnings
+          cargo clippy --locked -p temporal-server -p temporal-worker --lib --no-deps -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

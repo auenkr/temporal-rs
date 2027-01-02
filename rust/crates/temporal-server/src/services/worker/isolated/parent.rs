@@ -1,6 +1,6 @@
 //! Single-owner parent-close processor for a disposable local namespace.
 use super::*;
-use temporal_common::{error::ServiceError, metrics::Handler};
+use temporal_common::metrics::Handler;
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_worker::{global::parent_registration, parent_close};
@@ -47,7 +47,6 @@ pub(super) async fn build(shared: &Shared, env: impl Fn(&str) -> Option<String>)
         config: shared.dynamic_config.clone(),
         history: shared.history(),
         metrics: shared.metrics.clone(),
-        cluster: shared.cluster.current_cluster_name().to_owned(),
     };
     namespace_service(shared, shared.host.address().to_owned(), Arc::new(runtime)).await
 }
@@ -63,7 +62,6 @@ struct Parent {
     config: Arc<Collection>,
     history: Arc<dyn HistoryService>,
     metrics: Handler,
-    cluster: String,
 }
 
 impl Parent {
@@ -74,10 +72,7 @@ impl Parent {
         {
             return Err(RuntimeError::Fatal("invalid parent-close placement".into()));
         }
-        let forwarding = parent_close::Forwarding::new(self.cluster.clone(), self.config.clone(), |_| {
-            Err(ServiceError::unavailable("isolated parent-close cannot forward remotely"))
-        });
-        let registry = parent_registration::registry(self.history.clone(), self.metrics.clone(), forwarding);
+        let registry = parent_close::isolated_registry(self.history.clone(), self.metrics.clone(), self.name.clone(), self.id.clone());
         let options = parent_registration::options(&self.name, &self.identity, &self.config);
         parent_registration::validate(&[(&options.task_queue, registry.clone())], true)?;
         Ok((options, registry))

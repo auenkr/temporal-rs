@@ -78,7 +78,7 @@ async fn exercise(fail:bool, rows:&mut Vec<String>) {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target=Target::Host(listener.local_addr().unwrap().to_string());
     let server=tokio::spawn(Server::builder().add_service(WorkflowServiceServer::new(Fake {events, fail})).serve_with_incoming(TcpIncoming::from(listener)));
-    let mut runtime=Parent { name:NS.into(),id:PIN.into(),current:Box::new(|_|Some(PIN.into())),identity:OWNER.into(),frontend:Frontend::new(Connection::new(target,Default::default()).unwrap()),config:Collection::noop(),history:Arc::new(Offline),metrics:Handler::noop(),cluster:"local".into() };
+    let mut runtime=Parent { name:NS.into(),id:PIN.into(),current:Box::new(|_|Some(PIN.into())),identity:OWNER.into(),frontend:Frontend::new(Connection::new(target,Default::default()).unwrap()),config:Collection::noop(),history:Arc::new(Offline),metrics:Handler::noop() };
     let ns=namespace(PIN,false);
     let plan=WorkerPlan::new(NS,"local",Allocation{local:1,total:1},&Default::default()).unwrap();
     let mut bad=plan.clone();

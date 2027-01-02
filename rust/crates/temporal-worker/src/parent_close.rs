@@ -146,7 +146,7 @@ pub fn register_activity_with_forwarding(
     metrics: Handler,
     forwarding: Forwarding,
 ) {
-    register(registry, history, metrics, Some(forwarding));
+    register(registry, history, metrics, Some(forwarding), None);
 }
 
 pub const TASK_QUEUE: &str = "temporal-sys-processor-parent-close-policy";
@@ -213,7 +213,21 @@ pub fn register_activity(
     history: Arc<dyn HistoryService>,
     metrics: Handler,
 ) {
-    register(registry, history, metrics, None);
+    register(registry, history, metrics, None, None);
+}
+
+/// The isolated processor may only act on children of its pinned local namespace.
+/// Never forward this profile to another cluster.
+pub fn isolated_registry(
+    history: Arc<dyn HistoryService>,
+    metrics: Handler,
+    namespace: String,
+    id: String,
+) -> Registry {
+    let mut registry = Registry::new();
+    register_workflow(&mut registry);
+    register(&mut registry, history, metrics, None, Some((namespace, id)));
+    registry
 }
 
 fn register(
@@ -221,16 +235,29 @@ fn register(
     history: Arc<dyn HistoryService>,
     metrics: Handler,
     forwarding: Option<Forwarding>,
+    scope: Option<(String, String)>,
 ) {
     registry.run_activities_as(CallerInfo::system(caller_type::BACKGROUND_HIGH));
     let metrics = metrics.with_tags(&[tags::operation(PARENT_CLOSE_POLICY_PROCESSOR_SCOPE)]);
-    registry.activity(ACTIVITY, move |_, input| {
+    registry.activity(ACTIVITY, move |ctx, input| {
         let history = history.clone();
         let metrics = metrics.clone();
         let forwarding = forwarding.clone();
+        let pin = scope.clone();
         async move {
             let batch: Batch = value::from_json(value::first(input.as_ref()))
                 .map_err(|e| Error::application(e.to_string(), "", false))?;
+            // Reject the entire batch before a valid prefix can reach History.
+            if let Some((name, id)) = pin
+                && (ctx.info.namespace != name
+                    || ctx.info.task_queue != TASK_QUEUE
+                    || ctx.info.workflow_type != WORKFLOW
+                    || batch.executions.iter().flatten().any(|child| {
+                        child.namespace != name || child.namespace_id != id
+                    }))
+            {
+                return Err(Error::application("unexpected parent-close target", "InvalidArgument", true));
+            }
             let mut remote = std::collections::BTreeMap::<String, Vec<Detail>>::new();
             let parent = batch.parent_execution.map(|p| WorkflowExecution {
                 workflow_id: p.workflow_id,
@@ -342,4 +369,59 @@ async fn apply(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod isolated_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use temporal_workflow::{ActivityContext, ActivityInfo};
+    use tonic::{Response, Status};
+
+    #[derive(Default)]
+    struct History(AtomicUsize);
+
+    #[tonic::async_trait]
+    impl HistoryService for History {
+        async fn terminate_workflow_execution(
+            &self,
+            request: Request<history::TerminateWorkflowExecutionRequest>,
+        ) -> Result<Response<history::TerminateWorkflowExecutionResponse>, Status> {
+            assert_eq!(request.get_ref().namespace_id, "pinned");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(Default::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_scope_rejects_mixed_batch_before_history() {
+        let history = Arc::new(History::default());
+        let registry = isolated_registry(history.clone(), Handler::noop(), "evals-parent-test".into(), "pinned".into());
+        let now = chrono::Utc::now();
+        let ctx = ActivityContext {
+            info: ActivityInfo {
+                activity_type: ACTIVITY.into(), activity_id: "test".into(), attempt: 1,
+                namespace: "evals-parent-test".into(), task_queue: TASK_QUEUE.into(),
+                workflow_type: WORKFLOW.into(), workflow_execution: Default::default(),
+                scheduled_time: now, started_time: now, deadline: now + chrono::TimeDelta::seconds(10),
+                heartbeat_timeout: Duration::ZERO, is_local: false, heartbeat_details: None,
+            },
+            cancel: tokio_util::sync::CancellationToken::new(), heartbeat: None,
+        };
+        let child = |name: &str, id: &str| Detail {
+            namespace: name.into(), namespace_id: id.into(), workflow_id: "child".into(),
+            policy: ParentClosePolicy::Terminate as i32, ..Default::default()
+        };
+        let input = |name: &str, id: &str| Some(value::single(value::json(&Batch {
+            executions: Some(vec![child("evals-parent-test", "pinned"), child(name, id)]),
+            ..Default::default()
+        })));
+        for (name, id) in [("evals-parent-test", "other"), ("other", "pinned")] {
+            assert_eq!(registry.dispatch_for_test(ctx.clone(), input(name, id)).await.unwrap(),
+                Err(Error::application("unexpected parent-close target", "InvalidArgument", true)));
+        }
+        assert_eq!(history.0.load(Ordering::SeqCst), 0);
+        registry.dispatch_for_test(ctx, input("evals-parent-test", "pinned")).await.unwrap().unwrap();
+        assert_eq!(history.0.load(Ordering::SeqCst), 2);
+    }
 }
