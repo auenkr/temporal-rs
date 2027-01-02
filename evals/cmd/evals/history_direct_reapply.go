@@ -287,7 +287,8 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			return fmt.Errorf("Nexus delivery needs isolated History peers")
 		}
 		workers := []string{name}
-		if os.Getenv("REAPPLY_NEXUS_CROSS") == "true" {
+		peers := os.Getenv("REAPPLY_NEXUS_PEERS")
+		if os.Getenv("REAPPLY_NEXUS_CROSS") == "true" || peers != "" {
 			worker := "nexus-worker-" + uuid.NewString()
 			if _, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 				Namespace: worker, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
@@ -304,6 +305,9 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return err
 			}
 			workers = append(workers, worker)
+		}
+		if peers != "" {
+			return nexusBackoff(ctx, active, db, name, ns, workers[1], peers)
 		}
 		for _, worker := range workers {
 			for _, buffered := range []bool{false, true} {

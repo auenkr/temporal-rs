@@ -788,6 +788,9 @@ func globalRestore() (err error) {
 		return nil
 	}
 	name := "restore-" + uuid.NewString()
+	if os.Getenv("EVALS_SCENARIO") == "history_direct_reapply" && os.Getenv("REAPPLY_NEXUS_RECREATE") == "strict" {
+		name = "restore-nexus-strict"
+	}
 	members := []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}}
 	if multi {
 		members = append(members, &replicationpb.ClusterReplicationConfig{ClusterName: replica.name})

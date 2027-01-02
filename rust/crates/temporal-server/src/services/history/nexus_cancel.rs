@@ -3,7 +3,9 @@ use std::sync::Arc;
 use temporal_client::MatchingClient;
 use temporal_common::authorization::{Authorizer, CallTarget, Decision};
 use temporal_dynamicconfig::{Collection, keys::nexus_operation};
-use temporal_history::engine::nexus_cancel::{CancelResult, Delivery, InvocationResult, Outcome};
+use temporal_history::engine::nexus_cancel::{
+    CancelResult, Delivery, InvocationResult, Outcome, workflow_endpoint_by_name,
+};
 use temporal_history::error::Error;
 use temporal_history::queues::TaskError;
 use temporal_history::time::Duration;
@@ -114,7 +116,7 @@ fn request_budget(
 }
 
 pub(super) struct DispatchClients<'a> {
-    pub workflow: bool,
+    pub workflow_endpoint: Option<String>,
     pub matching: &'a dyn MatchingClient,
     pub endpoints: &'a NexusEndpointManager,
     pub http: &'a reqwest::Client,
@@ -131,7 +133,7 @@ pub(super) async fn dispatch(
     mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
     let DispatchClients {
-        workflow,
+        workflow_endpoint,
         matching,
         endpoints,
         http,
@@ -156,9 +158,22 @@ pub(super) async fn dispatch(
             failed_cancel(error).map(Outcome::Cancel)
         }
     };
+    let workflow = workflow_endpoint.is_some();
     let entry = match endpoints.get_nexus_endpoint(&delivery.endpoint_id).await {
         Ok(entry) => entry,
-        Err(PersistenceError::NotFound(_)) => return failed(CallError::endpoint_not_registered()),
+        Err(PersistenceError::NotFound(_)) => {
+            let Some(name) = workflow_endpoint.filter(|_| {
+                nexus_operation::ENABLE_NEXUS_ENDPOINT_NAME_FALLBACK
+                    .get(config)
+                    .value(source.name())
+            }) else {
+                return failed(CallError::endpoint_not_registered());
+            };
+            let Some(entry) = workflow_endpoint_by_name(endpoints, &name).await? else {
+                return failed(CallError::endpoint_not_registered());
+            };
+            entry
+        }
         Err(err) => return Err(Error::from(err).into()),
     };
     let Some(spec) = entry.endpoint.spec.as_ref() else {

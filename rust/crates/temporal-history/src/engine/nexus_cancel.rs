@@ -4,6 +4,8 @@ use temporal_chasm::type_id::generate_type_id;
 use temporal_common::backoff::Exponential;
 use temporal_dynamicconfig::keys::nexus_operation;
 use temporal_persistence::manager::NexusEndpointManager;
+use temporal_persistence::manager::nexus_endpoint::NexusEndpointEntry;
+use temporal_persistence::types::ListNexusEndpointsRequest;
 use temporal_proto::temporal::api::workflowservice::v1::RequestCancelNexusOperationExecutionRequest;
 use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
 
@@ -15,6 +17,30 @@ pub use temporal_chasm::nexus_operation::{
     InvocationResult, cancellation::Outcome as CancelResult,
 };
 use temporal_proto::temporal::api::nexus::v1::request;
+
+/// Resolve a classic workflow endpoint within one version of the endpoint table.
+pub async fn workflow_endpoint_by_name(
+    endpoints: &NexusEndpointManager,
+    name: &str,
+) -> Result<Option<NexusEndpointEntry>> {
+    let mut query = ListNexusEndpointsRequest {
+        page_size: 100,
+        ..Default::default()
+    };
+    loop {
+        let page = endpoints.list_nexus_endpoints(&query).await?;
+        for entry in page.entries {
+            if entry.endpoint.spec.as_ref().is_some_and(|s| s.name == name) {
+                return Ok(Some(entry));
+            }
+        }
+        if page.next_page_token.is_empty() {
+            return Ok(None);
+        }
+        query.next_page_token = page.next_page_token;
+        query.last_known_table_version = page.table_version;
+    }
+}
 
 pub enum Outcome {
     Start(InvocationResult),

@@ -227,7 +227,7 @@ impl Background {
                 if let Some(request) = api.load_nexus_request(task).await? {
                     let outcome = super::nexus_cancel::dispatch(
                         super::nexus_cancel::DispatchClients {
-                            workflow: true,
+                            workflow_endpoint: Some(request.endpoint.clone()),
                             matching: self.matching.as_ref(),
                             endpoints: &self.endpoints,
                             http: &self.callbacks.http,
@@ -275,7 +275,7 @@ impl Background {
                         .await?;
                     let outcome = super::nexus_cancel::dispatch(
                         super::nexus_cancel::DispatchClients {
-                            workflow: false,
+                            workflow_endpoint: None,
                             matching: self.matching.as_ref(),
                             endpoints: &self.endpoints,
                             http: &self.callbacks.http,

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,6 +65,17 @@ func missingNexusEndpoint(ctx context.Context, client wf.WorkflowServiceClient, 
 }
 
 func nexusPolicy(ctx context.Context, active *restoreCluster, db *workerCluster, name, sourceID, worker string, existing *common.WorkflowExecution) error {
+	if mode := os.Getenv("REAPPLY_NEXUS_RECREATE"); mode != "" {
+		for _, phase := range []string{"dispatch", "retry", "cancel"} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				test := nexusLoss{phase: phase, recreate: mode}
+				if err := nexusDeliveryCase(ctx, active, db, name, sourceID, worker, target, false, false, test); err != nil {
+					return fmt.Errorf("recreation phase=%s target=%s: %w", phase, target, err)
+				}
+				fmt.Printf("Nexus recreation verified mode=%s phase=%s target=%s\n", mode, phase, target)
+			}
+		}
+	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return err
@@ -183,6 +197,9 @@ func nexusDelivery(suite context.Context, active *restoreCluster, db *workerClus
 
 type nexusLoss struct {
 	phase     string
+	recreate  string
+	outcome   string
+	conflict  string
 	configure func() (context.Context, error)
 }
 
@@ -190,19 +207,23 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	ctx, cancel := context.WithTimeout(suite, 90*time.Second)
 	defer cancel()
 	client := active.workflow
-	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
-	endpoint := worker.TaskQueue.Name
 	cross := workerName
+	backoff := test.phase == "backoff"
 	move := test.phase == "" && os.Getenv("REAPPLY_NEXUS_POLICY") == "true" && name != cross && !buffered && !synchronous
 	hold := filepath.Join(os.Getenv("RESULTS"), "lookup.hold")
 	seen := filepath.Join(os.Getenv("RESULTS"), "lookup.seen")
-	if move {
+	if move || test.recreate != "" {
 		workerName = name
 	}
+	start, worker := smokeStartRequest(name), smokeStartRequest(workerName)
+	endpoint := worker.TaskQueue.Name
+	holdRetry := test.phase == "retry" && test.recreate != ""
 	if move || test.phase == "dispatch" {
 		if err := os.WriteFile(hold, nil, 0600); err != nil {
 			return err
 		}
+	}
+	if move || test.phase == "dispatch" || holdRetry {
 		defer os.Remove(hold)
 		defer os.Remove(seen)
 	}
@@ -215,12 +236,32 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		return err
 	}
 	versionID := created.Endpoint.Version
+	currentID := created.Endpoint.Id
 	remove := func() error {
-		_, err := operator.NewOperatorServiceClient(active.conn).DeleteNexusEndpoint(ctx, &operator.DeleteNexusEndpointRequest{Id: created.Endpoint.Id, Version: versionID})
+		_, err := operator.NewOperatorServiceClient(active.conn).DeleteNexusEndpoint(ctx, &operator.DeleteNexusEndpointRequest{Id: currentID, Version: versionID})
 		time.Sleep(500 * time.Millisecond)
 		return err
 	}
 	var retired []*wf.PollNexusTaskQueueRequest
+	replaceEndpoint := func() error {
+		if err := remove(); err != nil || test.recreate == "" {
+			return err
+		}
+		retired = append(retired, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		workerName, worker = cross, smokeStartRequest(cross)
+		next, err := operator.NewOperatorServiceClient(active.conn).CreateNexusEndpoint(ctx, &operator.CreateNexusEndpointRequest{
+			Spec: &nexus.EndpointSpec{Name: endpoint, Target: &nexus.EndpointTarget{Variant: &nexus.EndpointTarget_Worker_{
+				Worker: &nexus.EndpointTarget_Worker{Namespace: cross, TaskQueue: worker.TaskQueue.Name},
+			}}},
+		})
+		if err != nil || next.GetEndpoint().GetId() == "" || next.Endpoint.Id == created.Endpoint.Id || next.Endpoint.Id == currentID || next.Endpoint.Spec.Name != endpoint {
+			return fmt.Errorf("same-name recreation: %v %v", next, err)
+		}
+		currentID, versionID = next.Endpoint.Id, next.Endpoint.Version
+		retired = append(retired, &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		time.Sleep(500 * time.Millisecond)
+		return nil
+	}
 	retarget := func(ns string) error {
 		retired = append(retired, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
 		next := smokeStartRequest(ns)
@@ -295,9 +336,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		fmt.Printf("Nexus denial verified %s %v\n", target, cause)
 		return nil
 	}
-	replace := func() error {
+	replace := func(owner string, next int) error {
 		key := uuid.MustParse(run.RunId)
-		row, err := db.sql(ctx, fmt.Sprintf("SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=8", key[:]))
+		row, err := db.sql(ctx, fmt.Sprintf("SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex') AND next_event_id=%d", key[:], next))
 		if err != nil {
 			return err
 		}
@@ -305,17 +346,29 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil {
 			return err
 		}
-		swap := resetSwap{target: target, nextID: 8}
+		swap := resetSwap{target: owner, nextID: next}
 		return swap.replace(suite, active, db, start, run.RunId, version)
 	}
-	empty := func() error {
+	emptyQueue := func(queue *wf.PollNexusTaskQueueRequest, duration time.Duration) error {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
-		window := time.AfterFunc(2*time.Second, stop)
-		wrong, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		window := time.AfterFunc(duration, stop)
+		wrong, err := client.PollNexusTaskQueue(call, queue)
 		early := window.Stop()
 		stop()
 		if early || ctx.Err() != nil || (err != nil && status.Code(err) != codes.Canceled) || len(wrong.GetTaskToken()) != 0 || wrong.GetRequest() != nil {
 			return fmt.Errorf("extra delivery %v: %v", wrong, err)
+		}
+		return nil
+	}
+	observe := func(duration time.Duration) error {
+		return emptyQueue(&wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity}, duration)
+	}
+	empty := func() error { return observe(2 * time.Second) }
+	checkRetired := func() error {
+		for _, queue := range retired {
+			if err := emptyQueue(queue, 2*time.Second); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -332,7 +385,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if failed.GetScheduledEventId() != 5 || failed.GetRequestId() != scheduled.RequestId || cause.GetNexusHandlerFailureInfo().GetType() != "NOT_FOUND" || cause.GetMessage() != "endpoint not registered" {
 			return fmt.Errorf("deleted start failure %v", failed)
 		}
-		if err := replace(); err != nil {
+		if err := replace(target, 8); err != nil {
 			return err
 		}
 		if err := empty(); err != nil {
@@ -342,21 +395,26 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil || !proto.Equal(h, after) {
 			return fmt.Errorf("deleted start changed after replacement: %v %v", after, err)
 		}
-		return nil
+		return checkRetired()
 	}
-	if move || test.phase == "dispatch" {
-		until := time.Now().Add(4 * time.Second)
+	waitLookup := func() error {
+		until := time.Now().Add(10 * time.Second)
 		for {
 			if _, err := os.Stat(seen); err == nil {
-				break
+				return nil
 			}
 			if time.Now().After(until) {
 				return fmt.Errorf("lookup barrier missed")
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+	}
+	if move || test.phase == "dispatch" {
+		if err := waitLookup(); err != nil {
+			return err
+		}
 		if test.phase == "dispatch" {
-			if err := remove(); err != nil {
+			if err := replaceEndpoint(); err != nil {
 				return err
 			}
 		} else if err := retarget(cross); err != nil {
@@ -365,7 +423,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err := os.Remove(hold); err != nil {
 			return err
 		}
-		if test.phase == "dispatch" {
+		if test.phase == "dispatch" && test.recreate != "default" {
 			return deleted()
 		}
 	}
@@ -384,13 +442,36 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		fmt.Printf("Nexus namespace isolation verified source=%s worker=%s endpoint=%s\n", name, workerName, endpoint)
 	}
+	var due time.Time
 	pollNexus := func() (*wf.PollNexusTaskQueueResponse, error) {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		defer stop()
-		return client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		if !due.IsZero() && !time.Now().Before(due) {
+			return nil, fmt.Errorf("missed backoff before poll, due %s", due)
+		}
+		job, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity})
+		if err == nil && !due.IsZero() {
+			lag := time.Since(due)
+			if lag < 0 || lag > 5*time.Second {
+				return nil, fmt.Errorf("retry delivery offset %s", lag)
+			}
+			fmt.Printf("Nexus retry delivery offset=%s\n", lag)
+			due = time.Time{}
+		}
+		return job, err
 	}
 	retry := func(job *wf.PollNexusTaskQueueResponse) error {
 		previous, identity := workerName, worker.Identity
+		startRetry := test.phase == "retry" && job.Request.GetStartOperation() != nil
+		if startRetry && holdRetry {
+			if err := os.WriteFile(hold, nil, 0600); err != nil {
+				return err
+			}
+		} else if startRetry || (test.phase == "cancel" && job.Request.GetCancelOperation() != nil) {
+			if err := replaceEndpoint(); err != nil {
+				return err
+			}
+		}
 		if move {
 			if err := retarget(name); err != nil {
 				return err
@@ -400,6 +481,36 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 			Namespace: previous, Identity: identity, TaskToken: job.TaskToken, PollerGroupId: job.PollerGroupId,
 			Failure: &failure.Failure{Message: "retry later", FailureInfo: &failure.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failure.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enums.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE}}},
 		})
+		if err == nil && startRetry && holdRetry {
+			if err := waitLookup(); err != nil {
+				return err
+			}
+			if err := replaceEndpoint(); err != nil {
+				return err
+			}
+			return os.Remove(hold)
+		}
+		if err == nil && backoff {
+			canceling := job.Request.GetCancelOperation() != nil
+			due, err = nexusRetryDeadline(ctx, db, run.RunId, scheduled, canceling)
+			if err != nil {
+				return err
+			}
+			if err := replaceEndpoint(); err != nil {
+				return err
+			}
+			owner, next := target, 6
+			if canceling {
+				next = 11
+				if test.conflict == "" {
+					owner = "GO_SERVER"
+				}
+				if test.conflict == "" && target == "GO_SERVER" {
+					owner = "RUST_SERVER"
+				}
+			}
+			return replace(owner, next)
+		}
 		return err
 	}
 	var callback string
@@ -409,24 +520,23 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		if err != nil || req.GetRequestId() != scheduled.RequestId || !proto.Equal(req.GetPayload(), payload) || req.GetService() != "test" || req.GetOperation() != "echo" {
 			return fmt.Errorf("start attempt=%d request=%v: %v", attempt, req, err)
 		}
-		if attempt == 1 && !synchronous {
-			if test.phase == "retry" {
-				if err := remove(); err != nil {
-					return err
-				}
-			}
-			if err := retry(job); err != nil {
-				return err
-			}
-			if test.phase == "retry" {
-				return deleted()
-			}
-			continue
-		}
 		for key, value := range req.CallbackHeader {
 			if strings.EqualFold(key, "Temporal-Callback-Token") {
 				callback = value
 			}
+		}
+		if attempt == 1 && !synchronous && test.conflict != "cancel" {
+			if err := retry(job); err != nil {
+				return err
+			}
+			if test.conflict == "start" {
+				break
+			}
+			callback = ""
+			if test.phase == "retry" && test.recreate != "default" {
+				return deleted()
+			}
+			continue
 		}
 		success := &nexus.StartOperationResponse{Variant: &nexus.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexus.StartOperationResponse_Async{OperationToken: "test-token"}}}
 		if synchronous {
@@ -438,6 +548,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		})
 		if err != nil {
 			return err
+		}
+		if test.conflict == "cancel" {
+			break
 		}
 		if synchronous {
 			return awaitRestoreFor(ctx, 15*time.Second, "Nexus synchronous success owner="+target, func(call context.Context) error {
@@ -461,6 +574,50 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	if err != nil || ref.GetNamespaceId() != sourceID || ref.GetWorkflowId() != run.WorkflowId || ref.GetRequestId() != scheduled.RequestId || ref.GetRunId() != run.RunId {
 		return fmt.Errorf("invalid callback reference: %v", err)
 	}
+	post := func(namespace, outcome string, want int) error {
+		path := "/nexus/callback"
+		if namespace != "" {
+			path = "/namespaces/" + url.PathEscape(namespace) + path
+		}
+		state, content, body := "succeeded", "application/octet-stream", payload.Data
+		switch outcome {
+		case "failed":
+			state, content, body = "failed", "application/json", []byte(`{"message":"operation failed"}`)
+		case "canceled":
+			state, content, body = "canceled", "application/json", []byte(`{"message":"wrapper","metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"canceled"},"cause":{"message":"operation canceled"}}`)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", active.httpPort, path), bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", content)
+		req.Header.Set("Nexus-Operation-State", state)
+		req.Header.Set("Nexus-Operation-Token", "test-token")
+		req.Header.Set("Temporal-Callback-Token", callback)
+		local := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := local.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			return fmt.Errorf("callback %s %s: HTTP %d, want %d", path, outcome, resp.StatusCode, want)
+		}
+		return nil
+	}
+	conflict := func() error {
+		read := func() (*history.History, error) { return fullLocalHistory(ctx, client, name, run) }
+		if err := nexusConflict(ctx, db, run.RunId, name, cross, target, test, before, due, read, post, replace, observe); err != nil {
+			return err
+		}
+		if err := empty(); err != nil {
+			return err
+		}
+		return checkRetired()
+	}
+	if test.conflict == "start" {
+		return conflict()
+	}
 	if err := awaitRestoreFor(ctx, 15*time.Second, "Nexus async retry started", func(call context.Context) error {
 		h, err := fullLocalHistory(call, client, name, run)
 		if err != nil || len(h.GetEvents()) != 7 || h.Events[5].GetNexusOperationStartedEventAttributes().GetScheduledEventId() != 5 {
@@ -478,8 +635,10 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		ctx, cancel = context.WithTimeout(suite, 90*time.Second)
 		defer cancel()
 	}
-	if err := replace(); err != nil {
-		return err
+	if !backoff {
+		if err := replace(target, 8); err != nil {
+			return err
+		}
 	}
 	task, err = poll()
 	if err != nil {
@@ -490,7 +649,14 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		return err
 	}
 	defer conn.Close()
+	public := func(namespace string, want int) error { return post(namespace, test.outcome, want) }
 	finish := func() error {
+		if test.recreate != "" {
+			if err := public(cross, http.StatusBadRequest); err != nil {
+				return err
+			}
+			return public(name, http.StatusOK)
+		}
 		_, err := hs.NewHistoryServiceClient(conn).CompleteNexusOperation(ctx, &hs.CompleteNexusOperationRequest{
 			Completion: ref, OperationToken: "test-token", State: "succeeded", Outcome: &hs.CompleteNexusOperationRequest_Success{Success: payload},
 		})
@@ -511,15 +677,12 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	}}); err != nil {
 		return fmt.Errorf("cancel command: %w", err)
 	}
-	if test.phase == "cancel" || test.phase == "deny-cancel" {
+	if (test.phase == "cancel" && test.recreate != "default") || test.phase == "deny-cancel" {
 		kind, message := "UNAUTHORIZED", "permission denied"
 		if test.phase == "cancel" {
 			job, err := pollNexus()
 			if err != nil || job.GetRequest().GetCancelOperation().GetOperationToken() != "test-token" {
 				return fmt.Errorf("pending cancel %v: %v", job, err)
-			}
-			if err := remove(); err != nil {
-				return err
 			}
 			if err := retry(job); err != nil {
 				return err
@@ -548,6 +711,9 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		}
 		if err := retry(job); err != nil {
 			return err
+		}
+		if test.conflict == "cancel" {
+			return conflict()
 		}
 		again, err := pollNexus()
 		if err != nil || !proto.Equal(again.GetRequest().GetCancelOperation(), job.Request.GetCancelOperation()) {
@@ -584,19 +750,66 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 	}
 	count := 0
 	for _, event := range final.Events {
+		if backoff && event.EventId != 13 && (event.GetNexusOperationFailedEventAttributes() != nil || event.GetNexusOperationCanceledEventAttributes() != nil || event.GetNexusOperationCompletedEventAttributes() != nil) {
+			return fmt.Errorf("early terminal event %v", event)
+		}
+		if event.GetNexusOperationFailedEventAttributes() != nil || event.GetNexusOperationCanceledEventAttributes() != nil {
+			if err := nexusTerminalFailure(event, scheduled, test.outcome); err != nil {
+				return err
+			}
+			count++
+		}
 		if result := event.GetNexusOperationCompletedEventAttributes(); result != nil {
-			if result.ScheduledEventId != 5 || result.RequestId != scheduled.RequestId || !proto.Equal(result.Result, payload) || (buffered && event.EventId != 11) {
+			if (backoff && test.outcome != "succeeded") || result.ScheduledEventId != 5 || result.RequestId != scheduled.RequestId || !proto.Equal(result.Result, payload) || (buffered && event.EventId != 11) {
 				return fmt.Errorf("invalid completion: %v", event)
 			}
 			count++
 		}
 	}
-	if err := finish(); count != 1 || status.Code(err) != codes.NotFound {
+	if test.recreate != "" {
+		if count != 1 || !proto.Equal(final.Events[4], before.Events[4]) {
+			return fmt.Errorf("terminal events=%d or changed scheduling event", count)
+		}
+		if err := public("", http.StatusNotFound); err != nil {
+			return err
+		}
+		if err := checkRetired(); err != nil {
+			return err
+		}
+		if err := empty(); err != nil {
+			return err
+		}
+	} else if err := finish(); count != 1 || status.Code(err) != codes.NotFound {
 		return fmt.Errorf("terminal events=%d duplicate=%v", count, err)
 	}
 	after, err := fullLocalHistory(ctx, client, name, run)
 	if err != nil || !proto.Equal(final, after) {
 		return fmt.Errorf("duplicate changed history: %v", err)
+	}
+	if backoff {
+		started := final.Events[5].GetNexusOperationStartedEventAttributes()
+		ack := final.Events[10].GetNexusOperationCancelRequestCompletedEventAttributes()
+		if started.GetScheduledEventId() != 5 || started.GetOperationToken() != "test-token" || started.GetRequestId() != scheduled.RequestId ||
+			ack.GetScheduledEventId() != 5 || ack.GetRequestedEventId() != 10 || !final.Events[10].WorkerMayIgnore ||
+			final.Events[11].GetWorkflowTaskScheduledEventAttributes() == nil || final.Events[12].EventId != 13 {
+			return fmt.Errorf("unexpected start, cancellation ACK or terminal ordering: %v", final)
+		}
+		if err := nexusTerminalState(ctx, db, run.RunId, 14); err != nil {
+			return err
+		}
+		if err := replace(target, 14); err != nil {
+			return err
+		}
+		if err := public(name, http.StatusNotFound); err != nil {
+			return err
+		}
+		reloaded, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || !proto.Equal(final, reloaded) {
+			return fmt.Errorf("terminal history changed across takeover: %v", err)
+		}
+		if err := nexusTerminalState(ctx, db, run.RunId, 14); err != nil {
+			return err
+		}
 	}
 	if move {
 		for _, queue := range append(retired, &wf.PollNexusTaskQueueRequest{Namespace: workerName, TaskQueue: worker.TaskQueue, Identity: worker.Identity}) {
