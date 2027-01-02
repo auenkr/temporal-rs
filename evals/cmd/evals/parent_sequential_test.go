@@ -60,7 +60,9 @@ func TestParentSequential(t *testing.T) {
 	cfg := filepath.Join(dir, "placement.yaml")
 	settings := "worker.perNamespaceWorkerCount:\n  - value: 1\nsystem.enableParentClosePolicyWorker:\n  - value: true\nsystem.enableActivityEagerExecution:\n  - value: false\n"
 	routing := os.Getenv("EVALS_SCENARIO") == "parent_routing"
-	if routing {settings+="history.parentClosePolicyThreshold:\n  - value: 1\nhistory.numParentClosePolicySystemWorkflows:\n  - value: 1\n"}
+	if routing {
+		settings += "history.parentClosePolicyThreshold:\n  - value: 1\nhistory.numParentClosePolicySystemWorkflows:\n  - value: 1\n"
+	}
 	require.NoError(t, os.WriteFile(cfg, []byte(settings), 0600))
 	t.Setenv("DYNAMIC_CONFIG", cfg)
 	env, err := serverEnvironment()
@@ -71,9 +73,11 @@ func TestParentSequential(t *testing.T) {
 	defer func() { cluster.Services = previous }()
 	impl := map[string]string{"matching": cluster.Go, "history": cluster.Go, "frontend": cluster.Go}
 	var gate parentGate
-	serviceEnv:=map[string][]string{}
-	if routing {serviceEnv["history"]=[]string{"PARENT_GATE="+gate.listen(t)}}
-	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: bins,ServiceEnv:serviceEnv})
+	serviceEnv := map[string][]string{}
+	if routing {
+		serviceEnv["history"] = []string{"PARENT_GATE=" + gate.listen(t)}
+	}
+	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: bins, ServiceEnv: serviceEnv})
 	require.NoError(t, err)
 	defer c.Kill()
 	peers := c.PIDs()
@@ -103,24 +107,24 @@ func TestParentSequential(t *testing.T) {
 	const processor = "temporal-sys-parent-close-policy-workflow"
 	const signal = "ParentClosePolicyProcessorChannelName"
 	if !routing {
-	require.NoError(t, app.Start())
-	func() {
-		defer app.Stop()
-		parent, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: appQueue}, sequentialParent)
+		require.NoError(t, app.Start())
+		func() {
+			defer app.Stop()
+			parent, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: appQueue}, sequentialParent)
+			require.NoError(t, err)
+			require.NoError(t, parent.Get(ctx, &children))
+			require.Len(t, children, 3)
+		}()
+		parentInfo, err := cli.DescribeWorkflowExecution(ctx, children[0].ID, children[0].RunID)
 		require.NoError(t, err)
-		require.NoError(t, parent.Get(ctx, &children))
-		require.Len(t, children, 3)
-	}()
-	parentInfo, err := cli.DescribeWorkflowExecution(ctx, children[0].ID, children[0].RunID)
-	require.NoError(t, err)
-	batch := pcp.Request{ParentExecution: parentInfo.WorkflowExecutionInfo.ParentExecution}
-	require.NotEmpty(t, batch.ParentExecution.GetRunId())
-	for i, p := range []enums.ParentClosePolicy{enums.PARENT_CLOSE_POLICY_TERMINATE, enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL, enums.PARENT_CLOSE_POLICY_ABANDON} {
-		batch.Executions = append(batch.Executions, pcp.RequestDetail{Namespace: ns, NamespaceID: id, WorkflowID: children[i].ID, RunID: children[i].RunID, Policy: p})
-	}
-	run, err = cli.SignalWithStartWorkflow(ctx, uuid.NewString(), signal, batch, client.StartWorkflowOptions{TaskQueue: queue}, processor)
-	require.NoError(t, err)
-	require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), signal, batch))
+		batch := pcp.Request{ParentExecution: parentInfo.WorkflowExecutionInfo.ParentExecution}
+		require.NotEmpty(t, batch.ParentExecution.GetRunId())
+		for i, p := range []enums.ParentClosePolicy{enums.PARENT_CLOSE_POLICY_TERMINATE, enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL, enums.PARENT_CLOSE_POLICY_ABANDON} {
+			batch.Executions = append(batch.Executions, pcp.RequestDetail{Namespace: ns, NamespaceID: id, WorkflowID: children[i].ID, RunID: children[i].RunID, Policy: p})
+		}
+		run, err = cli.SignalWithStartWorkflow(ctx, uuid.NewString(), signal, batch, client.StartWorkflowOptions{TaskQueue: queue}, processor)
+		require.NoError(t, err)
+		require.NoError(t, cli.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), signal, batch))
 	}
 	read := func(ex *common.WorkflowExecution, label string) []*history.HistoryEvent {
 		it := cli.GetWorkflowHistory(ctx, ex.WorkflowId, ex.RunId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -168,38 +172,57 @@ func TestParentSequential(t *testing.T) {
 	const b = "temporal-system@127.0.0.1:7249"
 	var proc *common.WorkflowExecution
 	if routing {
-	start(first,"7239","6939")
-	probe:=func(owner string){
-	canary,e:=cli.SignalWithStartWorkflow(ctx,uuid.NewString(),signal,pcp.Request{},client.StartWorkflowOptions{TaskQueue:queue},processor);require.NoError(t,e);require.NoError(t,canary.Get(ctx,nil))
-	var identities []string
-	for _,event:=range read(&common.WorkflowExecution{WorkflowId:canary.GetID(),RunId:canary.GetRunID()},"canary-"+strings.ReplaceAll(owner,":","-")){
-	if x:=event.GetWorkflowTaskCompletedEventAttributes();x!=nil{identities=append(identities,x.Identity)}
-	if x:=event.GetActivityTaskCompletedEventAttributes();x!=nil{identities=append(identities,x.Identity)}
-	}
-	require.Equal(t,[]string{owner,owner,owner},identities)
-	}
-	probe(a)
-	app.RegisterWorkflow(routedParent)
-	require.NoError(t,app.Start())
-	func(){defer app.Stop();parent,e:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:uuid.NewString(),TaskQueue:appQueue},routedParent);require.NoError(t,e);require.NoError(t,parent.Get(ctx,&children));require.Len(t,children,3)
-	gate.bind(ns,id,parent,children,active.Process.Pid)
-	}()
-	gate.blocked(t,ctx,cli,"predecessor still running")
-	stop()
-	gate.reaped()
-	gate.blocked(t,ctx,cli,"no successor")
-	start(second,"7249","6949")
-	gate.started(active.Process.Pid)
-	gate.blocked(t,ctx,cli,"readiness unconfirmed")
-	probe(b)
-	_,err=verifiedExecutable(active.Process.Pid,second);require.NoError(t,err)
-	gate.authorize(t,ctx,cli,ns,id)
-	require.Eventually(t,func()bool{d,e:=cli.DescribeWorkflowExecution(ctx,routeID,"");if e!=nil{return false};proc=d.WorkflowExecutionInfo.Execution;return true},60*time.Second,100*time.Millisecond)
-	run=cli.GetWorkflow(ctx,proc.WorkflowId,proc.RunId)
+		start(first, "7239", "6939")
+		probe := func(owner string) {
+			canary, e := cli.SignalWithStartWorkflow(ctx, uuid.NewString(), signal, pcp.Request{}, client.StartWorkflowOptions{TaskQueue: queue}, processor)
+			require.NoError(t, e)
+			require.NoError(t, canary.Get(ctx, nil))
+			var identities []string
+			for _, event := range read(&common.WorkflowExecution{WorkflowId: canary.GetID(), RunId: canary.GetRunID()}, "canary-"+strings.ReplaceAll(owner, ":", "-")) {
+				if x := event.GetWorkflowTaskCompletedEventAttributes(); x != nil {
+					identities = append(identities, x.Identity)
+				}
+				if x := event.GetActivityTaskCompletedEventAttributes(); x != nil {
+					identities = append(identities, x.Identity)
+				}
+			}
+			require.Equal(t, []string{owner, owner, owner}, identities)
+		}
+		probe(a)
+		app.RegisterWorkflow(routedParent)
+		require.NoError(t, app.Start())
+		func() {
+			defer app.Stop()
+			parent, e := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: appQueue}, routedParent)
+			require.NoError(t, e)
+			require.NoError(t, parent.Get(ctx, &children))
+			require.Len(t, children, 3)
+			gate.bind(ns, id, parent, children, active.Process.Pid)
+		}()
+		gate.blocked(t, ctx, cli, "predecessor still running")
+		stop()
+		gate.reaped()
+		gate.blocked(t, ctx, cli, "no successor")
+		start(second, "7249", "6949")
+		gate.started(active.Process.Pid)
+		gate.blocked(t, ctx, cli, "readiness unconfirmed")
+		probe(b)
+		_, err = verifiedExecutable(active.Process.Pid, second)
+		require.NoError(t, err)
+		gate.authorize(t, ctx, cli, ns, id)
+		require.Eventually(t, func() bool {
+			d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
+			if e != nil {
+				return false
+			}
+			proc = d.WorkflowExecutionInfo.Execution
+			return true
+		}, 60*time.Second, 100*time.Millisecond)
+		run = cli.GetWorkflow(ctx, proc.WorkflowId, proc.RunId)
 	} else {
-	proc = &common.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
-	require.Len(t, read(proc, "before"), 4)
-	start(first, "7239", "6939")
+		proc = &common.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+		require.Len(t, read(proc, "before"), 4)
+		start(first, "7239", "6939")
 	}
 	require.Eventually(t, func() bool {
 		d, e := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
@@ -210,12 +233,14 @@ func TestParentSequential(t *testing.T) {
 		return a.Attempt == 2 && strings.Contains(a.GetLastFailure().GetMessage(), "synthetic lost parent reply")
 	}, 70*time.Second, 100*time.Millisecond)
 	if !routing {
-	stop()
-	require.Len(t, read(proc, "pending"), 7)
-	start(second, "7249", "6949")
+		stop()
+		require.Len(t, read(proc, "pending"), 7)
+		start(second, "7249", "6949")
 	}
 	require.NoError(t, run.Get(ctx, nil))
-	if routing {gate.closeRoute()}
+	if routing {
+		gate.closeRoute()
+	}
 	stop()
 	require.Equal(t, peers, c.PIDs())
 	var owners []string
@@ -235,9 +260,12 @@ func TestParentSequential(t *testing.T) {
 			require.Equal(t, 1.7, x.RetryPolicy.BackoffCoefficient)
 		}
 	}
-	if routing {require.Equal(t,[]string{b,b},owners);require.Equal(t,[]int32{2},attempts)}else{
-	require.Equal(t, []string{a, b, b}, owners)
-	require.Equal(t, []int32{2, 1}, attempts)
+	if routing {
+		require.Equal(t, []string{b, b}, owners)
+		require.Equal(t, []int32{2}, attempts)
+	} else {
+		require.Equal(t, []string{a, b, b}, owners)
+		require.Equal(t, []int32{2, 1}, attempts)
 	}
 	t.Logf("TRACE owners=%v attempts=%v", owners, attempts)
 	for i, child := range children {
