@@ -336,3 +336,34 @@ after the missed tick to check that the terminal history remains stable.
 These cases preserve the original chain deadline through service swaps.
 Administrative rebuild restarts timeouts, so the calendar cases intentionally
 avoid it. UTC minute schedules do not cover named-zone DST transitions.
+
+## Named-zone child cron through the New York gap and fold
+
+[Run 53302560757](https://github.com/auenkr/temporal-rs/actions/runs/53302560757/job/165071466611)
+passed at `d9e15635987f868f7b2950a417529d33ccbad44c` from base
+`d86dbdcd160d2fbcc315dc0ef0341151b49dd69d` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Both Go → Rust → Go and
+Rust → Go → Rust matched. Seven Rust tests and the existing 164 repairs
+also passed. [Run 53291939799](https://github.com/auenkr/temporal-rs/actions/runs/53291939799)
+hit the 40-minute limit compiling dependencies. Rebuild comparisons now
+allow 120 minutes for the job. The scenario time bounds are unchanged.
+
+`history_time_calendar.go` derives the next year's transitions from Go
+`ZoneBounds` and verifies both local offsets before constructing expected
+UTC instants independently of the cron parsers. Both cases transfer a
+pending backoff across replacements without restarting the execution budget.
+
+* `CRON_TZ=America/New_York` dispatched 01:59 EST, 03:00 EDT and 03:01 EDT.
+  The missing hour produced no dispatch. Three skips and four runs were
+  recorded, with the final run timing out before 03:02 EDT.
+* `TZ=America/New_York` dispatched 01:01 EDT, 01:02 EDT, 01:00 EST and
+  01:01 EST. The two 01:01 slots are distinct instants one hour apart.
+  Four skips and five runs were recorded. The last run timed out before
+  01:02 EST.
+
+The fixture checks one on-time task per completed run, successive results,
+one adjusted chain timer, one terminal child timeout without a successor,
+and one parent notification followed by parent failure. No production
+difference surfaced. Coverage is limited to the tested New York one-hour
+transitions, local bounded clocks and persisted events. Other zone rules,
+non-hour changes and internal dequeue counts remain unverified.
