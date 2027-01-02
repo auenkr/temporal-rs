@@ -56,7 +56,7 @@ jobs:
           jq -e 'length == 32' results/go.json
           diff -u <(jq . results/go.json) <(jq . results/rust.json)
           cmp results/go.json results/rust.json
-          jq -e 'length == 16' results/go-local.json
+          jq -e 'length == 18' results/go-local.json
           diff -u <(jq . results/go-local.json) <(jq . results/rust-local.json)
           cmp results/go-local.json results/rust-local.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

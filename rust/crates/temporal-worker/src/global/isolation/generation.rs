@@ -37,10 +37,15 @@ impl NamespacePersistence for Store {
                     state: NamespaceState::Registered.into(),
                     ..Default::default()
                 }),
-                config: Some(temporal_proto::temporal::server::api::persistence::v1::NamespaceConfig {
-                    retention: Some(prost_types::Duration { seconds: 3600, nanos: 0 }),
-                    ..Default::default()
-                }),
+                config: Some(
+                    temporal_proto::temporal::server::api::persistence::v1::NamespaceConfig {
+                        retention: Some(prost_types::Duration {
+                            seconds: 3600,
+                            nanos: 0,
+                        }),
+                        ..Default::default()
+                    },
+                ),
                 replication_config: Some(NamespaceReplicationConfig {
                     active_cluster_name: "active".into(),
                     clusters: vec!["active".into(), TARGET.into()],
@@ -90,8 +95,11 @@ impl Trace {
 }
 #[async_trait]
 impl HistoryService for Trace {
-    async fn describe_mutable_state(&self,req:Request<history::DescribeMutableStateRequest>)->Result<Response<history::DescribeMutableStateResponse>,Status>{
-        local::source(self,req)
+    async fn describe_mutable_state(
+        &self,
+        req: Request<history::DescribeMutableStateRequest>,
+    ) -> Result<Response<history::DescribeMutableStateResponse>, Status> {
+        local::source(self, req)
     }
     async fn generate_last_history_replication_tasks(
         &self,

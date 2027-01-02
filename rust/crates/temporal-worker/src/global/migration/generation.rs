@@ -185,7 +185,10 @@ impl Activities for Generate {
 }
 
 impl Generate {
-    async fn namespace(&self, ctx: &ActivityContext) -> Result<Arc<temporal_namespace::Namespace>, Error> {
+    async fn namespace(
+        &self,
+        ctx: &ActivityContext,
+    ) -> Result<Arc<temporal_namespace::Namespace>, Error> {
         // Recheck membership on each attempt even when the registry has a cached entry.
         let ns = self
             .services
