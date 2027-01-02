@@ -9,6 +9,7 @@ import (
 	command "go.temporal.io/api/command/v1"
 	api "go.temporal.io/api/common/v1"
 	enum "go.temporal.io/api/enums/v1"
+	operator "go.temporal.io/api/operatorservice/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	frontend "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
@@ -58,6 +59,27 @@ func main() {
 			check(err)
 		}
 		route(os.Args[2], os.Args[3], count)
+		return
+	case "retype":
+		retypeAttribute(os.Args[2], os.Args[3], os.Args[4])
+		return
+	case "registered":
+		registered(os.Args[2], os.Args[3:])
+		return
+	case "operator":
+		operate(os.Args[2], os.Args[3], os.Args[4:])
+		return
+	case "refresh":
+		refresh(os.Args[2:])
+		return
+	case "dlq", "redrive":
+		visibilityDLQ(os.Args[1] == "redrive")
+		return
+	case "public-start":
+		publicStart(os.Args[2])
+		return
+	case "public-redelivery":
+		publicRedelivery(os.Args[2])
 		return
 	case "divergent":
 		divergent(os.Args[2])
@@ -739,5 +761,214 @@ func shadow(limit time.Duration) {
 	check(err)
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		panic(fmt.Sprintf("the main read waited %s", elapsed))
+	}
+}
+
+const localID = "07f740a0-f6bb-4157-a30f-22063109b9e6"
+
+func dial(port string) *grpc.ClientConn {
+	conn, err := grpc.NewClient("127.0.0.1:"+port, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	return conn
+}
+
+func outcome(err error) string {
+	return fmt.Sprintf("code=%s message=%q", status.Code(err), status.Convert(err).Message())
+}
+
+func storedMetadata(row string) *persistence.ClusterMetadata {
+	raw, err := hex.DecodeString(row)
+	check(err)
+	metadata := &persistence.ClusterMetadata{}
+	check(proto.Unmarshal(raw, metadata))
+	return metadata
+}
+
+func attributeTypes(list string) map[string]enum.IndexedValueType {
+	types := map[string]enum.IndexedValueType{}
+	for _, field := range strings.Split(list, ",") {
+		name, kind, _ := strings.Cut(field, "=")
+		value, err := enum.IndexedValueTypeFromString(kind)
+		check(err)
+		types[name] = value
+	}
+	return types
+}
+
+// Names and types in a stable order, without the preallocated fields.
+func describeTypes(types map[string]enum.IndexedValueType) string {
+	var names []string
+	for name, kind := range types {
+		if !sadefs.IsPreallocatedCSAFieldName(name, kind) {
+			names = append(names, name+"="+kind.String())
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+// Change some registered types of one index and leave the others alone.
+func retypeAttribute(row, index, list string) {
+	metadata := storedMetadata(row)
+	for name, kind := range attributeTypes(list) {
+		metadata.IndexSearchAttributes[index].CustomSearchAttributes[name] = kind
+	}
+	raw, err := proto.Marshal(metadata)
+	check(err)
+	fmt.Println(hex.EncodeToString(raw))
+}
+
+func registered(row string, indexes []string) {
+	metadata := storedMetadata(row)
+	for i, index := range indexes {
+		fmt.Printf("store %d: %s\n", i, describeTypes(metadata.IndexSearchAttributes[index].GetCustomSearchAttributes()))
+	}
+}
+
+// One call of the public OperatorService. Errors are output for a comparison by the caller.
+func operate(action, ns string, args []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	_, done := serving(ctx)
+	defer done()
+	conn := dial("7233")
+	defer conn.Close()
+	client := operator.NewOperatorServiceClient(conn)
+	switch action {
+	case "add":
+		_, err := client.AddSearchAttributes(ctx, &operator.AddSearchAttributesRequest{Namespace: ns, SearchAttributes: attributeTypes(args[0])})
+		fmt.Println("add", ns, args[0], outcome(err))
+	case "remove":
+		_, err := client.RemoveSearchAttributes(ctx, &operator.RemoveSearchAttributesRequest{Namespace: ns, SearchAttributes: strings.Split(args[0], ",")})
+		fmt.Println("remove", ns, args[0], outcome(err))
+	case "list":
+		reply, err := client.ListSearchAttributes(ctx, &operator.ListSearchAttributesRequest{Namespace: ns})
+		fmt.Println("list", ns, outcome(err), describeTypes(reply.GetCustomAttributes()), "system", describeTypes(reply.GetSystemAttributes()))
+	default:
+		panic(action)
+	}
+}
+
+// Backfill through the same task generation that `tdbg workflow refresh-tasks` uses.
+func refresh(docs []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	conn := dial("7234")
+	defer conn.Close()
+	client := history.NewHistoryServiceClient(conn)
+	for _, doc := range docs {
+		wid, run, _ := strings.Cut(doc, "~")
+		_, err := client.RefreshWorkflowTasks(ctx, &history.RefreshWorkflowTasksRequest{
+			NamespaceId: localID,
+			Request:     &admin.RefreshWorkflowTasksRequest{NamespaceId: localID, Execution: &api.WorkflowExecution{WorkflowId: wid, RunId: run}},
+		}, grpc.WaitForReady(true))
+		check(err)
+	}
+}
+
+// List the messages in the visibility DLQ, and optionally enqueue and delete them.
+func visibilityDLQ(redrive bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	conn := dial("7234")
+	defer conn.Close()
+	client := history.NewHistoryServiceClient(conn)
+	key := &common.HistoryDLQKey{TaskCategory: 4, SourceCluster: "active", TargetCluster: "active"}
+	page, err := client.GetDLQTasks(ctx, &history.GetDLQTasksRequest{DlqKey: key, PageSize: 10}, grpc.WaitForReady(true))
+	check(err)
+	if len(page.DlqTasks) == 0 {
+		panic("the visibility DLQ is empty")
+	}
+	for _, entry := range page.DlqTasks {
+		var task persistence.VisibilityTaskInfo
+		check(proto.Unmarshal(entry.Payload.Blob.Data, &task))
+		fmt.Printf("dlq shard=%d %s %s\n", entry.Payload.ShardId, task.TaskType, task.WorkflowId)
+		if redrive {
+			_, err = client.AddTasks(ctx, &history.AddTasksRequest{ShardId: entry.Payload.ShardId, Tasks: []*history.AddTasksRequest_Task{{CategoryId: 4, Blob: entry.Payload.Blob}}})
+			check(err)
+		}
+	}
+	if redrive {
+		last := page.DlqTasks[len(page.DlqTasks)-1].Metadata
+		deleted, err := client.DeleteDLQTasks(ctx, &history.DeleteDLQTasksRequest{DlqKey: key, InclusiveMaxTaskMetadata: last})
+		check(err)
+		if deleted.MessagesDeleted != int64(len(page.DlqTasks)) {
+			panic(deleted.String())
+		}
+	}
+}
+
+// The only poller of this queue. It has one poll at a time.
+func publicPoll(ctx context.Context, client frontend.WorkflowServiceClient) *frontend.PollWorkflowTaskQueueResponse {
+	for {
+		check(ctx.Err())
+		call, cancel := context.WithTimeout(ctx, 20*time.Second)
+		task, err := client.PollWorkflowTaskQueue(call, &frontend.PollWorkflowTaskQueueRequest{
+			Namespace: "local", Identity: "visibility-public", TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
+		})
+		cancel()
+		if code := status.Code(err); code == codes.Unavailable || code == codes.DeadlineExceeded {
+			fmt.Fprintln(os.Stderr, "poll again:", err)
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		check(err)
+		if len(task.TaskToken) != 0 {
+			return task
+		}
+	}
+}
+
+func publicComplete(ctx context.Context, client frontend.WorkflowServiceClient, token []byte) error {
+	_, err := client.RespondWorkflowTaskCompleted(ctx, &frontend.RespondWorkflowTaskCompletedRequest{
+		Namespace: "local", Identity: "visibility-public", TaskToken: token,
+		Commands: []*command.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
+	})
+	return err
+}
+
+// Poll every first workflow task. Complete all but that of `wf`, whose token is kept in a file.
+func publicStart(path string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	var lines []string
+	for seen := map[string]bool{}; len(seen) < 3; {
+		task := publicPoll(ctx, client)
+		id := task.WorkflowExecution.WorkflowId
+		if seen[id] || task.Attempt != 1 {
+			panic(fmt.Sprintf("unexpected delivery of %s attempt %d", id, task.Attempt))
+		}
+		seen[id] = true
+		lines = append(lines, fmt.Sprintf("%s attempt=%d started=%d events=%d", id, task.Attempt, task.StartedEventId, len(task.History.GetEvents())))
+		if id == "wf" {
+			check(os.WriteFile(path, task.TaskToken, 0600))
+			continue
+		}
+		lines = append(lines, id+" completed "+outcome(publicComplete(ctx, client, task.TaskToken)))
+		lines = append(lines, id+" repeated "+outcome(publicComplete(ctx, client, task.TaskToken)))
+	}
+	sort.Strings(lines)
+	fmt.Println(strings.Join(lines, "\n"))
+}
+
+// The kept token expires while the owner is replaced. The next owner delivers the task again.
+func publicRedelivery(path string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	expired, err := os.ReadFile(path)
+	check(err)
+	task := publicPoll(ctx, client)
+	fmt.Printf("%s redelivered attempt=%d\n", task.WorkflowExecution.WorkflowId, task.Attempt)
+	fmt.Println("expired token", outcome(publicComplete(ctx, client, expired)))
+	fmt.Println("current token", outcome(publicComplete(ctx, client, task.TaskToken)))
+	fmt.Println("repeated token", outcome(publicComplete(ctx, client, task.TaskToken)))
+	events, err := client.GetWorkflowExecutionHistory(ctx, &frontend.GetWorkflowExecutionHistoryRequest{Namespace: "local", Execution: task.WorkflowExecution})
+	check(err)
+	for _, event := range events.History.Events {
+		fmt.Println(event.EventId, event.EventType)
 	}
 }

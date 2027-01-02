@@ -314,7 +314,7 @@ impl Call<'_> {
             .into_iter()
             .filter_map(|link| link.to_link().ok())
             .collect();
-        let client = shared.clients.history();
+        let client = shared.history();
         let result = if !completion.component_ref.is_empty() {
             use history::complete_nexus_operation_chasm_request::Outcome as Chasm;
             use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;

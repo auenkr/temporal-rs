@@ -11,7 +11,9 @@ use rustls::{
 use scylla::authentication::{
     AuthError, AuthenticatorProvider, AuthenticatorSession, PlainTextAuthenticator,
 };
-use scylla::client::{execution_profile::ExecutionProfile, session_builder::SessionBuilder};
+use scylla::client::{
+    execution_profile::ExecutionProfile, session::Session, session_builder::SessionBuilder,
+};
 use scylla::statement::{Consistency, SerialConsistency};
 use scylla::{
     client::PoolSize,

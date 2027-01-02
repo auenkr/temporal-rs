@@ -4,18 +4,19 @@ mod connection;
 mod execution;
 mod factory;
 mod nexus;
+mod prepared;
 mod queue_v2;
 mod replication;
 mod shard;
 pub use connection::connect;
 pub use factory::CassandraFactory;
+pub use prepared::Prepared;
 pub mod cluster;
 
 pub mod metadata;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use scylla::client::session::Session;
 use scylla::errors::{DbError, ExecutionError, PrepareError, RequestAttemptError};
 use scylla::response::query_result::QueryResult;
 use scylla::response::{PagingState, PagingStateResponse};
@@ -36,13 +37,16 @@ pub enum Schema {
 }
 
 pub struct CassandraQueues {
-    session: Arc<Session>,
+    session: Prepared,
     schema: Schema,
 }
 
 impl CassandraQueues {
-    pub fn new(session: Arc<Session>, schema: Schema) -> Self {
-        Self { session, schema }
+    pub fn new(session: impl Into<Prepared>, schema: Schema) -> Self {
+        Self {
+            session: session.into(),
+            schema,
+        }
     }
 
     fn table(&self) -> &'static str {

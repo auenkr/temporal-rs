@@ -1,0 +1,112 @@
+name: Cassandra prepared statements
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CGO_ENABLED: "0"
+
+jobs:
+  prepared:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Start a disposable Cassandra
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
+            -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:4.1
+          for _ in {1..60}; do
+            if docker exec cassandra cqlsh -e 'describe cluster' >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          docker exec cassandra cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
+          docker exec -i cassandra cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
+          docker exec cassandra cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          shared-key: cassandra-prepared
+          cache-on-failure: true
+      - working-directory: rust
+        run: cargo build --locked -p temporal-matching-cassandra --example prepared_handoff
+      - name: Change the schema, lose replies, and break connections
+        working-directory: evals
+        env:
+          RUST_PREPARED: ${{ github.workspace }}/rust/target/debug/examples/prepared_handoff
+        run: go test -count=1 -timeout 9m -v -run '^TestCassandraPrepared$' ./cmd/evals
+      - if: failure()
+        run: docker logs --tail 40 cassandra
+
+  latency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BASELINE: 6ecdf529bc3695c87deba259fc31bbb42f1db312
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Start a disposable Cassandra
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          docker run -d --name cassandra -p 127.0.0.1:9042:9042 -e CASSANDRA_BROADCAST_RPC_ADDRESS=127.0.0.1 \
+            -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:4.1
+          for _ in {1..60}; do
+            if docker exec cassandra cqlsh -e 'describe cluster' >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          docker exec cassandra cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'NetworkTopologyStrategy','datacenter1':1};"
+          docker exec -i cassandra cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
+          docker exec cassandra cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          shared-key: cassandra-latency
+          cache-on-failure: true
+      - name: Build the store calls before and after the change
+        run: |
+          git fetch --depth=1 origin "$BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE"
+          # The submodules did not change.
+          git diff --exit-code "$BASELINE" HEAD -- $(git config -f .gitmodules --get-regexp path | cut -d' ' -f2)
+          for module in $(git config -f .gitmodules --get-regexp path | cut -d' ' -f2); do
+            rmdir "$RUNNER_TEMP/baseline/$module"
+            ln -s "$PWD/$module" "$RUNNER_TEMP/baseline/$module"
+          done
+          example=rust/crates/temporal-matching-cassandra/examples/latency_handoff.rs
+          cp "$example" "$RUNNER_TEMP/baseline/$example"
+          (cd "$RUNNER_TEMP/baseline/rust" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target/baseline" cargo build --release --locked -p temporal-matching-cassandra --example latency_handoff)
+          (cd rust && cargo build --release --locked -p temporal-matching-cassandra --example latency_handoff)
+      - name: Compare latencies
+        working-directory: evals
+        env:
+          RUST_LATENCY: ${{ github.workspace }}/rust/target/release/examples/latency_handoff
+          RUST_LATENCY_BEFORE: ${{ github.workspace }}/rust/target/baseline/release/examples/latency_handoff
+        run: go test -count=1 -timeout 17m -v -run '^TestCassandraLatency$' ./cmd/evals

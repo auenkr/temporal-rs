@@ -31,7 +31,7 @@ impl Delivery {
             .map_err(|err| err.to_string())?;
         Ok(Self {
             http,
-            history: shared.clients.history(),
+            history: shared.history(),
             settings: shared.dynamic_config.clone(),
         })
     }

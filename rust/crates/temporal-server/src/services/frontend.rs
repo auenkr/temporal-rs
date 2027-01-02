@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use temporal_common::authorization::Gate;
+use temporal_common::{authorization::Gate, clock::RealTimeSource};
 use temporal_dynamicconfig::keys;
 use temporal_frontend::{
     chain::{Chain, Intercepted, Options, RemoteFrontends},
@@ -18,6 +18,7 @@ use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
 use temporal_frontend::operator::Operator;
 use temporal_proto::temporal::api::operatorservice::v1::operator_service_server::OperatorServiceServer;
+use temporal_searchattribute::CachedManager;
 use tokio_util::task::TaskTracker;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
@@ -68,7 +69,7 @@ pub async fn workflow_service(
             .with_remote_clusters(shared.cluster.clone(), shared.clients.clone())
             .with_namespace_queue(queue)
             .with_namespace_executor(executor)
-            .with_replication_streams(shared.clients.history())
+            .with_replication_streams(shared.history())
             .with_namespaces(namespaces),
     );
     let database = admin.database();
@@ -97,6 +98,13 @@ pub async fn workflow_service(
             frontend: shared.clients.frontend(),
             current_cluster: shared.cluster.current_cluster_name().to_owned(),
             endpoints: endpoints::client(shared)?,
+            // Like in Go, its cache is not that of the visibility stores.
+            search_attributes: Arc::new(CachedManager::new(
+                Arc::new(RealTimeSource),
+                stores.cluster_metadata.clone(),
+                keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(&shared.dynamic_config),
+            )),
+            chain: chain.clone(),
         }),
     );
     let intercepted = Intercepted::new(chain.clone(), workflow);
