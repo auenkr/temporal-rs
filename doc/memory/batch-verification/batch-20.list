@@ -1,0 +1,65 @@
+wip/combined-58960e410 ci -f full=true
+wip/combined-58960e410 elasticsearch-keys
+wip/combined-58960e410 history-readiness
+wip/combined-58960e410 cassandra-startup
+wip/combined-58960e410 cassandra-restart
+wip/combined-58960e410 cassandra-prepared
+wip/combined-58960e410 cassandra-transport
+wip/combined-58960e410 matching-cassandra
+wip/combined-58960e410 matching-cassandra-fair
+wip/combined-58960e410 matching-cassandra-cluster
+wip/combined-58960e410 matching-cassandra-cluster -f shards=true -f history=single
+wip/combined-58960e410 matching-cassandra-cluster -f shards=true -f history=ring
+wip/combined-58960e410 matching-cassandra-cluster -f shards=true -f history=live
+wip/combined-58960e410 evals -f scenario=scheduler_claim_owner_tls -f iterations=1
+wip/tmp-b20-1 evals -f scenario=scheduler_claim_go_target -f iterations=1
+wip/combined-58960e410 evals -f scenario=scheduler_closed_target -f iterations=1
+wip/combined-58960e410 evals -f scenario=scheduler_handoff_ready -f iterations=1
+wip/combined-58960e410 cassandra-combined
+wip/combined-58960e410 cassandra-worker-ring
+wip/combined-58960e410 chasm
+wip/combined-58960e410 client-interop
+wip/combined-58960e410 common-compat
+wip/combined-58960e410 delete-executions
+wip/combined-58960e410 history-archival
+wip/combined-58960e410 history-chasm-handoff
+wip/combined-58960e410 history-compat
+wip/combined-58960e410 membership-interop
+wip/combined-58960e410 queue-checkpoints
+wip/combined-58960e410 schedule-compat
+wip/combined-58960e410 searchattribute-compat
+wip/combined-58960e410 shard-compat
+wip/combined-58960e410 validation
+wip/combined-58960e410 worker-nexus-storage
+wip/combined-58960e410 worker-closing-checkpoint
+wip/combined-58960e410 worker-wait-heartbeat
+wip/combined-58960e410 worker-wait-replication-live
+wip/combined-58960e410 worker-watermarks-live
+wip/combined-58960e410 matching
+wip/combined-58960e410 worker-compat
+wip/combined-58960e410 seed-replay
+wip/combined-58960e410 worker-history-retention
+wip/combined-58960e410 worker-history-retention-live
+wip/combined-58960e410 worker-batch-swap -f standard_worker=true
+wip/combined-58960e410 deployment-provision-live -f controller_actions=true
+wip/combined-58960e410 deployment-provision-live -f resize_bounds=true
+wip/combined-58960e410 persistence -f reset_fences=sql_stale -f chasm_business_ids=true
+wip/tmp-b20-1 persistence -f reset_fences=mysql_continue
+wip/tmp-b20-2 persistence -f reset_fences=postgres_creation
+wip/tmp-b20-3 persistence -f reset_fences=sql_rollback
+wip/tmp-b20-4 history-readiness -f offline_stamps=true
+wip/tmp-b20-1 history-raw-terminal -f unequal_readiness=low-bootstrap-completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-rust-cross-rust-source-both-sender-first-progress-m3-n64wavedlshapeworkp-2to4
+wip/tmp-b20-2 history-raw-terminal -f unequal_readiness=low-bootstrap-completed-activity-retry-exhausted-propagate-chain-tail-first-three-outage-swap-go-go-source-both-sender-first-progress-m3-n64wavedlshapeworkp-2to4
+wip/tmp-b20-3 namespace-smoke -f global_restore=true -f frontend_bootstrap=true
+wip/combined-58960e410 history-direct-reapply -f nexus_rejections=delivery-conflict
+wip/combined-58960e410 history-direct-reapply -f nexus_rejections=delivery-backoff
+wip/combined-58960e410 history-direct-reapply -f nexus_rejections=delivery-recreate
+wip/combined-58960e410 history-time -f rebuild=true
+wip/combined-58960e410 history-time
+wip/combined-58960e410 history-import
+wip/combined-58960e410 evals -f scenario=scheduler_missing_target -f iterations=1
+wip/tmp-b20-2 evals -f scenario=callback_handoff -f iterations=1 -f frontend=go -f history=rust -f matching=go -f worker=go
+wip/tmp-b20-3 evals -f scenario=callback_retry -f iterations=1 -f frontend=go -f history=rust -f matching=go -f worker=go
+wip/tmp-b20-4 evals -f scenario=callback_multi -f iterations=1 -f frontend=go -f history=rust -f matching=go -f worker=go
+wip/tmp-b20-5 evals -f scenario=callback_timer -f iterations=1 -f frontend=go -f history=rust -f matching=go -f worker=go
+wip/tmp-b20-6 evals -f scenario=callback_start -f iterations=1 -f frontend=go -f history=rust -f matching=go -f worker=go

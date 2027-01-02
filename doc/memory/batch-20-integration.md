@@ -32,8 +32,17 @@ The first final-tip preflight, run 53285709616 at 5050b94b5, failed. Audit and
 evals passed. `lint`, `features` and `scheduler` stopped on three Clippy
 `needless_update` errors in `temporal-history` tests, and `lint` also found
 unformatted code. 1d85ab790 fixes both and changes no production logic. Run
-53287471881 on `wip/preflight-1d85ab790` repeats the whole preflight, pinned to
-that commit. Three earlier preflights (53284154460, 53284426072, 53284578070)
+53287471881 on `wip/preflight-1d85ab790` repeated the whole preflight, pinned to
+that commit, and passed all five jobs.
+
+Full verification of 1d85ab790 is running: 73 runs, not yet evaluated. The 65
+dispatched ones are in [batch-20.list](batch-verification/batch-20.list), all run IDs
+in [batch-20.ids](batch-verification/batch-20.ids). The other eight come from pinned
+drivers: `wip/focused-batch20` 0b32466ba, `wip/ignored-batch20` a6550685b and
+`wip/worker-batch20` c284b4bd6. The refs `wip/tmp-b20-1` to `-6` point at the
+candidate, so that runs of one concurrency group do not cancel each other.
+
+Three earlier preflights (53284154460, 53284426072, 53284578070)
 were cancelled when the branch moved on. In the last one the audit and the feature
 Clippy jobs had already passed at f8a846138.
 
