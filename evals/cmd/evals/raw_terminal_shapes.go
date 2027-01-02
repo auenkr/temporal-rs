@@ -46,6 +46,10 @@ func terminalProbe(i int) string {
 			return "parallel-timeouts"
 		case 18, 80:
 			return "buffered-timeouts"
+		case 19, 81:
+			return "completed-timeouts"
+		case 20, 82:
+			return "failed-timeouts"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {

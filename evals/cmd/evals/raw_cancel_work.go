@@ -24,7 +24,7 @@ import (
 
 func cancelWorkKind(kind string) bool {
 	switch kind {
-	case "parallel-timeouts", "buffered-timeouts":
+	case "parallel-timeouts", "buffered-timeouts", "completed-timeouts", "failed-timeouts":
 		return true
 	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered", "commands", "no-beat", "timeout", "exhausted", "cutoff", "expired":
 		return true
@@ -65,10 +65,11 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
 	ids := []string{"complete"}
-	parallelTimeout := kind == "parallel-timeouts" || kind == "buffered-timeouts"
+	multiRetry := kind == "completed-timeouts" || kind == "failed-timeouts"
+	parallelTimeout := kind == "parallel-timeouts" || kind == "buffered-timeouts" || multiRetry
 	if parallelTimeout {
 		ids = []string{"mixed", "heartbeat", "deadline", "queued"}
-		if kind == "buffered-timeouts" {
+		if kind == "buffered-timeouts" || kind == "failed-timeouts" {
 			ids = append(ids, "trigger")
 		}
 	}
@@ -97,6 +98,9 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		if parallelTimeout && id != "queued" && id != "trigger" {
 			a := cmd.GetScheduleActivityTaskCommandAttributes()
 			a.RetryPolicy.MaximumAttempts = 2
+			if multiRetry && id == "heartbeat" {
+				a.RetryPolicy.MaximumAttempts = 3
+			}
 			if id == "deadline" {
 				a.StartToCloseTimeout = durationpb.New(2 * time.Second)
 			} else {
@@ -209,6 +213,9 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		}); err != nil {
 			return nil, err
 		}
+	}
+	if multiRetry {
+		return closeParallelTimeouts(ctx, client, req, run, kind, task)
 	}
 	if _, err := client.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{Namespace: req.Namespace, WorkflowExecution: run, Identity: req.Identity, RequestId: run.RunId}); err != nil {
 		return nil, err
@@ -335,9 +342,9 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 	info := got.GetExecutionInfo()
 	n, timers, completed := 0, 0, 1
 	switch kind {
-	case "parallel-timeouts", "buffered-timeouts":
+	case "parallel-timeouts", "buffered-timeouts", "completed-timeouts", "failed-timeouts":
 		n, completed = 1, 3
-		if kind == "buffered-timeouts" {
+		if kind == "buffered-timeouts" || kind == "failed-timeouts" {
 			completed++
 		}
 		for id, row := range want.ActivityInfos {
@@ -368,8 +375,14 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 	work := func(s *pb.WorkflowMutableState) *pb.WorkflowMutableState {
 		return &pb.WorkflowMutableState{ActivityInfos: s.GetActivityInfos(), TimerInfos: s.GetTimerInfos()}
 	}
-	if err != nil || got.GetExecutionState().GetStatus() != api.WORKFLOW_EXECUTION_STATUS_CANCELED ||
-		got.GetExecutionState().GetRunId() != probe.run.RunId || !info.GetCancelRequested() || info.GetWorkflowTaskScheduledEventId() != 0 ||
+	status := api.WORKFLOW_EXECUTION_STATUS_CANCELED
+	if kind == "completed-timeouts" {
+		status = api.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	} else if kind == "failed-timeouts" {
+		status = api.WORKFLOW_EXECUTION_STATUS_FAILED
+	}
+	if err != nil || got.GetExecutionState().GetStatus() != status || want.GetExecutionState().GetStatus() != status ||
+		got.GetExecutionState().GetRunId() != probe.run.RunId || info.GetCancelRequested() != (status == api.WORKFLOW_EXECUTION_STATUS_CANCELED) || info.GetWorkflowTaskScheduledEventId() != 0 ||
 		info.GetActivityCount() != int64(n+completed) || info.GetUserTimerCount() != int64(timers+1) || got.GetNextEventId() != int64(len(probe.want.Events)+1) ||
 		len(got.GetBufferedEvents()) != 0 || len(got.GetActivityInfos()) != n || len(got.GetTimerInfos()) != timers || !proto.Equal(work(got), work(want)) {
 		return fmt.Errorf("cancel work mismatch kind=%s activities=%d timers=%d requested=%t next=%d got=%v want=%v: %v", kind, info.GetActivityCount(), info.GetUserTimerCount(), info.GetCancelRequested(), got.GetNextEventId(), work(got), work(want), err)
