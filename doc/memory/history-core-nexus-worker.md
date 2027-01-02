@@ -146,3 +146,45 @@ No runtime divergence was observed. Deletion followed by same-name
 recreation with optional name fallback, HTTP callback ingress and Rust
 Frontend or Matching remain outside this comparison. See
 [rebuild inventory](history-core-rebuild-transitions.md) for the next gap.
+
+## Same-name recreation and public completion
+
+Dispatch `history-direct-reapply.yml` with `nexus_rejections=delivery-recreate`.
+Both matrix jobs use isolated PostgreSQL, Go Frontend and Matching, and
+sequential History owners. The Go pin is 6f1263af4. In
+`service/history/hsm/nexusoperations/executors.go`, both invocation and
+cancellation call `lookupEndpoint`. Only an ID lookup returning NotFound
+permits a lookup by scheduled name. The workflow namespace controls
+`nexusoperation.enableEndpointNameFallback` (default true). Rust already
+declared this key but treated a missing ID as terminal unconditionally.
+The classic workflow path now shares scheduling's versioned page scan
+and applies the existing worker, active namespace and authorization checks
+to the resolved spec. The scheduled event keeps its original endpoint ID.
+Standalone delivery still uses only its ID. No external targets are enabled.
+
+The fixture changes the ID, queue and namespace while holding the first
+lookup, while holding the lookup after a retryable start response, or while
+holding a cancellation task before a retryable response. Responses go back
+to the namespace that issued the poll. In strict mode only the source
+namespace `restore-nexus-strict` disables fallback. The worker namespace
+keeps the default. Empty polls on the retired queue and the replacement
+queue in the wrong namespace are bounded observations.
+
+For async starts, keep the worker's callback token across replacement.
+After cancellation ACK or failure, POST binary/plain as application/octet-stream
+to the loopback Go Frontend. The worker namespace path must reject the token
+(400), the workflow namespace path must accept it (200), and the unscoped
+duplicate must return 404 with unchanged history. This exercises public
+ingress using the captured token. The worker does not follow a callback URL.
+
+[Actions 53256306417](https://github.com/auenkr/temporal-rs/actions/runs/53256306417)
+passed at `3f5f4bb4f814cc8a78dd1c2affe205db4f3d718b`. All three timings
+passed both ways in both modes. Default routing delivered on the replacement
+queue, including the cancel retry. Strict starts failed with NOT_FOUND and
+seven events survived takeover unchanged. Strict cancellation recorded an
+ignorable NOT_FOUND linked to the request. All eight async cases ended with
+13 events and exactly one completion. The earlier
+[run 53256146820](https://github.com/auenkr/temporal-rs/actions/runs/53256146820)
+at `6911a62ebb108092002666015439b3a7e64b1957` replaced before responding
+to the first start and applied strict mode globally. Neither run replaced
+History mid-backoff or exercised Rust Frontend or Matching.
