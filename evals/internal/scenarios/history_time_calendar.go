@@ -33,21 +33,33 @@ func calendarChild(ctx workflow.Context) (int, error) {
 	return n + 1, nil
 }
 
-func calendarParent(ctx workflow.Context, name string, midnight time.Time, lifetime time.Duration) error {
-	if err := workflow.Sleep(ctx, midnight.Add(-90*time.Second).Sub(workflow.Now(ctx))); err != nil {
+func calendarParent(ctx workflow.Context, name, schedule string, enter time.Time, lifetime time.Duration) error {
+	if err := workflow.Sleep(ctx, enter.Sub(workflow.Now(ctx))); err != nil {
 		return err
 	}
 	opts := workflow.ChildWorkflowOptions{
-		WorkflowID: name, CronSchedule: calendarSchedule, WorkflowExecutionTimeout: lifetime, WorkflowRunTimeout: lifetime,
+		WorkflowID: name, CronSchedule: schedule, WorkflowExecutionTimeout: lifetime, WorkflowRunTimeout: lifetime,
 	}
 	return workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, opts), calendarChild).Get(ctx, nil)
 }
 
+type calendarCase struct {
+	name, schedule string
+	boundary       time.Time
+	// Expected absolute minutes relative to the boundary, including the
+	// final tick preempted by expiration. The first positive tick is pending.
+	minutes []int
+}
+
+func (c calendarCase) tick(i int) time.Time {
+	return c.boundary.Add(time.Duration(c.minutes[i]) * time.Minute)
+}
+
 type calendarChain struct {
-	name           string
+	calendarCase
 	parent         *common.WorkflowExecution
 	first, pending string
-	midnight       time.Time
+	skips          int
 	expires        time.Time
 	target         time.Time
 	offset         time.Duration
@@ -55,28 +67,51 @@ type calendarChain struct {
 	closed         *history.History
 }
 
-// Enter the minute schedule at 23:58:30 UTC. The inherited target just
-// past midnight spends two full ticks and part of the third backoff.
-func (w *HistoryTimeWrites) startCalendar(ctx context.Context, e *Env) error {
+// Build expectations from zone transitions, independently of either cron parser.
+func calendarCases() ([]calendarCase, error) {
 	year := time.Now().UTC().Year() + 1
-	for _, name := range []string{"yearBoundary", "leapBoundary"} {
-		midnight := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
-		if time.Until(midnight) < time.Hour {
-			midnight = midnight.AddDate(1, 0, 0)
-		}
-		lifetime := 125 * time.Second
-		if name == "leapBoundary" {
-			for time.Date(year, time.March, 0, 0, 0, 0, 0, time.UTC).Day() != 29 {
-				year++
-			}
-			midnight = time.Date(year, time.March, 1, 0, 0, 0, 0, time.UTC)
-			lifetime += time.Minute
-		}
-		input, err := converter.GetDefaultDataConverter().ToPayloads(name, midnight, lifetime)
+	newYear := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if time.Until(newYear) < time.Hour {
+		newYear = newYear.AddDate(1, 0, 0)
+	}
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		return nil, err
+	}
+	_, spring := time.Date(year, time.January, 1, 0, 0, 0, 0, zone).ZoneBounds()
+	_, fall := spring.ZoneBounds()
+	if spring.Add(-time.Minute).Format("15:04 -0700") != "01:59 -0500" || spring.Format("15:04 -0700") != "03:00 -0400" ||
+		fall.Add(-time.Hour).Format("15:04 -0700") != "01:00 -0400" || fall.Format("15:04 -0700") != "01:00 -0500" {
+		return nil, fmt.Errorf("unexpected New York transition data %v %v", spring, fall)
+	}
+	for time.Date(year, time.March, 0, 0, 0, 0, 0, time.UTC).Day() != 29 {
+		year++
+	}
+	leap := time.Date(year, time.March, 1, 0, 0, 0, 0, time.UTC)
+	return []calendarCase{
+		{"yearBoundary", calendarSchedule, newYear, []int{-1, 0, 1}},
+		{"leapBoundary", calendarSchedule, leap, []int{-1, 0, 1, 2}},
+		// No 02:xx slots exist. The first 03:00 slot follows 01:59 by a minute.
+		{"springGap", "CRON_TZ=America/New_York 0,1,2,59 1,2,3 * * *", spring.UTC(), []int{-1, 0, 1, 2}},
+		// 01:01 EDT, 01:02 EDT, 01:00 EST, 01:01 EST, then expiry before 01:02 EST.
+		{"fallFold", "TZ=America/New_York 0,1,2 1 * * *", fall.UTC(), []int{-59, -58, 0, 1, 2}},
+	}, nil
+}
+
+func (w *HistoryTimeWrites) startCalendar(ctx context.Context, e *Env) error {
+	cases, err := calendarCases()
+	if err != nil {
+		return err
+	}
+	for _, test := range cases {
+		name := test.name
+		enter := test.tick(0).Add(-30 * time.Second)
+		lifetime := test.tick(len(test.minutes) - 2).Add(35 * time.Second).Sub(enter)
+		input, err := converter.GetDefaultDataConverter().ToPayloads(name, test.schedule, enter, lifetime)
 		if err != nil {
 			return err
 		}
-		window := time.Until(midnight.Add(8 * time.Second))
+		window := time.Until(test.boundary.Add(8 * time.Second))
 		start, err := e.Client.WorkflowService().StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 			Namespace: e.Namespace, WorkflowId: "parent-" + name, RequestId: uuid.NewString(), Input: input,
 			WorkflowType: &common.WorkflowType{Name: "calendarParent"}, TaskQueue: &tq.TaskQueue{Name: taskQueue},
@@ -87,7 +122,13 @@ func (w *HistoryTimeWrites) startCalendar(ctx context.Context, e *Env) error {
 		if err != nil {
 			return err
 		}
-		c := &calendarChain{name: name, midnight: midnight, parent: &common.WorkflowExecution{WorkflowId: "parent-" + name, RunId: start.RunId}}
+		c := &calendarChain{calendarCase: test, parent: &common.WorkflowExecution{WorkflowId: "parent-" + name, RunId: start.RunId}}
+		for i, minute := range test.minutes {
+			if minute > 0 {
+				c.skips = i + 1
+				break
+			}
+		}
 		if err := eventually(ctx, 16*time.Second, func() error {
 			r, err := deliveryHistory(ctx, e, &common.WorkflowExecution{WorkflowId: name})
 			if err != nil {
@@ -95,14 +136,14 @@ func (w *HistoryTimeWrites) startCalendar(ctx context.Context, e *Env) error {
 			}
 			a := r.Events[0].GetWorkflowExecutionStartedEventAttributes()
 			prop := a.GetTimeSkippingStatePropagation()
-			if len(r.Events) != 2 || prop.GetInitialSkipCount() != 2 || !r.Events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() {
-				return fmt.Errorf("waiting for third backoff %s: %v", name, r)
+			if len(r.Events) != 2 || prop.GetInitialSkipCount() != int32(c.skips-1) || !r.Events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() {
+				return fmt.Errorf("waiting for backoff %d %s: %v", c.skips, name, r)
 			}
 			c.first, c.pending = a.FirstExecutionRunId, a.OriginalExecutionRunId
 			c.target = prop.FastForwardTargetTime.AsTime()
 			c.expires = a.WorkflowExecutionExpirationTime.AsTime()
 			c.offset = prop.InitialSkippedDuration.AsDuration() + c.target.Sub(r.Events[1].EventTime.AsTime())
-			if c.target.Before(midnight) || c.target.After(midnight.Add(15*time.Second)) || time.Until(c.expires.Add(-c.offset)) < 15*time.Second {
+			if c.target.Before(c.boundary) || c.target.After(c.boundary.Add(15*time.Second)) || time.Until(c.expires.Add(-c.offset)) < 15*time.Second {
 				return fmt.Errorf("invalid calendar window %v", r)
 			}
 			return nil
@@ -149,12 +190,12 @@ func (w *HistoryTimeWrites) verifyCalendar(ctx context.Context, e *Env, ns strin
 	for _, c := range w.calendar {
 		// Administrative repair restarts execution timeouts, so preserve
 		// the original deadline through both owner changes for these cases.
-		if !c.observed && c.name == "leapBoundary" {
+		if !c.observed && c.skips < len(c.minutes) {
 			r, err := deliveryHistory(ctx, e, &common.WorkflowExecution{WorkflowId: c.name, RunId: c.pending})
-			if err != nil || len(r.Events) != 2 || !time.Now().Before(c.midnight.Add(time.Minute).Add(-c.offset)) {
-				return fmt.Errorf("expected third tick still pending %v %v", r, err)
+			if err != nil || len(r.Events) != 2 || !time.Now().Before(c.tick(c.skips-1).Add(-c.offset)) {
+				return fmt.Errorf("expected %s tick %d still pending %v %v", c.name, c.skips, r, err)
 			}
-			fmt.Println("TIME_CALENDAR leapBoundary pending=3")
+			fmt.Printf("TIME_CALENDAR %s pending=%d\n", c.name, c.skips)
 		} else {
 			select {
 			case <-ctx.Done():
@@ -178,10 +219,7 @@ func (c *calendarChain) checkClosed(ctx context.Context, e *Env, ns string) erro
 	if parent.Events[len(parent.Events)-1].GetWorkflowExecutionFailedEventAttributes() == nil || (c.closed != nil && !proto.Equal(parent, c.closed)) {
 		return fmt.Errorf("expected failed parent %v", parent)
 	}
-	completed := 2
-	if c.name == "leapBoundary" {
-		completed++
-	}
+	completed := len(c.minutes) - 1
 	prev, id := "", c.first
 	var offset time.Duration
 	for i := 0; i <= completed; i++ {
@@ -191,22 +229,22 @@ func (c *calendarChain) checkClosed(ctx context.Context, e *Env, ns string) erro
 		}
 		a := r.Events[0].GetWorkflowExecutionStartedEventAttributes()
 		p := a.GetTimeSkippingStatePropagation()
-		if a.GetCronSchedule() != calendarSchedule || a.GetAttempt() != 1 || a.GetInitiator() != api.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE ||
+		if a.GetCronSchedule() != c.schedule || a.GetAttempt() != 1 || a.GetInitiator() != api.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE ||
 			a.GetFirstExecutionRunId() != c.first || a.GetContinuedExecutionRunId() != prev || a.GetOriginalExecutionRunId() != id || !proto.Equal(a.ParentWorkflowExecution, c.parent) ||
-			!a.WorkflowExecutionExpirationTime.AsTime().Equal(c.expires) || !p.GetFastForwardTargetTime().AsTime().Equal(c.target) || p.GetInitialSkipCount() != int32(min(i, 3)) ||
-			(i > 0 && p.GetInitialSkippedDuration().AsDuration() != offset) || (i == 2 && id != c.pending) {
+			!a.WorkflowExecutionExpirationTime.AsTime().Equal(c.expires) || !p.GetFastForwardTargetTime().AsTime().Equal(c.target) || p.GetInitialSkipCount() != int32(min(i, c.skips)) ||
+			(i > 0 && p.GetInitialSkippedDuration().AsDuration() != offset) || (i == c.skips-1 && id != c.pending) {
 			return fmt.Errorf("calendar ancestry at %d: %v", i, a)
 		}
 		offset = p.InitialSkippedDuration.AsDuration()
 		due := r.Events[0].EventTime.AsTime().Add(a.FirstWorkflowTaskBackoff.AsDuration())
-		boundary := c.midnight.Add(time.Duration(i-1) * time.Minute)
+		boundary := c.tick(i)
 		if due.Before(boundary) || due.After(boundary.Add(1100*time.Millisecond)) {
 			return fmt.Errorf("tick %d due %v, expected %v", i, due, boundary)
 		}
 		index := 1
-		if i < 3 {
+		if i < c.skips {
 			skip := r.Events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes()
-			if !skip.GetTargetTime().AsTime().Equal(minTime(due, c.target)) || skip.GetDisabledAfterFastForward() != (i == 2) {
+			if !skip.GetTargetTime().AsTime().Equal(minTime(due, c.target)) || skip.GetDisabledAfterFastForward() != (i == c.skips-1) {
 				return fmt.Errorf("wrong tick skip %v", r)
 			}
 			offset += skip.TargetTime.AsTime().Sub(r.Events[1].EventTime.AsTime())
@@ -242,7 +280,7 @@ func (c *calendarChain) checkClosed(ctx context.Context, e *Env, ns string) erro
 		return fmt.Errorf("unexpected parent links %d/%d rows=%s %v", started, timedOut, rows, err)
 	}
 	c.closed = parent
-	fmt.Printf("TIME_CALENDAR %s completed=%d skips=3 timeout=1 parent=failed rows=%s\n", c.name, completed, rows)
+	fmt.Printf("TIME_CALENDAR %s completed=%d skips=%d timeout=1 parent=failed rows=%s\n", c.name, completed, c.skips, rows)
 	return nil
 }
 

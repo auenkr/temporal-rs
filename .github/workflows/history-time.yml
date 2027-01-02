@@ -95,7 +95,7 @@ jobs:
               grep '^TIME_CRON ' "$RESULTS/$side.log" > "$RESULTS/$side.cron"
               test "$(wc -l < "$RESULTS/$side.cron")" = 5
               grep '^TIME_CALENDAR ' "$RESULTS/$side.log" > "$RESULTS/$side.calendar"
-              test "$(wc -l < "$RESULTS/$side.calendar")" = 4
+              test "$(wc -l < "$RESULTS/$side.calendar")" = 8
               diff -u <(head -2 "$RESULTS/$side.delivery") <(tail -2 "$RESULTS/$side.delivery")
               grep '^TIME_REBUILD ' "$RESULTS/$side.log" | grep -Ev '^TIME_REBUILD clock(Replace|Clear) ' > "$RESULTS/$side.txt"
               test "$(wc -l < "$RESULTS/$side.txt")" = 64
