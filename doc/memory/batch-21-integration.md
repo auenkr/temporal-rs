@@ -1,7 +1,7 @@
 # Batch 21 integration queue
 
 Status on 2027-01-02: queued only. Nothing is integrated or tested as a
-combination. Batch 20 is frozen at `5050b94b52c88c47cab1587bbdea95cbb5fbada7` and
+combination. Batch 20 is frozen at `1d85ab790e720c250755d7950880e110693db78e` and
 must not take anything from here. See [batch-20-integration.md](batch-20-integration.md).
 
 ## Sources
