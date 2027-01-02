@@ -390,12 +390,13 @@ impl MutableState {
 
     fn apply_start(&mut self, request_id: &str, event: &mut Stored<HistoryEvent>) -> Result<()> {
         if let Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) = &event.attributes
-            && a.time_skipping_config.is_some()
+            && (a.time_skipping_config.is_some() || a.time_skipping_state_propagation.is_some())
         {
             if !self.administrative_rebuild {
                 return Err(Error::NotPorted("replay of timed workflow"));
             }
             if a.time_skipping_state_propagation.is_some()
+                && a.parent_workflow_execution.is_none()
                 && (a.first_execution_run_id.is_empty()
                     || a.first_execution_run_id == self.execution_state.run_id
                     || a.continued_execution_run_id == self.execution_state.run_id)

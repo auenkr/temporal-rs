@@ -1,4 +1,4 @@
-//! Active, local, single-run workflows with a bounded fast-forward.
+//! Local bounded fast-forward and administrative replay of inherited clocks.
 use super::*;
 use crate::tasks::TaskKind;
 use crate::time::{add, from_proto_duration, sub};
@@ -20,7 +20,7 @@ pub(super) fn inert(ts: &TimeSkippingInfo) -> bool {
             .is_none()
 }
 
-fn inert_config(config: &TimeSkippingConfig) -> bool {
+pub(super) fn inert_config(config: &TimeSkippingConfig) -> bool {
     !config.enabled && config.fast_forward_config.is_none()
 }
 
@@ -62,6 +62,7 @@ impl MutableState {
         if !self.settings.time_skipping_enabled || !self.administrative_rebuild {
             return Err(Error::NotPorted("time skipping options"));
         }
+        self.replay_overdue_clock = false;
         if config.is_none() && self.execution_info.time_skipping_info.is_none() {
             return Ok(());
         }
@@ -126,6 +127,32 @@ impl MutableState {
         }
     }
 
+    pub(super) fn restore_child_offset(
+        &mut self,
+        config: Option<&TimeSkippingConfig>,
+        propagation: &TimeSkippingStatePropagation,
+    ) -> Result<()> {
+        let initial = propagation.initial_skipped_duration;
+        let offset = from_proto_duration(initial.as_ref());
+        if offset <= Duration::ZERO
+            || offset > self.settings.max_skip
+            || propagation.fast_forward_target_time.is_some()
+        {
+            return Err(Error::NotPorted("invalid inherited child offset"));
+        }
+        self.execution_info.time_skipping_info = Some(TimeSkippingInfo {
+            config: config.cloned(),
+            initial_skipped_duration: initial,
+            accumulated_skipped_duration: initial,
+            last_update_versioned_transition: self
+                .transition_history_enabled
+                .then(|| self.skip_stamp()),
+            ..Default::default()
+        });
+        self.restore_clock();
+        Ok(())
+    }
+
     pub(super) fn start_skipping(
         &mut self,
         config: &TimeSkippingConfig,
@@ -153,7 +180,9 @@ impl MutableState {
         if !(Duration::ZERO..=self.settings.max_skip).contains(&offset)
             || !(0..=config.max_session_skip_count).contains(&count)
             || (config.enabled && count == config.max_session_skip_count)
-            || (propagated.is_some() && initial.is_none())
+            || (propagated.is_some()
+                && initial.is_none()
+                && self.execution_info.parent_workflow_id.is_empty())
         {
             return Err(Error::NotPorted("invalid inherited time skipping state"));
         }
@@ -167,6 +196,9 @@ impl MutableState {
             )),
         };
         let reached = target <= now;
+        // The shard clock can have passed the inherited deadline since the
+        // original start. Recorded transitions still contribute their deltas.
+        self.replay_overdue_clock = self.administrative_rebuild && reached && propagated.is_some();
         let mut config = config.clone();
         config.enabled &= !reached;
         let stamp = self.skip_stamp();
@@ -261,7 +293,11 @@ impl MutableState {
         // A same-batch skip can therefore already have disabled the config.
         let completed_session =
             a.disabled_after_fast_forward && !ff.has_reached && ts.session_skip_count == 0;
-        if (!config.enabled && !completed_session) || event.event_time.is_none() {
+        if (!config.enabled && !completed_session && !self.replay_overdue_clock)
+            || ts.session_skip_count >= config.max_session_skip_count
+            || event.event_time.is_none()
+            || (event.event_id > 0 && event.event_id <= self.last_clock_event_id)
+        {
             return Err(invalid());
         }
         let delta = match a.target_time.as_ref() {
@@ -277,6 +313,8 @@ impl MutableState {
             None => return Err(invalid()),
         };
         self.apply_time_transition(delta, a.disabled_after_fast_forward);
+        self.last_clock_event_id = event.event_id;
+        self.replay_overdue_clock &= !a.disabled_after_fast_forward;
         Ok(())
     }
 

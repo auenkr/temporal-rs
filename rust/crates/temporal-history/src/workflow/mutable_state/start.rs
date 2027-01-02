@@ -151,7 +151,27 @@ impl MutableState {
             )?);
         }
         let propagated = event.time_skipping_state_propagation.as_ref();
-        if propagated.is_some()
+        let child_clock = event.parent_workflow_execution.is_some()
+            && (event.time_skipping_config.is_some() || propagated.is_some());
+        if child_clock {
+            let parent = event.parent_workflow_execution.as_ref().unwrap();
+            if !self.administrative_rebuild
+                || self.namespace.is_global()
+                || !self.settings.time_skipping_enabled
+                || event.parent_workflow_namespace_id != self.execution_info.namespace_id
+                || parent.workflow_id.is_empty()
+                || parent.run_id.is_empty()
+                || parent.run_id == execution.run_id
+                || event.parent_initiated_event_id <= 0
+                || event.first_execution_run_id != execution.run_id
+                || !event.continued_execution_run_id.is_empty()
+                || propagated.is_none_or(|p| p.initial_skip_count != 0)
+                || !event.cron_schedule.is_empty()
+                || !event.completion_callbacks.is_empty()
+            {
+                return Err(Error::NotPorted("unsupported child clock ancestry"));
+            }
+        } else if propagated.is_some()
             && (event.time_skipping_config.is_none() || event.continued_execution_run_id.is_empty())
         {
             return Err(Error::NotPorted("a run with time skipping"));
@@ -160,14 +180,20 @@ impl MutableState {
         self.attach_request_id(request_id, start_event.event_type(), start_event.event_id);
         self.base_size -= super::size_of(&self.execution_info, &self.execution_state);
         self.set_start_fields(event, start_event, execution, parent_clock);
-        if let Some(config) = &event.time_skipping_config {
+        if child_clock
+            && event
+                .time_skipping_config
+                .as_ref()
+                .is_none_or(super::time_skipping::inert_config)
+        {
+            self.restore_child_offset(event.time_skipping_config.as_ref(), propagated.unwrap())?;
+        } else if let Some(config) = &event.time_skipping_config {
             if !event.cron_schedule.is_empty()
                 || event
                     .retry_policy
                     .as_ref()
                     .is_some_and(|p| p.maximum_attempts <= 0)
                 || (propagated.is_none() && !event.continued_execution_run_id.is_empty())
-                || event.parent_workflow_execution.is_some()
                 || !event.completion_callbacks.is_empty()
                 || (propagated.is_none()
                     && from_proto_duration(event.first_workflow_task_backoff.as_ref())
