@@ -30,7 +30,7 @@ type parentGate struct {
 	parent, run    string
 	expected       map[string]pcp.RequestDetail
 	previous, next int
-	exited bool
+	exited         bool
 }
 
 func (g *parentGate) bind(ns, id string, parent client.WorkflowRun, children []workflow.Execution, pid int) {
@@ -65,4 +65,3 @@ func (g *parentGate) exclusive() bool {
 	_, newErr := os.Stat("/proc/" + strconv.Itoa(g.next) + "/exe")
 	return os.IsNotExist(oldErr) && newErr == nil
 }
-

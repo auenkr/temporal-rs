@@ -185,7 +185,7 @@ func TestParentSequential(t *testing.T) {
 	const a = "temporal-system@127.0.0.1:7239"
 	const b = "temporal-system@127.0.0.1:7249"
 	const recovered = "temporal-system@127.0.0.1:7259"
-	finalOwner:=b
+	finalOwner := b
 	var proc *common.WorkflowExecution
 	if routing {
 		start(first, "7239", "6939")
@@ -214,41 +214,44 @@ func TestParentSequential(t *testing.T) {
 			require.NoError(t, e)
 			require.NoError(t, parent.Get(ctx, &children))
 			require.Len(t, children, 3)
-			gate.bind(t,ns, id, parent, children, active.Process.Pid)
+			gate.bind(t, ns, id, parent, children, active.Process.Pid)
 		}()
 		gate.blocked(t, ctx, cli, "predecessor still running")
-		previousPID:=active.Process.Pid
+		previousPID := active.Process.Pid
 		stop()
-		gate.reaped(t,previousPID)
+		gate.reaped(t, previousPID)
 		gate.blocked(t, ctx, cli, "no successor")
 		start(second, "7249", "6949")
-		gate.started(t,active.Process.Pid)
+		gate.started(t, active.Process.Pid)
 		gate.blocked(t, ctx, cli, "readiness unconfirmed")
-		gate.stage(t,probe(b))
-		stale:=gate.decision
-		gate.blocked(t,ctx,cli,"verified but uncommitted")
-		gate.restart(t,ctx,cli)
-		gate.blocked(t,ctx,cli,"replacement draining")
+		gate.stage(t, probe(b))
+		stale := gate.decision
+		gate.blocked(t, ctx, cli, "verified but uncommitted")
+		gate.restart(t, ctx, cli)
+		gate.blocked(t, ctx, cli, "replacement draining")
 		stop()
-		gate.reaped(t,stale.pid)
-		gate.blocked(t,ctx,cli,"replacement vacant")
-		start(second,"7259","6959")
-		finalOwner=recovered
-		gate.started(t,active.Process.Pid)
-		gate.blocked(t,ctx,cli,"replacement unverified")
-		gate.stage(t,probe(recovered))
-		current:=gate.decision
-		require.NotEqual(t,stale.pid,current.pid)
-		require.NotEqual(t,stale.proof,current.proof)
-		for _,bad:=range []routeDecision{stale,{stale.epoch,current.handoff,current.proof,current.pid},{current.epoch,stale.handoff,current.proof,current.pid},{current.epoch,current.handoff,stale.proof,current.pid},{current.epoch,current.handoff,current.proof,stale.pid}}{
-			require.False(t,gate.grant(t,bad))
+		gate.reaped(t, stale.pid)
+		gate.blocked(t, ctx, cli, "replacement vacant")
+		start(second, "7259", "6959")
+		finalOwner = recovered
+		gate.started(t, active.Process.Pid)
+		gate.blocked(t, ctx, cli, "replacement unverified")
+		gate.stage(t, probe(recovered))
+		current := gate.decision
+		require.NotEqual(t, stale.pid, current.pid)
+		require.NotEqual(t, stale.proof, current.proof)
+		for _, bad := range []routeDecision{stale, {stale.epoch, current.handoff, current.proof, current.pid}, {current.epoch, stale.handoff, current.proof, current.pid}, {current.epoch, current.handoff, stale.proof, current.pid}, {current.epoch, current.handoff, current.proof, stale.pid}} {
+			require.False(t, gate.grant(t, bad))
 		}
-		gate.blocked(t,ctx,cli,"five stale grants rejected")
+		gate.blocked(t, ctx, cli, "five stale grants rejected")
 		_, err = verifiedExecutable(active.Process.Pid, second)
 		require.NoError(t, err)
-		d,err:=cli.WorkflowService().DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns});require.NoError(t,err);require.False(t,d.IsGlobalNamespace);require.Equal(t,id,d.NamespaceInfo.Id)
-		require.True(t,gate.grant(t,current))
-		require.False(t,gate.grant(t,current))
+		d, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+		require.NoError(t, err)
+		require.False(t, d.IsGlobalNamespace)
+		require.Equal(t, id, d.NamespaceInfo.Id)
+		require.True(t, gate.grant(t, current))
+		require.False(t, gate.grant(t, current))
 		t.Log("TRACE history released after fresh queue canary")
 		require.Eventually(t, func() bool {
 			d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
