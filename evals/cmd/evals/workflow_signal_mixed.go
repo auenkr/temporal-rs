@@ -97,10 +97,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
-	if running := os.Getenv("EVALS_HANDOFF_RUNNING") != ""; held && (running || os.Getenv("EVALS_HANDOFF_HISTORY") == "true") {
+	if running, due := os.Getenv("EVALS_HANDOFF_RUNNING") != "", os.Getenv("EVALS_HANDOFF_DUE") != ""; held && (running || due || os.Getenv("EVALS_HANDOFF_HISTORY") == "true") {
 		replaced, handoff := 0, plannedHistoryHandoff
 		if running {
 			handoff = plannedRunningHandoff
+		} else if due {
+			handoff = plannedDueHandoff
 		}
 		if err := handoff(ctx, ns, api, c, history, func(next string) error {
 			before := c.PIDs()
