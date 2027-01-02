@@ -102,8 +102,18 @@ func TestDLQServer(t *testing.T) {
 							require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(reply.QueryResults["probe"].GetAnswer(), &progress))
 							reply.QueryResults = nil
 							reply.ReturnNewWorkflowTask = false
-							_, err = svc.RespondWorkflowTaskCompleted(ctx, &reply)
+							// Run emits the activity preference. A workflow-only transport has
+							// no activity slots, just like worker/eager.rs with no reservation.
+							for _, command := range reply.Commands {
+								if schedule := command.GetScheduleActivityTaskCommandAttributes(); schedule != nil {
+									require.Equal(t, primitives.DLQActivityTQ, schedule.TaskQueue.Name)
+									schedule.RequestEagerExecution = false
+								}
+							}
+							accepted, err := svc.RespondWorkflowTaskCompleted(ctx, &reply)
 							require.NoError(t, err)
+							require.Empty(t, accepted.ActivityTasks)
+							require.Nil(t, accepted.WorkflowTask)
 						}
 						last, count := int64(0), int64(0)
 						if mode == "merge" && step >= 3 {
