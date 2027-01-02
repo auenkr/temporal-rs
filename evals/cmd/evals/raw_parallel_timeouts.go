@@ -135,6 +135,13 @@ func checkParallelTimeouts(h *history.History, run *common.WorkflowExecution, ki
 		}
 		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
 			starts[e.EventId] = a
+			if kind == "timer-free-failed" && schedules[a.ScheduledEventId] == "trigger" {
+				prior := a.LastFailure.GetTimeoutFailureInfo()
+				if a.Attempt != 2 || prior.GetTimeoutType() != api.TIMEOUT_TYPE_HEARTBEAT || prior.GetLastHeartbeatDetails() != nil {
+					return fmt.Errorf("invalid successful trigger retry: %v", a)
+				}
+				fmt.Println("LOW timer-free trigger succeeded on attempt two after heartbeat expiry")
+			}
 			if bufferedTimeouts(kind) && schedules[a.ScheduledEventId] != "trigger" && (flush == 0 || len(seen) != 0) {
 				return fmt.Errorf("expected all timeout starts after the task and before results")
 			}

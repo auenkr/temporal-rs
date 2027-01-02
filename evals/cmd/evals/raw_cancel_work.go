@@ -76,7 +76,10 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		if !drainedTimeouts(kind) {
 			ids = append(ids, "queued")
 		}
-		if bufferedTimeouts(kind) {
+		if kind == "timer-free-failed" {
+			// Retry the trigger before starting the other heartbeat clocks.
+			ids = append([]string{"trigger"}, ids...)
+		} else if bufferedTimeouts(kind) {
 			ids = append(ids, "trigger")
 		}
 	}
@@ -102,6 +105,9 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 	var schedules []*command.Command
 	for _, id := range ids {
 		cmd := activity(id)
+		if kind == "timer-free-failed" && id == "trigger" {
+			cmd.GetScheduleActivityTaskCommandAttributes().HeartbeatTimeout = durationpb.New(time.Second)
+		}
 		if parallelTimeout && id != "queued" && id != "trigger" {
 			a := cmd.GetScheduleActivityTaskCommandAttributes()
 			a.RetryPolicy.MaximumAttempts = 2
@@ -155,6 +161,15 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			return nil, fmt.Errorf("cancel activity poll %s: %v", id, err)
 		}
 		tokens[id] = poll.TaskToken
+		if kind == "timer-free-failed" && id == "trigger" {
+			retryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			next, err := client.PollActivityTaskQueue(retryCtx, &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: queue})
+			cancel()
+			if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) || next.GetActivityId() != id || next.GetAttempt() != 2 || next.GetHeartbeatDetails() != nil {
+				return nil, fmt.Errorf("invalid trigger retry: %v", err)
+			}
+			tokens[id] = next.TaskToken
+		}
 		if terminalTimeout {
 			if err := awaitTerminalTimeout(ctx, client, req, run, queue, kind); err != nil {
 				return nil, err
