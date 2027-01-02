@@ -25,9 +25,10 @@ promoted and not yet tested as a combination. Main is
 | f8a846138 | Child retry clocks, `f0fb49a46..d9193c88f` |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
-The preflight is run 53284426072 on `wip/preflight-batch20-dlq`, pinned to
-59671c28e. Its comparison with `rpc.tsv` is expected to fail until the handler
-locations are refreshed from that run's inventory.
+The preflight is run 53284578070 on `wip/preflight-f8a846138`, pinned to
+f8a846138. Two earlier preflights, 53284154460 and 53284426072, were cancelled
+when the branch moved on. In the second one the inventory audit had already
+passed at 59671c28e: `rpc.tsv` and the Worker tables need no refresh there.
 
 If batch 19 changes before promotion, build this branch again on the new
 candidate.
