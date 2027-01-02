@@ -369,10 +369,11 @@ Two traps for eval authors:
   holds only while Rust owns the start.
 * **Visible difference.** After exhausted retries Rust counts an action that
   Go loses. This is deliberate, but it is not parity with pinned Go.
-* **No way out of a refusal.** The start stays pending and the queue keeps
-  retrying. An operator decision or a shared tombstone is still needed.
+* **No automatic way out of a refusal.** The start stays pending and the queue
+  keeps retrying. The opt-in record below lets an operator supply evidence.
 * **Retention.** The proof needs the target's history. Once retention removes
-  it, a completed target looks the same as a missing one.
+  it, a completed target looks the same as a missing one, and only an export
+  made earlier can resolve it.
 * **Bounded proof.** A chain over 16 runs, about 1,024 events, 65 pages or
   8 MiB of history is refused even when it is complete.
 * **Refused or untested.** By design, reset chains, terminated targets and
@@ -380,10 +381,122 @@ Two traps for eval authors:
   does not exercise them. It also does not exercise a target that is still
   open when Rust reconciles, a canceled target, or a Continue-As-New chain.
 
+### Planned return to Go after an ambiguous start
+
+`EVALS_SCHEDULER_RECONCILE=1` turns on a durable record and a readiness check
+in an `eval-scheduler-chain` Rust History build. It applies to schedules with
+the prefix `chain-reverse-retry-closed-`. Only `scheduler_handoff_ready` sets
+it; without it, the comparison above behaves as before.
+
+**Record.** `eval_scheduler_reconciliation` has one row per namespace,
+schedule, schedule run and request ID. It stores the source shard, range and
+record version, the generation, a digest of the bound request, the target ID,
+the reason, and the state `unresolved` or `resolved`. Each write locks the
+source first. A changed generation reopens the row and clears its evidence. A
+resolved row never moves to another run.
+
+**Resolution.** Someone names a run in the row; Rust decides. If that run is
+still readable, its live history must prove the start, even when another run
+now holds the workflow ID. If it is gone, an exported `History` of one closed
+run must match the start and callback, and the scheduler must already hold a
+result with the same status and close time. The proof is repeated on every
+delivery, so a crash between resolving and recording is safe. Nothing on this
+path sends a start.
+
+**Readiness.** `DescribeSchedule` with the metadata header
+`eval-scheduler-handoff` returns the run, range and record version, or
+`FAILED_PRECONDITION` with the number of unrecorded, unresolved and
+mismatched starts. A reply covers the starts of one schedule plus every
+unresolved record, so ask for every schedule. Then stop History and read the
+three values again. Start Go only if none of them changed.
+
+Results with Go creating the starts and losing every response:
+
+| Case | Unchecked Go | Rust refuses | Wrong evidence | Resolved from | Go after Rust |
+|---|---|---|---|---|---|
+| Success | original run recorded | no | not needed | live history | unchanged |
+| Retention expired | second run created | `missing` | `disagrees` | export | unchanged |
+| Target deleted | second run created | `missing` | `unmatched` | export | unchanged |
+| Workflow ID reused | start dropped | `unmatched` | `running` | named run's history | unchanged |
+| Exhausted retries | start dropped | no | not needed | live history | unchanged |
+
+Four Rust processes ran in sequence: refuse, reject wrong evidence, resolve
+but lose the acknowledgment, and record. The harness refused the handoff
+while anything was unresolved. Go then kept all five original runs at one
+action each and ignored duplicate callbacks.
+
+**What stock Go cannot enforce**
+
+* It ignores the header and returns a normal response. A missing reply header
+  has to be treated as "not ready".
+* It neither reads nor writes the record. Nothing in Go stops a takeover
+  after a crash, or by an operator who skips the check. Go then sends the
+  start again, creating a second run or dropping the start as shown above.
+
+**Limits**
+
+* Exports are not signed. They are bound only by request, callback, run ID,
+  status and exact close time, so whoever can write the row is trusted.
+* Exports of open, terminated, chained or oversized runs are refused. There
+  is no way to abandon a start without evidence, so such a handoff stays
+  blocked.
+* Evidence is submitted with SQL into a table in a disposable database. There
+  is no public API, access control or cleanup.
+* Owners ran one at a time on one host. The check is for planned handoffs; it
+  is not a fence against concurrent owners.
+* After exhausted retries Rust still records an action that Go loses.
+
+**Overdue starts at a handover.** Go sends an overdue start while its History
+is still starting. Frontend's connection to the previous History is broken
+then, and its first redial comes after about a second. Go tries the call only
+twice, about 200 ms apart, so the start can fail with `Unavailable`.
+
+Go stores a backoff for that failure, but arms no timer if the start already
+has a result: `nextBackoffDeadline` in `invoker.go` skips completed starts.
+Nothing then repeats the start at its backoff time. It stays pending until
+something else processes the schedule's buffer. Run 53238775438 showed the
+failed call, and run 53243814885 showed no attempt in the 60 seconds after the
+new backoff time. This is stock Go code; Rust returns the task to its queue
+instead of recording an attempt when it refuses a start.
+
+`scheduler_closed_target` therefore stops History, restarts Frontend, and only
+then starts Go History. Waiting longer does not help. Earlier passes of this
+scenario depended on Frontend reconnecting in time.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53223856020](https://github.com/auenkr/temporal-rs/actions/runs/53223856020) | `232459e56` | Failed: the Go control settled jittered retries in the wrong order |
+| [Evals 53227841656](https://github.com/auenkr/temporal-rs/actions/runs/53227841656) | `7b7bdfdf4` | Failed: the eval expected a recorded schedule to stay blocked |
+| [Evals 53232533131](https://github.com/auenkr/temporal-rs/actions/runs/53232533131) | `0cbe004d7` | Failed: the eval expected an execution for a deleted target |
+| [Evals 53238766039](https://github.com/auenkr/temporal-rs/actions/runs/53238766039) | `52824e03c` | `scheduler_handoff_ready` passed |
+| [Evals 53238775438](https://github.com/auenkr/temporal-rs/actions/runs/53238775438) | `52824e03c` | `scheduler_closed_target` failed: overdue start, see above |
+| [Evals 53243814885](https://github.com/auenkr/temporal-rs/actions/runs/53243814885) | `8de5d951f` | `scheduler_closed_target` failed: a longer wait did not help |
+| [Evals 53247649325](https://github.com/auenkr/temporal-rs/actions/runs/53247649325) | `114250e54` | `scheduler_handoff_ready` passed |
+| [Evals 53247635961](https://github.com/auenkr/temporal-rs/actions/runs/53247635961) | `114250e54` | `scheduler_closed_target` passed, differences unchanged |
+| [Checks 53247637115](https://github.com/auenkr/temporal-rs/actions/runs/53247637115) | `114250e54` | Format, go vet, default and fixture Clippy and server checks, 45 fixture tests and 534 History tests passed (10 ignored) |
+| [Evals 53247662462](https://github.com/auenkr/temporal-rs/actions/runs/53247662462) | `114250e54` | `scheduler_claim_go_target`: one job passed; the other passed its comparison but failed the fence count |
+| [Evals 53251579899](https://github.com/auenkr/temporal-rs/actions/runs/53251579899) | `257e18256` | `scheduler_claim_go_target`: one job passed; the other passed its comparison and the fence count but failed the source count |
+| [Evals 53255071819](https://github.com/auenkr/temporal-rs/actions/runs/53255071819) | `662c93474` | `scheduler_claim_go_target` passed, both jobs |
+
+The fence count required exactly one `scheduler recovery fenced` line. Rust
+fences again when it refuses to publish because the source changed meanwhile,
+which is safe. The script now allows one repeat per logged refusal.
+
+The source count had a related mistake. It searched for `scheduler source `
+anywhere in a line, so it also counted the logged error `scheduler source
+changed before publication`. It now matches only the `bound` and `revoked`
+marker lines. Replayed on the logs of four job runs, the corrected checks accept
+all four, the old pattern fails the two with a refused publication, and a log
+with one marker removed is still rejected.
+
+These two checks in `evals/scripts/production-matrix.sh` are the only code
+changes after `114250e54`, so the other results at that commit still apply.
+
 ### What still blocks registration
 
-* **Missing targets.** A missing target is refused, not created, and nothing
-  resolves the refused start. Creation is still not atomic with the decision.
+* **Missing targets.** A missing target is refused, not created. Only the
+  opt-in fixture record can resolve it, and only with evidence that the run
+  existed. Creation is still not atomic with the decision.
   Closed targets are resolved only on the grantless fixture path above; the
   grant path still adopts running first runs only.
 * **Shared protocol.** Go only creates targets and reads decisions. It issues
