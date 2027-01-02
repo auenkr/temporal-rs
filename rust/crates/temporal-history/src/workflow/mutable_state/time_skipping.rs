@@ -30,7 +30,10 @@ impl MutableState {
     pub(super) fn child_clock(
         &self,
         namespace_id: &str,
-    ) -> Result<(Option<TimeSkippingConfig>, Option<TimeSkippingStatePropagation>)> {
+    ) -> Result<(
+        Option<TimeSkippingConfig>,
+        Option<TimeSkippingStatePropagation>,
+    )> {
         let Some(ts) = &self.execution_info.time_skipping_info else {
             return Ok((None, None));
         };
