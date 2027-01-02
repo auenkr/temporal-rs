@@ -1,9 +1,34 @@
 # Batch 20 integration queue
 
-Status on 2027-01-02: queued, not integrated. Nothing here has been compiled or
-tested as a combination. Batch 19 is frozen separately at
-`58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386`. Main is
+Status on 2027-01-02: the ten sources below are assembled on
+`wip/combined-58960e410`, which starts at the frozen batch 19 candidate
+`58960e410cbeb1bcd4de0f4abb5f7cc8ba81d386`. The branch is not sealed, not
+promoted and not yet tested as a combination. Main is
 `5e5ea49fb3b8c963f22f9fffcfe6baee5c077484`.
+
+## Integration branch
+
+| Commit | Content |
+|---|---|
+| 476ea7dc9 | Replication |
+| 152864062 | Nexus |
+| 9572ad77f | Archival |
+| c831d225e | History rebuild and live child clocks |
+| 44522a689 | Signals with completion callbacks |
+| 2d32cd52d | Worker |
+| 5196ec910 | Worker DLQ |
+| 35c7196f5 | Standby restart wait |
+| 1b0828900 | Scheduler starts without a target |
+| e58b1dbcf | Elasticsearch protection, with the push filter conflict resolved as below |
+| 08f4e3147 | The four new Worker workflows run on manual triggers only |
+
+Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
+The preflight is run 53284154460 on `wip/preflight-batch20`, pinned to
+08f4e3147. Its comparison with `rpc.tsv` is expected to fail until the handler
+locations are refreshed from that run's inventory.
+
+If batch 19 changes before promotion, build this branch again on the new
+candidate.
 
 ## Sources
 
