@@ -3,7 +3,7 @@ name: Cassandra combined processes
 on:
   workflow_dispatch:
   push:
-    branches: [t3/cassandra-restart-prepared]
+    branches: [t3/cassandra-namespace-deletion]
 
 permissions:
   contents: read

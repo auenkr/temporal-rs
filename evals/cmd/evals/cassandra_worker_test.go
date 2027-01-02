@@ -32,29 +32,36 @@ func startupTick(workflow.Context) error { return nil }
 func (r *cassandraCombined) workerRefusals() {
 	r.t.Helper()
 	const other = "not verified in the Rust server: Cassandra with parts of the Worker"
-	env := r.c.env
-	defer func() { r.c.env = env }()
 	for _, test := range []struct{ name, binary, variable, reason string }{
 		{"ordinary", os.Getenv("RUST_SERVER"), "", "not implemented in the Rust server: worker"},
 		{"global", os.Getenv("RUST_WORKER"), "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=other", other},
 		{"replication", os.Getenv("RUST_WORKER"), "TEMPORAL_WORKER_NAMESPACE_REPLICATION=true", other},
 	} {
-		r.c.env = slices.Clone(env)
+		var variables []string
 		if test.variable != "" {
-			r.c.env = append(r.c.env, test.variable)
+			variables = append(variables, test.variable)
 		}
-		attempt, cancel := context.WithTimeout(r.ctx, time.Minute)
-		label := "refused-" + test.name
-		server, err := r.c.launch(attempt, test.binary, label, "worker")
-		require.NoError(r.t, err)
-		err = server.Wait()
-		require.NoError(r.t, attempt.Err(), "%s kept running", test.name)
-		cancel()
-		require.Error(r.t, err, test.name)
-		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", r.c.name+"-"+label+".log"))
-		require.NoError(r.t, err)
-		require.Contains(r.t, string(log), test.reason, test.name)
+		r.refused(test.name, test.binary, test.reason, variables...)
 	}
+}
+
+// refused starts a Worker with more variables, which must exit for a reason.
+func (r *cassandraCombined) refused(name, binary, reason string, variables ...string) {
+	r.t.Helper()
+	env := r.c.env
+	defer func() { r.c.env = env }()
+	r.c.env = append(slices.Clone(env), variables...)
+	attempt, cancel := context.WithTimeout(r.ctx, time.Minute)
+	defer cancel()
+	label := "refused-" + name
+	server, err := r.c.launch(attempt, binary, label, "worker")
+	require.NoError(r.t, err)
+	err = server.Wait()
+	require.NoError(r.t, attempt.Err(), "%s kept running", name)
+	require.Error(r.t, err, name)
+	log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", r.c.name+"-"+label+".log"))
+	require.NoError(r.t, err)
+	require.Contains(r.t, string(log), reason, name)
 }
 
 // startedBy returns who started the tasks of the latest run of a workflow.

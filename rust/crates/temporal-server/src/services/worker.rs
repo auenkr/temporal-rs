@@ -92,19 +92,23 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
         || env(REPLICATION).is_some_and(|value| value == "true")
 }
 
-/// Whether these variables turn on the batcher and the scheduler, and nothing else. An unknown variable
-/// of the worker counts as another part.
-pub fn is_batch_only(variables: impl IntoIterator<Item = String>) -> bool {
-    let mut batch = false;
-    for name in variables {
-        match name.as_str() {
-            BATCH_NAMESPACE => batch = true,
-            "TEMPORAL_WORKER_BATCH_PAGE_SIZE" => {}
-            name if name.starts_with("TEMPORAL_WORKER_") => return false,
-            _ => {}
+/// Whether these variables turn on the batcher and the scheduler of a namespace, or the deletion of a
+/// disposable one in the evals, and nothing else. An unknown variable of the worker counts as another
+/// part.
+pub fn is_scoped(variables: impl IntoIterator<Item = String>) -> bool {
+    let mut parts: Vec<String> = variables
+        .into_iter()
+        .filter(|name| name.starts_with("TEMPORAL_WORKER_"))
+        .collect();
+    parts.sort();
+    match parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [BATCH_NAMESPACE] | [BATCH_NAMESPACE, "TEMPORAL_WORKER_BATCH_PAGE_SIZE"] => {
+            cfg!(feature = "worker-batch")
         }
+        #[cfg(feature = "eval-live-reclaim")]
+        [live_reclaim::SCOPE] => true,
+        _ => false,
     }
-    cfg!(feature = "worker-batch") && batch
 }
 
 /// The parts of the worker that the environment turns on.
@@ -801,11 +805,11 @@ fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{BATCH_NAMESPACE, GLOBAL_NAMESPACE, REPLICATION, is_batch_only};
+    use super::{BATCH_NAMESPACE, GLOBAL_NAMESPACE, REPLICATION, is_scoped};
 
     #[test]
-    fn batch_only_excludes_all_other_parts() {
-        let selected = |names: &[&str]| is_batch_only(names.iter().map(|name| name.to_string()));
+    fn a_scope_excludes_all_other_parts() {
+        let selected = |names: &[&str]| is_scoped(names.iter().map(|name| name.to_string()));
         let built = cfg!(feature = "worker-batch");
         assert!(!selected(&["PATH"]));
         assert_eq!(selected(&["PATH", BATCH_NAMESPACE]), built);
@@ -822,6 +826,10 @@ mod selection_tests {
             assert!(!selected(&[BATCH_NAMESPACE, other]), "{other}");
             assert!(!selected(&[other, BATCH_NAMESPACE]), "{other}");
         }
+        let deletion = "TEMPORAL_WORKER_RECLAIM_EVAL";
+        assert_eq!(selected(&[deletion]), cfg!(feature = "eval-live-reclaim"));
+        assert!(!selected(&[deletion, BATCH_NAMESPACE]));
+        assert!(!selected(&[deletion, page_size]));
     }
 }
 

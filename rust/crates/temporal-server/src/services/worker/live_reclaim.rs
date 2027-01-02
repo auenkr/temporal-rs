@@ -3,9 +3,14 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use temporal_common::headers::{CallerInfo, SERVER_VERSION, caller_type, client_name};
+use temporal_config::DataStore;
 use temporal_namespace::Namespace;
 use temporal_persistence::{
-    manager::{MetadataManager, metadata::SYSTEM_NAMESPACE_ID},
+    PersistenceError,
+    manager::{
+        MetadataManager,
+        metadata::{MISSING_INDEXED_NAMESPACE, SYSTEM_NAMESPACE_ID},
+    },
     types::GetNamespaceRequest,
 };
 use temporal_persistence_visibility_manager::{
@@ -114,6 +119,27 @@ impl Target {
             return Err(denied());
         }
         Ok(())
+    }
+
+    /// Whether an earlier attempt removed the namespace and only its reply was lost. Cassandra removes
+    /// the row before its index, so the index may still have to go.
+    async fn is_removed(&self) -> Result<bool, Error> {
+        let request = GetNamespaceRequest {
+            id: self.id.clone(),
+            ..Default::default()
+        };
+        match self.metadata.get_namespace(&request).await {
+            Ok(_) => Ok(false),
+            Err(PersistenceError::NamespaceNotFound(_)) => Ok(true),
+            Err(PersistenceError::Unavailable(message)) if message == MISSING_INDEXED_NAMESPACE => {
+                self.metadata
+                    .delete_namespace(&self.id)
+                    .await
+                    .map_err(transient)?;
+                Ok(true)
+            }
+            Err(e) => Err(transient(e)),
+        }
     }
 
     async fn count(&self) -> Result<i64, Error> {
@@ -294,6 +320,9 @@ impl Target {
                 }
             }
             COUNT | ENSURE | REMOVE if a[0] == self.id && a[1] == self.tombstone => {
+                if kind == REMOVE && self.is_removed().await? {
+                    return Ok(None);
+                }
                 self.check(&self.tombstone, NamespaceState::Deleted).await?;
                 let count = self.count().await?;
                 if kind == COUNT {
@@ -318,6 +347,32 @@ impl Target {
     }
 }
 
+/// Whether this is the local PostgreSQL or Cassandra of the evals, with the given database or keyspace.
+/// The startup refuses Cassandra for visibility.
+fn is_disposable(store: &DataStore, database: &str) -> bool {
+    if store.elasticsearch.is_some() || store.custom_data_store_config.is_some() {
+        return false;
+    }
+    match (&store.sql, &store.cassandra) {
+        (Some(sql), None) => {
+            scanner_target::isolated_endpoint(sql)
+                && sql.plugin_name == "postgres12"
+                && sql.connect_addr == "127.0.0.1:5432"
+                && sql.database_name == database
+                && sql.password_command.is_none()
+                && !sql.tls.as_ref().is_some_and(|tls| tls.enabled)
+        }
+        (None, Some(cassandra)) => {
+            cassandra.hosts == "127.0.0.1"
+                && cassandra.port == 9042
+                && cassandra.keyspace == database
+                && cassandra.user.is_empty()
+                && !cassandra.tls.as_ref().is_some_and(|tls| tls.enabled)
+        }
+        _ => false,
+    }
+}
+
 pub(super) async fn build(shared: &Shared, scope: &str) -> Result<Box<dyn Service>, String> {
     let (name, id) = scope.split_once('/').ok_or("expected namespace/id")?;
     let canonical =
@@ -339,17 +394,7 @@ pub(super) async fn build(shared: &Shared, scope: &str) -> Result<Box<dyn Servic
         (&p.visibility_store, "temporal_worker_eval_visibility"),
     ] {
         let store = p.data_stores.get(key).ok_or("missing store")?;
-        let sql = store.sql.as_ref().ok_or("missing PostgreSQL")?;
-        if !scanner_target::isolated_endpoint(sql)
-            || sql.plugin_name != "postgres12"
-            || sql.connect_addr != "127.0.0.1:5432"
-            || sql.database_name != db
-            || sql.password_command.is_some()
-            || sql.tls.as_ref().is_some_and(|tls| tls.enabled)
-            || store.elasticsearch.is_some()
-            || store.cassandra.is_some()
-            || store.custom_data_store_config.is_some()
-        {
+        if !is_disposable(store, db) {
             return Err("expected disposable worker databases".into());
         }
     }
@@ -468,4 +513,56 @@ pub(super) async fn build(shared: &Shared, scope: &str) -> Result<Box<dyn Servic
         }),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_config::{Cassandra, Sql, Tls};
+
+    #[test]
+    fn only_local_stores_of_the_evals_are_disposable() {
+        const NAME: &str = "temporal_worker_eval";
+        let sql = Sql {
+            plugin_name: "postgres12".into(),
+            database_name: NAME.into(),
+            connect_protocol: "tcp".into(),
+            connect_addr: "127.0.0.1:5432".into(),
+            ..Default::default()
+        };
+        let cassandra = Cassandra {
+            hosts: "127.0.0.1".into(),
+            port: 9042,
+            keyspace: NAME.into(),
+            ..Default::default()
+        };
+        let store = |sql: Option<&Sql>, cassandra: Option<&Cassandra>| DataStore {
+            sql: sql.cloned(),
+            cassandra: cassandra.cloned(),
+            ..Default::default()
+        };
+        assert!(is_disposable(&store(Some(&sql), None), NAME));
+        assert!(is_disposable(&store(None, Some(&cassandra)), NAME));
+        assert!(!is_disposable(&store(Some(&sql), Some(&cassandra)), NAME));
+        assert!(!is_disposable(&store(None, None), NAME));
+        assert!(!is_disposable(&store(Some(&sql), None), "temporal"));
+
+        let changes: [fn(&mut Cassandra); 5] = [
+            |c| c.hosts = "127.0.0.1,10.0.0.1".into(),
+            |c| c.port = 9142,
+            |c| c.keyspace = "temporal".into(),
+            |c| c.user = "temporal".into(),
+            |c| {
+                c.tls = Some(Tls {
+                    enabled: true,
+                    ..Default::default()
+                })
+            },
+        ];
+        for change in changes {
+            let mut other = cassandra.clone();
+            change(&mut other);
+            assert!(!is_disposable(&store(None, Some(&other)), NAME));
+        }
+    }
 }
