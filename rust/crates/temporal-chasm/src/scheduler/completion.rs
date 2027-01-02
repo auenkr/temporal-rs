@@ -133,25 +133,28 @@ pub fn handle_completion(
         .as_mut()
         .ok_or_else(|| ServiceError::internal("missing schedule state"))?;
     if !state.paused && !manual_success && !serial {
-        if !tracked
-            || !matches!(status, Status::Failed | Status::TimedOut)
-            || !schedule
+        let pauses = tracked
+            && matches!(status, Status::Failed | Status::TimedOut)
+            && schedule
                 .policies
                 .as_ref()
-                .is_some_and(|p| p.pause_on_failure)
-        {
+                .is_some_and(|p| p.pause_on_failure);
+        // Nothing follows from a completion after the deletion, so it is always recorded.
+        if !pauses && !closed {
             return Err(ServiceError::failed_precondition(
                 "active scheduler execution unsupported",
             ));
         }
-        state.paused = true;
-        let reason = if status == Status::Failed {
-            "failed"
-        } else {
-            "timedout"
-        };
-        state.notes = format!("paused, workflow {reason}: {workflow_id}");
-        s.conflict_token = s.conflict_token.wrapping_add(1);
+        if pauses {
+            state.paused = true;
+            let reason = if status == Status::Failed {
+                "failed"
+            } else {
+                "timedout"
+            };
+            state.notes = format!("paused, workflow {reason}: {workflow_id}");
+            s.conflict_token = s.conflict_token.wrapping_add(1);
+        }
     }
     if let Some(action) = recent {
         let info = s

@@ -154,7 +154,9 @@ pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<()
     }
     let invoker = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
     let i = ctx.data(invoker)?;
-    if !i.buffered_starts.is_empty()
+    // Go closes at any time. The starts stay as they are, no task runs them anymore, and only the
+    // completion of a started one is still recorded. Grants need an owner that is not closed.
+    if (cfg!(feature = "eval-scheduler-chain") && !i.buffered_starts.is_empty())
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
     {
@@ -935,5 +937,87 @@ pub(super) mod tests {
         }
         assert_eq!(rows, 2025);
         assert!(expired > 0);
+    }
+
+    /// A schedule that skips overlaps keeps its last starts, also completed ones.
+    #[cfg(not(feature = "eval-scheduler-chain"))]
+    #[test]
+    fn closes_with_starts_and_records_a_late_completion() {
+        use temporal_proto::temporal::server::api::{
+            persistence::v1::{ChasmNexusCompletion, chasm_nexus_completion::Outcome},
+            schedule::v1::CompletedResult,
+        };
+        let mut registry = Registry::default();
+        registry.register(library()).unwrap();
+        let registry = Arc::new(registry);
+        for stage in ["waiting", "started", "completed"] {
+            let mut backend = Backend::new(false);
+            let fire = chrono::DateTime::from_timestamp(1_700_000_001, 0).unwrap();
+            assert_eq!(fire.timestamp() % 7, 0);
+            backend.now = fire;
+            let created = to_proto_timestamp(fire - chrono::Duration::seconds(7));
+            let state = every_seven_seconds(SchedulePolicies::default(), Some(created));
+            let mut tree = Tree::create::<Scheduler>(registry.clone(), &backend, state).unwrap();
+            let reference = ComponentRef::default();
+            tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                let inv = ctx.set_component(root, INVOKER, InvokerState::default())?;
+                let g = ctx.set_component(
+                    root,
+                    ComponentField::<Generator>::new("Generator"),
+                    GeneratorState::default(),
+                )?;
+                ctx.set_data(root, completion::LAST, Default::default())?;
+                generate(ctx, root, g, inv)?;
+                let [start] = ctx.data_mut(inv)?.buffered_starts.as_mut_slice() else {
+                    panic!("one start expected");
+                };
+                if stage != "waiting" {
+                    start.attempt = 1;
+                    start.run_id = "run".into();
+                    start.start_time = Some(to_proto_timestamp(fire));
+                    start.has_callback = true;
+                }
+                if stage == "completed" {
+                    start.completed = Some(CompletedResult::default());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let mut nodes = tree.close(&mut backend, None).unwrap().updated;
+            backend.commit();
+
+            let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+            let id = tree
+                .update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                    close(ctx, root)?;
+                    assert!(close(ctx, root).is_err());
+                    let inv = ctx.component(root, INVOKER)?.unwrap();
+                    Ok(ctx.data(inv)?.buffered_starts[0].request_id.clone())
+                })
+                .unwrap();
+            nodes.extend(tree.close(&mut backend, None).unwrap().updated);
+            backend.commit();
+
+            let mut tree = Tree::load(registry.clone(), &backend, nodes).unwrap();
+            let completion = ChasmNexusCompletion {
+                request_id: id,
+                outcome: Some(Outcome::Success(Default::default())),
+                ..Default::default()
+            };
+            let (recorded, completed) = tree
+                .update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                    assert!(ctx.data(root)?.closed);
+                    assert!(requests(&ctx.as_context(), root).is_err());
+                    let recorded = handle_completion(ctx, root, completion);
+                    let inv = ctx.component(root, INVOKER)?.unwrap();
+                    Ok((recorded, ctx.data(inv)?.buffered_starts[0].completed.is_some()))
+                })
+                .unwrap();
+            match stage {
+                "waiting" => assert!(recorded.is_err() && !completed),
+                "started" => assert!(recorded.unwrap() && completed),
+                _ => assert!(!recorded.unwrap() && completed),
+            }
+        }
     }
 }

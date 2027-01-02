@@ -53,3 +53,19 @@ Frontend turns into its own error. Migration still gets Unavailable.
 - An update while a start is buffered.
 - If a creation repeats with the request ID of its own placeholder, Go closes the
   placeholder and tries again. Rust does not.
+
+## Deletion with starts on record
+
+A schedule whose overlap policy tracks completions (the default, Skip, among them) keeps its
+last ten starts in the invoker, also completed ones. Rust refused to close such a schedule.
+**Frontend hid the refusal:** `DeleteSchedule` deletes in both stacks and succeeds if either
+does, and the V1 sentinel was deleted. The SDK reported success while the schedule went on.
+
+- `active::close` now accepts starts in any state, as `Scheduler.Delete` does. They stay in the
+  tree. Tasks of a closed schedule are dropped, so a start that waits is never sent, and the
+  result of one that was being sent is not recorded.
+- A callback for a started action that arrives after the deletion is recorded, as in Go, and
+  nothing follows from it. Before, this only worked if the schedule was paused.
+- With `eval-scheduler-chain` a start on record still prevents closing, since the grants rely
+  on a live owner.
+- After deleting, always check with Describe. The answer of `DeleteSchedule` proves nothing.
