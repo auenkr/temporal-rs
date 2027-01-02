@@ -354,8 +354,7 @@ mod tests {
             assert_eq!(result.is_err(), i < failures.len(), "{id}");
         }
         processor.stop().await.unwrap();
-        let calls = outage.calls.lock().await.clone();
-        calls
+        outage.calls.lock().await.clone()
     }
 
     #[tokio::test]

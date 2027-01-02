@@ -801,7 +801,7 @@ fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{BATCH_NAMESPACE, GLOBAL_NAMESPACE, REPLICATION, is_batch_only};
+    use super::{BATCH_NAMESPACE, is_batch_only};
 
     #[test]
     fn batch_only_excludes_all_other_parts() {
@@ -813,8 +813,8 @@ mod selection_tests {
         assert!(!selected(&[page_size]));
         assert_eq!(selected(&[page_size, BATCH_NAMESPACE]), built);
         for other in [
-            GLOBAL_NAMESPACE,
-            REPLICATION,
+            "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE",
+            "TEMPORAL_WORKER_NAMESPACE_REPLICATION",
             "TEMPORAL_WORKER_BATCH_JOURNAL_URL",
             "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL",
             "TEMPORAL_WORKER_RESTORE_EVAL_TARGET",
