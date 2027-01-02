@@ -31,6 +31,13 @@ import (
 
 type progressRoute struct{ Queue, Name string }
 
+func restartWaitStandby(ctx context.Context, b *restoreCluster) error {
+	if err := awaitStandbySeedExpiry(ctx, b); err != nil {
+		return err
+	}
+	return b.startWithPeers(ctx, 1000, "wait-progress")
+}
+
 func progressDriver(ctx workflow.Context, route progressRoute, ns string, minimum int64, attempts int32) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: route.Queue, WaitForCancellation: true, HeartbeatTimeout: 8 * time.Second, StartToCloseTimeout: 3 * time.Minute, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts}})
 	if route.Name == "WaitCatchup" || route.Name == "ShardedWaitCatchup" {
@@ -304,7 +311,7 @@ func TestMigrationWaitProgress(t *testing.T) {
 			}
 		}
 		require.Equal(t, 1, timed)
-		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, restartWaitStandby(ctx, b))
 		want, e := fullLocalHistory(local, a.workflow, ns, run)
 		require.NoError(t, e)
 		require.Len(t, want.Events, 2)
@@ -489,7 +496,7 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 	if queued != nil && queued.cancelPrimary {
 		finish()
 		require.NoError(t, awaitRestore(ctx, "cancellation cleared markers before reconnect", func(call context.Context) error { return check(call, "cleared") }))
-		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, restartWaitStandby(ctx, b))
 		require.NoError(t, awaitRestore(ctx, "post-cancellation cursor covered held task", func(call context.Context) error {
 			_, next, e := pollCheckpoint(call)
 			if e != nil || next <= markers[1] {
@@ -498,7 +505,7 @@ func verifyWaitMarkers(t *testing.T, ctx context.Context, a, b *restoreCluster, 
 			return nil
 		}))
 	} else {
-		require.NoError(t, b.startWithPeers(ctx, 1000, "wait-progress"))
+		require.NoError(t, restartWaitStandby(ctx, b))
 		require.NoError(t, awaitRestore(ctx, "all marker ACKs durable", func(call context.Context) error { return check(call, "covered") }))
 		finish()
 	}

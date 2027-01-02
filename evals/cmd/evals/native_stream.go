@@ -23,6 +23,31 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+// Pinned Go starts Frontend alone and looks back 20s for ringpop seeds
+// across all roles. Its own address is reused, but History and Matching
+// cannot answer until Frontend reports ready.
+func awaitStandbySeedExpiry(ctx context.Context, standby *restoreCluster) error {
+	db := &workerCluster{restoreCluster: standby}
+	started := time.Now()
+	err := awaitRestoreFor(ctx, 30*time.Second, "standby bootstrap peers expired", func(call context.Context) error {
+		remaining, err := db.sql(call, `SELECT count(*) FROM cluster_membership
+WHERE last_heartbeat > (clock_timestamp() AT TIME ZONE 'UTC') - interval '20 seconds'
+  AND NOT (rpc_address = '127.0.0.1' AND rpc_port = 7933)`)
+		if err != nil {
+			return err
+		}
+		if remaining != "0" {
+			return fmt.Errorf("%s standby peers still eligible for bootstrap", remaining)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("standby restart waited %s for ringpop seeds\n", time.Since(started))
+	return nil
+}
+
 func nativeStream(ctx context.Context, active, standby *restoreCluster, name string) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_PLUGIN") != "postgres12" || standby.relayAddress != "" || active.address != "127.0.0.1:7233" {
 		return fmt.Errorf("native stream requires isolated unproxied Actions clusters")
@@ -272,6 +297,11 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return fmt.Errorf("epoch %d->%d checkpoint %d->%d: %v", epoch, current, next, cursor, err)
 	}
 	fmt.Printf("direct History replay peer=%s task=%d epoch=%d->%d unchanged_next=%d\n", address, first.SourceTaskId, epoch, current, next)
+	if defaults {
+		if err := awaitStandbySeedExpiry(ctx, standby); err != nil {
+			return err
+		}
+	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
@@ -354,6 +384,11 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		successor = "receiver"
 	} else if goTakeover {
 		successor = "go"
+	}
+	if defaults {
+		if err := awaitStandbySeedExpiry(ctx, standby); err != nil {
+			return err
+		}
 	}
 	if err := standby.startWithPeers(ctx, 1000, successor); err != nil {
 		return err
