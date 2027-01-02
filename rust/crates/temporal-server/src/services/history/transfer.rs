@@ -213,6 +213,22 @@ impl Transfer {
                             batch.push(child);
                         }
                         if !batch.is_empty() {
+                            #[cfg(feature = "eval-parent-routing")]
+                            {
+                                let ns = shard
+                                    .services()
+                                    .namespaces
+                                    .by_id(&task.workflow_key.namespace_id)
+                                    .await?;
+                                if ns.is_global()
+                                    || ns.id() != task.workflow_key.namespace_id
+                                    || batch.iter().any(|c| {
+                                        c.namespace != ns.name() || c.namespace_id != ns.id()
+                                    })
+                                {
+                                    return Err(TaskError::Retry);
+                                }
+                            }
                             temporal_worker::parent_close::dispatch(
                                 self.frontend.as_ref(),
                                 &self.config,
@@ -280,6 +296,33 @@ pub fn build(
     host: Host,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
 ) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
+    #[cfg(feature = "eval-parent-routing")]
+    {
+        let stores = &shared.config.persistence;
+        let local = stores
+            .data_stores
+            .get(&stores.default_store)
+            .and_then(|s| s.sql.as_ref())
+            .is_some_and(|s| {
+                matches!(s.plugin_name.as_str(), "postgres12" | "postgres12_pgx")
+                    && s.connect_protocol == "tcp"
+                    && s.connect_addr == "127.0.0.1:5432"
+                    && s.connect_attributes.is_empty()
+                    && matches!(
+                        s.database_name.as_str(),
+                        "temporal_parent_rh_go_go"
+                            | "temporal_parent_rh_go_rust"
+                            | "temporal_parent_rh_rust_go"
+                    )
+            });
+        if !local
+            || shared.cluster.is_global_namespace_enabled()
+            || !shared.host.address().starts_with("127.0.0.1:")
+            || !temporal_worker::parent_close::valid_eval_route()
+        {
+            return Err("parent routing requires a disposable local History fixture".into());
+        }
+    }
     let raw_matching = shared.raw_matching().map_err(|e| e.to_string())?;
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let callbacks = Arc::new(super::callback::Delivery::new(shared)?);

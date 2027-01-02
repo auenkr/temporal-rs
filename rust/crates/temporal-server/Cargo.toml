@@ -58,6 +58,7 @@ prost = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+eval-parent-routing = ["temporal-history/eval-parent-routing", "temporal-worker/eval-parent-routing"]
 eval-scheduler-chain = ["temporal-history/eval-scheduler-chain"]
 # The worker service, as long as components are missing. See `doc/memory/worker.md`.
 worker-batch = []
