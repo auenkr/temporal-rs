@@ -31,6 +31,11 @@ use temporal_workflow::{ActivityOptions, Error, Registry, value};
 use tonic::Request;
 use uuid::Uuid;
 
+#[cfg(feature = "eval-parent-routing")]
+mod routing;
+#[cfg(feature = "eval-parent-routing")]
+pub use routing::valid_eval_route;
+
 type Resolve = dyn Fn(&str) -> Result<Arc<dyn WorkflowService>, ServiceError> + Send + Sync;
 
 #[derive(Clone)]
@@ -103,8 +108,15 @@ async fn send(
         parent_execution: parent.map(Parent::from),
         executions: Some(executions),
     };
+    let namespace = temporal_common::primitives::SYSTEM_LOCAL_NAMESPACE.to_owned();
+    #[cfg(feature = "eval-parent-routing")]
+    let namespace = if remote_from.is_none() {
+        routing::authorize(&batch, count).await?
+    } else {
+        namespace
+    };
     let request = public::SignalWithStartWorkflowExecutionRequest {
-        namespace: temporal_common::primitives::SYSTEM_LOCAL_NAMESPACE.into(),
+        namespace,
         workflow_id: format!("parent-close-policy-workflow-{slot}"),
         workflow_type: Some(WorkflowType {
             name: WORKFLOW.into(),

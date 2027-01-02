@@ -59,6 +59,7 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [features]
+eval-parent-routing = ["dep:reqwest"]
 legacy-ramp-eval = []
 ecs-loopback-eval = ["dep:reqwest", "dep:sqlx"]
 batch-journal = ["dep:sqlx", "sqlx/tls-rustls-ring-native-roots"]

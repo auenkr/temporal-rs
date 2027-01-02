@@ -57,6 +57,7 @@ uuid = { version = "1", features = ["v4"] }
 prost = { workspace = true }
 
 [features]
+eval-parent-routing = ["temporal-history/eval-parent-routing", "temporal-worker/eval-parent-routing"]
 eval-scheduler-chain = ["temporal-history/eval-scheduler-chain"]
 # The worker service, as long as components are missing. See `doc/memory/worker.md`.
 worker-batch = []

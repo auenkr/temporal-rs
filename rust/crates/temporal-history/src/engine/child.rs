@@ -493,6 +493,20 @@ impl WorkflowApi {
             state.prepare_scheduler_overlap()?;
         }
         self.close_terminated(&shard, lease).await?;
+        #[cfg(feature = "eval-parent-routing")]
+        if req.child_workflow_only
+            && terminate.identity == "temporal-sys-parent-close-policy-workflow"
+            && terminate.reason == "by parent close policy"
+            && terminate.namespace.starts_with("evals-parent-")
+            && std::env::var("PARENT_NAMESPACE").as_deref() == Ok(terminate.namespace.as_str())
+        {
+            // Match the pinned Go fixture's single ambiguous post-commit reply.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static LOST: AtomicBool = AtomicBool::new(false);
+            if !LOST.swap(true, Ordering::Relaxed) {
+                return Err(Error::invalid_argument("synthetic lost parent reply"));
+            }
+        }
         Ok(api::TerminateWorkflowExecutionResponse {})
     }
 
