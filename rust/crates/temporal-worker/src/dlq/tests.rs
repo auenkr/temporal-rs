@@ -340,3 +340,5 @@ async fn a_call_ends_with_its_attempt() {
     let error = dlq(&services).delete(&context, Some(&input)).await;
     assert!(error.unwrap_err().is_canceled());
 }
+
+mod comparison;

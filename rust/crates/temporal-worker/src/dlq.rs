@@ -134,7 +134,35 @@ pub fn register_workflow(registry: &mut Registry) {
 /// For [`DLQ_ACTIVITY_TASK_QUEUE`] with [`activity_caller`], and for the default queue, where Go
 /// registers them as well.
 pub fn register_activities(registry: &mut Registry, dlq: Arc<Dlq>) {
-    activities::register(registry, dlq);
+    activities::register(registry, dlq, None);
+}
+
+/// Attach the workflow and compatibility activities to the caller's default
+/// registry and return the dedicated activity registry. The caller owns the
+/// default queue's background priority and both workers' lifetimes. This
+/// registration never starts polling or resolves any service addresses.
+pub fn register_scoped(
+    default: &mut Registry,
+    dlq: Arc<Dlq>,
+    key: Key,
+) -> Result<(&'static str, Registry), &'static str> {
+    if !(1..=i64::from(i32::MAX)).contains(&key.task_category_id)
+        || key.source_cluster.trim().is_empty()
+        || key.target_cluster.trim().is_empty()
+    {
+        return Err("a scoped DLQ requires a category, source and target");
+    }
+    if default.workflow_names().chain(default.activity_names()).any(|name| {
+        name == WORKFLOW_TYPE || ACTIVITY_NAMES.contains(&name)
+    }) {
+        return Err("DLQ registration already present");
+    }
+    let mut dedicated = Registry::new();
+    register_workflow(default);
+    activities::register(default, dlq.clone(), Some(key.clone()));
+    activities::register(&mut dedicated, dlq, Some(key));
+    dedicated.run_activities_as(activity_caller());
+    Ok((DLQ_ACTIVITY_TASK_QUEUE, dedicated))
 }
 
 /// Who the requests of the worker on [`DLQ_ACTIVITY_TASK_QUEUE`] come from.
