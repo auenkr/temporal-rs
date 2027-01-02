@@ -252,11 +252,17 @@ fn register(
                 && (ctx.info.namespace != name
                     || ctx.info.task_queue != TASK_QUEUE
                     || ctx.info.workflow_type != WORKFLOW
-                    || batch.executions.iter().flatten().any(|child| {
-                        child.namespace != name || child.namespace_id != id
-                    }))
+                    || batch
+                        .executions
+                        .iter()
+                        .flatten()
+                        .any(|child| child.namespace != name || child.namespace_id != id))
             {
-                return Err(Error::application("unexpected parent-close target", "InvalidArgument", true));
+                return Err(Error::application(
+                    "unexpected parent-close target",
+                    "InvalidArgument",
+                    true,
+                ));
             }
             let mut remote = std::collections::BTreeMap::<String, Vec<Detail>>::new();
             let parent = batch.parent_execution.map(|p| WorkflowExecution {
@@ -396,32 +402,64 @@ mod isolated_tests {
     #[tokio::test]
     async fn parent_scope_rejects_mixed_batch_before_history() {
         let history = Arc::new(History::default());
-        let registry = isolated_registry(history.clone(), Handler::noop(), "evals-parent-test".into(), "pinned".into());
+        let registry = isolated_registry(
+            history.clone(),
+            Handler::noop(),
+            "evals-parent-test".into(),
+            "pinned".into(),
+        );
         let now = chrono::Utc::now();
         let ctx = ActivityContext {
             info: ActivityInfo {
-                activity_type: ACTIVITY.into(), activity_id: "test".into(), attempt: 1,
-                namespace: "evals-parent-test".into(), task_queue: TASK_QUEUE.into(),
-                workflow_type: WORKFLOW.into(), workflow_execution: Default::default(),
-                scheduled_time: now, started_time: now, deadline: now + chrono::TimeDelta::seconds(10),
-                heartbeat_timeout: Duration::ZERO, is_local: false, heartbeat_details: None,
+                activity_type: ACTIVITY.into(),
+                activity_id: "test".into(),
+                attempt: 1,
+                namespace: "evals-parent-test".into(),
+                task_queue: TASK_QUEUE.into(),
+                workflow_type: WORKFLOW.into(),
+                workflow_execution: Default::default(),
+                scheduled_time: now,
+                started_time: now,
+                deadline: now + chrono::TimeDelta::seconds(10),
+                heartbeat_timeout: Duration::ZERO,
+                is_local: false,
+                heartbeat_details: None,
             },
-            cancel: tokio_util::sync::CancellationToken::new(), heartbeat: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            heartbeat: None,
         };
         let child = |name: &str, id: &str| Detail {
-            namespace: name.into(), namespace_id: id.into(), workflow_id: "child".into(),
-            policy: ParentClosePolicy::Terminate as i32, ..Default::default()
-        };
-        let input = |name: &str, id: &str| Some(value::single(value::json(&Batch {
-            executions: Some(vec![child("evals-parent-test", "pinned"), child(name, id)]),
+            namespace: name.into(),
+            namespace_id: id.into(),
+            workflow_id: "child".into(),
+            policy: ParentClosePolicy::Terminate as i32,
             ..Default::default()
-        })));
+        };
+        let input = |name: &str, id: &str| {
+            Some(value::single(value::json(&Batch {
+                executions: Some(vec![child("evals-parent-test", "pinned"), child(name, id)]),
+                ..Default::default()
+            })))
+        };
         for (name, id) in [("evals-parent-test", "other"), ("other", "pinned")] {
-            assert_eq!(registry.dispatch_for_test(ctx.clone(), input(name, id)).await.unwrap(),
-                Err(Error::application("unexpected parent-close target", "InvalidArgument", true)));
+            assert_eq!(
+                registry
+                    .dispatch_for_test(ctx.clone(), input(name, id))
+                    .await
+                    .unwrap(),
+                Err(Error::application(
+                    "unexpected parent-close target",
+                    "InvalidArgument",
+                    true
+                ))
+            );
         }
         assert_eq!(history.0.load(Ordering::SeqCst), 0);
-        registry.dispatch_for_test(ctx, input("evals-parent-test", "pinned")).await.unwrap().unwrap();
+        registry
+            .dispatch_for_test(ctx, input("evals-parent-test", "pinned"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(history.0.load(Ordering::SeqCst), 2);
     }
 }

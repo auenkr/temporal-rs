@@ -83,7 +83,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     if parent::selected(env) {
         return parent::build(shared, env).await;
     }
-    let names = scopes(env).ok_or("expected distinct isolated evals-UUID namespaces and one selector")?;
+    let names =
+        scopes(env).ok_or("expected distinct isolated evals-UUID namespaces and one selector")?;
     if std::env::vars_os().any(|(k, v)| !allowed(&k.to_string_lossy(), &v.to_string_lossy())) {
         return Err("expected only an isolated evals-UUID batch Worker scope".into());
     }
