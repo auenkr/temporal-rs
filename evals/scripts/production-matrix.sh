@@ -311,29 +311,29 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
                        reasons["gap"] != 1 || reasons["unwitnessed"] != 1) }'
   fi
   if [[ ${EVALS_SCENARIO:-} == scheduler_permit_recovery ]]; then
-    # Ten permits outlive a failed schedule commit. Seven are used, each once:
-    # four calls create a run and three find another workflow. Two unused ones
-    # are closed after Go has handled the start, and two starts are refused
-    # until history proves the run that Go created.
+    # Only two confirmed conflicts may retry in the immediately following range.
     grep -rhE '^scheduler (permit|configured Frontend start|commit failed) ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-permit.txt" |
       awk '$2 == "commit" { if (NF != 5) bad=1; failed[$5]++; points[$4]++; next }
            $2 == "configured" { if (NF != 6) bad=1; sent[$5]++; created[$5]=$6; next }
            NF != 6 { bad=1 }
            $3 == "fresh" { fresh[$4]++ }
-           $3 == "issued" { issued[$4]++ }
+           $3 == "issued" { issued[$4]++; owner[$4]=$6 }
+           $3 == "reissued" { if (retry[$4]++) bad=1; replacement[$4]=$6 }
            $3 == "refused" { refused[$4]++; if ($5 != "gap") bad=1 }
            $3 == "dropped" { dropped[$4]++ }
            $3 == "recovered" { if (recovered[$4]++) bad=1; if ($5 == "-") retired++ }
            $3 == "settled" { if ($5 == "-") none[$4]++
                              else { if (($4 in run) && run[$4] != $5) bad=1; run[$4]=$5 } }
            END { for (id in issued) if (issued[id] != 1 || !(id in fresh) || (id in recovered)) bad=1
-                 for (id in sent) if (sent[id] != 1 || !(id in issued) || run[id] != created[id] || (id in none)) bad=1
+                 for (id in retry) if (!(id in issued) || replacement[id] != owner[id]+1 ||
+                     !((none[id] == 1 && sent[id] == 1) || (none[id] == 2 && dropped[id] == 1))) bad=1
+                 for (id in sent) if (sent[id] != 1 || !(id in issued) || run[id] != created[id] || ((id in none) && !(id in retry))) bad=1
                  for (id in dropped) if (!(id in none) || (id in run)) bad=1
                  for (id in recovered) if (!(id in fresh) || (id in run)) bad=1
                  for (id in refused) if (!(id in run) || (id in sent)) bad=1
-                 exit (bad || length(failed) != 10 || length(points) != 4 || length(fresh) != 10 ||
-                       length(issued) != 7 || length(sent) != 4 || length(none) != 3 || length(dropped) != 1 ||
-                       length(recovered) != 2 || retired != 1 || length(refused) != 2 || length(run) != 6) }'
+                 exit (bad || length(failed) != 11 || length(points) != 4 || length(fresh) != 11 ||
+                       length(issued) != 8 || length(retry) != 2 || length(sent) != 5 || length(none) != 4 || length(dropped) != 1 ||
+                       length(recovered) != 2 || retired != 1 || length(refused) != 2 || length(run) != 7) }'
   fi
   if [[ ${EVALS_SCENARIO:-} == scheduler_timer_queued ]]; then
     # One Rust leader and one Rust replacement across the two owner pairs.

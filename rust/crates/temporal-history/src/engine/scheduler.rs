@@ -817,7 +817,7 @@ impl WorkflowApi {
             request: &bound,
         };
         let call = match source.issue().await? {
-            permit::Decision::Send => true,
+            permit::Decision::Send | permit::Decision::RetryConflict => true,
             permit::Decision::Drop => false,
             permit::Decision::Refuse(reason) if !handoff::enabled() => {
                 return Err(Error::unavailable(format!(

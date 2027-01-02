@@ -1199,8 +1199,11 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 			timeout = 7 * time.Minute
 		}
 	}
-	if scenario.Name == "scheduler_closed_target" || scenario.Name == "scheduler_handoff_ready" || scenario.Name == "scheduler_missing_target" || scenario.Name == "scheduler_permit_handoff" || scenario.Name == "scheduler_permit_recovery" {
+	if scenario.Name == "scheduler_closed_target" || scenario.Name == "scheduler_handoff_ready" || scenario.Name == "scheduler_missing_target" || scenario.Name == "scheduler_permit_handoff" {
 		timeout = 12 * time.Minute
+	}
+	if scenario.Name == "scheduler_permit_recovery" {
+		timeout = 15 * time.Minute
 	}
 	if scenario.Name == "matching_eviction" && os.Getenv("MATCHING_LATE_OVERLOAD") == "true" {
 		// A second default checkpoint interval and graceful replacement.

@@ -1,9 +1,9 @@
-//! Durable permission to send a start that no owner can have sent before.
+//! Durable permission to send a start that no earlier call can have created.
 //!
 //! Every owner commits attempt 1 before it sends a start. A record that still
 //! has attempt 0 or -1 therefore proves that the start was never sent. The
 //! owner that readies such a start records this before its own commit, and uses
-//! the permit up in a transaction before the only call. Once it is used, or if
+//! the permit up in a transaction before the call. While its result is unknown, or if
 //! another owner may have held the shard in between, the start is ambiguous
 //! again: history can still prove its run, but nothing may send it.
 //!
@@ -237,7 +237,8 @@ pub(in crate::engine) enum Decision {
     Send,
     /// The start may have been sent. Only history can tell.
     Reconcile,
-    /// The only call created nothing. The start still has to be dropped.
+    RetryConflict,
+    /// The current owner's call created nothing. Finish its drop.
     Drop,
     /// Nothing shows that the start was never sent.
     Refuse(&'static str),
@@ -320,7 +321,8 @@ fn decide(permit: Option<&Permit>, source: &Source<'_>, digest: &[u8]) -> Decisi
             // The ID may be free by now, and an owner in between may have sent
             // the start again.
             match permit.issued_range {
-                Some(last) if (0..=1).contains(&(source.range - last)) => Decision::Drop,
+                Some(last) if last == source.range => Decision::Drop,
+                Some(last) if last.checked_add(1) == Some(source.range) => Decision::RetryConflict,
                 _ => Decision::Refuse("gap"),
             }
         }
@@ -355,7 +357,8 @@ impl Source<'_> {
              SET state='issued', issued_range=$5, issued_version=$6, generation=$7,
                  request_digest=$8
              WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4
-                 AND state='fresh'",
+                 AND (state='fresh' OR (state='settled' AND target_run IS NULL
+                      AND request_digest=$8 AND issued_range=$5-1))",
         )
         .bind(&self.key.namespace_id)
         .bind(&self.key.workflow_id)
@@ -396,31 +399,17 @@ impl Source<'_> {
         .await
         .map_err(unavailable)?;
         let decision = decide(row.map(Permit::from).as_ref(), self, digest);
-        if decision == Decision::Send {
+        if matches!(decision, Decision::Send | Decision::RetryConflict) {
             // The second update is the control for a repeated delivery.
             let first = self.use_up(&mut tx, digest).await?;
             if first != 1 || self.use_up(&mut tx, digest).await? != 0 {
                 return Err(Error::internal("scheduler permit used twice"));
             }
         }
-        if decision == Decision::Drop {
-            // Lets the next owner repeat the drop if this one fails as well.
-            sqlx::query(
-                "UPDATE eval_scheduler_permit SET issued_range=$5
-                 WHERE namespace_id=$1 AND schedule_id=$2 AND schedule_run=$3 AND request_id=$4",
-            )
-            .bind(&self.key.namespace_id)
-            .bind(&self.key.workflow_id)
-            .bind(&self.key.run_id)
-            .bind(&self.request.request_id)
-            .bind(self.range)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-        }
         tx.commit().await.map_err(unavailable)?;
         match decision {
             Decision::Send => self.report("issued", &self.generation),
+            Decision::RetryConflict => self.report("reissued", &self.generation),
             Decision::Reconcile | Decision::Drop => {}
             Decision::Refuse(reason) => self.report("refused", reason),
         }
@@ -713,16 +702,17 @@ mod tests {
         for range in [7, 8, 20] {
             assert_eq!(ask(&issued, range, 5), Decision::Reconcile);
         }
-        // A settled permit never sends either.
         let mut settled = issued.clone();
         settled.state = "settled".into();
         settled.issued_range = Some(7);
         assert_eq!(ask(&settled, 7, 5), Decision::Drop);
-        assert_eq!(ask(&settled, 8, 5), Decision::Drop);
+        assert_eq!(ask(&settled, 8, 5), Decision::RetryConflict);
+        assert_eq!(ask(&settled, 8, 4), Decision::Refuse("changed"));
         // Another owner may have sent it after the ID became free.
         assert_eq!(ask(&settled, 9, 5), Decision::Refuse("gap"));
         assert_eq!(ask(&settled, 6, 5), Decision::Refuse("gap"));
         settled.target_run = Some("run".into());
+        assert_eq!(ask(&settled, 8, 5), Decision::Reconcile);
         assert_eq!(ask(&settled, 20, 5), Decision::Reconcile);
         // History proved a start that this owner could not send.
         settled.request_digest = None;
@@ -731,6 +721,8 @@ mod tests {
         issued.request_digest = Some(b"other".to_vec());
         assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
         issued.state = "settled".into();
+        issued.issued_range = Some(7);
+        assert_eq!(ask(&issued, 8, 5), Decision::Refuse("changed"));
         assert_eq!(ask(&issued, 7, 5), Decision::Refuse("changed"));
     }
 

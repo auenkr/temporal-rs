@@ -25,14 +25,14 @@ func SchedulerPermitRecovery(original string) Scenario {
 //	record   the one that records the created run
 //	drop     the one that drops a start whose ID is taken
 //
-// The last word is set if Go is the next owner. It handles the start, finds the
-// ID taken, or loses the response.
+// The occupied case keeps the conflicting workflow open across replacement.
 var permitRecoveryCases = []struct {
 	kind, rust, golang string
 }{
 	{"commit-readied", startRecorded, startRecorded},
 	{"commit-record", startRecorded, startRecorded},
-	{"commit-drop", startDropped, startDropped},
+	{"commit-drop", startRecorded, startDropped},
+	{"commit-drop-occupied", startDropped, startDropped},
 	{"commit-ready", startRecorded, startRecorded},
 	{"commit-record-go", startRecorded, startRecorded},
 	// The other workflow closes after the failed drop, so Go can send it.
@@ -129,7 +129,7 @@ func checkPermitRecovery(ctx context.Context, env *Env, original string, run fun
 		targets[c.kind] = &missingTarget{env: env, kind: c.kind, rust: want, golang: want}
 		kinds = append(kinds, c.kind)
 	}
-	restarted, taken, lost := kinds[:4], kinds[4:8], kinds[8:]
+	restarted, taken, lost := kinds[:5], kinds[5:9], kinds[9:]
 	defer func() {
 		cl.SchedulerPermit, cl.ReconcileSchedulerHandoff = false, false
 		cl.FailSchedulerCommit, cl.DropSchedulerReply = false, false
@@ -195,10 +195,11 @@ func checkPermitRecovery(ctx context.Context, env *Env, original string, run fun
 				if err := t.loseCommit(ctx); err != nil {
 					return err
 				}
-				if t.point() == "drop" {
+				if t.point() == "drop" && kind != "commit-drop-occupied" {
 					if err := t.release(ctx); err != nil {
 						return err
 					}
+					t.reusable()
 				}
 				continue
 			}
@@ -248,7 +249,7 @@ func checkPermitRecovery(ctx context.Context, env *Env, original string, run fun
 		if err := verify(original, restarted...); err != nil || !rust {
 			return err
 		}
-		if err := permits(map[string]string{"commit-readied": "run", "commit-record": "run", "commit-ready": "run", "commit-drop": "settled -"}); err != nil {
+		if err := permits(map[string]string{"commit-readied": "run", "commit-record": "run", "commit-ready": "run", "commit-drop": "run", "commit-drop-occupied": "settled -"}); err != nil {
 			return err
 		}
 		return open(c, restarted...)
@@ -264,7 +265,6 @@ func checkPermitRecovery(ctx context.Context, env *Env, original string, run fun
 				return err
 			}
 		}
-		targets["commit-drop-go"].reusable()
 		return nil
 	}); err != nil {
 		return err
@@ -300,7 +300,6 @@ func checkPermitRecovery(ctx context.Context, env *Env, original string, run fun
 				return err
 			}
 		}
-		targets["commit-drop-lost"].reusable()
 		return nil
 	}); err != nil {
 		return err
