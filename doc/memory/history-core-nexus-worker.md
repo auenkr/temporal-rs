@@ -188,3 +188,51 @@ ignorable NOT_FOUND linked to the request. All eight async cases ended with
 at `6911a62ebb108092002666015439b3a7e64b1957` replaced before responding
 to the first start and applied strict mode globally. Neither run replaced
 History mid-backoff or exercised Rust Frontend or Matching.
+
+## Public callbacks with replacement during both backoffs
+
+Use `nexus_rejections=delivery-backoff` in `history-direct-reapply.yml`.
+Each job has a private cluster pair and database. Active Frontend and
+Matching start on pinned Go. After the initial direct reapply checks,
+keep both, switch only Frontend, switch only Matching, or switch both
+to Rust for the Nexus cases. Stop and reap each old process first. Go
+Worker shares the initial Go Matching process, so relaunch it separately
+when replacing Matching. Verify the executable paths before each case.
+
+[Run 53258613633](https://github.com/auenkr/temporal-rs/actions/runs/53258613633)
+at `30d13bd2102f249dd65df9829442dec502ee1ae3` passed Go, Rust Frontend
+and both Rust peers. With Go Frontend and Rust Matching the first mutation
+hit a refused connection on 7235. Wait for DescribeTaskQueue on a dedicated
+Nexus queue via Frontend. ListNexusEndpoints reads persistence directly
+in Go and does not establish Matching readiness.
+
+For each direction, read the operation or its `nexusoperations.Cancelation`
+child in SQL after UNAVAILABLE. Attempt one must be backing off and the
+persisted deadline must reflect the 12s fixture interval with up to 20%
+downward jitter. Recreate the endpoint with another ID and queue before
+each takeover. Require identical execution bytes, unchanged record version,
+increasing shard range and a poll started before the deadline. Measure
+delivery at the poll response, allowing zero to five seconds after the
+persisted deadline. This bounds observed delivery, not internal enqueue time.
+The first handoff occurs at next event 6, the reverse at 11, and the last
+at 14 after completion. The second case reverses all three directions.
+The public requests always use loopback Frontend and the real worker token.
+The negative queue polls are sequential and bounded.
+
+[Run 53260939461](https://github.com/auenkr/temporal-rs/actions/runs/53260939461)
+at `537e3b2e93d03305b41825ca2d6d62107ef02102` exposed an incorrect
+fixture expectation and was canceled. The cancellation ACK at 11 is
+ignorable for older SDKs but triggers a workflow task at 12. Delayed
+completion is 13. Both owners follow this ordering.
+
+[Run 53262146520](https://github.com/auenkr/temporal-rs/actions/runs/53262146520)
+passed all four peer configurations at
+`4b4ef098d055ac38567e3e299cb5c360fe3898ee` against Go 6f1263af4.
+Eight cases made 24 sequential History replacements. All 16 retry
+responses arrived 7.7–251.6 ms after their deadlines. Wrong namespace
+returned 400, scoped completion 200, unscoped duplicate 404 and scoped
+duplicate after the final replacement 404. Each complete 13-event
+history survived unchanged. No additional runtime fix was indicated.
+These are loopback results with permissive auth, a Go Worker, successful
+async operation callbacks and clean stops. They do not establish crash
+recovery, denied callbacks, TLS, or failure/cancellation callback parity.
