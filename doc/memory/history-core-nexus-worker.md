@@ -314,7 +314,7 @@ backoff, and failed, canceled and successful winners (48 cases). No Rust
 behavior change was needed.
 
 * The fixture recreates the same-name endpoint and replaces History during
-  durable backoff. It checks the original worker namespace is rejected (400).
+  durable backoff. It checks the new worker namespace is rejected (400).
   A loopback proxy forwards the source namespace POST to the real Frontend,
   waits for HTTP 200 and aborts the downstream response. The sender sees EOF.
 * Before killing History, the fixture reads the terminal history and checks
