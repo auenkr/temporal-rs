@@ -1593,3 +1593,50 @@ start/completion batches before the next workflow task starts. Buffered
 parallel completions during a running task, pending retries or backoff,
 starts without heartbeat evidence and competing owners are not covered.
 The trigger checks are limited to the listed task types.
+
+## Delayed cancellation during activity retry backoff and buffered results
+
+The two n64wavedlshapeworkp options now also cover probes 9 and 10 behind
+the source gates and 71 and 72 in the healthy tail. Use the same isolated
+2→4 sender-first sequential handoffs and Go pin
+`6f1263af4e13f70502187053004d4680d582e043` as above.
+The [Go control](https://github.com/auenkr/temporal-rs/actions/runs/53256016088)
+passed at `2886695bfaf34ec190b11893da6046b01ce0b6c0`.
+The [unchanged mixed receiver](https://github.com/auenkr/temporal-rs/actions/runs/53256224992)
+at that same commit repeatedly rejected the pending cancellation activity.
+It stalled at 10/25 with wire and durable LOW pinned at 3147995. This
+blocked the combined case before isolating its flush on the baseline.
+The [changed mixed run](https://github.com/auenkr/temporal-rs/actions/runs/53256171261)
+passed at `14a351c3dc64ebd0ada42d9758cacc5043af4f2c` including all four
+delayed_cancel_ tests.
+
+Fail a heartbeating activity with a retryable application failure. Close
+while attempt two is scheduled in the future. The source still has a
+running activity, an unstarted activity and an earlier timer in addition
+to the retry. This produced 27 events. For the 33-event variant a third
+result triggers a workflow task. Poll it, complete second then complete
+first while the task runs, finish the task and request cancellation.
+The flush places both starts ahead of both results. Follow the live task
+schedule and match each result to both schedule and assigned start IDs.
+The event counts are observations only.
+
+Validate backoff against close time, even if the retry is already due at
+import. Require original schedule, worker, heartbeat, failure, attempt
+limit and completion evidence with cleared start state. Rebuild compares
+the full pending maps. Both runs matched exact ordered histories and
+pending rows before and after reconnect. Duplicate RPCs preserved row
+versions and ownership. The insert triggers saw no activity transfer,
+activity timeout, retry timer or user timer for these runs.
+
+Both saw 6/6, 12/12 and 18/18 with wire and durable LOW at the blocked
+task (Go 3148041, Rust 3148052). At 57/57 the ceiling was 4194336,
+Go wire/durable 4194311/4194311 and Rust 4194329/3148053. Peak failed
+reads per extra gate were 12 and 8. Both saw 87/87 with durable next
+4194391 before reconnect and 4194395 afterward. The 11/5/5 retry chain
+passed duplicate, reuse and drain checks.
+
+Scope remains forced standalone canceled roots from the preceding owner.
+The fixture covers heartbeat-backed application failure backoff and a
+command-free flush followed by cancellation. It does not establish retry
+timeout, missing heartbeat, mixed signal/command flush, overlapping owner
+or general task queue behavior.
