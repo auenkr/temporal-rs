@@ -117,13 +117,8 @@ impl PureTaskHandler for Resume {
             times.truncate(limit);
             let mut starts = Vec::with_capacity(times.len());
             for (nominal, fire) in &times {
-                let mut action = active::buffered_start(
-                    s,
-                    s.conflict_token,
-                    *nominal,
-                    *fire,
-                    Some(uuid),
-                )?;
+                let mut action =
+                    active::buffered_start(s, s.conflict_token, *nominal, *fire, Some(uuid))?;
                 action.overlap_policy = policy;
                 if manual::tracked(policy) {
                     action.attempt = 0;
