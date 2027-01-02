@@ -24,8 +24,8 @@ promoted and not yet tested as a combination. Main is
 | 59671c28e | DLQ process replacement, `555119e64..030b391cd`, tests and evals only |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
-The preflight is run 53284154460 on `wip/preflight-batch20`, pinned to
-08f4e3147. Its comparison with `rpc.tsv` is expected to fail until the handler
+The preflight is run 53284426072 on `wip/preflight-batch20-dlq`, pinned to
+59671c28e. Its comparison with `rpc.tsv` is expected to fail until the handler
 locations are refreshed from that run's inventory.
 
 If batch 19 changes before promotion, build this branch again on the new
