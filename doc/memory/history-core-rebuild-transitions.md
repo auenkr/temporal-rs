@@ -241,3 +241,31 @@ successor had next ID 2 and two backoff rows. The elapsed successor had next
 ID 6 and one user timer. The expired child closed at next ID 7 with retry
 state Timeout and no successor. Scope remains same-namespace local children
 with finite attempts. Cron, remote and unbounded timed retries remain guarded.
+
+## Real-time delivery after child retry repair
+
+[Run 53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849/job/165015260350)
+passed at `1f43db5a1fe7c6a01525416869e9be0ad27bba42` on base
+`d9193c88f45135c6392d610425cc91572d70ec2e` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. The existing seven Rust tests
+and 136 repairs passed alongside eight new repairs of pending successors.
+The two disposable databases exercised Go → Rust → Go and Rust → Go → Rust.
+Each replacement repaired both pending retries twice before delivery. The
+returning process read byte-equivalent protobuf values for the closed parent
+and successor histories. No additional SDK poller was needed.
+
+`evals/internal/scenarios/history_time_delivery.go` uses a 12-second inherited
+fast-forward window and 32-second retry delay. Subtract the inherited offset
+from the virtual start plus backoff to obtain physical due time. Check the
+recorded schedule timestamp against that deadline even when observing late.
+The successful child had exactly five successor events (start, one workflow
+task scheduled, started and completed, then workflow completion). Its parent
+received one completion and returned attempt 2. The other parent timed out
+after 18 seconds and its terminate policy closed the successor during backoff.
+Only start and termination appeared, even after the original retry deadline.
+Both chains had exactly two execution rows. No Rust discrepancy was observed.
+
+This tests parent expiry during a live backoff. The separate `clockRetryExpires`
+fixture covers the child's own execution budget, since Go declines a retry
+that would start after that deadline. The checks cover persisted workflow
+delivery and parent outcome, without counting internal timer dequeue attempts.
