@@ -414,3 +414,72 @@ fixture exercises the ordinary removed-node case.
 * [Delivery regression 53290441316](https://github.com/auenkr/temporal-rs/actions/runs/53290441316)
   passed `fefab3a7725911ebfb573524d78cb75659aadc0d` with the same Rust
   change, including matching buffered completion and cancellation retry.
+
+## Cumulative cancellation handoff for integration
+
+Use the cumulative delta from `10225779cac645ee8ae6ce87d90b66c8b4da328c`
+through the tip of `t3/nexus-standalone-cancel` when the integration tree
+already includes the concurrent callback work. If it already includes
+`ee535bf66a2bbd73a974a627772c0a57e0cb3c46`, apply only the subsequent
+standalone delta. The two branches are stacked. Check for equivalent
+integrated changes if earlier ranges were squashed.
+
+Keep these pieces together when resolving overlapping edits.
+
+* `fefab3a77` changes normal History command handling in
+  `rust/crates/temporal-history/src/engine/commands.rs` and introduces
+  `delivery-cancel`. Keep the matching buffered terminal exception and
+  earlier endpoint fallback and token fixes. `9f50c980c` adds system RPC
+  controls and `149aaf36d` corrects the transient retry assertion.
+  `ee535bf66` records the evidence. The focused comparison
+  [53291399854](https://github.com/auenkr/temporal-rs/actions/runs/53291399854)
+  passed `149aaf36d` and the delivery regression
+  [53290441316](https://github.com/auenkr/temporal-rs/actions/runs/53290441316)
+  passed `fefab3a77`. Both include the same Rust change.
+* Preserve both choices, environment gates and proof checks in
+  `.github/workflows/history-direct-reapply.yml`. The classic command
+  path uses `evals/cmd/evals/history_direct_reapply.go` and
+  `history_reapply_nexus{,_cancel}.go`. Standalone reuses the peer setup
+  in `history_reapply_nexus_backoff.go` and adds
+  `history_reapply_nexus_standalone.go`. Keep the four peer combinations,
+  transition history for standalone and the independent update-delivery
+  setting. Preserve other workers' workflow choices and checks.
+* On the integrated SHA run the Actions workflow with `nexus_rejections`
+  set separately to `delivery-cancel`, `delivery` and `delivery-standalone`.
+  Confirm the existing four rejection histories on each applicable job.
+  The system registry rejection, workflow cancellation command and public
+  standalone cancellation are separate contracts.
+
+### Standalone public cancellation evidence
+
+[Actions 53295135730](https://github.com/auenkr/temporal-rs/actions/runs/53295135730)
+passed `delivery-standalone` at `473cc6e5198ab100c2ffd25009941b4e24e869f5`
+against Go `6f1263af4e13f70502187053004d4680d582e043`. Each Frontend and
+Matching combination passed eight cases across the two History takeover
+directions. All 32 cases used an isolated worker endpoint and queue. The
+old History process exited before the next started. Verify both binaries,
+new PID, increased shard range and unchanged execution, current CHASM
+pointer and node rows across replacement.
+
+* `before` requests cancellation while the worker holds the start task and
+  repeats the ID before returning a token. `after` requests cancellation
+  after the token is visible. Each hands off after the cancel ACK with the
+  operation still running. `closed` hands off after a successful callback
+  despite an earlier cancel ACK. `late` completes without prior cancellation
+  and checks rejection on both sides of takeover.
+* The normal public `RequestCancelNexusOperationExecution` path forwards to
+  `RequestCancelNexusOperation`. Go `Operation.RequestCancel` and Rust
+  `request_cancel_if_new` check the original request ID before terminal
+  status. Same-ID requests with a different reason returned OK and retained
+  the original reason and one successful attempt. Current and explicit run
+  selectors agreed. Conflicts on open operations returned `FailedPrecondition`
+  with `cancellation already requested with request ID <original>`. Fresh IDs
+  after completion returned `FailedPrecondition` with `operation already
+  completed`, even when no cancellation had been requested. Each rejection
+  left the SQL snapshot unchanged. Accepted replays may advance metadata.
+* The loopback callback returned 200 and Describe retained the successful
+  result. A final two-second poll per queue observed no extra dispatch.
+  No standalone Rust divergence was observed. Coverage is limited to
+  orderly replacement, worker endpoints in the same namespace, successful
+  async completion, transition history enabled and bounded negative polls.
+  These cases do not interrupt a live worker RPC or test external targets.
