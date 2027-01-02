@@ -78,7 +78,7 @@ jobs:
       heartbeat_cases_per_owner: ${{ steps.heartbeat_traces.outputs.cases }}
       heartbeat_verified: ${{ steps.heartbeat_regressions.outputs.verified }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 120 || (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
+    timeout-minutes: ${{ (inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_rejection_effects') && 120 || (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
     services:
       postgres:
         image: ${{ !inputs.reverse_mysql && 'postgres:17.5' || '' }}
@@ -378,6 +378,19 @@ jobs:
           fi
           if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
+      - name: Compare isolated HSM remote registries before starting unmodified servers
+        if: inputs.scenario == 'history_rejection_effects'
+        run: |
+          set -euo pipefail
+          (cd evals && RESULTS=../results python3 scripts/history-baseline.py remote-registry)
+          (cd evals && go run ./cmd/history-remote-method) | tee results/remote-go.trace
+          (cd rust && cargo test --locked -p temporal-history --test remote_method -- --nocapture) | tee "$RUNNER_TEMP/remote.log"
+          grep -oE 'remote (duplicate|calls=).*' "$RUNNER_TEMP/remote.log" > results/remote-rust.trace
+          test "$(wc -l < results/remote-go.trace)" = 6
+          diff -u results/remote-{go,rust}.trace
+          test -z "$(gofmt -l evals/cmd/history-remote-method/main.go)"
+          cd rust
+          rustfmt --edition 2024 --check crates/temporal-history/{src/handler/remote,tests/remote_method}.rs
       - name: Instrument only the independent Rust callback sender
         if: inputs.rust_callback_sender
         working-directory: rust

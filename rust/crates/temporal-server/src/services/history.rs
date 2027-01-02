@@ -368,6 +368,8 @@ async fn assemble(
         shared.metrics.clone(),
     );
     let handler = HistoryHandler {
+        // The pinned Go host registers no HSM remote methods.
+        remote_methods: Default::default(),
         activity_progress: Arc::new(ActivityProgress::new(&shared.dynamic_config)),
         deep,
         grpc_health: Box::new(move || {

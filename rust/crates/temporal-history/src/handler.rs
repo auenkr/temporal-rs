@@ -7,6 +7,7 @@ pub mod health;
 mod legacy_dlq;
 mod namespace_mutation;
 mod nexus;
+pub mod remote;
 mod replication;
 pub use replication::ActivityProgress;
 pub(crate) use replication::checkpoint as replication_checkpoint;
@@ -124,6 +125,7 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub remote_methods: remote::Registry,
     pub activity_progress: Arc<ActivityProgress>,
     pub deep: health::DeepHealth,
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
@@ -446,8 +448,8 @@ macro_rules! workflow_methods {
             async fn invoke_state_machine_method(&self, request: Request<InvokeStateMachineMethodRequest>) -> std::result::Result<Response<InvokeStateMachineMethodResponse>, Status> {
                 self.deep.observe("InvokeStateMachineMethodRequest", false, async {
                     let input = request.into_inner();
-                    let _engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|error| self.status(error))?;
-                    Err(Status::unknown(format!("executor for remote method {}: not registered", input.method_name)))
+                    let engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|error| self.status(error))?;
+                    self.remote_methods.execute(engine.as_ref(), input).await.map(Response::new)
                 }).await
             }
 
