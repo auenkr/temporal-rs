@@ -1325,6 +1325,25 @@ fn follows_cron_completion(
             .is_ok_and(|completed| completed.result == next.last_completion_result)
 }
 
+fn direct_workflow_continuation(
+    close: &WorkflowExecutionContinuedAsNewEventAttributes,
+    start: &WorkflowExecutionStartedEventAttributes,
+) -> bool {
+    start.initiator() == ContinueAsNewInitiator::Workflow
+        && start.attempt == 1
+        && start.continued_execution_run_id == start.first_execution_run_id
+        && !start.continued_execution_run_id.is_empty()
+        && start.parent_workflow_execution.is_none()
+        && start.retry_policy.is_none()
+        && start.cron_schedule.is_empty()
+        && start.continued_failure.is_none()
+        && close.failure.is_none()
+        && close.new_execution_run_id == start.original_execution_run_id
+        && close.input == start.input
+        && close.workflow_type == start.workflow_type
+        && close.task_queue == start.task_queue
+}
+
 fn valid_successor(
     start: &WorkflowExecutionStartedEventAttributes,
     info: &WorkflowExecutionInfo,
@@ -2845,20 +2864,20 @@ impl WorkflowApi {
             && info.signal_count == 0
             && snapshot.signal_requested_ids.is_empty();
         let retry_head = propagated && linked && info.has_retry_policy && attempts_left;
-        let retry_task = successor
+        let successor_task = successor
             && !child
             && !scheduled
             && !pending_work
             && !update
             && outgoing.is_none()
             && !info.cancel_requested
-            && info.has_retry_policy
             && info.activity_count == 0
             && info.signal_count == 0
             && snapshot.signal_requested_ids.is_empty()
             && info.user_timer_count == 0
             && info.child_execution_count == 0
             && last.event_id == 5;
+        let retry_task = successor_task && info.has_retry_policy;
         let retry_end = retry_task
             && !linked
             && status == WorkflowExecutionStatus::Completed
@@ -2868,13 +2887,31 @@ impl WorkflowApi {
             && status == WorkflowExecutionStatus::Failed
             && info.attempt == 2
             && limit == 3;
-        let completed_activities = (status == WorkflowExecutionStatus::Completed || propagated)
+        let promoted = forced
+            && !fork
+            && namespace.active_cluster_name() == services.clusters.current_cluster_name()
+            && namespace.immediately_follows_version(last.version);
+        let continuation = promoted
+            && linked
+            && status == WorkflowExecutionStatus::ContinuedAsNew
+            && info.activity_count == 1
+            && info.signal_count == 0
+            && snapshot.signal_requested_ids.is_empty();
+        let continued_end = promoted
+            && successor_task
+            && !linked
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && status == WorkflowExecutionStatus::Completed;
+        let completed_activities = (status == WorkflowExecutionStatus::Completed
+            || propagated
+            || continuation)
             && info.activity_count > 0
             && !pending_work
             && !fork
             && !child
             && !successor
-            && (!linked || retry_head)
+            && (!linked || retry_head || continuation)
             && !scheduled
             && !update
             && (!info.has_retry_policy || retry_head)
@@ -2959,11 +2996,10 @@ impl WorkflowApi {
                 && last.event_id == 5);
         // A LOW snapshot may be the first delivery of a closed root after
         // promotion. Never use this exception to replace a current owner.
-        let delayed_root = forced
-            && !fork
-            && (!linked || (retry_head && completed_activities) || retry_middle)
+        let delayed_root = promoted
+            && (!linked || ((retry_head || continuation) && completed_activities) || retry_middle)
             && !child
-            && (!successor || retry_end || retry_middle)
+            && (!successor || retry_end || retry_middle || continued_end)
             && (completed_activities
                 || plain_terminal
                 || retry_end
@@ -2972,9 +3008,7 @@ impl WorkflowApi {
                     (status, last.event_id),
                     (WorkflowExecutionStatus::Terminated, 3)
                         | (WorkflowExecutionStatus::Completed, 5)
-                ))
-            && namespace.active_cluster_name() == services.clusters.current_cluster_name()
-            && namespace.immediately_follows_version(last.version);
+                ));
         if !namespace.is_global()
             || (namespace.active_cluster_name() != source && !delayed_root)
             || services.clusters.current_cluster_name() == source
@@ -3167,6 +3201,8 @@ impl WorkflowApi {
                         last.event_id,
                         &info.new_execution_run_id,
                     )?
+                } else if continuation && completed_activities && expected > last.event_id {
+                    phase.validate(&batch, status, last.event_id, &info.new_execution_run_id)?
                 } else if completed_activities {
                     phase.completed_activity(
                         &batch,
@@ -3543,7 +3579,10 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
-        if delayed_root && plain_terminal && (!ambiguous_completion || delayed_work) {
+        if delayed_root
+            && (plain_terminal || continuation)
+            && (!ambiguous_completion || delayed_work)
+        {
             if start.attempt != 1
                 || start.retry_policy.is_some()
                 || !start.cron_schedule.is_empty()
@@ -3819,7 +3858,7 @@ impl WorkflowApi {
                 .await?;
                 if !older
                     && last.version != namespace.failover_version()
-                    && !(delayed_root && (retry_head || retry_middle))
+                    && !(delayed_root && (retry_head || retry_middle || continuation))
                 {
                     return Err(Error::NotPorted("stale snapshot without newer owner"));
                 }
@@ -4066,6 +4105,11 @@ impl WorkflowApi {
             } else {
                 None
             };
+            // Keep the LOW task retryable until its non-current predecessor
+            // is durable. Never publish a continuation on start metadata alone.
+            if continued_end && prior.is_none() {
+                return Err(Error::unavailable("missing delayed continuation root"));
+            }
             if delayed_root && retry_middle && prior.is_none() {
                 return Err(Error::unavailable("missing delayed retry root"));
             }
@@ -4120,6 +4164,9 @@ impl WorkflowApi {
                     return Err(Error::invalid_argument("cron parent mismatch"));
                 }
                 let valid_start = match predecessor.execution_state().status() {
+                    status if continued_end && status != WorkflowExecutionStatus::ContinuedAsNew => {
+                        false
+                    }
                     WorkflowExecutionStatus::Completed if (child && cron) || pending_cron => {
                         let loader = crate::engine::updates::loader(shard.as_ref());
                         let close = loader.completion_event(&predecessor).await?;
@@ -4204,6 +4251,18 @@ impl WorkflowApi {
                             && previous.parent_workflow_id.is_empty()
                             && start.initiator() == ContinueAsNewInitiator::Retry
                             && previous.attempt.checked_add(1) == Some(start.attempt)
+                    }
+                    WorkflowExecutionStatus::ContinuedAsNew if continued_end => {
+                        let loader = crate::engine::updates::loader(shard.as_ref());
+                        let close = loader.completion_event(&predecessor).await?;
+                        let attrs = WorkflowExecutionContinuedAsNewEventAttributes::of(&close)?;
+                        previous.activity_count == 1
+                            && previous.attempt == 1
+                            && !previous.has_retry_policy
+                            && previous.cron_schedule.is_empty()
+                            && previous.parent_workflow_id.is_empty()
+                            && previous.base_execution_info.is_none()
+                            && direct_workflow_continuation(attrs, start)
                     }
                     WorkflowExecutionStatus::ContinuedAsNew => {
                         start.initiator() == ContinueAsNewInitiator::Workflow
@@ -4475,6 +4534,34 @@ mod tests {
         incoming.attempt = 1;
         start.continued_execution_run_id = "other".into();
         assert!(!missing_timeout_retry(&incoming, &owner, &start));
+    }
+
+    #[test]
+    fn delayed_cancel_suite_checks_direct_activity_continuation() {
+        let mut close = WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id: "tail".into(),
+            ..Default::default()
+        };
+        let mut start = WorkflowExecutionStartedEventAttributes {
+            original_execution_run_id: "tail".into(),
+            continued_execution_run_id: "head".into(),
+            first_execution_run_id: "head".into(),
+            initiator: ContinueAsNewInitiator::Workflow as i32,
+            attempt: 1,
+            ..Default::default()
+        };
+        assert!(direct_workflow_continuation(&close, &start));
+        start.initiator = ContinueAsNewInitiator::Retry as i32;
+        assert!(!direct_workflow_continuation(&close, &start));
+        start.initiator = ContinueAsNewInitiator::Workflow as i32;
+        start.continued_execution_run_id = "middle".into();
+        assert!(!direct_workflow_continuation(&close, &start));
+        start.continued_execution_run_id = "head".into();
+        close.new_execution_run_id = "other".into();
+        assert!(!direct_workflow_continuation(&close, &start));
+        close.new_execution_run_id = "tail".into();
+        close.input = Some(Default::default());
+        assert!(!direct_workflow_continuation(&close, &start));
     }
 
     #[test]
