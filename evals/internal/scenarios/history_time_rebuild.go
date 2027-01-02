@@ -69,13 +69,19 @@ func (w *HistoryTimeWrites) writeClockChildren(ctx context.Context, e *Env) erro
 			switch child {
 			case "clockOverdue":
 				prop := first.GetTimeSkippingStatePropagation()
-				if !last.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() ||
+				if !events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() ||
+					last.GetTimerStartedEventAttributes() == nil ||
 					time.Now().Add(prop.GetInitialSkippedDuration().AsDuration()).Before(prop.GetFastForwardTargetTime().AsTime()) {
 					return fmt.Errorf("waiting for inherited deadline %v", events)
 				}
 			case "clockOffset":
 				if last.GetTimerStartedEventAttributes() == nil {
 					return fmt.Errorf("waiting for offset timer %v", events)
+				}
+			case "clockQueued":
+				if !events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward() ||
+					last.GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("waiting for child schedule %v", events)
 				}
 			}
 			w.runs[child] = first.GetFirstExecutionRunId()
@@ -156,7 +162,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 		inherited := key != wid
 		var count int32 = 1
 		switch key {
-		case "pendingForward", "clockClear", "clockOffset", "clockQueued":
+		case "pendingForward", "clockClear", "clockOffset":
 			count = 0
 		case "continue-next":
 			count = 3
@@ -249,7 +255,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 				if task.TaskType == enums.TASK_TYPE_USER_TIMER {
 					user++
 					if child {
-						timer := events[4]
+						timer := events[len(events)-1]
 						due := timer.EventTime.AsTime().Add(timer.GetTimerStartedEventAttributes().GetStartToFireTimeout().AsDuration()).Add(-b.AccumulatedSkippedDuration.AsDuration())
 						if !task.GetVisibilityTime().AsTime().Equal(due.Add(time.Millisecond).Truncate(time.Millisecond)) {
 							return fmt.Errorf("child timer %v expected %v", &task, due)
@@ -267,7 +273,7 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 			}
 			slices.Sort(tasks)
 			wantUser := wid == "pendingTimer" || wid == "clockOverdue" || wid == "clockOffset"
-			wantForward := wid == "pendingForward" || wid == "clockQueued"
+			wantForward := wid == "pendingForward"
 			if (wantUser && user != 1) || (!wantUser && user != 0) ||
 				(wantForward && forward != 1) || (!wantForward && forward != 0) {
 				return fmt.Errorf("unexpected timers %s %v", wid, tasks)
