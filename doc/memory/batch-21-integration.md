@@ -8,7 +8,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
-| Child retry delivery and bounded child cron, `t3/history-child-cron-clocks`, production Rust and evals, needs batch 20, contains 421122b95 (run [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849)) | d9193c88f45135c6392d610425cc91572d70ec2e | 8273f783f3b0669c42bbb6a8d619e322d6a5194a | 3f72d67e9 | [53287012421](https://github.com/auenkr/temporal-rs/actions/runs/53287012421) |
+| Child retry delivery, bounded child cron and UTC calendar cron, `t3/history-child-cron-calendar`, production Rust and evals, needs batch 20, contains 421122b95 (run [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849)) and 8273f783f (run [53287012421](https://github.com/auenkr/temporal-rs/actions/runs/53287012421)) | d9193c88f45135c6392d610425cc91572d70ec2e | d86dbdcd160d2fbcc315dc0ef0341151b49dd69d | 6af334bb4 | [53289169720](https://github.com/auenkr/temporal-rs/actions/runs/53289169720) |
 | DLQ workflow driver handoff and server-backed replacement, `t3/worker-dlq-server`, tests and evals only, needs batch 20, contains 57f6be3cd (run [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022)) | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | a10e3e007722c833e0e813bf570d02cb974cf87a | af22eb3e0 | [53289318594](https://github.com/auenkr/temporal-rs/actions/runs/53289318594) |
 | Nexus lost responses and concurrent callbacks, `t3/nexus-concurrent-callbacks`, evals only, needs batch 20, contains 1b8e30deb (run [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) at 6cf0c2dfc) | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 10225779cac645ee8ae6ce87d90b66c8b4da328c | 452324168 | [53287413732](https://github.com/auenkr/temporal-rs/actions/runs/53287413732) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
@@ -17,8 +17,10 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 The child clock base is the History tip in batch 20. Apply one delta from there, which
 includes the earlier retry delivery tip. Up to 421122b95 it changes only evals. The cron
 commit 3f72d67e9 also changes production Rust: `children.rs`, `mod.rs`, `start.rs` and
-`time_skipping.rs` in `temporal-history/src/workflow/mutable_state`. Only the note changed
-after the tested commit. Batch 20 has not touched these files since the base, so it
+`time_skipping.rs` in `temporal-history/src/workflow/mutable_state`. The calendar
+commit 6af334bb4 changes `tasks.rs` and `time_skipping.rs` there: after a skip, Rust now
+writes the execution timeout of the chain again at its new physical time, as Go's
+`RegenerateTimerTasksForTimeSkipping` does. Only the note changed after the tested commit. Batch 20 has not touched these files since the base, so it
 merges into the frozen commit without conflicts.
 
 The DLQ base is the DLQ tip in batch 20. That source changes Rust test modules,
@@ -79,6 +81,24 @@ removed. Keep `workflow_dispatch` only and take the `gofmt` line that adds
     parent times out after 18 seconds, during the backoff, and its close policy
     terminates the child. Nothing more is delivered after the retry was due.
 
+- Eight `TIME_CALENDAR` lines, four per writer (Go, Rust, Go and Rust, Go, Rust), equal:
+  - `yearBoundary completed=2 skips=3 timeout=1 parent=failed rows=3`, twice: after the
+    first replacement, and again when the first owner returns, where the parent history
+    must be unchanged
+  - `leapBoundary pending=3` after the first replacement, then `leapBoundary
+    completed=3 skips=3 timeout=1 parent=failed rows=4`. The third tick runs after the
+    first owner returns
+  The fixture requires one start and one timeout event for the child in each parent,
+  one on-time workflow task per completed run, the same expiration and target along the
+  chain, and no run after the last. Before the replacement it reads `timer_tasks` and
+  requires one chain timer at the expected time. None of that is logged
+- Seven `time_skipping_` Rust tests
+
+Both calendar cases use a minute cron in UTC: 31 December to 1 January, and 29 February
+to 1 March of a later leap year. They are not rebuilt, because a repair restarts
+execution timeouts, so the 164 repairs do not include them. The child expires during
+the backoff of a later tick, with no workflow task in the last run.
+
 The source ran only with `rebuild=true`. The default mode was not run with the new Rust
 code, so the combined run is its first and must pass. Full CI and the cron and child
 evals of the regression list are needed as well, because child starts with a cron
@@ -86,8 +106,14 @@ schedule take changed checks.
 
 Cron scope is local children in the same namespace with an inherited fast-forward
 target that ends before the first tick. Offset-only cron, remote clocks, unbounded
-retries and timed root cron are still rejected. Calendar and DST boundaries and expiry
-of the child's own execution timeout are not covered.
+retries and timed root cron are still rejected. Named time zones and DST changes are
+not covered. Expiry of the child's own execution timeout is covered by the calendar
+cases only.
+
+Neither batch 20 nor main (58960e410) has the execution timeout fix. There, Rust History leaves the chain
+timer at its time from before a skip, so a chain with skipped time can time out late
+unless its run timeout fires first. The missing timer was found by the source, not by
+a check of batch 20.
 
 This closes the gap noted for batch 20, where rebuilt retry timers were not shown
 to fire. It checks the persisted outcome, not how often an internal timer was
