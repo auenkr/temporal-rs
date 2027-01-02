@@ -19,11 +19,25 @@ formatting.
 | History rebuild | 5e5ea49fb | 52594c3d9af5e5c83aa77f7e8257585e9e3049b9 | 9532704e4 | 53257879337 |
 | Worker registration and parent close, contains ba63d0b2b and 6029d87b7 | 5e5ea49fb | 9e418d0628fbe6a5cf7a56f656701f2847d60179 | 65e79148c | 53264764637 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
+| Worker DLQ activities, apply after the Worker source | 6029d87b7 | cd488186fc9f8507a804e8962f561ac30b10ad71 | cd488186f | 53275485458 |
 
-A trial merge of all six on the batch 19 candidate has one conflict: the push
+A trial merge of all seven on the batch 19 candidate has one conflict: the push
 filter in `elasticsearch-keys.yml`. Keep the `branches` line of main and take
 everything else from the source. `services/history/background.rs` is changed by
 both the Nexus and the Elasticsearch source, in separate places.
+
+## Worker DLQ activities
+
+The source forked from the Worker source at 6029d87b7, so its base is that
+commit and not main. It shares no file with the other sources. It adds
+`dlq::register_scoped`, which nothing in production calls yet: it starts no
+poller and the existing registrations keep working. One change does affect those
+registrations. `ReadTasks` now decodes its page token by payload encoding as Go
+does, and rejects malformed or unsupported encodings before it calls History.
+
+The comparison uses synthetic services. It does not cover a live queue, backoff
+times, a standalone purge, or authorization and ownership fencing. As in Go, a
+retry can write a shard's tasks twice.
 
 ## Elasticsearch protection
 
@@ -76,6 +90,10 @@ Multi-node clusters with lagging replicas are not tested. See
 - `history-time` by default and with `rebuild=true`
 - `worker-readiness`, `worker-parent-composition` and `worker-parent-sequential`.
   Not on main, so they need pinned drivers
+- `worker-dlq-activities`: pinned Go trace against the Rust trace, all Rust DLQ
+  tests and Clippy. Not on main, so it needs a pinned driver. The job formats the
+  code before testing, so also check that its `format.patch` is empty. Run the
+  `worker-readiness` audit with this source applied
 - `elasticsearch-keys`: all 21 jobs, including `reuse`, `bounded`, `unseen` and
   `partial`
 - `history-readiness` by default and with `offline_stamps=true`. The source ran
