@@ -2501,13 +2501,18 @@ impl WorkflowApi {
         // A fired timer and resolved activities leave no pending rows. Use
         // the counters to select replay, then require every link and result.
         // Timer-free completed activity histories retain their own validator.
-        let drained_work = !pending_work && info.activity_count > 1 && info.user_timer_count > 0;
+        let terminal_status = matches!(
+            status,
+            WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed
+        );
+        let drained_work = terminal_status
+            && !pending_work
+            && info.activity_count > 1
+            && info.user_timer_count > 0;
         let delayed_work = forced
             && (status == WorkflowExecutionStatus::Canceled
-                || (matches!(
-                    status,
-                    WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed
-                ) && (activity || drained_work)
+                || (terminal_status
+                    && (activity || drained_work)
                     && !timers
                     && !info.cancel_requested
                     && info.activity_count > snapshot.activity_infos.len() as i64))
