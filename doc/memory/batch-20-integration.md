@@ -22,6 +22,7 @@ promoted and not yet tested as a combination. Main is
 | e58b1dbcf | Elasticsearch protection, with the push filter conflict resolved as below |
 | 08f4e3147 | The four new Worker workflows run on manual triggers only |
 | 59671c28e | DLQ process replacement, `555119e64..030b391cd`, tests and evals only |
+| f8a846138 | Child retry clocks, `f0fb49a46..d9193c88f` |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
 The preflight is run 53284426072 on `wip/preflight-batch20-dlq`, pinned to
@@ -42,7 +43,7 @@ formatting.
 | Replication retries and parallel timeouts, contains 7161a4548, 9939759bc, da4209919 and 51e15683c | 5e5ea49fb | 9b108d8241eb3ce3bb6fa43033ce40368098b33c | f25ec36f5, Go control c51fb16d3 | 53280526660, 53280276880 |
 | Nexus endpoint fallback and callbacks, contains bf3384c27, a0224fe8c and 70177dbc3 | 5e5ea49fb | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 2a62d5444 | 53275325769, 53279303567 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
-| History rebuild and live child clocks, contains 52594c3d9 | 5e5ea49fb | f0fb49a462f92e0a9b820aa16e0f8422347e14a1 | 1fe523270 | 53263906326 |
+| History rebuild, live child clocks and child retries, contains 52594c3d9 and f0fb49a46 (run 53263906326) | 5e5ea49fb | d9193c88f45135c6392d610425cc91572d70ec2e | 9a4114721 | 53282373106 |
 | Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
 | Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7 and ba63d0b2b | 5e5ea49fb | 1108556bcd971142371a1a587b7b4a3ceb946125 | db43e92d8 | 53275663486 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
@@ -61,10 +62,16 @@ Both sources start at main and share no file with each other, with batch 19 or
 with any other source here.
 
 - Child clocks: Rust now passes a parent's skipped time to a local child, which
-  it did not do before. Still refused as not ported: retry policies, cron and
-  delayed starts on such children, unbounded enabled clocks, and children in
-  another namespace. A parent with a skipped clock therefore fails those
+  it did not do before, and keeps the child's own clock when the child is
+  retried. Still refused as not ported: retry policies without a maximum number
+  of attempts, cron and delayed starts on such children, unbounded enabled
+  clocks, and children in another namespace. A parent with a skipped clock therefore fails those
   commands. Lost transfer replies and forced duplicate delivery are not tested.
+- Child retries: the 40 repairs show that the pending timers are rebuilt with the
+  right type, run and deadline. They do not show delivery: nothing waits for a
+  rebuilt timer to fire. A pending retry has two backoff timers after a repair,
+  because the full refresh and the timeout restart each write one. Go's handler
+  is expected to ignore the later one, but no run delivers both.
 - Callback signals: Rust accepted no signal on a running workflow with completion
   callbacks (`Unimplemented`). It now validates the callbacks and leaves them on
   standby until the workflow closes. The source changed the fixture that
@@ -245,7 +252,10 @@ Multi-node clusters with lagging replicas are not tested. See
   run was at 3f5f4bb4f, before later commits changed helpers that it shares
 - `s3-direct-restart`: nested, reset (sibling control) and restart. Push trigger
   only, so it needs a pinned driver
-- `history-time` with `rebuild=true`: 96 repairs, 44 per writer and 8 for options.
+- `history-time` with `rebuild=true`: 136 repairs, 64 per writer and 8 for
+  options. 40 of them are child retries: 8 each for `clockRetryPending`,
+  `clockRetryPending-next`, `clockRetryElapsed`, `clockRetryElapsed-next` and
+  `clockRetryExpires`. Count them in the log.
   Also by default, which the source did not rerun after its fixture changes
 - Evals with `iterations=1 frontend=go history=rust matching=go worker=go` for
   `callback_handoff` (nine selections, 18 workflow runs), `callback_retry`,
