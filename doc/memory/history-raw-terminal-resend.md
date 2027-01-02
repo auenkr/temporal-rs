@@ -1841,3 +1841,49 @@ user timer. It does not establish timer-free parallel timeout recovery,
 linked runs, arbitrary retry depths, payload-free heartbeat expiry or
 concurrent owners. Raw history retains only the prior failure, so the
 source fixture separately checks each transient attempt.
+
+## Timer-free parallel timeouts and absent heartbeat details
+
+Starting at 430cfe5808bbecc8dcf46663a45c6afa9d4d8253, the isolated
+n64wavedlshapeworkp control at c331af5d4fc6d708591c633aae41a5ec22fbd153
+passed pinned Go 6f1263af4e13f70502187053004d4680d582e043 in Actions
+53285664036. The unchanged Rust receiver in 53285666892 rejected the
+snapshot shape or ownership and stayed at 0/18 with both ACKs at the
+held task 3150829. The same eval tree passed in mixed run 53285729958
+at c2b6d14ed673554168d96a8ac5c4a6f09ffae1d4, including nine selected
+Rust tests.
+
+Probes 23/85 scheduled three activities on the first task without a
+user timer. No heartbeat RPC was sent. The heartbeat activity exhausted
+on attempt one with no prior cause, the mixed activity exhausted on
+attempt two after a worker failure and the deadline activity exhausted
+on its second start-to-close timeout. Completion took 17 events. In
+24/86 a forced task preceded scheduling. A sibling succeeded on its
+second attempt after heartbeat expiry, and a running task buffered the
+remaining results. Heartbeat RPCs omitted details. The heartbeat activity
+exhausted on attempt three and the workflow failed in 26 events.
+
+A drained parallel root needs multiple scheduled activities but no
+particular event count, user timer or fixed retry depth. For timer-free
+completions that overlap ordinary activity replay, inspect all validated
+raw pages for a timeout before selecting the validator. Keep ordinary
+completion checks otherwise. Successful sibling retries use policy bounds
+and the prior retryable failure type. Exhaustion requires a positive
+attempt equal to the policy maximum, no prior failure on attempt one,
+and matching prior failure and cause on later attempts. A heartbeat
+timeout requires a configured interval and valid deadlines. The details
+field may be absent. Raw events alone cannot distinguish no heartbeat
+from a heartbeat without details or reconstruct every transient attempt.
+
+Go and Rust reached 6/6, 12/12 and 18/18 with wire and durable LOW held
+at 3150869 and 3150829 respectively. At 57/57 under 4194336 their
+wire/durable pairs were 4194309/4194309 and 4194329/4194305. Both
+recovered 87/87 at durable next 4194391 before reconnect and 4194395
+after. Both duplicate passes preserved ordered histories, SQL versions,
+current ownership, empty activity and timer maps, zero user timer count
+and no buffered events or pending workflow task for the new probes.
+No activity transfer, retry, timeout or user timer dispatch was observed.
+Scope remains forced delayed standalone roots with sequential owners.
+The live fixture covers depths one through five across its controls.
+It does not establish linked runs, concurrent ownership, arbitrary
+failure chains or explicitly present empty payload lists.
