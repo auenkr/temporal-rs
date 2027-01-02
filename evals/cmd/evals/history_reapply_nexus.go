@@ -745,7 +745,7 @@ func nexusDeliveryCase(suite context.Context, active *restoreCluster, db *worker
 		ack := final.Events[10].GetNexusOperationCancelRequestCompletedEventAttributes()
 		if started.GetScheduledEventId() != 5 || started.GetOperationToken() != "test-token" || started.GetRequestId() != scheduled.RequestId ||
 			ack.GetScheduledEventId() != 5 || ack.GetRequestedEventId() != 10 || !final.Events[10].WorkerMayIgnore ||
-			final.Events[11].GetNexusOperationCompletedEventAttributes() == nil || final.Events[12].GetWorkflowTaskScheduledEventAttributes() == nil {
+			final.Events[11].GetWorkflowTaskScheduledEventAttributes() == nil || final.Events[12].GetNexusOperationCompletedEventAttributes() == nil {
 			return fmt.Errorf("unexpected start, cancellation ACK or terminal ordering: %v", final)
 		}
 		if err := replace(target, 14); err != nil {
