@@ -12,6 +12,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 | DLQ workflow driver handoff, `t3/worker-dlq-driver-handoff`, tests and evals only, needs batch 20 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 57f6be3cdf9380bd721f279490ce7aa015eea8bf | 57f6be3cd | [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022) |
 | Nexus lost responses, `t3/nexus-lost-response-recovery`, evals only, needs batch 20 | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 1b8e30deb984fc56eae31bd9bf00358538436ed1 | 6cf0c2dfc | [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
+| Parent-close controller loss, `t3/worker-parent-recovery`, evals only, needs batch 20 | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 680f10177e2d03002cfbf7a48745fa9cdbd6fdf7 | 083727029 | [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) |
 
 The child retry base is the History tip in batch 20. That source changes evals, one workflow
 and a note, no server code. Only the note changed after the tested commit. It
@@ -23,11 +24,11 @@ commit without conflicts, and the workflow keeps its manual trigger only.
 
 The Nexus base is the Nexus tip in batch 20. That source changes evals, one
 workflow and a note, and only the note changed after the tested commit. It merges
-into the frozen commit without conflicts. No two of the four sources share a file.
+into the frozen commit without conflicts. No two of the five sources share a file.
 
 The timer-free base is the replication tip in batch 20. Only its note changed after
-the tested commit. It is the only source here that changes production Rust, and the
-only one that conflicts with batch 20: three hunks in
+the tested commit. It is the only source here that changes production Rust. It
+conflicts with batch 20 in three hunks of
 `temporal-history/src/engine/replication/state/remote.rs`. Batch 20 changed that file
 after the base only through 1d85ab790, which ran rustfmt and removed one redundant
 `..Default::default()` in a test. To resolve:
@@ -39,6 +40,14 @@ after the base only through 1d85ab790, which ran rustfmt and removed one redunda
 4. Compare with batch 20 ignoring layout: only the changes of this source may remain.
 
 Do not take the batch 20 side of a hunk, which would drop the new logic.
+
+The parent-close base is the Worker tip in batch 20. That source changes Go test
+files, one workflow and a note, no server code. After the tested commit it adds the
+note and formatting. The formatted files equal the tested ones with the
+`format.patch` of the run, which applied it before it compiled the tests. The one
+conflict is the push trigger in `worker-parent-sequential.yml`, which batch 20
+removed. Keep `workflow_dispatch` only and take the `gofmt` line that adds
+`recovery`.
 
 ## Checks for the combined candidate
 
@@ -104,6 +113,36 @@ not replace. Four jobs (`go`, `frontend`, `matching`, `both`). In each job:
 - 72 rejected replays, 288 in total. They are not logged. The fixture requires
   HTTP 404 for each of six per case and checks history and SQL after every one,
   so the evidence is the `verified` line of the case
+
+`worker-parent-sequential`, with a pinned driver because it is not on main. It
+replaces the batch 20 run of this workflow:
+
+- `parent_routing`: six controller-loss cases, `go_go`, `go_rust` and `rust_go` with
+  Go History and the same three with Rust History (`rh_`). Six passes and six equal
+  traces of 28 lines. Each trace has ten `history held` lines, including `controller
+  offline`, `recovered uncertain` and `five stale grants rejected`, then one release
+  and one `single durable claim`
+- In each case `controller-1.log` has epoch 1 and `controller-2.log` has epoch 2 with
+  another PID. `handoff.json` ends with epoch 2, phase `closed` and one claim. Its
+  `denied` count varies (7 or 8 in the source run), so do not compare it
+- `parent_sequential`: the three retry regressions with Go History, `go_go`,
+  `go_rust` and `rust_go`. Three passes and three equal traces of 23 lines. The retry
+  runs after the Worker was replaced, `attempts=[2 1]`
+- `parent_route_rejects_unscoped_or_mixed_batches` passes. Both `format.patch` files
+  are empty. In the source run they were not
+
+## What the controller loss shows
+
+The controller is an eval process that answers the dispatch checks of History. It is
+killed after the successor Worker is verified and before dispatch is authorized. The
+replacement starts a new epoch in SQL, drops the old proof and needs a new handoff to
+a fresh Worker process. The supervisor, History, Frontend, Matching and PostgreSQL
+survive, and the supervisor supplies the process and canary observations.
+
+Not covered: loss after the claim and before a durable signal, which can strand the
+transfer, loss of the supervisor or database, network partitions and PID reuse. This is
+not exactly-once delivery, and not a production feature. Rust History takes part only
+with `eval-parent-routing`, Go through a fixture patch.
 
 ## What the timer-free recovery shows
 
