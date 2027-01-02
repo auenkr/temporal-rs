@@ -284,7 +284,6 @@ impl Commands<'_> {
         &mut self,
         attrs: temporal_proto::temporal::api::command::v1::ScheduleNexusOperationCommandAttributes,
     ) -> Step<i64> {
-        use temporal_persistence::types::ListNexusEndpointsRequest;
         use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
 
         let ns = self.state.namespace();
@@ -301,41 +300,25 @@ impl Commands<'_> {
         let endpoints = self
             .endpoints
             .ok_or(Error::NotPorted("missing Nexus endpoint registry"))?;
-        let mut query = ListNexusEndpointsRequest {
-            page_size: 100,
-            ..Default::default()
+        let Some(entry) =
+            super::nexus_cancel::workflow_endpoint_by_name(endpoints, &attrs.endpoint).await?
+        else {
+            return Err(fail(
+                cause,
+                format!("endpoint {:?} not found", attrs.endpoint),
+            ));
         };
-        loop {
-            let page = endpoints
-                .list_nexus_endpoints(&query)
-                .await
-                .map_err(Error::from)?;
-            for entry in page.entries {
-                let Some(spec) = &entry.endpoint.spec else {
-                    continue;
-                };
-                if spec.name != attrs.endpoint {
-                    continue;
-                }
-                let target = spec
-                    .target
-                    .as_ref()
-                    .and_then(|target| target.variant.as_ref());
-                if !matches!(target, Some(Variant::Worker(worker)) if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty())
-                {
-                    return Err(Error::NotPorted("unsupported Nexus workflow target").into());
-                }
-                return self.commit_nexus_schedule(attrs, entry.id);
-            }
-            if page.next_page_token.is_empty() {
-                return Err(fail(
-                    cause,
-                    format!("endpoint {:?} not found", attrs.endpoint),
-                ));
-            }
-            query.next_page_token = page.next_page_token;
-            query.last_known_table_version = page.table_version;
+        let target = entry
+            .endpoint
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.target.as_ref())
+            .and_then(|target| target.variant.as_ref());
+        if !matches!(target, Some(Variant::Worker(worker)) if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty())
+        {
+            return Err(Error::NotPorted("unsupported Nexus workflow target").into());
         }
+        self.commit_nexus_schedule(attrs, entry.id)
     }
 
     fn commit_nexus_schedule(
