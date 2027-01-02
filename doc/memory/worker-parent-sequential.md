@@ -39,3 +39,25 @@ in history to establish who executed the tasks.
    chains, and production-scale queue drainage. A graceful stop with a durable
    pending retry covers only one ownership transition. Cancellation here means
    a durable cancellation request. Application code decides when to exit.
+
+## Verified on January 2, 2027
+
+[Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53264764637/job/164951598571)
+passed at `65e79148c2c209ae9434cb358e9ff3c62d28097a`.
+The [artifact](https://github.com/auenkr/temporal-rs/actions/runs/53264764637/artifacts/18455945271)
+contains the Go pin, runner formatting patch applied before compilation,
+per-process logs, protobuf histories and matching 23-line traces.
+
+| First to second | Reaped PID then successor PID | Duration |
+| --- | --- | --- |
+| Go to Go | 30120 then 30137 | 16.49 s |
+| Go to Rust | 30464 then 30480 | 16.51 s |
+| Rust to Go | 30789 then 30823 | 16.44 s |
+
+Every processor history grew from four events before pickup to seven at the
+handoff and 19 at completion. Workflow task owners used ports 7239, 7249,
+7249 in order. Both successful activity starts belonged to 7249, at attempts
+2 and 1. Each trace recorded one termination with the expected reason and
+identity, one cancellation request on a running child, and no termination or
+cancellation on the running abandoned child. The Go control and both mixed
+orders matched. No Rust change was indicated by these cases.
