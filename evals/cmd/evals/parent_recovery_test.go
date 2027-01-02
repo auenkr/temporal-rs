@@ -104,6 +104,11 @@ func TestParentController(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+			if phase == "retrying" && !g.vacant(ctx,request) {
+				updateOne(context.WithoutCancel(ctx),db,`UPDATE eval_parent_handoff SET phase='withheld' WHERE epoch=$1 AND handoff=$2 AND phase='retrying' AND replays=0`,epoch,handoff)
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			if phase == "retrying" && replayVerified(os.Getenv("PARENT_REPLAY_PROOF")) && updateOne(ctx, db, `UPDATE eval_parent_handoff SET phase='issued',replays=1 WHERE epoch=$1 AND handoff=$2 AND phase='retrying' AND next_pid=$3 AND proof<>'' AND claims=1 AND issued=1 AND replays=0 AND receipt_run='' AND revision=$4`, epoch, handoff, g.next, os.Getenv("GITHUB_SHA")) {
 				w.Header().Set("X-Parent-Request-Id", handoff)
 				w.Header().Set("X-Parent-Attempt", "2")

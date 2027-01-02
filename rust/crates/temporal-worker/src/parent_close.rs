@@ -144,7 +144,11 @@ async fn send(
             .is_none()
             .then(|| value::single(temporal_common::payload::nil())),
         workflow_task_timeout: Some(to_proto_duration(Duration::from_secs(60))),
-        workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
+        workflow_id_reuse_policy: if cfg!(feature = "eval-parent-routing") && remote_from.is_none() {
+            WorkflowIdReusePolicy::RejectDuplicate as i32
+        } else {
+            WorkflowIdReusePolicy::AllowDuplicate as i32
+        },
         identity: remote_from.map_or_else(
             || "history-service".to_owned(),
             |cluster| format!("{cluster}-worker-service"),

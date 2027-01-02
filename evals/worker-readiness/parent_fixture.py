@@ -107,7 +107,7 @@ if os.getenv('EVALS_SCENARIO') == 'parent_routing':
     _,err=sdkClient.WorkflowService().SignalWithStartWorkflowExecution(signalCtx,&ws.SignalWithStartWorkflowExecutionRequest{
         Namespace:request.Executions[0].Namespace,WorkflowId:workflowID,RequestId:requestID,
         WorkflowType:&commonpb.WorkflowType{Name:processorWFTypeName},TaskQueue:&taskqueuepb.TaskQueue{Name:workflowOptions.TaskQueue},
-        WorkflowTaskTimeout:durationpb.New(workflowOptions.WorkflowTaskTimeout),WorkflowIdReusePolicy:workflowOptions.WorkflowIDReusePolicy,
+        WorkflowTaskTimeout:durationpb.New(workflowOptions.WorkflowTaskTimeout),WorkflowIdReusePolicy:enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
         Input:input,SignalName:processorChannelName,SignalInput:signal,Identity:"history-service",
     })
     if err == nil && os.Getenv("PARENT_DROP_ACK")=="1" {

@@ -2,7 +2,7 @@ name: Sequential isolated parent-close replacement
 on:
   workflow_dispatch:
   push:
-    branches: [t3/worker-parent-sequential, t3/worker-parent-routing, t3/worker-parent-rust-history, t3/worker-parent-recovery, t3/worker-parent-ack, t3/worker-parent-dedup]
+    branches: [t3/worker-parent-sequential, t3/worker-parent-routing, t3/worker-parent-rust-history, t3/worker-parent-recovery, t3/worker-parent-ack, t3/worker-parent-dedup, t3/worker-parent-successor]
 permissions:
   contents: read
 jobs:
@@ -58,7 +58,7 @@ jobs:
           if [[ "$EVALS_SCENARIO" == parent_routing ]]; then go -C go build -o "$GO_PRISTINE" ./cmd/server; fi
           python3 evals/worker-readiness/parent_fixture.py
           git -C go diff > results/fixture.patch
-          gofmt -w evals/cmd/evals/parent_{sequential,routing,recovery,ack,dedup}_test.go
+          gofmt -w evals/cmd/evals/parent_{sequential,routing,recovery,ack,dedup,successor}_test.go
           go -C evals test -mod=readonly -c -o ../bin/hosts.test ./cmd/evals
           go -C go build -o "$GO_SERVER" ./cmd/server
           go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -87,7 +87,7 @@ jobs:
             ../bin/hosts.test -test.v -test.timeout=5m -test.run '^TestParentRequestReplay$' 2>&1 | tee "$RESULTS/live.log"
             grep -F -- '--- PASS: TestParentRequestReplay' "$RESULTS/live.log"
             sed -n 's/^.*REPLAY /REPLAY /p' "$RESULTS/live.log" > "$RESULTS/trace"
-            test "$(wc -l < "$RESULTS/trace")" = 9
+            test "$(wc -l < "$RESULTS/trace")" = 15
             diff -u "$root/replay_go_go/trace" "$RESULTS/trace"
           done
           echo "PARENT_REPLAY_PROOF=$GITHUB_SHA" >> "$GITHUB_ENV"

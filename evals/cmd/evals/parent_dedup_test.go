@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
-	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -24,7 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// The normal server binaries run without any parent overlay or queue poller.
+// The normal server binaries run without any parent overlay or shared poller.
 // Keep the same Frontend, Matching and database while replacing History.
 func TestParentRequestReplay(t *testing.T) {
 	pair := os.Getenv("PARENT_REPLAY")
@@ -114,6 +112,7 @@ func TestParentRequestReplay(t *testing.T) {
 		}
 	}
 	replay("before")
+	successors:=[]parentSuccessor{prepareSuccessor(t,ctx,cli,cases[0].request,"continue"),prepareSuccessor(t,ctx,cli,cases[0].request,"reuse")}
 	before := c.PIDs()
 	_, e = verifyBinary(before["history"], bins[first])
 	require.NoError(t, e)
@@ -126,6 +125,7 @@ func TestParentRequestReplay(t *testing.T) {
 	require.NoError(t, e)
 	t.Logf("History replacement %s -> %s pids %v -> %v", first, second, before, after)
 	replay("after")
+	for _,s:=range successors{s.counterexample(t,ctx,cli)}
 	// A new current run is a hard boundary. Do not replay a prior ID into it.
 	old := cases[2]
 	other := proto.Clone(old.request).(*ws.SignalWithStartWorkflowExecutionRequest)
@@ -138,7 +138,7 @@ func TestParentRequestReplay(t *testing.T) {
 }
 
 func sameParentSlot(expected, current string) bool {
-	return expected == current && (current == "" || uuid.Validate(current) == nil)
+	return expected == current && current != uuid.Nil.String() && uuid.Validate(current) == nil
 }
 
 // The preceding Actions step exports this revision only after all four
@@ -170,9 +170,7 @@ func (g *recoveryGate) retryMissing(t *testing.T, ctx context.Context, cli clien
 	require.False(t, g.retry(ctx, g.decision, g.decision.proof, revision))
 	// The slot started empty and has exactly one synthetic producer. Even a
 	// closed current execution is ambiguous here and must go to reconciliation.
-	d, e := cli.DescribeWorkflowExecution(ctx, routeID, "")
-	var missing *serviceerror.NotFound
-	require.True(t, errors.As(e, &missing) && d == nil, "expected absent processor, got %v %v", d, e)
+	require.True(t,vacantParentSlot(ctx,cli.WorkflowService(),ns,id,routeID))
 	require.True(t, g.retry(ctx, g.decision, fresh, revision))
 	require.False(t, g.retry(ctx, g.decision, fresh, revision))
 	g.decision.proof = fresh
