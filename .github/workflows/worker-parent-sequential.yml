@@ -2,7 +2,8 @@ name: Sequential isolated parent-close replacement
 on:
   workflow_dispatch:
   push:
-    branches: [t3/worker-parent-sequential]
+    branches: [t3/worker-parent-sequential, t3/worker-parent-routing]
+  # Manual runs default to the original pending-activity handoff.
 permissions:
   contents: read
 jobs:
@@ -26,7 +27,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       RESULTS: ${{ github.workspace }}/results
-      EVALS_SCENARIO: parent_sequential
+      EVALS_SCENARIO: ${{ github.ref_name == 't3/worker-parent-routing' && 'parent_routing' || 'parent_sequential' }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
@@ -51,7 +52,7 @@ jobs:
           test "$(cat results/pin)" = 6f1263af4e13f70502187053004d4680d582e043
           python3 evals/worker-readiness/parent_fixture.py
           git -C go diff > results/fixture.patch
-          gofmt -w evals/cmd/evals/parent_sequential_test.go
+          gofmt -w evals/cmd/evals/parent_{sequential,routing}_test.go
           git diff -- evals > results/format.patch
           go -C evals test -mod=readonly -c -o ../bin/hosts.test ./cmd/evals
           go -C go build -o "$GO_SERVER" ./cmd/server
@@ -78,5 +79,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: parent-sequential
+          name: ${{ env.EVALS_SCENARIO }}
           path: results

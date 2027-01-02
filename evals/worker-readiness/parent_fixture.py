@@ -44,3 +44,40 @@ replace(handler, '''resp, err := engine.TerminateWorkflowExecution(ctx, request)
         return nil, serviceerror.NewInvalidArgument("synthetic lost parent reply")
     }
 	if err != nil {''')
+
+# Only the routing workflow adds a fail-closed checkpoint at the pinned
+# History client's last boundary before creating the SDK signal.
+if os.getenv('EVALS_SCENARIO') == 'parent_routing':
+    client = 'worker/parentclosepolicy/client.go'
+    replace(client, 'import (', '''import (
+        "bytes"
+        "encoding/json"
+        "net/http"
+        "os"
+        "strings"
+        "go.temporal.io/api/serviceerror"''')
+    replace(client, 'signalCtx, cancel := context.WithTimeout(ctx, signalTimeout)', '''
+    endpoint := os.Getenv("PARENT_GATE")
+    if !strings.HasPrefix(endpoint,"http://127.0.0.1:") || len(request.Executions)==0 {
+        return serviceerror.NewUnavailable("missing isolated parent gate")
+    }
+    payload, err := json.Marshal(request)
+    if err != nil { return err }
+    transport := &http.Client{Timeout:time.Second, CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
+    for {
+        probe, err := http.NewRequestWithContext(ctx,http.MethodPost,endpoint,bytes.NewReader(payload))
+        if err != nil { return serviceerror.NewUnavailable("invalid parent gate") }
+        response,err:=transport.Do(probe)
+        if err != nil { return serviceerror.NewUnavailable("parent gate offline") }
+        response.Body.Close()
+        if response.StatusCode==http.StatusNoContent { break }
+        select {
+        case <-ctx.Done():return serviceerror.NewUnavailable("parent handoff pending")
+        case <-time.After(100*time.Millisecond):
+        }
+    }
+    sdkClient := c.sdkClientFactory.NewClient(sdkclient.Options{Namespace:request.Executions[0].Namespace})
+    defer sdkClient.Close()
+    signalCtx, cancel := context.WithTimeout(ctx, signalTimeout)''')
+    replace(client, '''sdkClient := c.sdkClientFactory.GetSystemClient()
+	_, err := sdkClient.SignalWithStartWorkflow''', '''_, err = sdkClient.SignalWithStartWorkflow''')
