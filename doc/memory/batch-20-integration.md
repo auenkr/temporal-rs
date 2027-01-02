@@ -14,7 +14,7 @@ formatting.
 | Source | Base | Tip | Tested at | Run |
 |---|---|---|---|---|
 | Replication retries, contains da4209919 and 51e15683c | 5e5ea49fb | 9939759bc1364a74eb7ab240870f58f55ff270fa | c262263f5 | 53261392996 |
-| Nexus endpoint fallback and callbacks, contains a0224fe8c | 5e5ea49fb | 70177dbc361f32562c5b5fff454fad6e00cfc61c | 4b4ef098d | 53262146520 |
+| Nexus endpoint fallback and callbacks, contains a0224fe8c and 70177dbc3 | 5e5ea49fb | bf3384c279d3addae84750df02a15f21e25b875f | b74eff68a | 53266197016 |
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild | 5e5ea49fb | 52594c3d9af5e5c83aa77f7e8257585e9e3049b9 | 9532704e4 | 53257879337 |
 | Worker registration and parent close, contains ba63d0b2b and 6029d87b7 | 5e5ea49fb | 9e418d0628fbe6a5cf7a56f656701f2847d60179 | 65e79148c | 53264764637 |
@@ -66,7 +66,11 @@ Multi-node clusters with lagging replicas are not tested. See
 
 - `history-raw-terminal` with the unequal readiness case of the replication
   source, and its Go control
-- `history-direct-reapply` with `delivery-backoff` and with `delivery-recreate`
+- `history-direct-reapply` with `delivery-backoff`: 24 cases, failed, canceled and
+  successful callbacks in both handoff directions for four peer pairings. Each
+  of the four jobs must print six `Nexus backoff verified` lines
+- `history-direct-reapply` with `delivery-recreate`, default and strict. Its last
+  run was at 3f5f4bb4f, before later commits changed helpers that it shares
 - `s3-direct-restart`: nested, reset (sibling control) and restart. Push trigger
   only, so it needs a pinned driver
 - `history-time` by default and with `rebuild=true`
