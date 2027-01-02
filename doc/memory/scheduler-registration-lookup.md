@@ -551,14 +551,14 @@ refused on every delivery by each later Rust owner, and never sent by Rust.
   sent it.
 
 Rust may take over from Go, but a return to Go is only safe once no start is
-pending. The handoff gate above enforces that for its own fixture; it is not
-connected to permits. Registration stays disabled.
+pending. The next section connects permits to the handoff gate above.
+Registration stays disabled.
 
 **Limits**
 
 * Safety costs progress. After any error except "already started" by another
   request, the start is ambiguous and stays pending. That includes a short
-  Frontend outage, and there is no tool to resolve it in this fixture.
+  Frontend outage. The next section shows one way to resolve it.
 * Two quick restarts, or a range renewal in between, also end in `gap`.
 * A start that is already sendable when a schedule is created or imported by
   Rust gets no permit.
@@ -568,7 +568,7 @@ connected to permits. Registration stays disabled.
 * The permit and the schedule are separate commits. A failed schedule commit
   leaves an unused row, which needs a later record version before it is usable.
 * Owners ran on one host and one database. Only the paused owner overlapped.
-  Reuse of a schedule ID is separated by run ID in the key, but not tested.
+  Reuse of a schedule ID is covered in the next section.
 * The table has no cleanup or access control.
 
 **Found on the way.** Rust History rejects a signal to a workflow that has a
@@ -584,6 +584,78 @@ not fixed here.
 | [Evals 53275175126](https://github.com/auenkr/temporal-rs/actions/runs/53275175126) | `400a2a52d` | `scheduler_closed_target` passed, checks unchanged |
 | [Evals 53275177808](https://github.com/auenkr/temporal-rs/actions/runs/53275177808) | `400a2a52d` | `scheduler_handoff_ready` passed, checks unchanged |
 | [Checks 53264867948](https://github.com/auenkr/temporal-rs/actions/runs/53264867948) | `400a2a52d` | Format, go vet, default and fixture Clippy and server checks, 48 fixture tests and 534 History tests passed (10 ignored) |
+
+### Permits and the planned return to Go
+
+`scheduler_permit_handoff` runs the permit fixture with both opt-ins,
+`EVALS_SCHEDULER_PERMIT=1` and `EVALS_SCHEDULER_RECONCILE=1`, and asks the same
+handoff question as `scheduler_handoff_ready`.
+
+**Settled permits.** A permit is `settled` once its outcome is known: the exact
+run, or no run if another workflow had the ID. Rust stores this after the call
+or the proof and before the schedule records it. An outcome never changes. A
+start that Go made sendable has no permit, so only a proof from history can
+settle it.
+
+**Gate.** With permits on, the reply is
+`unrecorded=N unresolved=N mismatched=N permits=N`. A handoff needs all four to
+be zero:
+
+* `unrecorded`: starts of this schedule without a run ID, including those that
+  still wait for their leader.
+* `unresolved`, `permits`: open records and unsettled permits of all schedules.
+* `mismatched`: recorded runs that differ from the settled or resolved run.
+
+Rows of a closed or replaced schedule run do not count, because nobody sends
+its starts. This needs the stored current row; if the schedule is merely absent,
+its rows still block.
+
+With both opt-ins, a start refused as `gap` or `unwitnessed` is looked up in
+history and gets a durable `unresolved` record. It is still never sent.
+
+**Result.** Owners ran one after another.
+
+| Case | Gate | Resolution |
+|---|---|---|
+| Waiting for its leader | refused | sent once after the leader closed |
+| Response lost by Rust | refused | run proven from history |
+| Made sendable by Go, response lost | refused | run proven from history |
+| Fresh permit, then three more Rust owners | refused, `gap` | exact start sent by an operator, then proven |
+| Permit used, process lost before the call | refused | same |
+| ID taken by another workflow | refused only for the other open starts | settled without a run |
+| Schedule deleted and created again by Go | old rows ignored | new start sent once with its own permit |
+
+The recreated schedule had the same schedule ID and the same request ID. The
+used permit of the deleted run neither blocked the gate nor allowed a call.
+An operator start with the right IDs but another input stayed `unmatched` and
+kept the gate shut until that run was deleted. After the handoff, Go sent
+nothing again within 15 seconds and every recorded run stayed the same.
+
+**Limits**
+
+* A refused start needs an operator who sends the exact request, or a proof of
+  its run. The fixture has no tool for it; the scenario builds the request.
+* This build turns off Rust's start admission (`eval-scheduler-start`), so
+  History accepted the altered operator start. Only the later proof caught it.
+* Deleted or expired targets of this prefix cannot be resolved. An early result
+  stops the dispatcher before the permit, so exported evidence is not read.
+* Rust cannot delete a schedule with pending starts. Go deleted it here.
+* A permit whose schedule commit failed stays `fresh` and blocks the gate until
+  that start is readied again.
+* The gate is a check, not a fence. Go ignores it, and an unplanned takeover is
+  as unsafe as before. Production registration is unchanged and disabled.
+* All owners ran on one host and one database.
+
+| Run | SHA | Result |
+|---|---|---|
+| [Evals 53282192151](https://github.com/auenkr/temporal-rs/actions/runs/53282192151) | `9768438f0` | Go passed; Rust passed every gate check, then stopped because the scenario expected History to reject the altered operator start |
+| [Checks 53282192215](https://github.com/auenkr/temporal-rs/actions/runs/53282192215) | `9768438f0` | Only the format job failed |
+| [Evals 53286226652](https://github.com/auenkr/temporal-rs/actions/runs/53286226652) | `23ad8de8a` | `scheduler_permit_handoff` passed |
+| [Evals 53286229544](https://github.com/auenkr/temporal-rs/actions/runs/53286229544) | `23ad8de8a` | `scheduler_missing_target` passed, checks unchanged |
+| [Evals 53286232354](https://github.com/auenkr/temporal-rs/actions/runs/53286232354) | `23ad8de8a` | `scheduler_handoff_ready` passed, checks unchanged |
+| [Evals 53286235158](https://github.com/auenkr/temporal-rs/actions/runs/53286235158) | `23ad8de8a` | `scheduler_closed_target` passed, checks unchanged |
+| [Evals 53286281240](https://github.com/auenkr/temporal-rs/actions/runs/53286281240) | `23ad8de8a` | `scheduler_claim_go_target` passed, both jobs |
+| [Checks 53286227267](https://github.com/auenkr/temporal-rs/actions/runs/53286227267) | `23ad8de8a` | Format, go vet, default and fixture Clippy and server checks, 48 fixture tests and 534 History tests passed (10 ignored) |
 
 ### What still blocks registration
 

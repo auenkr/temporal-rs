@@ -92,6 +92,7 @@ type Cluster struct {
 	SchedulerReceiptOnePage bool
 	SchedulerClaimPhase     string
 	BlockSchedulerDispatch  bool
+	FailSchedulerCommit     bool
 	SchedulerQueueProbe     string
 	UnavailableCompletion   string
 	HoldSchedulerReply      bool
@@ -276,6 +277,9 @@ func (c *Cluster) launch(service string) error {
 			return fmt.Errorf("scheduler permits require a clean Actions candidate")
 		}
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_PERMIT=1")
+		if c.FailSchedulerCommit {
+			cmd.Env = append(cmd.Env, "EVALS_FAIL_SCHEDULER_COMMIT=1")
+		}
 	}
 	if service == "history" && c.HoldSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_HOLD_SCHEDULER_REPLY="+logPath+".release")
@@ -793,6 +797,13 @@ func (c *Cluster) SchedulerReconciled(request string) (proven, refused int, err 
 func (c *Cluster) SchedulerPermitRefused(request, reason string) bool {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	return err == nil && strings.Contains(string(data), "scheduler permit refused "+request+" "+reason+" ")
+}
+
+// SchedulerCommitFailed checks whether the current History process lost a
+// schedule commit at the given point.
+func (c *Cluster) SchedulerCommitFailed(point, schedule string) bool {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	return err == nil && strings.Contains(string(data), "scheduler commit failed "+point+" "+schedule+"\n")
 }
 
 func (c *Cluster) HeldSchedulerTask(run string) (int64, error) {

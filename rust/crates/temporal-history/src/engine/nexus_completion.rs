@@ -119,6 +119,8 @@ impl WorkflowApi {
             *invoked = true;
             #[cfg(feature = "eval-scheduler-chain")]
             let before = super::scheduler_grant::permit::Before::load(state, shard.as_ref())?;
+            #[cfg(feature = "eval-scheduler-chain")]
+            let version = state.update_condition().1;
             if !state.complete_scheduler_action(
                 &reference,
                 completion.clone(),
@@ -130,6 +132,13 @@ impl WorkflowApi {
             #[cfg(feature = "eval-scheduler-chain")]
             if let Some(before) = before {
                 before.compare(state)?.witness().await?;
+                super::scheduler_grant::permit::break_commit(
+                    &key,
+                    shard.shard_id(),
+                    version,
+                    "ready",
+                )
+                .await?;
             }
         } else {
             state.complete_chasm_operation(
@@ -145,7 +154,7 @@ impl WorkflowApi {
         {
             return super::callback::persist(lease, shard.as_ref()).await;
         }
-        lease
+        let lease = lease
             .persist(
                 shard.as_ref(),
                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
@@ -153,7 +162,12 @@ impl WorkflowApi {
                 None,
                 WriteEffects::default(),
             )
-            .await?
-            .release()
+            .await?;
+        #[cfg(feature = "eval-scheduler-chain")]
+        if super::scheduler_grant::permit::breaks(&key, "readied") {
+            lease.release()?;
+            return Err(Error::unavailable("injected unknown scheduler commit"));
+        }
+        lease.release()
     }
 }
