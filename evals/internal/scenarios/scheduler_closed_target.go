@@ -11,6 +11,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -45,7 +46,7 @@ func closedTargetResult(kind, owner string) string {
 		return startRecorded
 	case owner == cluster.Rust:
 		return startPending
-	case kind == "deletion":
+	case kind == "deletion" || kind == "retention":
 		return startRecreated
 	default:
 		return startDropped
@@ -60,6 +61,9 @@ type closedTarget struct {
 	start                         *schedulespb.BufferedStart
 	result                        *schedulerpb.LastCompletionResult
 	callback                      *callbackpb.CallbackState
+	// keep exports the history of the closed run before it can be deleted.
+	keep   bool
+	export *historypb.History
 }
 
 func (t *closedTarget) target(queue string) resetWorkflow {
@@ -124,7 +128,7 @@ func (t *closedTarget) check(ctx context.Context, want string) error {
 		if !proto.Equal(t.start, start) {
 			return fmt.Errorf("pending start changed from %v to %v", t.start, start)
 		}
-		if t.kind == "deletion" {
+		if t.kind == "deletion" || t.kind == "retention" {
 			targets = 0
 		}
 	case startDropped:
@@ -284,6 +288,11 @@ func (t *closedTarget) seed(ctx context.Context, c schedulerpb.SchedulerServiceC
 	}
 	if t.result.GetSuccess() == nil && t.result.GetFailure() == nil {
 		return fmt.Errorf("missing result of %s", t.workflow)
+	}
+	if t.keep {
+		if t.export, err = exportTarget(ctx, t.env, w.execution(t.first)); err != nil {
+			return err
+		}
 	}
 	switch t.kind {
 	case "deletion":
