@@ -156,24 +156,31 @@ impl MutableState {
         if child_clock {
             let parent = event.parent_workflow_execution.as_ref().unwrap();
             let backoff = from_proto_duration(event.first_workflow_task_backoff.as_ref());
+            let cron = !event.cron_schedule.is_empty()
+                && event.initiator() == ContinueAsNewInitiator::CronSchedule
+                && event.attempt == 1
+                && backoff > Duration::ZERO;
             let initial = event.first_execution_run_id == execution.run_id
                 && event.continued_execution_run_id.is_empty()
                 && propagated.is_some_and(|p| p.initial_skip_count == 0)
-                && backoff == Duration::ZERO;
-            // Unlike the initial transfer, a retry snapshots the child's own session.
+                && (cron || (event.cron_schedule.is_empty() && backoff == Duration::ZERO));
+            // Both kinds of successor carry the child's own session.
             let retry = event.initiator() == ContinueAsNewInitiator::Retry
                 && event.attempt > 1
                 && event
                     .retry_policy
                     .as_ref()
-                    .is_some_and(|p| event.attempt <= p.maximum_attempts)
+                    .is_some_and(|p| event.attempt <= p.maximum_attempts);
+            let successor = (retry || cron)
                 && !event.first_execution_run_id.is_empty()
                 && event.first_execution_run_id != execution.run_id
                 && !event.continued_execution_run_id.is_empty()
                 && event.continued_execution_run_id != execution.run_id
                 && propagated.is_some_and(|p| p.initial_skipped_duration.is_some())
                 && backoff >= Duration::ZERO;
-            if (!self.administrative_rebuild && parent_clock.is_none())
+            // A rebuilt predecessor has no shard-local parent clock. Its
+            // successor still carries the original parent and initiation ID.
+            if (initial && !self.administrative_rebuild && parent_clock.is_none())
                 || self.namespace.is_global()
                 || !self.settings.time_skipping_enabled
                 || event.parent_workflow_namespace_id != self.execution_info.namespace_id
@@ -181,12 +188,13 @@ impl MutableState {
                 || parent.run_id.is_empty()
                 || parent.run_id == execution.run_id
                 || event.parent_initiated_event_id <= 0
-                || (!initial && !retry)
+                || (!initial && !successor)
                 || event
                     .retry_policy
                     .as_ref()
                     .is_some_and(|p| p.maximum_attempts <= 0)
-                || !event.cron_schedule.is_empty()
+                || (!event.cron_schedule.is_empty()
+                    && propagated.is_none_or(|p| p.fast_forward_target_time.is_none()))
                 || !event.completion_callbacks.is_empty()
             {
                 return Err(Error::NotPorted("unsupported child clock ancestry"));
@@ -208,7 +216,7 @@ impl MutableState {
         {
             self.restore_child_offset(event.time_skipping_config.as_ref(), propagated.unwrap())?;
         } else if let Some(config) = &event.time_skipping_config {
-            if !event.cron_schedule.is_empty()
+            if (!child_clock && !event.cron_schedule.is_empty())
                 || event
                     .retry_policy
                     .as_ref()

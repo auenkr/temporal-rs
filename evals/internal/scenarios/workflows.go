@@ -31,6 +31,8 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(clockParent)
 	w.RegisterWorkflow(deliveryParent)
 	w.RegisterWorkflow(deliveryChild)
+	w.RegisterWorkflow(cronClockParent)
+	w.RegisterWorkflow(cronClockChild)
 	w.RegisterWorkflow(parentWorkflow)
 	w.RegisterWorkflow(policyParent)
 	w.RegisterWorkflow(cronParent)

@@ -993,10 +993,11 @@ fn check_ported(
             && info.parent_run_id != record.execution_state.run_id
             && info.parent_initiated_id > 0
             && (info.first_execution_run_id == record.execution_state.run_id
-                || (info.has_retry_policy
-                    && info.attempt > 1
-                    && info.attempt <= info.retry_maximum_attempts
-                    && ts.initial_skipped_duration.is_some()));
+                || (ts.initial_skipped_duration.is_some()
+                    && ((!info.cron_schedule.is_empty() && info.attempt == 1)
+                        || (info.has_retry_policy
+                            && info.attempt > 1
+                            && info.attempt <= info.retry_maximum_attempts))));
         let offset_only = child
             && ts.initial_skipped_duration.is_some()
             && ts.initial_skipped_duration == ts.accumulated_skipped_duration
@@ -1023,7 +1024,7 @@ fn check_ported(
             && (Duration::ZERO..=settings.max_skip).contains(&crate::time::from_proto_duration(
                 ts.accumulated_skipped_duration.as_ref(),
             ))
-            && info.cron_schedule.is_empty()
+            && (info.cron_schedule.is_empty() || (child && bounded))
             && (!info.has_retry_policy || info.retry_maximum_attempts > 0)
             && info.sub_state_machines_by_type.is_empty()
             && record.activity_infos.is_empty()

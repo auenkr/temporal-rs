@@ -342,15 +342,15 @@ impl MutableState {
         let ff = ts.fast_forward_info.as_ref().ok_or_else(invalid)?;
         // Go shares the options event's config with mutable state until commit.
         // A same-batch skip can therefore already have disabled the config.
-        // A child retry can also reach its inherited target in the start
+        // A child successor can also reach its inherited target in the start
         // batch, with a nonzero count from the previous attempt.
-        let retry_start = event.event_id == 2
+        let child_start = event.event_id == 2
             && !self.execution_info.parent_workflow_id.is_empty()
-            && self.execution_info.attempt > 1
+            && (self.execution_info.attempt > 1 || !self.execution_info.cron_schedule.is_empty())
             && a.target_time == ff.target_time;
         let completed_session = a.disabled_after_fast_forward
             && !ff.has_reached
-            && (ts.session_skip_count == 0 || retry_start);
+            && (ts.session_skip_count == 0 || child_start);
         if (!config.enabled && !completed_session && !self.replay_overdue_clock)
             || ts.session_skip_count >= config.max_session_skip_count
             || event.event_time.is_none()
@@ -474,7 +474,11 @@ impl MutableState {
             self.pending.set_timer_status(&id, 0)?;
         }
         if let Some(at) = backoff {
-            let backoff_type = if self.execution_info.attempt > 1 {
+            // Go's skip regeneration uses the schedule before the attempt,
+            // while ordinary task refresh uses the recorded initiator.
+            let backoff_type = if !self.execution_info.cron_schedule.is_empty() {
+                WorkflowBackoffType::Cron
+            } else if self.execution_info.attempt > 1 {
                 WorkflowBackoffType::Retry
             } else {
                 WorkflowBackoffType::DelayStart

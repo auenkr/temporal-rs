@@ -57,7 +57,7 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "$TIME_REBUILD" == true ]]; then
             rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/{child,start,reset/repair},workflow/mutable_state/{children,mod,options,rebuild,reset,start,tests,time_skipping,transaction}}.rs
-            gofmt -d ../evals/internal/scenarios/history_time_rebuild.go
+            gofmt -d ../evals/internal/scenarios/history_time_{rebuild,cron}.go
           else
             cargo fmt -p temporal-history -p temporal-server --check
           fi
@@ -92,6 +92,8 @@ jobs:
               jq -e '.status=="passed"' "$RESULTS/$side.json"
               grep '^TIME_DELIVERY ' "$RESULTS/$side.log" > "$RESULTS/$side.delivery"
               test "$(wc -l < "$RESULTS/$side.delivery")" = 4
+              grep '^TIME_CRON ' "$RESULTS/$side.log" > "$RESULTS/$side.cron"
+              test "$(wc -l < "$RESULTS/$side.cron")" = 5
               diff -u <(head -2 "$RESULTS/$side.delivery") <(tail -2 "$RESULTS/$side.delivery")
               grep '^TIME_REBUILD ' "$RESULTS/$side.log" | grep -Ev '^TIME_REBUILD clock(Replace|Clear) ' > "$RESULTS/$side.txt"
               test "$(wc -l < "$RESULTS/$side.txt")" = 64
@@ -104,6 +106,7 @@ jobs:
             done
             diff -u "$RESULTS/"{go,rust}.txt
             diff -u "$RESULTS/"{go,rust}.delivery
+            diff -u "$RESULTS/"{go,rust}.cron
             exit 0
           fi
           rpc=/temporal.server.api.historyservice.v1.HistoryService/PollWorkflowExecutionTimeSkipping

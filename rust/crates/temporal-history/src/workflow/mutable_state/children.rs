@@ -58,7 +58,8 @@ impl MutableState {
         self.check_mutability(INITIATED)?;
         let (config, propagation) = self.child_clock(&target_namespace_id)?;
         if (config.is_some() || propagation.is_some())
-            && (!command.cron_schedule.is_empty()
+            && ((!command.cron_schedule.is_empty()
+                && propagation.is_none_or(|p| p.fast_forward_target_time.is_none()))
                 || command
                     .retry_policy
                     .as_ref()

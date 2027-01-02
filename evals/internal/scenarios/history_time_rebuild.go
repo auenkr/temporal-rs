@@ -190,7 +190,13 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 	}
 	defer conn.Close()
 	id := ns.NamespaceInfo.Id
+	if err := w.repairClockCron(ctx, e, id, h.NewHistoryServiceClient(conn)); err != nil {
+		return err
+	}
 	if err := w.verifyRetryDelivery(ctx, e, id, h.NewHistoryServiceClient(conn)); err != nil {
+		return err
+	}
+	if err := w.verifyClockCron(ctx, e, id); err != nil {
 		return err
 	}
 	cases := []string{"waitWorkflow", "timerWorkflow", "pendingTimer", "pendingForward", "continue", "continue-next", "retry", "retry-next"}
