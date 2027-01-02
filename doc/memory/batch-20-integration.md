@@ -21,6 +21,7 @@ promoted and not yet tested as a combination. Main is
 | 1b0828900 | Scheduler starts without a target |
 | e58b1dbcf | Elasticsearch protection, with the push filter conflict resolved as below |
 | 08f4e3147 | The four new Worker workflows run on manual triggers only |
+| 59671c28e | DLQ process replacement, `555119e64..030b391cd`, tests and evals only |
 
 Apart from the resolved conflict, the tree at e58b1dbcf equals the trial merge.
 The preflight is run 53284154460 on `wip/preflight-batch20`, pinned to
@@ -46,7 +47,7 @@ formatting.
 | Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7 and ba63d0b2b | 5e5ea49fb | 1108556bcd971142371a1a587b7b4a3ceb946125 | db43e92d8 | 53275663486 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
 | Scheduler starts without a target, evals only, apply on batch 19 | ba504ab95 | df3cebcb0fe763d4fe90b1bf38b550256f807065 | 400a2a52d | 53264866937, 53275172206, 53275175126, 53275177808, 53264867948 |
-| Worker DLQ activities and routing, contains cd488186f, apply after the Worker source | 6029d87b7 | 555119e6468e3ee889cb16d6cc9cb3d07698d97b | 555119e64 | 53279926344 |
+| Worker DLQ activities, routing and process replacement, contains cd488186f and 555119e64 (run 53279926344), apply after the Worker source | 6029d87b7 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 7e2f58b4b | 53282392799 |
 | Standby restart wait, evals only, apply on batch 19 | 58960e410 | 3ac0fe6216943cd6c2adf7600838266e845b7fb8 | 86df9fe03, a8c139768, 4f3a52252 | 53273821165, 53273853805, 53276684476 |
 
 A trial merge of all ten on the batch 19 candidate has one conflict: the push
@@ -133,9 +134,20 @@ cluster and the source to have an Admin route, or it refuses to register. One ch
 registrations. `ReadTasks` now decodes its page token by payload encoding as Go
 does, and rejects malformed or unsupported encodings before it calls History.
 
-The comparison uses synthetic services. It does not cover a live queue, backoff
-times, a standalone purge, or authorization and ownership fencing. Workers are
-rebuilt between attempts, but no process is killed.
+The in-memory comparison uses synthetic services and rebuilds Workers between
+attempts. It does not cover a live queue or authorization and ownership fencing.
+
+The step from 555119e64 to 030b391cd adds a second comparison on PostgreSQL and
+MySQL. Every activity attempt runs in a new process that exits before the next
+one starts, for a merge and for a standalone purge. It waits out the retry delays
+for real. In run 53282392799 the four traces were identical and all 24 waits met
+their minimum (100 and 120 ms for writes, 100 and 200 ms for deletes), at most
+1 ms over. It measures waits in the test driver, not in a server. The workflow
+side stays alive, no process is killed in the middle of a transaction, and no
+live queue or server takes part.
+
+`sql_replacement` returns without doing anything when `DLQ_ENGINE` is unset. Its
+pass in full CI therefore proves nothing; only the workflow run counts.
 
 ### Lost replies write tasks twice
 
@@ -253,6 +265,13 @@ Multi-node clusters with lagging replicas are not tested. See
   them but does not check their length. Not on main, so it needs a pinned driver. The job formats the
   code before testing, so also check that its `format.patch` is empty. Run the
   `worker-readiness` audit with this source applied
+- The same `worker-dlq-activities` run must also pass the process replacement on
+  both databases: `go-` and `rust-` traces of 27 lines each for PostgreSQL and
+  MySQL, all four equal, 24 waits at or above their minimum, and 40 distinct
+  process records in `workers.log`. The line counts, waits and records have to be
+  read from the artifact.
+- Ignored tests: `dlq::tests::comparison::replacement::sql_child` is new. It is a
+  child process, and its evidence is this workflow.
 - `elasticsearch-keys`: all 21 jobs, including `reuse`, `bounded`, `unseen` and
   `partial`
 - `history-readiness` by default and with `offline_stamps=true`. The source ran
