@@ -20,7 +20,7 @@ jobs:
           POSTGRES_USER: fixture
           POSTGRES_PASSWORD: fixture
         ports: ['5432:5432']
-        options: --health-cmd 'pg_isready -U fixture' --health-interval 2s --health-timeout 5s --health-retries 40
+        options: --health-cmd "pg_isready -U fixture" --health-interval 2s --health-timeout 5s --health-retries 40
       mysql:
         image: mysql:8.4
         env:
@@ -29,7 +29,7 @@ jobs:
           MYSQL_PASSWORD: fixture
           MYSQL_ROOT_PASSWORD: fixture-root
         ports: ['3306:3306']
-        options: --health-cmd 'mysqladmin ping -h 127.0.0.1' --health-interval 2s --health-timeout 5s --health-retries 50
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 2s --health-timeout 5s --health-retries 50
     env:
       DLQ_DEST: ${{ github.workspace }}/evals/worker-dlq/destination.py
       QUEUE_RESULTS: ${{ github.workspace }}/results
@@ -59,6 +59,7 @@ jobs:
           rustfmt --edition 2024 crates/temporal-worker/src/dlq.rs
           git diff -- crates ../evals > "$QUEUE_RESULTS/format.patch"
       - name: Initialize isolated SQL destinations
+        id: destinations
         run: |
           python3 -m pip install 'psycopg[binary]==3.2.9' 'PyMySQL[rsa]==1.1.2'
           for engine in postgres mysql; do
@@ -83,7 +84,7 @@ jobs:
             DLQ_ENGINE="$engine" "$RUNNER_TEMP/dlq.test" -test.v -test.run '^TestDLQReplacement$' | tee "$QUEUE_RESULTS/go-$engine.log"
           done
       - name: Standard Rust Worker synthetic task dispatch
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.destinations.outcome == 'success' }}
         working-directory: rust
         shell: bash
         run: |
