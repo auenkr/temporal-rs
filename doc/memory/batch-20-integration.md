@@ -129,6 +129,28 @@ This is the same in Go and Rust. Merging is at least once, not exactly once:
 
 Nothing here removes duplicates. Whatever processes the tasks must tolerate them.
 
+## Deferred: retries during an offline handoff
+
+Do not integrate 9c8960a91..98780c1a7a1191a9a93258e4b59c155f25941ba2 from
+`wip/jan02-handoff-offline-retries` yet. Its final run 53260068030 passed all 20
+offline jobs and its regular CI 53270258355 passed, but two earlier failures are
+not explained well enough:
+
+- Run 53249722351: one retry was never delivered. The note suspects that Go
+  Matching gave up after 1 s while Go History still recorded the start. This is
+  a hypothesis until a trace or a targeted test confirms it.
+- Run 53254413724: a sticky workflow task timed out without being started, after
+  Matching moved to Rust. A slow Rust dispatch is not ruled out. The fixture now
+  accepts such timeouts for live runs, so a later pass does not show that the
+  cause is gone.
+
+Before integration, diagnose both and decide whether the fixture should keep
+accepting the timeout. Batch 19 already holds the earlier range
+5255314c7..9c8960a91. Main has an equivalent Frontend fix in 1e81e48e2, so drop
+this range's server code, including the uses of `retrying_history` and
+`retrying_matching` that merge without a conflict. Its unit test
+`polls_outlast_a_replacement` can stay.
+
 ## Elasticsearch protection
 
 The source branch left main at 52050a59d, so use 5ea5b7447 as the base. Its
