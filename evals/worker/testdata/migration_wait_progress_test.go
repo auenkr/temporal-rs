@@ -32,27 +32,9 @@ import (
 type progressRoute struct{ Queue, Name string }
 
 func restartWaitStandby(ctx context.Context, b *restoreCluster) error {
-	// Pinned Go starts Frontend alone and looks back 20s for ringpop
-	// seeds across all roles. Its own address is reused, but History and
-	// Matching cannot answer until Frontend reports ready.
-	db := &workerCluster{restoreCluster: b}
-	started := time.Now()
-	err := awaitRestoreFor(ctx, 30*time.Second, "standby bootstrap peers expired", func(call context.Context) error {
-		remaining, err := db.sql(call, `SELECT count(*) FROM cluster_membership
-WHERE last_heartbeat > (clock_timestamp() AT TIME ZONE 'UTC') - interval '20 seconds'
-  AND NOT (rpc_address = '127.0.0.1' AND rpc_port = 7933)`)
-		if err != nil {
-			return err
-		}
-		if remaining != "0" {
-			return fmt.Errorf("%s standby peers still eligible for bootstrap", remaining)
-		}
-		return nil
-	})
-	if err != nil {
+	if err := awaitStandbySeedExpiry(ctx, b); err != nil {
 		return err
 	}
-	fmt.Printf("standby restart waited %s for ringpop seeds\n", time.Since(started))
 	return b.startWithPeers(ctx, 1000, "wait-progress")
 }
 
