@@ -1,5 +1,6 @@
 //! Drive actual workflow commands and both registration copies without a poller.
 use super::*;
+mod replacement;
 use temporal_common::{headers::scope, primitives::DEFAULT_WORKER_TASK_QUEUE};
 use temporal_proto::temporal::api::{
     command::v1::command::Attributes as C,
@@ -206,7 +207,9 @@ fn registries(q: &Arc<Queue>, key: &Key) -> (&'static str, Arc<Registry>, Regist
     (queue, Arc::new(default), dedicated)
 }
 
-async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
+async fn compare(compat: bool, permanent: bool, lost: bool, sql: Option<&str>) -> Vec<String> {
+    let mut timings = vec![];
+    let purge = sql == Some("purge");
     let q = Arc::new(Queue(
         Mutex::new(Trace {
             permanent,
@@ -254,13 +257,13 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
     assert!(q.0.lock().unwrap().lines.is_empty());
     let handlers = if compat { default.as_ref() } else { &dedicated };
     let params = WorkflowParams {
-        workflow_type: TYPE_MERGE.into(),
+        workflow_type: if purge { TYPE_DELETE } else { TYPE_MERGE }.into(),
+        delete_params: DeleteParams { key: scope_key.clone(), max_message_id: 2 },
         merge_params: MergeParams {
             key: scope_key.clone(),
-            max_message_id: 3,
+            max_message_id: if sql.is_some() { 2 } else { 3 },
             batch_size: 3,
         },
-        ..Default::default()
     };
     let ty = WorkflowType {
         name: WORKFLOW_TYPE.into(),
@@ -359,11 +362,17 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
             ));
             return lines;
         }
-        if step == 6 {
+        if step == if purge { 1 } else if sql.is_some() { 3 } else { 6 } {
             assert!(matches!(
                 command,
                 C::CompleteWorkflowExecutionCommandAttributes(_)
             ));
+            if let Some(mode) = sql {
+                assert_eq!(progress.dlq_key, scope_key);
+                assert_eq!(progress.last_processed_message_id, 2);
+                timings.push(format!("{mode} last={} count={}",progress.last_processed_message_id, progress.number_of_messages_processed));
+                return timings;
+            }
             q.0.lock().unwrap().lines.push(format!(
                 "complete last={} count={}",
                 progress.last_processed_message_id, progress.number_of_messages_processed
@@ -384,7 +393,9 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
             queue
         }
         .into();
-        let result = loop {
+        let result = if let Some(mode) = sql {
+            Ok(replacement::dispatch(mode, &mut ctx, a.input.as_ref().unwrap(), policy, &mut timings))
+        } else { loop {
             let fresh;
             let handlers = if lost {
                 fresh = registries(&q, &scope_key);
@@ -411,7 +422,7 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
                     ctx.info.attempt += 1;
                 }
             }
-        };
+        }};
         events.push(event(
             T::WorkflowTaskCompleted,
             E::WorkflowTaskCompletedEventAttributes(Default::default()),
@@ -488,8 +499,8 @@ async fn compare(compat: bool, permanent: bool, lost: bool) -> Vec<String> {
 async fn isolated_dlq_activities() {
     let mut lines = Vec::new();
     for (permanent, lost) in [(false, false), (true, false), (false, true)] {
-        let dedicated = compare(false, permanent, lost).await;
-        assert_eq!(dedicated, compare(true, permanent, lost).await);
+        let dedicated = compare(false, permanent, lost, None).await;
+        assert_eq!(dedicated, compare(true, permanent, lost, None).await);
         lines.extend(dedicated);
     }
     if let Some(dir) = std::env::var_os("QUEUE_RESULTS") {
