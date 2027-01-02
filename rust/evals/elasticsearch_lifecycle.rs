@@ -41,6 +41,10 @@ impl BulkTransport for Fixture {
             .collect::<Vec<_>>();
         Ok(serde_json::from_value(json!({"items":items})).unwrap())
     }
+
+    async fn existing(&self, _: &[BulkRequest]) -> Result<Vec<bool>, BulkFailure> {
+        unreachable!("no write is old enough")
+    }
 }
 
 fn request(id: &str) -> BulkRequest {
