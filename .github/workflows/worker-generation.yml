@@ -1,9 +1,6 @@
 name: Scoped Worker migration generation
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/worker-migration-provider]
-    paths: ['rust/**', 'evals/scripts/worker-generation.go.inc', '.github/workflows/worker-generation.yml']
 permissions:
   contents: read
 jobs:

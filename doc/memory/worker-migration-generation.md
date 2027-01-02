@@ -40,3 +40,17 @@ default queue inventory. Rust History's `engine/reset/repair.rs` accepts the
 workflow archetype and rejects standalone generation. A recorded archetype
 in this comparison only establishes forwarding. The Admin RPC resolves names
 again, so namespace replacement during a call needs separate coverage.
+
+## Actions evidence
+
+[Initial comparison](https://github.com/auenkr/temporal-rs/actions/runs/53304216030)
+passed at `9a86cdd7df2631c9127b695dca38e8dc71b6f04a`.
+[Final comparison](https://github.com/auenkr/temporal-rs/actions/runs/53310276301)
+passed at `a1ce7592fb46d544d544511e7ab641cf62cf942f` after applying the runner's
+format patch and adding a fresh namespace read per attempt. Both standard
+Worker and server checks passed. The final run passed 17 isolation tests
+with one unrelated scanner handoff ignored. The 32 Go and Rust rows matched
+byte for byte. The transient failure left checkpoint 1, retry began with the
+third execution and checkpoint 3 suppressed the entire page. The Rust-only
+stalled RPC test reached the ten-second timeout with one call and no heartbeat.
+Use `worker-generation.yml` by manual dispatch to repeat the comparison.
