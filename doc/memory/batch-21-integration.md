@@ -10,7 +10,7 @@ must not take anything from here. See [batch-20-integration.md](batch-20-integra
 |---|---|---|---|---|
 | Child retry delivery and bounded child cron, `t3/history-child-cron-clocks`, production Rust and evals, needs batch 20, contains 421122b95 (run [53284695849](https://github.com/auenkr/temporal-rs/actions/runs/53284695849)) | d9193c88f45135c6392d610425cc91572d70ec2e | 8273f783f3b0669c42bbb6a8d619e322d6a5194a | 3f72d67e9 | [53287012421](https://github.com/auenkr/temporal-rs/actions/runs/53287012421) |
 | DLQ workflow driver handoff, `t3/worker-dlq-driver-handoff`, tests and evals only, needs batch 20 | 030b391cdf40a8a94b25681e5c7cf0f38c72c6dc | 57f6be3cdf9380bd721f279490ce7aa015eea8bf | 57f6be3cd | [53285716022](https://github.com/auenkr/temporal-rs/actions/runs/53285716022) |
-| Nexus lost responses, `t3/nexus-lost-response-recovery`, evals only, needs batch 20 | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 1b8e30deb984fc56eae31bd9bf00358538436ed1 | 6cf0c2dfc | [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) |
+| Nexus lost responses and concurrent callbacks, `t3/nexus-concurrent-callbacks`, evals only, needs batch 20, contains 1b8e30deb (run [53283644421](https://github.com/auenkr/temporal-rs/actions/runs/53283644421) at 6cf0c2dfc) | 2c6440e96455bb9f4f62263bbb80ed8876fbe279 | 10225779cac645ee8ae6ce87d90b66c8b4da328c | 452324168 | [53287413732](https://github.com/auenkr/temporal-rs/actions/runs/53287413732) |
 | Timer-free parallel timeouts, `t3/low-timer-free-activity-retries`, production Rust and evals, needs batch 20 | 430cfe5808bbecc8dcf46663a45c6afa9d4d8253 | 0aefe340c7895180da85f7cfb477b97d87014c19 | c2b6d14ed, Go control c331af5d4 | [53285729958](https://github.com/auenkr/temporal-rs/actions/runs/53285729958), [53285664036](https://github.com/auenkr/temporal-rs/actions/runs/53285664036) |
 | Parent-close controller loss, `t3/worker-parent-recovery`, evals only, needs batch 20 | e9a0d69d7307c861c71e95e83d4e6379261e6f9e | 680f10177e2d03002cfbf7a48745fa9cdbd6fdf7 | 083727029 | [53285774813](https://github.com/auenkr/temporal-rs/actions/runs/53285774813) |
 
@@ -135,6 +135,28 @@ not replace. Four jobs (`go`, `frontend`, `matching`, `both`). In each job:
   HTTP 404 for each of six per case and checks history and SQL after every one,
   so the evidence is the `verified` line of the case
 
+`history-direct-reapply` with `nexus_rejections=delivery-concurrent`, as a separate
+dispatch. The same four jobs (`go`, `frontend`, `matching`, `both`), each with both
+History directions. Four callbacks with one valid token are released together: success,
+failure, cancellation and one of them again. In each job:
+
+- 12 distinct `Nexus concurrent verified` lines, 48 in total. Group the 48
+  `Nexus contender` lines of the job by four: each race must have one HTTP 200 and
+  three HTTP 404. In total 48 winners and 144 rejected requests.
+  [nexus_races.py](batch-verification/nexus_races.py) checks this from the
+  `reapply.trace` artifacts. Which outcome wins varies (20, 16 and 12 in the source
+  run), so do not compare it
+- 12 `Nexus stale retry removed` lines with distinct runs, 48 in total
+- 72 replays after the takeover, 288 in total: HTTP 404 and unchanged history and SQL
+  after each. Not logged
+- No duplicate dispatch: polls past the retry deadline and on the retired and wrong
+  namespace queues must stay empty. Also not logged. Both are proven by the
+  `verified` line, which is printed only after all of them passed
+
+`delivery-recovery` still has to run, because this mode reads every response before
+it kills History. The source did not run the other delivery modes after it changed the
+request helper they share, so the combined runs cover that as well.
+
 `worker-parent-sequential`, with a pinned driver because it is not on main. It
 replaces the batch 20 run of this workflow:
 
@@ -183,12 +205,15 @@ the earlier attempts.
 The mode sets `history.timerProcessorUpdateAckInterval` to one second. The stale
 row goes away when the timer queue saves its checkpoint, so the run shows that it is
 removed in the end, within 20 seconds after the observation window. It says nothing
-about how long removal takes with the default interval. Only this mode changes the
-setting.
+about how long removal takes with the default interval. Only `delivery-recovery` and
+`delivery-concurrent` change the setting.
 
 History is killed after the callback has committed and is the only process killed.
-A crash during the commit, concurrent deliveries, a failing Frontend and external
-endpoints are not covered.
+A crash during the commit, a failing Frontend and external endpoints are not covered.
+
+The concurrent mode releases the last byte of four requests together, against one
+History owner. This synchronizes the clients, not the server. It does not prove that the
+requests entered History at the same moment, and it does not cover two owners.
 
 ## What the DLQ driver handoff shows
 
