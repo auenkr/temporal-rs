@@ -26,7 +26,12 @@ pub struct Run {
 impl Run {
     fn of(request: &BulkRequest, executions: &dyn Executions) -> Option<Self> {
         let document = request.document.as_ref()?;
-        let text = |name| document.get(name).and_then(Value::as_str).map(str::to_owned);
+        let text = |name| {
+            document
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         let (shard_id, _) = request.acknowledgement_key.split_once('~')?;
         let shard_id = shard_id.parse().ok()?;
         Some(Self {

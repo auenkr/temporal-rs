@@ -131,11 +131,9 @@ impl BulkProcessor {
         for _ in 0..self.config.workers.get() {
             let (tx, rx) = mpsc::channel(1);
             running.senders.push(tx);
-            running.workers.push(tokio::spawn(worker(
-                self.config,
-                self.target.clone(),
-                rx,
-            )));
+            running
+                .workers
+                .push(tokio::spawn(worker(self.config, self.target.clone(), rx)));
         }
         *state = State::Running(running);
     }
@@ -273,11 +271,7 @@ impl Batch {
     }
 }
 
-async fn worker(
-    config: ProcessorConfig,
-    target: Target,
-    mut rx: mpsc::Receiver<Command>,
-) {
+async fn worker(config: ProcessorConfig, target: Target, mut rx: mpsc::Receiver<Command>) {
     let mut ticks = (!config.interval.is_zero()).then(|| {
         let mut timer = time::interval_at(Instant::now() + config.interval, config.interval);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -385,9 +379,8 @@ async fn confirm(target: &Target, batch: Batch, after: Duration) -> (Batch, Batc
         return (batch, Batch::default());
     }
     let deadline = now + DELIVERY;
-    let (mut old, rest) = batch.partition(|request, note| {
-        request.document.is_some() && now - note.confirmed > after
-    });
+    let (mut old, rest) =
+        batch.partition(|request, note| request.document.is_some() && now - note.confirmed > after);
     let answer = time::timeout_at(deadline, target.transport.existing(&old.requests)).await;
     let found = match answer.unwrap_or(Err(BulkFailure::Undelivered)) {
         Ok(found) => found,

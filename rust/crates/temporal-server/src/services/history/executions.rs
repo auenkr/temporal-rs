@@ -154,10 +154,19 @@ mod tests {
             msg: String::new(),
         };
         for (error, expected) in [
-            (PersistenceError::Unavailable(String::new()), Existence::Unknown),
+            (
+                PersistenceError::Unavailable(String::new()),
+                Existence::Unknown,
+            ),
             (PersistenceError::Timeout(String::new()), Existence::Unknown),
-            (PersistenceError::NotFound(String::new()), Existence::Unproven),
-            (PersistenceError::Deserialization(String::new()), Existence::Unproven),
+            (
+                PersistenceError::NotFound(String::new()),
+                Existence::Unproven,
+            ),
+            (
+                PersistenceError::Deserialization(String::new()),
+                Existence::Unproven,
+            ),
             (lost, Existence::Unproven),
         ] {
             assert_eq!(answer::<()>(Err(error.into())), expected);
