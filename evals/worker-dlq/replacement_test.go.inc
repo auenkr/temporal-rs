@@ -29,6 +29,7 @@ import (
 )
 
 type replacement struct {
+	onDelivery func(context.Context)
 	Mode, Op string
 	Attempt  int
 	Merge    MergeParams
@@ -53,7 +54,10 @@ func (r *replacement) rpc(op string, args ...string) string {
 	}
 	return strings.TrimSpace(string(out))
 }
-func (r *replacement) GetDLQTasks(_ context.Context, req *history.GetDLQTasksRequest, _ ...grpc.CallOption) (*history.GetDLQTasksResponse, error) {
+func (r *replacement) GetDLQTasks(ctx context.Context, req *history.GetDLQTasksRequest, _ ...grpc.CallOption) (*history.GetDLQTasksResponse, error) {
+	if r.onDelivery != nil {
+		r.onDelivery(ctx)
+	}
 	k := req.DlqKey
 	ids := r.rpc("read", fmt.Sprint(k.TaskCategory), k.SourceCluster, k.TargetCluster, fmt.Sprint(req.PageSize), fmt.Sprintf("%x", req.NextPageToken))
 	page := &history.GetDLQTasksResponse{}
@@ -69,7 +73,10 @@ func (r *replacement) GetDLQTasks(_ context.Context, req *history.GetDLQTasksReq
 	}
 	return page, nil
 }
-func (r *replacement) DeleteDLQTasks(_ context.Context, req *history.DeleteDLQTasksRequest, _ ...grpc.CallOption) (*history.DeleteDLQTasksResponse, error) {
+func (r *replacement) DeleteDLQTasks(ctx context.Context, req *history.DeleteDLQTasksRequest, _ ...grpc.CallOption) (*history.DeleteDLQTasksResponse, error) {
+	if r.onDelivery != nil {
+		r.onDelivery(ctx)
+	}
 	k := req.DlqKey
 	reply := r.rpc("delete", fmt.Sprint(k.TaskCategory), k.SourceCluster, k.TargetCluster, fmt.Sprint(req.InclusiveMaxTaskMetadata.MessageId))
 	if reply == "lost" {
@@ -81,7 +88,10 @@ func (r *replacement) DeleteDLQTasks(_ context.Context, req *history.DeleteDLQTa
 	}
 	return &history.DeleteDLQTasksResponse{MessagesDeleted: n}, nil
 }
-func (r *replacement) dial(_ context.Context, cluster string) (TaskClient, error) {
+func (r *replacement) dial(ctx context.Context, cluster string) (TaskClient, error) {
+	if r.onDelivery != nil {
+		r.onDelivery(ctx)
+	}
 	return AddTasksFn(func(_ context.Context, req *admin.AddTasksRequest) (*admin.AddTasksResponse, error) {
 		args := []string{cluster, fmt.Sprint(req.ShardId)}
 		for _, v := range req.Tasks {

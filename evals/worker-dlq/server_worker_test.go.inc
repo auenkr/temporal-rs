@@ -4,24 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
-	"go.temporal.io/api/serviceerror"
-	ws "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
-	pb "go.temporal.io/server/api/common/v1"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/sdk"
-	"google.golang.org/protobuf/proto"
 )
 
-// This executable owns only workflow tasks. The supervisor does not poll an
-// activity until this process exits, so a second workflow task cannot arrive.
+// This executable owns only workflow tasks. The supervisor starts the
+// activity worker only after this process exits, so a second workflow task cannot arrive.
 func TestDLQServerWorkflow(t *testing.T) {
 	addr := os.Getenv("DLQ_ADDR")
 	ns := os.Getenv("DLQ_NS")
@@ -57,46 +55,50 @@ func TestDLQServerWorkflow(t *testing.T) {
 }
 
 func TestDLQServerActivity(t *testing.T) {
-	if os.Getenv("DLQ_TASK") == "" {
+	if os.Getenv("DLQ_ACTIVITY") == "" {
 		t.Skip()
 	}
-	data, err := os.ReadFile(os.Getenv("DLQ_TASK"))
+	addr, ns := os.Getenv("DLQ_ADDR"), os.Getenv("DLQ_NS")
+	id, run := os.Getenv("DLQ_ID"), os.Getenv("DLQ_RUN")
+	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	require.True(t, strings.HasPrefix(addr, "127.0.0.1:") && strings.HasPrefix(ns, "temporaltest-") && strings.HasPrefix(id, "evals-dlq-"))
+	require.Equal(t, id, os.Getenv("DLQ_QUEUE"))
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	c, err := client.DialContext(ctx, client.Options{HostPort: addr, Namespace: ns, Identity: "dlq-activity-g", DataConverter: sdk.PreferProtoDataConverter})
 	require.NoError(t, err)
-	var task ws.PollActivityTaskQueueResponse
-	require.NoError(t, proto.Unmarshal(data, &task))
-	r := &replacement{Mode: os.Getenv("DLQ_MODE"), Attempt: int(task.Attempt)}
-	c := &workerComponent{historyClient: r, taskClientDialer: TaskClientDialerFn(r.dial), currentClusterName: "to"}
-	dc := sdk.PreferProtoDataConverter
-	var result any
-	switch task.ActivityType.Name {
-	case readTasksActivityName:
-		var p MergeParams
-		var cursor []byte
-		require.NoError(t, dc.FromPayloads(task.Input, &p, &cursor))
-		result, err = c.readTasks(t.Context(), p, cursor)
-	case reEnqueueTasksActivityName:
-		var p MergeParams
-		var tasks []*pb.HistoryTask
-		require.NoError(t, dc.FromPayloads(task.Input, &p, &tasks))
-		err = c.reEnqueueTasks(t.Context(), p, tasks)
-	case deleteTasksActivityName:
-		var p DeleteParams
-		require.NoError(t, dc.FromPayloads(task.Input, &p))
-		result, err = c.deleteTasks(t.Context(), p)
-	default:
-		t.Fatal(task.ActivityType)
+	defer c.Close()
+	d, err := c.DescribeWorkflowExecution(ctx, id, run)
+	require.NoError(t, err)
+	require.Equal(t, run, d.WorkflowExecutionInfo.Execution.RunId)
+	require.Equal(t, WorkflowName, d.WorkflowExecutionInfo.Type.Name)
+	require.Equal(t, id, d.WorkflowExecutionInfo.TaskQueue)
+	require.Len(t, d.PendingActivities, 1)
+	a := d.PendingActivities[0]
+	require.Equal(t, os.Getenv("DLQ_ACTIVITY_ID"), a.ActivityId)
+	require.Equal(t, os.Getenv("DLQ_ACTIVITY"), a.ActivityType.Name)
+	require.Equal(t, os.Getenv("DLQ_ATTEMPT"), strconv.Itoa(int(a.Attempt)))
+
+	// Hold the single execution slot until Stop prevents another poll. The
+	// SDK drains both the destination calls and its normal result submission.
+	started := make(chan struct{})
+	r := &replacement{Mode: os.Getenv("DLQ_MODE")}
+	r.onDelivery = func(delivery context.Context) {
+		info := activity.GetInfo(delivery)
+		if info.WorkflowExecution.ID != id || info.WorkflowExecution.RunID != run || info.ActivityID != a.ActivityId || info.ActivityType.Name != a.ActivityType.Name || info.Attempt != a.Attempt {
+			panic("unexpected DLQ activity delivery")
+		}
+		r.Attempt = int(info.Attempt)
+		close(started)
+		<-activity.GetWorkerStopChannel(delivery)
 	}
-	var out []byte
-	if err != nil {
-		var lost *serviceerror.Unavailable
-		require.ErrorAs(t, err, &lost)
-		out = []byte("lost")
-	} else if result != nil {
-		var p *common.Payloads
-		p, err = dc.ToPayloads(result)
-		require.NoError(t, err)
-		out, err = proto.Marshal(p)
-		require.NoError(t, err)
+	w := worker.New(c, primitives.DLQActivityTQ, worker.Options{DisableWorkflowWorker: true, MaxConcurrentActivityExecutionSize: 1, MaxConcurrentActivityTaskPollers: 1, WorkerStopTimeout: 10 * time.Second})
+	(&workerComponent{historyClient: r, taskClientDialer: TaskClientDialerFn(r.dial), currentClusterName: "to"}).RegisterActivities(w)
+	require.NoError(t, w.Start())
+	defer w.Stop()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
-	require.NoError(t, os.WriteFile(os.Getenv("DLQ_REPLY"), out, 0600))
 }

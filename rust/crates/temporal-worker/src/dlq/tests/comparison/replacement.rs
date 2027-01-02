@@ -7,7 +7,7 @@ use temporal_proto::temporal::server::api::common::v1::HistoryDlqKey;
 fn env_var(name: &str) -> String {
     env::var(name).unwrap()
 }
-struct Destination;
+struct Destination(CancellationToken);
 fn rpc(op: &str, args: Vec<String>) -> String {
     let reply = Command::new("python3")
         .arg(env_var("DLQ_DEST"))
@@ -43,6 +43,7 @@ impl HistoryService for Destination {
         &self,
         req: Request<GetDlqTasksRequest>,
     ) -> Result<Response<HistoryPage>, Status> {
+        self.0.cancel();
         let r = req.into_inner();
         let mut args = history_args(r.dlq_key.unwrap(), i64::from(r.page_size));
         args.push(hex(&r.next_page_token));
@@ -75,6 +76,7 @@ impl HistoryService for Destination {
         &self,
         req: Request<DeleteDlqTasksRequest>,
     ) -> Result<Response<DeleteDlqTasksResponse>, Status> {
+        self.0.cancel();
         let r = req.into_inner();
         let reply = rpc(
             "delete",
@@ -91,13 +93,14 @@ impl HistoryService for Destination {
         }))
     }
 }
-struct Source(String);
+struct Source(String, CancellationToken);
 #[tonic::async_trait]
 impl AdminService for Source {
     async fn add_tasks(
         &self,
         req: Request<AddTasksRequest>,
     ) -> Result<Response<AddTasksResponse>, Status> {
+        self.1.cancel();
         let r = req.into_inner();
         let mut args = vec![self.0.clone(), r.shard_id.to_string()];
         for t in r.tasks {
@@ -115,23 +118,31 @@ impl AdminService for Source {
         Ok(Response::new(AddTasksResponse::default()))
     }
 }
+fn dedicated(stop: CancellationToken) -> Registry {
+    let mut k = key();
+    k.task_category_id = 3;
+    let admin_stop = stop.clone();
+    let source: Dial = Arc::new(move |cluster| Ok(Arc::new(Source(cluster.into(), admin_stop.clone()))));
+    let (queue, reg) = register_routed(
+        &mut Registry::new(),
+        k,
+        "to",
+        Arc::new(Destination(stop)),
+        &std::collections::BTreeMap::from([("from".into(), source)]),
+    )
+    .unwrap();
+    assert_eq!(queue, DLQ_ACTIVITY_TASK_QUEUE);
+    assert_eq!(reg.workflow_names().count(), 0);
+    assert_eq!(reg.activity_names().count(), 3);
+    reg
+}
 #[tokio::test]
 #[ignore = "invoked once per isolated SQL activity attempt"]
 async fn sql_child() {
     let mut ctx = context();
     ctx.info.activity_type = env_var("DLQ_ACTIVITY");
     ctx.info.attempt = env_var("DLQ_ATTEMPT").parse().unwrap();
-    let mut k = key();
-    k.task_category_id = 3;
-    let source: Dial = Arc::new(|cluster| Ok(Arc::new(Source(cluster.into()))));
-    let (_, reg) = register_routed(
-        &mut Registry::new(),
-        k,
-        "to",
-        Arc::new(Destination),
-        &std::collections::BTreeMap::from([("from".into(), source)]),
-    )
-    .unwrap();
+    let reg = dedicated(CancellationToken::new());
     let bytes = STANDARD.decode(env_var("DLQ_INPUT")).unwrap();
     let input = Payloads::decode(&bytes[..]).unwrap();
     let reply = match reg.dispatch_for_test(ctx, Some(input)).await.unwrap() {
@@ -300,10 +311,10 @@ async fn sql_replacement() {
     .unwrap();
 }
 
-/// The supervisor withholds activity delivery until this process has drained.
-/// No workflow task, token or command crosses the process boundary via files.
+/// The supervisor waits for each process to drain before starting its successor.
+/// No task, token, command or activity result crosses the boundary via files.
 #[tokio::test]
-#[ignore = "isolated Actions workflow poller"]
+#[ignore = "isolated Actions workflow or activity poller"]
 async fn server_poll() {
     use temporal_proto::temporal::api::{
         common::v1::WorkflowExecution,
@@ -362,6 +373,27 @@ async fn server_poll() {
     assert_eq!(info.execution.as_ref(), Some(&execution));
     assert_eq!(info.r#type.unwrap().name, WORKFLOW_TYPE);
     assert_eq!(info.task_queue, queue);
+    if let Ok(name) = env::var("DLQ_ACTIVITY") {
+        assert_eq!(before.pending_activities.len(), 1);
+        let pending = &before.pending_activities[0];
+        assert_eq!(pending.activity_type.as_ref().unwrap().name, name);
+        assert_eq!(pending.activity_id, env_var("DLQ_ACTIVITY_ID"));
+        assert_eq!(pending.attempt.to_string(), env_var("DLQ_ATTEMPT"));
+        // The first destination call stops polling while the only slot is
+        // held. Allow remaining shards and the normal response RPC to drain.
+        let stop = CancellationToken::new();
+        let reg = dedicated(stop.clone());
+        let mut config = WorkerConfig::new(&ns, DLQ_ACTIVITY_TASK_QUEUE, "dlq-activity-r");
+        config.workflow_pollers = 0;
+        config.activity_pollers = 1;
+        config.concurrent_activities = 1;
+        config.stop_timeout = temporal_common::go::Duration::from_secs(10);
+        timeout(WallTime::from_secs(35), worker::run(frontend, config, Arc::new(reg), stop))
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
     let mut config = WorkerConfig::new(&ns, &queue, "dlq-rust");
     config.cache = WorkflowCache::new(0);
     config.workflow_pollers = 1;
