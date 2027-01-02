@@ -18,7 +18,7 @@ formatting.
 | Archival across resets, contains 5ddccd4d2 | 5e5ea49fb | 7ceb0d77b5598cb9eb410db4125a5fb0d46a0a62 | 5a3b255eb | 53261233246 |
 | History rebuild and live child clocks, contains 52594c3d9 | 5e5ea49fb | f0fb49a462f92e0a9b820aa16e0f8422347e14a1 | 1fe523270 | 53263906326 |
 | Signals on workflows with completion callbacks | 5e5ea49fb | 1564b380032046149bd3fe4c8ae0e8153c61b69a | fc3067e87 | 53271985230 |
-| Worker registration and parent close, contains ba63d0b2b and 6029d87b7 | 5e5ea49fb | 9e418d0628fbe6a5cf7a56f656701f2847d60179 | 65e79148c | 53264764637 |
+| Worker registration, parent close and its routing, contains 9e418d062, 6029d87b7 and ba63d0b2b | 5e5ea49fb | 1108556bcd971142371a1a587b7b4a3ceb946125 | db43e92d8 | 53275663486 |
 | Elasticsearch deletion protection with its follow-up | 5ea5b7447 | 3150980c163a2ca3de31c7092d4dde056362c4a2 | be4ad93e6 | 53259358676 |
 | Worker DLQ activities, apply after the Worker source | 6029d87b7 | cd488186fc9f8507a804e8962f561ac30b10ad71 | cd488186f | 53275485458 |
 | Standby restart wait, evals only, apply on batch 19 | 58960e410 | 3ac0fe6216943cd6c2adf7600838266e845b7fb8 | 86df9fe03, a8c139768, 4f3a52252 | 53273821165, 53273853805, 53276684476 |
@@ -56,6 +56,15 @@ with any other source here.
   and 4f3a52252, also add one workflow each, which the range leaves out. Run
   53273853805 took its Rust History from 58960e410, so rerun it with every binary
   built from the combined candidate.
+
+## Parent-close routing
+
+The step from 9e418d062 to 1108556bc changes only evals, a workflow and a note.
+It holds Go History's parent-close request until the old Worker has exited and
+the new one has answered. This is a planned replacement run by one controller.
+It adds no production routing or ownership fence, and a test overlay replaces
+the system namespace in Go History. The Worker source does not contain the DLQ
+source. Both fork from 6029d87b7 and change no file in common after it.
 
 ## Worker DLQ activities
 
@@ -127,6 +136,9 @@ Multi-node clusters with lagging replicas are not tested. See
 - Evals with `iterations=1 frontend=go history=rust matching=go worker=go` for
   `callback_handoff` (nine selections, 18 workflow runs), `callback_retry`,
   `callback_multi`, `callback_timer` and `callback_start`
+- `worker-parent-sequential`, both jobs: `parent_sequential` (retry) and
+  `parent_routing`. Each compares Go to Go, Go to Rust and Rust to Go, so six
+  passes are needed, with every trace equal to its Go to Go control
 - `worker-readiness`, `worker-parent-composition` and `worker-parent-sequential`.
   Not on main, so they need pinned drivers
 - `worker-dlq-activities`: pinned Go trace against the Rust trace, all Rust DLQ
