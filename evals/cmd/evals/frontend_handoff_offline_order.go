@@ -33,11 +33,13 @@ const (
 
 // Repeats a Frontend's answers that say it could not connect to History. A Go
 // Frontend that tried during the outage waits for gRPC's backoff before the next
-// attempt, and SDK workers repeat such requests. None of them reached History.
+// attempt. Either Frontend may also need a moment to hear of the new History
+// member. SDK workers repeat such requests. None of them reached History.
 type offlineRedial struct {
-	name  string
-	count atomic.Int64
-	last  atomic.Int64 // Unix milliseconds
+	name    string
+	count   atomic.Int64
+	unknown atomic.Int64 // no History member known yet
+	last    atomic.Int64 // Unix milliseconds
 }
 
 func (r *offlineRedial) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
@@ -47,10 +49,16 @@ func (r *offlineRedial) intercept(ctx context.Context, method string, req, reply
 	until := time.Now().Add(15 * time.Second)
 	for {
 		err := invoke(ctx, method, req, reply, cc, opts...)
-		if status.Code(err) != codes.Unavailable || !strings.Contains(status.Convert(err).Message(), "Error while dialing: dial tcp 127.0.0.1:7234: ") || time.Now().After(until) {
+		message := status.Convert(err).Message()
+		unknown := message == "Not enough hosts to serve the request"
+		if status.Code(err) != codes.Unavailable || time.Now().After(until) || !unknown && !strings.Contains(message, "Error while dialing: dial tcp 127.0.0.1:7234: ") {
 			return err
 		}
-		r.count.Add(1)
+		if unknown {
+			r.unknown.Add(1)
+		} else {
+			r.count.Add(1)
+		}
 		r.last.Store(time.Now().UnixMilli())
 		if err := offlineSleep(ctx, time.Now().Add(100*time.Millisecond)); err != nil {
 			return err
@@ -402,11 +410,11 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 			historyUp = outages[1].started
 		}
 		for _, r := range redials {
-			n, last := r.count.Load(), int64(0)
-			if n > 0 {
+			n, unknown, last := r.count.Load(), r.unknown.Load(), int64(0)
+			if n+unknown > 0 {
 				last = r.last.Load() - historyUp.UnixMilli()
 			}
-			fmt.Printf("Handoff offline History redial frontend=%s refused=%d last_after_restart_ms=%d\n", r.name, n, last)
+			fmt.Printf("Handoff offline History redial frontend=%s refused=%d no_member=%d last_after_restart_ms=%d\n", r.name, n, unknown, last)
 		}
 		fmt.Printf("Handoff offline sequential verified first=%s runs=%d replay_recovered=%d matching=%s->%s history=%s->%s\n", order, len(groups)*offRuns, recovered, owner, nextMatching, history, nextHistory)
 		return nil
