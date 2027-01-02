@@ -126,6 +126,34 @@ pub struct Dlq {
     pub admin: Dial,
 }
 
+/// Bind one queue to the History service of its holder and the Admin
+/// dialer of its source. The owner supplies trusted cluster bindings.
+/// Only the selected dialer is retained and it runs once per enqueue
+/// attempt, so a transient dial failure can be retried by the activity.
+pub fn register_routed(
+    default: &mut Registry,
+    key: Key,
+    local_cluster: &str,
+    history: Arc<dyn HistoryService>,
+    admins: &std::collections::BTreeMap<String, Dial>,
+) -> Result<(&'static str, Registry), &'static str> {
+    if key.target_cluster != local_cluster {
+        return Err("DLQ target must match the local History cluster");
+    }
+    let source = key.source_cluster.clone();
+    let dial = admins
+        .get(&source)
+        .ok_or("no Admin route for DLQ source")?
+        .clone();
+    let admin: Dial = Arc::new(move |cluster| {
+        if cluster != source {
+            return Err(ServiceError::not_found("Admin outside DLQ scope"));
+        }
+        dial(cluster)
+    });
+    register_scoped(default, Arc::new(Dlq { history, admin }), key)
+}
+
 /// For the default queue of the system worker.
 pub fn register_workflow(registry: &mut Registry) {
     registry.workflow(WORKFLOW_TYPE, run);
@@ -134,7 +162,37 @@ pub fn register_workflow(registry: &mut Registry) {
 /// For [`DLQ_ACTIVITY_TASK_QUEUE`] with [`activity_caller`], and for the default queue, where Go
 /// registers them as well.
 pub fn register_activities(registry: &mut Registry, dlq: Arc<Dlq>) {
-    activities::register(registry, dlq);
+    activities::register(registry, dlq, None);
+}
+
+/// Attach the workflow and compatibility activities to the caller's default
+/// registry and return the dedicated activity registry. The caller owns the
+/// default queue's background priority and both workers' lifetimes. This
+/// registration never starts polling or resolves any service addresses.
+pub fn register_scoped(
+    default: &mut Registry,
+    dlq: Arc<Dlq>,
+    key: Key,
+) -> Result<(&'static str, Registry), &'static str> {
+    if !(1..=i64::from(i32::MAX)).contains(&key.task_category_id)
+        || key.source_cluster.trim().is_empty()
+        || key.target_cluster.trim().is_empty()
+    {
+        return Err("a scoped DLQ requires a category, source and target");
+    }
+    if default
+        .workflow_names()
+        .chain(default.activity_names())
+        .any(|name| name == WORKFLOW_TYPE || ACTIVITY_NAMES.contains(&name))
+    {
+        return Err("DLQ registration already present");
+    }
+    let mut dedicated = Registry::new();
+    register_workflow(default);
+    activities::register(default, dlq.clone(), Some(key.clone()));
+    activities::register(&mut dedicated, dlq, Some(key));
+    dedicated.run_activities_as(activity_caller());
+    Ok((DLQ_ACTIVITY_TASK_QUEUE, dedicated))
 }
 
 /// Who the requests of the worker on [`DLQ_ACTIVITY_TASK_QUEUE`] come from.

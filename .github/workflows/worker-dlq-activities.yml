@@ -1,0 +1,65 @@
+name: Standard Worker DLQ activity comparison
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/worker-dlq-activities.yml
+      - evals/worker-dlq/**
+      - rust/crates/temporal-worker/src/dlq.rs
+      - rust/crates/temporal-worker/src/dlq/**
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      QUEUE_RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Record revisions and formatting
+        run: |
+          mkdir results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-pin
+          test "$(cat results/go-pin)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -w evals/worker-dlq/activities_test.go.inc
+          cd rust
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/src/dlq.rs
+          git diff -- crates ../evals > "$QUEUE_RESULTS/format.patch"
+      - name: Pinned Go SDK test environment
+        working-directory: go
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cp ../evals/worker-dlq/activities_test.go.inc service/worker/dlq/eval_activities_test.go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestIsolatedDLQActivities$' ./service/worker/dlq | tee "$QUEUE_RESULTS/go.log"
+          cat "$QUEUE_RESULTS/go.txt"
+      - name: Standard Rust Worker synthetic task dispatch
+        if: success() || failure()
+        working-directory: rust
+        shell: bash
+        run: |
+          cargo test --locked -p temporal-worker --lib -- dlq::tests:: | tee "$QUEUE_RESULTS/rust.log"
+          grep -F 'isolated_dlq_activities ... ok' "$QUEUE_RESULTS/rust.log"
+          diff -u "$QUEUE_RESULTS/go.txt" "$QUEUE_RESULTS/rust.txt"
+          cargo clippy --locked -p temporal-worker --lib --no-deps -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: dlq-activities
+          path: results

@@ -2,9 +2,14 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::Utc;
-use temporal_common::{error::ServiceError, go::strconv};
+use temporal_common::{
+    error::ServiceError,
+    go::strconv,
+    payload::{ENCODING, encoding},
+};
 use temporal_proto::temporal::{
     api::common::v1::{Payload, Payloads},
     server::api::{
@@ -17,28 +22,70 @@ use temporal_workflow::{ActivityContext, Error, Registry, value};
 use tonic::{Code, Request, Response, Status};
 
 use super::{
-    DELETE_TASKS, DeleteParams, Dlq, INVALID_REQUEST, Key, MergeParams, RE_ENQUEUE_TASKS,
-    READ_TASKS, json::HistoryTaskJson,
+    ACTIVITY_NAMES, DELETE_TASKS, DeleteParams, Dlq, INVALID_REQUEST, Key, MergeParams,
+    RE_ENQUEUE_TASKS, READ_TASKS, json::HistoryTaskJson,
 };
 use crate::service_error;
 
 type Outcome = Result<Option<Payloads>, Error>;
 
-pub(super) fn register(registry: &mut Registry, dlq: Arc<Dlq>) {
-    let activities = dlq.clone();
-    registry.activity(DELETE_TASKS, move |context, input| {
-        let dlq = activities.clone();
-        async move { dlq.delete(&context, input.as_ref()).await }
-    });
-    let activities = dlq.clone();
-    registry.activity(READ_TASKS, move |context, input| {
-        let dlq = activities.clone();
-        async move { dlq.read(&context, input.as_ref()).await }
-    });
-    registry.activity(RE_ENQUEUE_TASKS, move |context, input| {
+pub(super) fn register(registry: &mut Registry, dlq: Arc<Dlq>, key: Option<Key>) {
+    for name in ACTIVITY_NAMES {
         let dlq = dlq.clone();
-        async move { dlq.re_enqueue(&context, input.as_ref()).await }
-    });
+        let key = key.clone();
+        registry.activity(name, move |context, input| {
+            let dlq = dlq.clone();
+            let key = key.clone();
+            async move {
+                let input = input.as_ref();
+                if let Some(expected) = key {
+                    let actual: Key = value::from_json(argument(input, 0)).map_err(undecodable)?;
+                    if actual != expected {
+                        return Err(Error::application(
+                            "DLQ key outside registered scope",
+                            INVALID_REQUEST,
+                            true,
+                        ));
+                    }
+                }
+                match name {
+                    DELETE_TASKS => dlq.delete(&context, input).await,
+                    READ_TASKS => dlq.read(&context, input).await,
+                    RE_ENQUEUE_TASKS => dlq.re_enqueue(&context, input).await,
+                    _ => unreachable!("unhandled DLQ activity"),
+                }
+            }
+        });
+    }
+}
+
+// Go's converter decodes []byte according to the payload encoding. In
+// particular a JSON base64 string is not itself the opaque cursor.
+fn page_token(token: Option<&Payload>) -> Result<Bytes, Error> {
+    let Some(token) = token else {
+        return Ok(Bytes::new());
+    };
+    match token.metadata.get(ENCODING).map(|v| &v[..]) {
+        Some(kind) if kind == encoding::NIL.as_bytes() => Ok(Bytes::new()),
+        Some(kind) if kind == encoding::BINARY.as_bytes() => Ok(token.data.clone()),
+        Some(kind) if kind == encoding::JSON.as_bytes() => {
+            #[derive(serde::Deserialize)]
+            #[serde(untagged)]
+            enum Cursor {
+                Base64(String),
+                Bytes(Vec<u8>),
+            }
+            match value::from_json::<Option<Cursor>>(Some(token)).map_err(undecodable)? {
+                None => Ok(Bytes::new()),
+                Some(Cursor::Bytes(data)) => Ok(data.into()),
+                Some(Cursor::Base64(text)) => STANDARD
+                    .decode(text.replace(['\r', '\n'], ""))
+                    .map(Bytes::from)
+                    .map_err(undecodable),
+            }
+        }
+        _ => Err(undecodable("unsupported DLQ page token encoding")),
+    }
 }
 
 fn undecodable(error: impl std::fmt::Display) -> Error {
@@ -119,7 +166,7 @@ impl Dlq {
         let message = GetDlqTasksRequest {
             dlq_key: Some(proto_key(params.key)),
             page_size: params.batch_size as i32,
-            next_page_token: argument(input, 1).map_or_else(Bytes::new, |token| token.data.clone()),
+            next_page_token: page_token(argument(input, 1))?,
         };
         let call = self.history.get_dlq_tasks(request(context, message));
         let response = answer(context, "GetDLQTasks failed", call).await?;
