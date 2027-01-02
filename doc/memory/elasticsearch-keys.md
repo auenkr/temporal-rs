@@ -320,7 +320,7 @@ Not covered: shadow deadlines through a proxying Frontend, multi-node clusters, 
 
 ### Changes under pending writes, registrations and the DLQ
 
-`evals/visibility/transitions.py` runs Go→Go, Go→Rust, Rust→Go and Rust→Rust on the same rows, one owner after the other, and requires equal traces. Its groups are `inflight`, `registration`, `public`, `bootstrap`, `closed`, `connections`, `tombstone`, `refused-400`, `refused-413`, `count` and `bytes`, one job each.
+`evals/visibility/transitions.py` runs Go→Go, Go→Rust, Rust→Go and Rust→Rust on the same rows, one owner after the other, and requires equal traces. Where a language differs on purpose, the case asserts the behavior of each one and leaves it out of the trace. Its groups are `inflight`, `registration`, `public`, `bootstrap`, `closed`, `connections`, `tombstone`, `reuse`, `bounded`, `refused-400`, `refused-413`, `count` and `bytes`, one job each.
 
 A write reads `system.secondaryVisibilityWritingMode` once, when it starts:
 
@@ -344,7 +344,8 @@ Conflicting types of one attribute, where the secondary cannot decode the value:
 | Connection lost, and the mode then excludes that store | Yes, while the same History process runs and the store comes back | The refresh above if the process stopped first |
 | Write refused with 400 or 413 on its own, and the mode then excludes that store | Not in Rust. In Go once the store takes the bulk, in the same process | The refresh above |
 | Task never taken by a full bulk worker, and the mode then excludes that store | No | The refresh above |
-| Deleted record recreated by a kept write | No | Admin `DeleteWorkflowExecution` while in `dual`. A refresh returns NotFound |
+| Record that the store never had, its write kept for over 30 s, and the mode then excludes that store | Not in Rust. In Go by the kept write, in the same process | The refresh above |
+| Deleted record recreated by a kept write (Go only) | No | Admin `DeleteWorkflowExecution` while in `dual`. A refresh returns NotFound |
 | Conflicting type, task still pending | Yes, once the registration is repaired | None |
 | Conflicting type, task in the DLQ | No | Repair the registration, then merge the DLQ. A later write of the workflow also repairs its document |
 
@@ -359,7 +360,7 @@ Go's bulk client keeps a bulk that failed as a whole. The task gets a NACK after
 - A write kept for a workflow that was deleted in `off` leaves a record in the secondary, in both languages. This is the orphan of the table above.
 - Elasticsearch forgets a deletion after `index.gc_deletes` (60 s). See the next section.
 
-Rust deliberately differs in two ways:
+Rust deliberately differs in two ways here, and in a third one in the next section:
 
 - Go also keeps a bulk refused with 400 or 413. Each later bulk of that worker contains it and is refused too, so valid writes wait until the store takes the bulk or the process restarts. A restart does not help if the same writes are batched again. Rust does not repeat a refused bulk. It sends the halves, down to single writes, and drops only a write that is refused on its own. The task of that write retries.
 - A Rust worker keeps a retried task once. It takes no more writes when it holds 1,000 undelivered ones (or `worker.ESProcessorBulkActions` if larger), or `worker.ESProcessorBulkSize` bytes, and tries again every 5 s. Go waits for an active connection after a lost one, but takes up to one more write per failed bulk during 503 answers.
@@ -368,16 +369,48 @@ Rust deliberately differs in two ways:
 
 #### Kept writes that outlive a deletion
 
-A shared limitation of pinned Go and Rust, confirmed by the `tombstone` group on Elasticsearch 8.5.0. One bulk worker keeps a write, the mode changes to `off` so that its task ends, and then back to `dual`. The workflow is deleted, and another worker delivers the deletion:
+This concerns visibility records only. The workflow and its history are deleted in both languages, and neither brings them back.
 
-- If the kept write arrives within `index.gc_deletes` (60 s by default), it gets a version conflict and the record stays away.
-- After 75 s it recreates the record, with its old version. Public queries on that store find it.
-- With `index.gc_deletes` at 10 minutes, the record stays away after 75 s.
-- The kept write ends with its process, so a replaced owner does not bring a record back.
+Elasticsearch remembers the version of a deleted document for `index.gc_deletes`, 60 s by default. An older write that arrives later creates the document again. In Go, a bulk worker can keep a write for as long as its bulks fail, while another worker delivers the deletion. Changing the mode is not needed: the task of the kept write ends as soon as the workflow is gone. A later bulk then recreates the record with its old version, and public queries find it.
 
-If the same worker takes the deletion, both go out in order and the record stays away.
+Rust (`elasticsearch/processor.rs`) prevents that, with no new setting:
 
-Safe reconciliation after an outage in which workflows were deleted: wait until the store answers and the bulk errors end, or restart History one owner at a time to discard the kept writes. Then, in `dual`, look for records whose workflow no longer exists (a refresh returns NotFound), and remove them with admin `DeleteWorkflowExecution`. Refresh the workflows that do exist. Raising `index.gc_deletes` above the longest expected outage avoids the problem, at the cost of memory for the deletions in Elasticsearch.
+- A write counts as confirmed when History submits it, because History has just read the workflow. A later attempt of the same task confirms it again. A deletion can only follow, and Elasticsearch still remembers it when the write arrives.
+- A write confirmed more than 30 s ago goes out only if its document still exists. `_mget` looks it up by document ID, which contains the run ID, so another run of the same workflow ID does not count. A found document confirms the write again. Otherwise the write is dropped with the warning `Dropped delayed visibility writes that have no record in Elasticsearch`, and its task, if there still is one, reads the workflow and submits it again.
+- A bulk is abandoned 45 s after the oldest confirmation in it. Go has no such limit for a request that hangs.
+- If the lookup fails with a connection error, 408, 429 or 5xx, the writes stay. With any other error they are dropped, because creating a wrong record is worse than a retry.
+- Deletions are never dropped.
+
+With a `worker.ESProcessorFlushInterval` above 25 s, both limits grow with it (interval plus 5 s, and 15 s more), so that new writes are not dropped for waiting. Raise `index.gc_deletes` above that sum.
+
+What the groups show on Elasticsearch 8.5.0, for all four pairs:
+
+| Case | Go | Rust |
+|---|---|---|
+| Kept write released right after the deletion | Record stays away | Record stays away |
+| Released after 75 s, three workers, after a mode change (`tombstone`) | Record comes back | Record stays away |
+| Released after 75 s, the two default workers, with and without a mode change, and another run of the same workflow ID (`reuse`) | Old record comes back, the new run is right | Old record stays away, the new run is right |
+| `index.gc_deletes` 100 s, released after 80 s (`bounded`) | Record stays away | Record stays away |
+| `index.gc_deletes` 100 s, released after 115 s (`bounded`) | Record comes back | Record stays away |
+| Owner replaced while it keeps the write of a deleted workflow | Record stays away | Record stays away |
+| Owner replaced with an undelivered write of a workflow that exists | The next owner delivers it | The next owner delivers it |
+
+The cost in Rust: a store that never had a record does not get it from a write that old. With `dual` to `off` during an outage, all 1,006 new workflows of the `count` group needed a refresh afterwards, before this change 5 or 6. In `dual` the tasks are still pending and deliver the records themselves.
+
+Limits of the Rust safeguard:
+
+- It relies on `index.gc_deletes` of at least 60 s. A shorter setting of the index is not detected.
+- It cannot recall a request that a proxy or the network holds after Rust gave it up.
+- A lookup on a replica that missed the deletion could confirm a stale write. Only single-node clusters are tested.
+- History deletes the record before it deletes the workflow state. If the second step fails for more than a minute, a retried task still finds the workflow and may write the record again, as in Go. This follows from the sources and is not tested.
+- It does not remove records that Go has already brought back.
+
+##### While a Go History can still run
+
+1. Before or early in an outage, set `index.gc_deletes` of the visibility indexes above the longest time for which bulks may fail, for example `PUT /<index>/_settings {"index":{"gc_deletes":"1h"}}`. It applies at once, without a restart. This protects up to that time only, and Elasticsearch keeps the deletions in memory for as long.
+2. If the outage lasts longer, replace each Go History before the store takes bulks again. Kept writes end with the process, and pending tasks are in the database. Never run two owners at once.
+3. Wait until the bulk errors have ended for longer than that time, and then set `gc_deletes` back to `null`.
+4. If deletions took place without this protection, compare the records with the workflows in `dual`. Where a refresh returns NotFound, remove the record with admin `DeleteWorkflowExecution` for that exact run. Refresh the others.
 
 #### Full bulk workers in a live server
 
@@ -422,6 +455,8 @@ The `bootstrap` group forces the order without History: an `EXCLUSIVE` table loc
 - [Run 53212519663](https://github.com/auenkr/temporal-rs/actions/runs/53212519663) at `21cf2dfb3a420a637a3580c67346515ea083cd07`, before the last two fixes: 12 of 17 jobs passed, `tombstone` among them. In `refused-400` and `refused-413`, Rust held back valid writes for 90 s. In `count` and `bytes`, Rust tasks were still pending 400 s after `off`. The Go owners failed there on an expectation that pinned Go does not meet. `public` failed for Rust→Go behind a Rust Frontend, because the fixture completed a task before the Frontend knew the new History host.
 - [Run 53212552590](https://github.com/auenkr/temporal-rs/actions/runs/53212552590) at `0cdb15ccbd441cb8cb740a433ceb99d0aa380422`, with both fixes: 15 of 17 passed. `count` and `bytes` failed only for a first owner in Go, on that expectation.
 - [Run 53218417647](https://github.com/auenkr/temporal-rs/actions/runs/53218417647) passed all 17 jobs at `c95571b204db46a74ca1cf36d65fc423fe533626`, with an empty formatting patch.
+- [Run 53225307276](https://github.com/auenkr/temporal-rs/actions/runs/53225307276) at `e8cd2bdd391ed396bc2edc9d8d2611a3cac89eb5`, with the safeguard against recreated records: 18 of 19 jobs passed, `tombstone` and `bounded` among them. `reuse` failed for the three pairs with Rust without reaching its check. Rust takes its two workers in turn, and the deletion always joined the kept write.
+- [Run 53230765502](https://github.com/auenkr/temporal-rs/actions/runs/53230765502) passed all 19 jobs at `ed6289ae6049c5da893e94a1076b3952e6083a06`, with an empty formatting patch. In `reuse`, every deletion went through the other worker by the second attempt. Run 53218417647 above shows Rust without the safeguard: it recreated the record as Go does.
 
 The 400, 413 and 503 answers come from the loopback proxy in front of the real nodes. Its 413 refuses any bulk with more than one action.
 
