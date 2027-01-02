@@ -43,3 +43,11 @@ Neither fixture loads an HSM node. A future production registration requires
 its actual method, codec, environment access and persistence checks. Do not
 infer successful live invocation or generic HSM read/write support from this
 registry comparison.
+
+[Actions 53314075735](https://github.com/auenkr/temporal-rs/actions/runs/53314075735/job/165107585286)
+passed at `2f11c4adaa22a3d880b044255b341ba189f2abee`. The six registry
+trace lines matched exactly, including `0003ff` on the third executor call.
+Both live servers rejected `Complete`, the empty name and `missing.method`
+with exact Unknown statuses, no details and nil replies. The selected SQL,
+mutable state, queue and visibility observations remained unchanged through
+the delayed check.
