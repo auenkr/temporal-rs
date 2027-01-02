@@ -10,6 +10,7 @@ import (
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	taskqueue "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -20,6 +21,14 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func cancelWorkKind(kind string) bool {
+	switch kind {
+	case "cycles", "pending", "parallel", "inflight", "backoff", "buffered":
+		return true
+	}
+	return false
+}
 
 func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, kind string) (*history.History, error) {
 	client := source.workflow
@@ -54,21 +63,31 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 		return nil, fmt.Errorf("schedule firing timer: %w", err)
 	}
 	ids := []string{"complete"}
-	if kind == "parallel" || kind == "inflight" {
+	retry := kind == "backoff" || kind == "buffered"
+	if kind == "parallel" || kind == "inflight" || retry {
 		ids = append(ids, "second")
 	}
-	if kind == "inflight" {
+	if kind == "buffered" {
+		ids = append(ids, "trigger")
+	}
+	if retry {
+		ids = append(ids, "retry")
+	}
+	if kind == "inflight" || retry {
 		ids = append(ids, "running", "queued")
 	}
 	var schedules []*command.Command
 	for _, id := range ids {
 		cmd := activity(id)
+		if id == "retry" {
+			cmd.GetScheduleActivityTaskCommandAttributes().RetryPolicy.InitialInterval = durationpb.New(30 * time.Second)
+		}
 		queue := proto.Clone(req.TaskQueue).(*taskqueue.TaskQueue)
 		queue.Name += "-" + id
 		cmd.GetScheduleActivityTaskCommandAttributes().TaskQueue = queue
 		schedules = append(schedules, cmd)
 	}
-	if kind == "inflight" {
+	if kind == "inflight" || retry {
 		schedules = append(schedules, timer("earlier", time.Minute))
 	}
 	if err := task(false, schedules...); err != nil {
@@ -85,7 +104,7 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			return nil, fmt.Errorf("cancel activity poll %s: %v", id, err)
 		}
 		tokens[id] = poll.TaskToken
-		if id == "running" {
+		if id == "running" || id == "retry" {
 			if _, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
 				Namespace: req.Namespace, Identity: req.Identity, TaskToken: poll.TaskToken, Details: activityBeat(run, 1),
 			}); err != nil {
@@ -93,11 +112,36 @@ func cancelWorkProbe(ctx context.Context, source *restoreCluster, req *wf.StartW
 			}
 		}
 	}
-	for _, id := range []string{"second", "complete"} {
+	if retry {
+		prior := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "RetryProbe"},
+		}}
+		if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{
+			Namespace: req.Namespace, Identity: req.Identity, TaskToken: tokens["retry"], Failure: prior,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	var active *wf.PollWorkflowTaskQueueResponse
+	for _, id := range []string{"trigger", "second", "complete"} {
 		if token := tokens[id]; token != nil {
 			if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: req.Namespace, Identity: req.Identity, TaskToken: token}); err != nil {
 				return nil, err
 			}
+			if id == "trigger" {
+				var err error
+				active, err = client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: req.Namespace, Identity: req.Identity, TaskQueue: req.TaskQueue})
+				if err != nil || !proto.Equal(active.GetWorkflowExecution(), run) {
+					return nil, fmt.Errorf("start buffering task: %v", err)
+				}
+			}
+		}
+	}
+	if active != nil {
+		if _, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: req.Namespace, Identity: req.Identity, TaskToken: active.TaskToken,
+		}); err != nil {
+			return nil, err
 		}
 	}
 	if _, err := client.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{Namespace: req.Namespace, WorkflowExecution: run, Identity: req.Identity, RequestId: run.RunId}); err != nil {
@@ -140,9 +184,15 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 		n, timers = 1, 1
 	case "parallel":
 		completed = 2
-	case "inflight":
+	case "inflight", "backoff", "buffered":
 		n, timers, completed = 2, 1, 2
-		if err := checkEarlierWork(probe, want); err != nil {
+		if kind != "inflight" {
+			n++
+		}
+		if kind == "buffered" {
+			completed++
+		}
+		if err := checkEarlierWork(probe, want, kind); err != nil {
 			return err
 		}
 	}
@@ -183,19 +233,27 @@ func checkCancelWork(ctx context.Context, client hs.HistoryServiceClient, probe 
 
 // A retry-enabled activity can be running without a persisted start event.
 // Require the heartbeat and transient start in the captured state instead.
-func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState) error {
+func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState, kind string) error {
 	scheduled := make(map[int64]string)
 	started := make(map[int64]int64)
 	var results []string
-	var running, queued, timer bool
+	var running, queued, timer, backoff bool
+	var flush int64
 	for _, e := range probe.want.Events {
 		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
 			scheduled[e.EventId] = a.ActivityId
 			row := state.ActivityInfos[e.EventId]
-			if row != nil && (row.ScheduledEventId != e.EventId || row.ScheduledEventBatchId != a.WorkflowTaskCompletedEventId || row.ActivityId != a.ActivityId || row.Attempt != 1) {
+			if row != nil && (row.ScheduledEventId != e.EventId || row.ScheduledEventBatchId != a.WorkflowTaskCompletedEventId || row.ActivityId != a.ActivityId || (a.ActivityId != "retry" && row.Attempt != 1)) {
 				return fmt.Errorf("activity schedule mismatch %s", a.ActivityId)
 			}
 			switch a.ActivityId {
+			case "retry":
+				backoff = row.GetAttempt() == 2 && row.StartedEventId == 0 && row.StartedTime == nil &&
+					row.RetryLastFailure.GetMessage() == probe.run.RunId && row.LastAttemptCompleteTime != nil &&
+					row.ScheduledTime.AsTime().After(state.ExecutionInfo.CloseTime.AsTime()) && proto.Equal(row.LastHeartbeatDetails, activityBeat(probe.run, 1))
+				if !backoff {
+					return fmt.Errorf("missing retry backoff: %v", row)
+				}
 			case "running":
 				running = row.GetStartedEventId() == server.TransientEventID && row.StartedTime != nil && row.LastHeartbeatUpdateTime != nil && proto.Equal(row.LastHeartbeatDetails, activityBeat(probe.run, 1))
 			case "queued":
@@ -205,7 +263,13 @@ func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState) error
 		if a := e.GetTimerStartedEventAttributes(); a != nil && a.TimerId == "earlier" {
 			timer = state.TimerInfos[a.TimerId].GetStartedEventId() == e.EventId
 		}
+		if e.GetWorkflowTaskCompletedEventAttributes() != nil && len(results) == 1 {
+			flush = e.EventId
+		}
 		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+			if kind == "buffered" && len(results) > 0 && (flush == 0 || e.EventId > flush+2 || len(results) != 1) {
+				return fmt.Errorf("expected both transient starts immediately after task completion")
+			}
 			started[e.EventId] = a.ScheduledEventId
 		}
 		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
@@ -215,7 +279,11 @@ func checkEarlierWork(probe *rawBootstrap, state *pb.WorkflowMutableState) error
 			results = append(results, scheduled[a.ScheduledEventId])
 		}
 	}
-	if !running || !queued || !timer || strings.Join(results, ",") != "second,complete" {
+	order := "second,complete"
+	if kind == "buffered" {
+		order = "trigger," + order
+	}
+	if !running || !queued || !timer || backoff != (kind != "inflight") || strings.Join(results, ",") != order {
 		return fmt.Errorf("missing earlier work running=%t queued=%t timer=%t results=%v", running, queued, timer, results)
 	}
 	return nil

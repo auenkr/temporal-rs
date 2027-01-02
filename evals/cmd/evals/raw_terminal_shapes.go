@@ -26,6 +26,10 @@ func terminalProbe(i int) string {
 			return "parallel"
 		case 8, 70:
 			return "inflight"
+		case 9, 71:
+			return "backoff"
+		case 10, 72:
+			return "buffered"
 		}
 	}
 	if os.Getenv("RAW_CANCEL_WORK") == "true" {
@@ -50,7 +54,7 @@ func terminalProbe(i int) string {
 }
 
 func closeTerminalProbe(ctx context.Context, source *restoreCluster, req *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, kind string) (*history.History, error) {
-	if kind == "cycles" || kind == "pending" || kind == "parallel" || kind == "inflight" {
+	if cancelWorkKind(kind) {
 		return cancelWorkProbe(ctx, source, req, run, kind)
 	}
 	count := 5
@@ -136,7 +140,7 @@ func (r *rawProcess) replayTerminalProbes(ctx context.Context) error {
 		if err != nil || !proto.Equal(got, probe.want) {
 			return fmt.Errorf("wrong %s current history: %v", kind, err)
 		}
-		if kind == "cycles" || kind == "pending" || kind == "parallel" || kind == "inflight" {
+		if cancelWorkKind(kind) {
 			if err := checkCancelWork(ctx, client, probe, req.WorkflowState, kind); err != nil {
 				return err
 			}
