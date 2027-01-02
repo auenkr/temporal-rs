@@ -278,6 +278,8 @@ impl WorkflowApi {
                 search_attributes: a.search_attributes.clone(),
                 priority: a.priority.clone(),
                 user_metadata: event.user_metadata.clone(),
+                time_skipping_config: a.time_skipping_config.clone(),
+                time_skipping_state_propagation: a.time_skipping_state_propagation,
                 ..Default::default()
             },
             Some(ParentExecutionInfo {
@@ -301,7 +303,7 @@ impl WorkflowApi {
                     run_id: info.root_run_id.clone(),
                 }),
             }),
-            state.now(),
+            shard.now(),
         );
         if a.versioning_override.is_none() {
             let behavior = state.effective_versioning_behavior();

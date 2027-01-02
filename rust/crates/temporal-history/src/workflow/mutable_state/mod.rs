@@ -1023,7 +1023,10 @@ fn check_ported(
             && (!info.has_retry_policy || info.retry_maximum_attempts > 0)
             && info.sub_state_machines_by_type.is_empty()
             && record.activity_infos.is_empty()
-            && record.child_execution_infos.is_empty()
+            && record
+                .child_execution_infos
+                .values()
+                .all(|c| c.namespace_id == info.namespace_id)
             && record.request_cancel_infos.is_empty()
             && record.signal_infos.is_empty()
             && ts.session_skip_count >= 0

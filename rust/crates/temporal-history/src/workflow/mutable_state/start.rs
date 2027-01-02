@@ -155,7 +155,7 @@ impl MutableState {
             && (event.time_skipping_config.is_some() || propagated.is_some());
         if child_clock {
             let parent = event.parent_workflow_execution.as_ref().unwrap();
-            if !self.administrative_rebuild
+            if (!self.administrative_rebuild && parent_clock.is_none())
                 || self.namespace.is_global()
                 || !self.settings.time_skipping_enabled
                 || event.parent_workflow_namespace_id != self.execution_info.namespace_id
@@ -166,6 +166,8 @@ impl MutableState {
                 || event.first_execution_run_id != execution.run_id
                 || !event.continued_execution_run_id.is_empty()
                 || propagated.is_none_or(|p| p.initial_skip_count != 0)
+                || event.retry_policy.is_some()
+                || from_proto_duration(event.first_workflow_task_backoff.as_ref()) > Duration::ZERO
                 || !event.cron_schedule.is_empty()
                 || !event.completion_callbacks.is_empty()
             {

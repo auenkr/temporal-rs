@@ -25,6 +25,53 @@ pub(super) fn inert_config(config: &TimeSkippingConfig) -> bool {
 }
 
 impl MutableState {
+    // Unlike a successor run, a child never inherits the session count.
+    // Freeze the offset at initiation so transfer retries see the same clock.
+    pub(super) fn child_clock(
+        &self,
+        namespace_id: &str,
+    ) -> Result<(Option<TimeSkippingConfig>, Option<TimeSkippingStatePropagation>)> {
+        let Some(ts) = &self.execution_info.time_skipping_info else {
+            return Ok((None, None));
+        };
+        if self.namespace.is_global() || namespace_id != self.execution_info.namespace_id {
+            return Err(Error::NotPorted("remote child clock"));
+        }
+        let mut propagation = None;
+        if self.skipped() > Duration::ZERO {
+            propagation = Some(TimeSkippingStatePropagation {
+                initial_skipped_duration: ts.accumulated_skipped_duration,
+                ..Default::default()
+            });
+        }
+        let Some(config) = ts.config.as_ref().filter(|c| !c.disable_propagation) else {
+            return Ok((None, propagation));
+        };
+        let mut config = config.clone();
+        if config.enabled {
+            if !config
+                .fast_forward_config
+                .as_ref()
+                .is_some_and(|ff| ff.enable_fast_forward_propagation)
+            {
+                return Err(Error::NotPorted("unbounded child clock"));
+            }
+            let target = ts
+                .fast_forward_info
+                .as_ref()
+                .and_then(|ff| ff.target_time)
+                .ok_or(Error::NotPorted("missing child deadline"))?;
+            let state = propagation.get_or_insert_default();
+            state.fast_forward_target_time = Some(target);
+        } else {
+            config.fast_forward_config = None;
+            if propagation.is_none() {
+                return Err(Error::NotPorted("disabled child clock without offset"));
+            }
+        }
+        Ok((Some(config), propagation))
+    }
+
     pub(crate) fn validate_remote_clock(&self, config: Option<&TimeSkippingConfig>) -> Result<()> {
         if !self.namespace.is_global()
             || !config.is_none_or(inert_config)
@@ -346,7 +393,6 @@ impl MutableState {
             return Ok(());
         }
         if !self.pending.activities().items().is_empty()
-            || !self.pending.children().items().is_empty()
             || !self.pending.signals().items().is_empty()
             || !self.pending.request_cancels().items().is_empty()
             || self.is_paused()
@@ -355,17 +401,23 @@ impl MutableState {
                 "external work or pause during time skipping",
             ));
         }
-        if !ts.config.as_ref().is_some_and(|c| c.enabled) || self.has_pending_workflow_task() {
+        if !ts.config.as_ref().is_some_and(|c| c.enabled)
+            || self.has_pending_workflow_task()
+            || !self.pending.children().items().is_empty()
+        {
             return Ok(());
         }
         let backoff = if self.had_or_has_workflow_task() {
             None
         } else {
             let execution = time_value(self.execution_info.execution_time.as_ref());
-            if execution <= time_value(self.execution_info.start_time.as_ref()) {
+            if execution > time_value(self.execution_info.start_time.as_ref()) {
+                Some(execution)
+            } else if self.execution_info.parent_workflow_id.is_empty() {
                 return Ok(());
+            } else {
+                None
             }
-            Some(execution)
         };
         let budget = time_value(
             ts.fast_forward_info
@@ -382,13 +434,14 @@ impl MutableState {
             .workflow_run_expiration_time
             .as_ref()
             .map(|t| time_value(Some(t)));
+        let timeout = expiration.filter(|_| self.had_or_has_workflow_task());
         let next = self
             .pending
             .timers()
             .items()
             .values()
             .map(|t| time_value(t.expiry_time.as_ref()))
-            .chain(backoff.or(expiration))
+            .chain(backoff.or(timeout))
             .min()
             .unwrap_or(budget);
         if next <= now {
@@ -427,7 +480,7 @@ impl MutableState {
             self.add_task(self.new_task(
                 end,
                 TaskKind::WorkflowRunTimeout {
-                    version: if backoff.is_some() {
+                    version: if !self.had_or_has_workflow_task() {
                         self.current_version()
                     } else {
                         self.start_version()?

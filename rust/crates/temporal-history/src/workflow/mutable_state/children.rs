@@ -56,13 +56,18 @@ impl MutableState {
         target_namespace_id: String,
     ) -> Result<HistoryEvent> {
         self.check_mutability(INITIATED)?;
-        // Runs with time skipping are not ported, so there is nothing to pass on to the child.
+        let (config, propagation) = self.child_clock(&target_namespace_id)?;
+        if (config.is_some() || propagation.is_some())
+            && (!command.cron_schedule.is_empty() || command.retry_policy.is_some())
+        {
+            return Err(Error::NotPorted("timed child chain"));
+        }
         let attributes = factory::start_child_workflow_execution_initiated(
             workflow_task_completed_event_id,
             command,
             target_namespace_id,
-            None,
-            None,
+            config,
+            propagation,
         );
         let (event, batch_id) = self.history.record(attributes);
         self.apply_start_child_workflow_initiated(batch_id, &event)?;

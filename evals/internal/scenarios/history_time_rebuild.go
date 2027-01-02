@@ -33,8 +33,8 @@ func clockParent(ctx sdk.Context, child string) error {
 	return sdk.ExecuteChildWorkflow(sdk.WithChildOptions(ctx, opts), timerWorkflow, 40*time.Minute).Get(ctx, nil)
 }
 
-// Go writes the parent and initiation event. Each child is then repaired
-// twice by Rust and twice by Go after the second owner change.
+// Each writer creates its own parent and child histories. Repair twice
+// after replacement and twice more after restoring the original writer.
 func (w *HistoryTimeWrites) writeClockChildren(ctx context.Context, e *Env) error {
 	svc := e.Client.WorkflowService()
 	for _, child := range []string{"clockOverdue", "clockOffset", "clockQueued"} {
@@ -154,8 +154,9 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 	defer conn.Close()
 	id := ns.NamespaceInfo.Id
 	cases := []string{"waitWorkflow", "timerWorkflow", "pendingTimer", "pendingForward", "continue", "continue-next", "retry", "retry-next"}
+	cases = append(cases, "clockOverdue", "clockOffset", "clockQueued")
 	if w.runs["clockReplace"] != "" {
-		cases = append(cases, "clockReplace", "clockClear", "clockOverdue", "clockOffset", "clockQueued")
+		cases = append(cases, "clockReplace", "clockClear")
 	}
 	for _, key := range cases {
 		wid := strings.TrimSuffix(key, "-next")

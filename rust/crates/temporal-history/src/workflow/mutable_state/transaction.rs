@@ -4,6 +4,7 @@
 
 use temporal_proto::temporal::api::common::v1::Principal;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowTaskFailedCause};
+use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::workflow::v1::ResetPointInfo;
 use temporal_proto::temporal::server::api::persistence::v1::state_machine_tombstone::StateMachineKey;
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -335,7 +336,18 @@ impl MutableState {
             &mutation.buffered_event_ids,
         );
 
-        let batches = mutation.db_events_batches;
+        let mut batches = mutation.db_events_batches;
+        // Go's child start event shares its config with the live state until
+        // commit. The inherited deadline can be reached before task one.
+        if is_active
+            && !self.execution_info.parent_workflow_id.is_empty()
+            && let Some(ts) = &self.execution_info.time_skipping_info
+            && let Some(first) = batches.first_mut().and_then(|batch| batch.first_mut())
+            && let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
+                &mut first.attributes
+        {
+            start.time_skipping_config.clone_from(&ts.config);
+        }
         let transaction_ids = self.shard.generate_task_ids(batches.len())?;
         if transaction_ids.len() != batches.len() {
             return Err(Error::internal("the shard generated too few task IDs"));
