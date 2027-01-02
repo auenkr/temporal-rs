@@ -152,9 +152,11 @@ pub fn register_scoped(
     {
         return Err("a scoped DLQ requires a category, source and target");
     }
-    if default.workflow_names().chain(default.activity_names()).any(|name| {
-        name == WORKFLOW_TYPE || ACTIVITY_NAMES.contains(&name)
-    }) {
+    if default
+        .workflow_names()
+        .chain(default.activity_names())
+        .any(|name| name == WORKFLOW_TYPE || ACTIVITY_NAMES.contains(&name))
+    {
         return Err("DLQ registration already present");
     }
     let mut dedicated = Registry::new();

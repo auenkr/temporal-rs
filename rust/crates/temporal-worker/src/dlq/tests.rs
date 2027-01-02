@@ -342,3 +342,38 @@ async fn a_call_ends_with_its_attempt() {
 }
 
 mod comparison;
+
+#[tokio::test]
+async fn scoped_rejections_precede_writes() {
+    let services = failing([Status::not_found("unknown shard")]);
+    let provider = Arc::new(dlq(&services));
+    let mut default = Registry::new();
+    assert!(register_scoped(&mut default, provider.clone(), Key::default()).is_err());
+    assert_eq!(default.activity_names().count(), 0);
+    assert_eq!(default.workflow_names().count(), 0);
+    let (_, dedicated) = register_scoped(&mut default, provider, key()).unwrap();
+    let mut ctx = context();
+    ctx.info.activity_type = READ_TASKS.into();
+    for token in [value::json("%%%"), value::json(&[256]), Default::default()] {
+        let input = payload::payloads([value::json(&merge_params()), token]);
+        let err = dedicated
+            .dispatch_for_test(ctx.clone(), Some(input))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.failure().message.contains("unable to decode"));
+    }
+    assert_eq!(services.errors.lock().unwrap().len(), 1);
+    ctx.info.activity_type = RE_ENQUEUE_TASKS.into();
+    let tasks = [task(1, b"a"), task(2, b"b")].map(HistoryTaskJson::from);
+    let input = payload::payloads([value::json(&merge_params()), value::json(&tasks)]);
+    let err = dedicated
+        .dispatch_for_test(ctx, Some(input))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(!err.is_retryable(&[]));
+    assert_eq!(err.application_info().unwrap().r#type, INVALID_REQUEST);
+    assert!(services.adds.lock().unwrap().is_empty());
+    assert!(services.deletes.lock().unwrap().is_empty());
+}
