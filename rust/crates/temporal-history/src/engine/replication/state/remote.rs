@@ -1610,6 +1610,14 @@ async fn newer_snapshot_owner(
     Ok(true)
 }
 
+// Retain timing evidence across raw pages without cloning activity inputs.
+struct ActivityDeadlines {
+    scheduled: prost_types::Timestamp,
+    heartbeat: crate::time::Duration,
+    limit: crate::time::Duration,
+    budget: crate::time::Duration,
+}
+
 // Delayed standalone cancellations can span several task cycles. Track
 // links across source batches, including page boundaries, without changing
 // the batches handed to mutable-state replay.
@@ -1620,9 +1628,138 @@ struct CancelReplay {
     activities: i64,
     pending: usize,
     results: std::collections::BTreeMap<i64, (Option<RetryPolicy>, bool)>,
+    deadlines: std::collections::BTreeMap<i64, ActivityDeadlines>,
 }
 
 impl CancelReplay {
+    fn parallel_timeout(&mut self, start: &HistoryEvent, end: &HistoryEvent) -> Result<()> {
+        use crate::time::{Duration, add, from_proto_timestamp};
+        use crate::workflow::retry::{next_backoff, requested_delay};
+
+        let invalid = || Error::invalid_argument("invalid parallel activity timeout");
+        let picked = ActivityTaskStartedEventAttributes::of(start)?;
+        let result = ActivityTaskTimedOutEventAttributes::of(end)?;
+        let id = picked.scheduled_event_id;
+        let (policy, _) = self.results.remove(&id).ok_or_else(invalid)?;
+        let policy = policy.ok_or_else(invalid)?;
+        let times = self.deadlines.remove(&id).ok_or_else(invalid)?;
+        let failure = result.failure.as_ref().ok_or_else(invalid)?;
+        let prior = failure.cause.as_deref().ok_or_else(invalid)?;
+        let Some(FailureInfo::TimeoutFailureInfo(timeout)) = failure.failure_info.as_ref() else {
+            return Err(invalid());
+        };
+        if result.scheduled_event_id != id
+            || result.started_event_id != start.event_id
+            || result.retry_state() != RetryState::MaximumAttemptsReached
+            || picked.attempt != 2
+            || picked.attempt != policy.maximum_attempts
+            || picked.last_failure.as_ref() != Some(prior)
+            || prior.cause.is_some()
+            || !is_retryable(Some(prior), &policy.non_retryable_error_types)
+            || !is_retryable(Some(failure), &policy.non_retryable_error_types)
+            || times.limit <= Duration::ZERO
+            || times.budget <= Duration::ZERO
+        {
+            return Err(invalid());
+        }
+        let scheduled = from_proto_timestamp(Some(&times.scheduled));
+        let started = from_proto_timestamp(Some(start.event_time.as_ref().ok_or_else(invalid)?));
+        let ended = from_proto_timestamp(Some(end.event_time.as_ref().ok_or_else(invalid)?));
+        let expires = add(scheduled, times.budget);
+        let first = match prior.failure_info.as_ref() {
+            Some(FailureInfo::ApplicationFailureInfo(_)) => scheduled,
+            Some(FailureInfo::TimeoutFailureInfo(info)) if info.last_heartbeat_details.is_none() => {
+                match info.timeout_type() {
+                    TimeoutType::StartToClose => add(scheduled, times.limit),
+                    TimeoutType::Heartbeat if times.heartbeat > Duration::ZERO => {
+                        add(scheduled, times.heartbeat)
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        let delay = match requested_delay(Some(prior)) {
+            Some(delay) => delay,
+            None => next_backoff(first, 1, &policy, Some(expires), None).map_err(|_| invalid())?,
+        };
+        if delay <= Duration::ZERO || started < add(first, delay) || ended >= expires {
+            return Err(invalid());
+        }
+        match timeout.timeout_type() {
+            TimeoutType::Heartbeat
+                if times.heartbeat > Duration::ZERO
+                    && ended >= add(started, times.heartbeat)
+                    && ended < add(started, times.limit)
+                    && timeout
+                        .last_heartbeat_details
+                        .as_ref()
+                        .is_some_and(|d| !d.payloads.is_empty()) =>
+            {
+                Ok(())
+            }
+            TimeoutType::StartToClose
+                if ended >= add(started, times.limit) && timeout.last_heartbeat_details.is_none() =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    // Go flushes transient starts ahead of results. A second timeout can
+    // also arrive in a later batch while the first task remains scheduled.
+    fn timeout_batch(
+        &mut self,
+        events: &[Stored<HistoryEvent>],
+        pending: Option<i64>,
+    ) -> Result<RootBatch> {
+        let invalid = || Error::invalid_argument("invalid parallel timeout batch");
+        let (events, task) = match (events, pending) {
+            ([body @ .., next], None) if next.event_type() == EventType::WorkflowTaskScheduled => {
+                WorkflowTaskScheduledEventAttributes::of(next)?;
+                (body, next.event_id)
+            }
+            (body, Some(task)) => (body, task),
+            _ => return Err(invalid()),
+        };
+        let mut starts = std::collections::BTreeMap::new();
+        let mut resolving = false;
+        for event in events {
+            let id = match event.event_type() {
+                EventType::ActivityTaskStarted if !resolving => {
+                    let id = ActivityTaskStartedEventAttributes::of(event)?.scheduled_event_id;
+                    if !self.results.contains_key(&id) || starts.insert(id, event).is_some() {
+                        return Err(invalid());
+                    }
+                    continue;
+                }
+                EventType::ActivityTaskTimedOut => {
+                    ActivityTaskTimedOutEventAttributes::of(event)?.scheduled_event_id
+                }
+                EventType::ActivityTaskCompleted => {
+                    ActivityTaskCompletedEventAttributes::of(event)?.scheduled_event_id
+                }
+                _ => return Err(invalid()),
+            };
+            resolving = true;
+            let start = starts.remove(&id).ok_or_else(invalid)?;
+            if event.event_type() == EventType::ActivityTaskTimedOut {
+                self.parallel_timeout(start, event)?;
+            } else {
+                RootBatch::parallel_result(start, event, &mut self.results)?;
+            }
+        }
+        if !resolving || !starts.is_empty() {
+            return Err(invalid());
+        }
+        Ok(if self.results.is_empty() {
+            RootBatch::InputReceived(task)
+        } else {
+            RootBatch::Parallel(Some(task))
+        })
+    }
+
     // Earlier transient starts disappear on retry. Only the final claimed
     // attempt has a start in history. An unclaimed retry expires without one.
     fn terminal_timeout(
@@ -1917,6 +2054,7 @@ impl CancelReplay {
                     (work, Some(results))
                 } else {
                     phase.check_completion(done)?;
+                    self.deadlines.clear();
                     (if closing { commands } else { &batch[1..] }, None)
                 };
                 if !closing
@@ -2003,12 +2141,36 @@ impl CancelReplay {
                                     event.event_id,
                                     (attrs.retry_policy.clone(), heartbeat),
                                 );
+                                if let Some(scheduled) = event.event_time {
+                                    use crate::time::from_proto_duration;
+                                    self.deadlines.insert(
+                                        event.event_id,
+                                        ActivityDeadlines {
+                                            scheduled,
+                                            heartbeat: from_proto_duration(
+                                                attrs.heartbeat_timeout.as_ref(),
+                                            ),
+                                            limit: from_proto_duration(
+                                                attrs.start_to_close_timeout.as_ref(),
+                                            ),
+                                            budget: from_proto_duration(
+                                                attrs.schedule_to_close_timeout.as_ref(),
+                                            ),
+                                        },
+                                    );
+                                }
                             }
                         }
                         _ => return Err(invalid()),
                     }
                 }
                 if let Some(results) = flush {
+                    if results
+                        .iter()
+                        .any(|e| e.event_type() == EventType::ActivityTaskTimedOut)
+                    {
+                        return self.timeout_batch(&batch[1 + work.len()..], None);
+                    }
                     let mut completed = 0;
                     return RootBatch::parallel_flush(results, end, &mut completed, &mut self.results);
                 }
@@ -2064,6 +2226,13 @@ impl CancelReplay {
                 Self::terminal_timeout(schedule, start, end)?;
                 WorkflowTaskScheduledEventAttributes::of(next)?;
                 Ok(InputReceived(next.event_id))
+            }
+            (Parallel(pending), _)
+                if batch
+                    .iter()
+                    .any(|e| e.event_type() == EventType::ActivityTaskTimedOut) =>
+            {
+                self.timeout_batch(batch, pending)
             }
             // A pending workflow task can start before all results arrive.
             // Reuse the schedule map through the task and its buffered flush.
@@ -4638,6 +4807,80 @@ mod tests {
         info.root_run_id = info.parent_run_id.clone();
         nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
         assert!(!valid_child_parent(&info, &nested));
+    }
+
+    #[test]
+    fn delayed_cancel_parallel_timeout_requires_linked_failure_and_heartbeat() {
+        use crate::time::Duration;
+        use temporal_proto::temporal::api::common::v1::Payloads;
+        use temporal_proto::temporal::api::failure::v1::TimeoutFailureInfo;
+
+        let stamp = |seconds| prost_types::Timestamp { seconds, nanos: 0 };
+        let check = |id, link, at, details: bool, same: bool| {
+            let mut replay = CancelReplay::default();
+            let policy = RetryPolicy {
+                maximum_attempts: 2,
+                initial_interval: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                backoff_coefficient: 2.0,
+                ..Default::default()
+            };
+            replay.results.insert(5, (Some(policy), true));
+            replay.results.insert(6, (None, false));
+            replay.deadlines.insert(
+                5,
+                ActivityDeadlines {
+                    scheduled: stamp(1),
+                    heartbeat: Duration::from_secs(2),
+                    limit: Duration::from_secs(10),
+                    budget: Duration::from_secs(30),
+                },
+            );
+            let mut prior = Failure {
+                failure_info: Some(FailureInfo::ApplicationFailureInfo(Default::default())),
+                ..Default::default()
+            };
+            let mut start = event(
+                7,
+                ActivityTaskStartedEventAttributes {
+                    scheduled_event_id: 5,
+                    attempt: 2,
+                    last_failure: Some(prior.clone()),
+                    ..Default::default()
+                },
+            );
+            start.event_time = Some(stamp(3));
+            if !same {
+                prior.message = "other attempt".into();
+            }
+            let timeout = TimeoutFailureInfo {
+                timeout_type: TimeoutType::Heartbeat as i32,
+                last_heartbeat_details: details.then(|| Payloads {
+                    payloads: vec![Default::default()],
+                }),
+            };
+            let mut end = event(
+                8,
+                ActivityTaskTimedOutEventAttributes {
+                    scheduled_event_id: id,
+                    started_event_id: link,
+                    retry_state: RetryState::MaximumAttemptsReached as i32,
+                    failure: Some(Failure {
+                        cause: Some(Box::new(prior)),
+                        failure_info: Some(FailureInfo::TimeoutFailureInfo(timeout)),
+                        ..Default::default()
+                    }),
+                },
+            );
+            end.event_time = Some(stamp(at));
+            let next = event(9, WorkflowTaskScheduledEventAttributes::default());
+            replay.timeout_batch(&[start, end, next], None)
+        };
+        assert_eq!(check(5, 7, 5, true, true).unwrap(), RootBatch::Parallel(Some(9)));
+        assert!(check(6, 7, 5, true, true).is_err());
+        assert!(check(5, 6, 5, true, true).is_err());
+        assert!(check(5, 7, 4, true, true).is_err());
+        assert!(check(5, 7, 5, false, true).is_err());
+        assert!(check(5, 7, 5, true, false).is_err());
     }
 
     #[test]
