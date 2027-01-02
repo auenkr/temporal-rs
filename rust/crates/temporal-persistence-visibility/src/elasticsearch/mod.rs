@@ -11,7 +11,7 @@ mod store;
 
 pub use store::{WriteStore, new_workflow_manager};
 
-pub use processor::{BulkProcessor, BulkTransport, ProcessorConfig};
+pub use processor::{BulkFailure, BulkProcessor, BulkTransport, ProcessorConfig};
 
 pub use ack::{Acknowledgement, BulkResponse, PendingWrites};
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -56,12 +56,18 @@ impl WriteStore {
     }
 
     async fn submit(&self, request: BulkRequest) -> Result<()> {
-        // Preserve Unavailable on NACK. Only History may retry an individual task.
-        self.processor
-            .add(request)
-            .await?
-            .wait(self.ack_timeout)
+        // A bulk worker full of undelivered writes takes no others. The task must not wait for that
+        // store forever: its next attempt may find it excluded by the writing mode.
+        let waiter = tokio::time::timeout(self.ack_timeout.to_std(), self.processor.add(request))
             .await
+            .map_err(|_| {
+                PersistenceError::Timeout(format!(
+                    "visibility task timed out waiting for a bulk worker after {}",
+                    self.ack_timeout
+                ))
+            })??;
+        // Preserve Unavailable on NACK. Only History may retry an individual task.
+        waiter.wait(self.ack_timeout).await
     }
 }
 

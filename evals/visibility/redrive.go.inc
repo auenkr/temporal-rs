@@ -72,6 +72,18 @@ func main() {
 	case "refresh":
 		refresh(os.Args[2:])
 		return
+	case "start":
+		startWorkflow(os.Args[2], os.Args[3], os.Args[4])
+		return
+	case "burst":
+		startMany(os.Args[2], os.Args[3], os.Args[4])
+		return
+	case "finish", "delete", "purge", "refreshed":
+		changeWorkflow(os.Args[1], os.Args[2])
+		return
+	case "listed":
+		listed(os.Args[2:])
+		return
 	case "dlq", "redrive":
 		visibilityDLQ(os.Args[1] == "redrive")
 		return
@@ -920,11 +932,17 @@ func publicPoll(ctx context.Context, client frontend.WorkflowServiceClient) *fro
 }
 
 func publicComplete(ctx context.Context, client frontend.WorkflowServiceClient, token []byte) error {
-	_, err := client.RespondWorkflowTaskCompleted(ctx, &frontend.RespondWorkflowTaskCompletedRequest{
-		Namespace: "local", Identity: "visibility-public", TaskToken: token,
-		Commands: []*command.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
-	})
-	return err
+	for {
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &frontend.RespondWorkflowTaskCompletedRequest{
+			Namespace: "local", Identity: "visibility-public", TaskToken: token,
+			Commands: []*command.Command{{CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
+		})
+		// The Frontend may hear of a new History host after Matching does.
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "Not enough hosts") || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // Poll every first workflow task. Complete all but that of `wf`, whose token is kept in a file.
@@ -971,4 +989,125 @@ func publicRedelivery(path string) {
 	for _, event := range events.History.Events {
 		fmt.Println(event.EventId, event.EventType)
 	}
+}
+
+// Start a workflow with both custom attributes and print its document ID.
+func startWorkflow(id, value, count string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	number, err := strconv.ParseInt(count, 10, 64)
+	check(err)
+	request := &frontend.StartWorkflowExecutionRequest{
+		Namespace: "local", WorkflowId: id, WorkflowType: &api.WorkflowType{Name: "visibility-eval"},
+		TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
+		Identity:  "visibility-eval", RequestId: "visibility-start-" + id,
+		SearchAttributes: &api.SearchAttributes{IndexedFields: map[string]*api.Payload{
+			"EvalRoute": sadefs.MustEncodeValue(value, enum.INDEXED_VALUE_TYPE_KEYWORD),
+			"EvalCount": sadefs.MustEncodeValue(number, enum.INDEXED_VALUE_TYPE_INT),
+		}},
+	}
+	reply, err := client.StartWorkflowExecution(ctx, request)
+	// The Frontend hears of a new History host a moment after it serves. The request ID stays the same.
+	for status.Code(err) == codes.Unavailable && ctx.Err() == nil {
+		time.Sleep(200 * time.Millisecond)
+		reply, err = client.StartWorkflowExecution(ctx, request)
+	}
+	check(err)
+	fmt.Println(id + "~" + reply.RunId)
+}
+
+// Start the workflows prefix-from to prefix-(to-1).
+func startMany(prefix, from, to string) {
+	first, err := strconv.Atoi(from)
+	check(err)
+	last, err := strconv.Atoi(to)
+	check(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	numbers, failures := make(chan int), make(chan error, 32)
+	for range cap(failures) {
+		go func() {
+			var failure error
+			for n := range numbers {
+				id := fmt.Sprintf("%s-%d", prefix, n)
+				for failure == nil {
+					_, err := client.StartWorkflowExecution(ctx, &frontend.StartWorkflowExecutionRequest{
+						Namespace: "local", WorkflowId: id, WorkflowType: &api.WorkflowType{Name: "visibility-eval"},
+						TaskQueue: &tq.TaskQueue{Name: "task-queue", Kind: enum.TASK_QUEUE_KIND_NORMAL},
+						Identity:  "visibility-eval", RequestId: "visibility-start-" + id,
+					})
+					if code := status.Code(err); code != codes.Unavailable && code != codes.ResourceExhausted {
+						failure = err
+						break
+					}
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+			failures <- failure
+		}()
+	}
+	for n := first; n < last; n++ {
+		numbers <- n
+	}
+	close(numbers)
+	for range cap(failures) {
+		check(<-failures)
+	}
+}
+
+// Terminate or delete one workflow through the public API, delete it with all its records through the
+// AdminService, or try to refresh its tasks.
+func changeWorkflow(action, doc string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	wid, run, _ := strings.Cut(doc, "~")
+	execution := &api.WorkflowExecution{WorkflowId: wid, RunId: run}
+	conn := dial("7233")
+	defer conn.Close()
+	operators := admin.NewAdminServiceClient(conn)
+	switch action {
+	case "finish":
+		_, err := client.TerminateWorkflowExecution(ctx, &frontend.TerminateWorkflowExecutionRequest{Namespace: "local", WorkflowExecution: execution, Reason: "closed by the fixture", Identity: "visibility-eval"})
+		check(err)
+	case "delete":
+		_, err := client.DeleteWorkflowExecution(ctx, &frontend.DeleteWorkflowExecutionRequest{Namespace: "local", WorkflowExecution: execution})
+		check(err)
+	case "purge":
+		reply, err := operators.DeleteWorkflowExecution(ctx, &admin.DeleteWorkflowExecutionRequest{Namespace: "local", Execution: execution})
+		check(err)
+		fmt.Printf("purge %s warnings=%d\n", wid, len(reply.Warnings))
+	case "refreshed":
+		_, err := operators.RefreshWorkflowTasks(ctx, &admin.RefreshWorkflowTasksRequest{NamespaceId: localID, Execution: execution})
+		fmt.Printf("refresh %s code=%s\n", wid, status.Code(err))
+	}
+}
+
+// What the current read store answers for some workflow IDs.
+func listed(ids []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	client, done := serving(ctx)
+	defer done()
+	query := "WorkflowId IN ('" + strings.Join(ids, "', '") + "')"
+	page, err := client.ListWorkflowExecutions(ctx, &frontend.ListWorkflowExecutionsRequest{Namespace: "local", Query: query, PageSize: 50})
+	check(err)
+	var rows []string
+	for _, row := range page.Executions {
+		fields := row.GetSearchAttributes().GetIndexedFields()
+		rows = append(rows, fmt.Sprintf("%s %s closed=%t events=%d route=%s count=%s", row.Execution.WorkflowId, row.Status, row.CloseTime != nil, row.HistoryLength, fields["EvalRoute"].GetData(), fields["EvalCount"].GetData()))
+	}
+	sort.Strings(rows)
+	for _, state := range []string{"Running", "Terminated"} {
+		time.Sleep(300 * time.Millisecond)
+		total, err := client.CountWorkflowExecutions(ctx, &frontend.CountWorkflowExecutionsRequest{Namespace: "local", Query: query + " AND ExecutionStatus = '" + state + "'"})
+		check(err)
+		rows = append(rows, fmt.Sprintf("%s=%d", state, total.Count))
+	}
+	fmt.Println(strings.Join(rows, "\n"))
 }
