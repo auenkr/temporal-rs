@@ -7,7 +7,25 @@ jobs:
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U fixture" --health-interval 2s --health-timeout 5s --health-retries 40
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: fixture
+          MYSQL_USER: fixture
+          MYSQL_PASSWORD: fixture
+          MYSQL_ROOT_PASSWORD: fixture-root
+        ports: ['3306:3306']
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 2s --health-timeout 5s --health-retries 50
     env:
+      DLQ_DEST: ${{ github.workspace }}/evals/worker-dlq/destination.py
       QUEUE_RESULTS: ${{ github.workspace }}/results
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -29,11 +47,22 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-pin
           test "$(cat results/go-pin)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w evals/worker-dlq/activities_test.go.inc
+          gofmt -w evals/worker-dlq/*.go.inc
           cd rust
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 crates/temporal-worker/src/dlq.rs
           git diff -- crates ../evals > "$QUEUE_RESULTS/format.patch"
+      - name: Initialize isolated SQL destinations
+        id: destinations
+        run: |
+          python3 -m pip install 'psycopg[binary]==3.2.9' 'PyMySQL[rsa]==1.1.2'
+          for engine in postgres mysql; do
+            for owner in go rust; do
+              for mode in merge purge; do
+                python3 "$DLQ_DEST" "$engine" "$owner" "$mode" init
+              done
+            done
+          done
       - name: Pinned Go SDK test environment
         working-directory: go
         shell: bash
@@ -41,17 +70,38 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           cp ../evals/worker-dlq/activities_test.go.inc service/worker/dlq/eval_activities_test.go
-          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestIsolatedDLQActivities$' ./service/worker/dlq | tee "$QUEUE_RESULTS/go.log"
+          cp ../evals/worker-dlq/replacement_test.go.inc service/worker/dlq/eval_replacement_test.go
+          go test -c -o "$RUNNER_TEMP/dlq.test" -tags disable_grpc_modules,test_dep -vet=off ./service/worker/dlq
+          "$RUNNER_TEMP/dlq.test" -test.v -test.run '^TestIsolatedDLQActivities$' | tee "$QUEUE_RESULTS/go.log"
           cat "$QUEUE_RESULTS/go.txt"
+          for engine in postgres mysql; do
+            DLQ_ENGINE="$engine" "$RUNNER_TEMP/dlq.test" -test.v -test.run '^TestDLQReplacement$' | tee "$QUEUE_RESULTS/go-$engine.log"
+          done
       - name: Standard Rust Worker synthetic task dispatch
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.destinations.outcome == 'success' }}
         working-directory: rust
         shell: bash
         run: |
           cargo test --locked -p temporal-worker --lib -- dlq::tests:: | tee "$QUEUE_RESULTS/rust.log"
           grep -F 'isolated_dlq_activities ... ok' "$QUEUE_RESULTS/rust.log"
-          diff -u "$QUEUE_RESULTS/go.txt" "$QUEUE_RESULTS/rust.txt"
+          for engine in postgres mysql; do
+            DLQ_ENGINE="$engine" cargo test --locked -p temporal-worker --lib -- dlq::tests::comparison::replacement::sql_replacement --nocapture | tee "$QUEUE_RESULTS/rust-$engine.log"
+          done
           cargo clippy --locked -p temporal-worker --lib --no-deps -- -D warnings
+      - name: Verify committed effects and compare progress and retry intervals
+        run: |
+          cd "$QUEUE_RESULTS"
+          diff -u go.txt rust.txt
+          for engine in postgres mysql; do
+            for owner in go rust; do
+              for mode in merge purge; do
+                python3 "$DLQ_DEST" "$engine" "$owner" "$mode" verify >> "$owner-$engine.txt" 2>> workers.log
+              done
+            done
+            diff -u "go-$engine.txt" "rust-$engine.txt"
+            cat "rust-$engine.txt"
+          done
+          diff -u rust-postgres.txt rust-mysql.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
