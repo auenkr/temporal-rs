@@ -277,7 +277,13 @@ func plannedOfflineHandoff(ctx context.Context, ns string, api wf.WorkflowServic
 		return nil
 	}
 	settle := func(slot int, until time.Time) error {
-		return eachOffline(groups, func(g *offlineGroup) error { return g.settled(ctx, slot, until) })
+		return eachOffline(groups, func(g *offlineGroup) error {
+			err := g.settled(ctx, slot, until)
+			if err != nil {
+				g.explain(ctx, ns, first, slot)
+			}
+			return err
+		})
 	}
 	bound := func(call context.Context, g *offlineGroup) (int, error) {
 		n, err := g.bound(call, db, nsID)
