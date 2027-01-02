@@ -537,6 +537,27 @@ func (g *offlineGroup) settled(ctx context.Context, slot int, until time.Time) e
 	return nil
 }
 
+// Show what History holds for the undelivered retries. Matching allows one second
+// for recording the start of a task that it hands straight to a poller. If History
+// answers later, the attempt is started although no worker received it.
+func (g *offlineGroup) explain(ctx context.Context, ns string, api wf.WorkflowServiceClient, slot int) {
+	g.mu.Lock()
+	var missing []offlineRetry
+	for _, r := range g.list {
+		if (r.slot == slot || slot == offAfter) && !r.done && !r.dropped {
+			missing = append(missing, *r)
+		}
+	}
+	outages := fmt.Sprint(g.outages)
+	g.mu.Unlock()
+	for _, r := range missing {
+		views, err := g.observe(ctx, ns, api, g.runs[r.run])
+		v := views[r.id]
+		fmt.Printf("Handoff offline undelivered %s run=%s activity=%s expected_attempt=%d due=%s state=%s attempt=%d started=%s interrupted_polls=%s err=%v\n",
+			g.name(), r.run, r.id, r.attempt, r.due.UTC().Format(time.RFC3339Nano), v.state, v.attempt, v.started.UTC().Format(time.RFC3339Nano), outages, err)
+	}
+}
+
 // Heartbeat each started session activity and refuse every failed attempt's
 // token. Later deadlines must not have moved.
 func (g *offlineGroup) probeOffline(ctx context.Context, ns, phase string, later []int, apis []wf.WorkflowServiceClient) error {
