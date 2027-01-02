@@ -383,8 +383,9 @@ fn blockers(
         .then(|| format!("unrecorded={unrecorded} unresolved={unresolved} mismatched={mismatched}"))
 }
 
-/// Why a handoff has to wait. Unresolved records of every schedule count, as
-/// the next owner takes over the whole database.
+/// Why a handoff has to wait. Unresolved records of every schedule count, but
+/// starts without a run ID only for this one. The next owner takes over all
+/// schedules, so the caller has to ask for each of them.
 pub(in crate::engine) async fn blocked(
     key: &WorkflowKey,
     shard: i32,
