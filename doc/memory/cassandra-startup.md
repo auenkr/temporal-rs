@@ -376,24 +376,21 @@ What this does not show:
 
 ## Pausing schedules
 
-`evals/config/cassandra-worker.yaml` no longer changes
-`history.enableCHASMSchedulerRouting`. `TestCassandraSchedulePause` uses the
-defaults throughout: History runs the schedule, and no Worker is involved. It is
-paused after 2 actions, makes none for 15 s before and after Frontend, History
-and Matching are replaced, and goes on after that. All four combinations of Go
-and Rust pass.
+`TestCassandraSchedulePause` uses the defaults throughout: History runs the
+schedules, and no Worker is involved. Go's SDK creates three:
 
-Rust's scheduler in History has two gaps. Neither depends on the store. They are
-not fixed here. The tests assert them, so they fail once a gap is closed:
+- One is paused, makes no action for 15 s before and after Frontend, History and
+  Matching are replaced, and goes on after that.
+- One has a jitter of 3 s and acts during the replacement. No action may be lost or
+  repeated, and each runs at the time that Go computes.
+- One has the default overlap policy, so History must learn of each completion.
 
-| Call | Go | Rust |
-| --- | --- | --- |
-| Pause or change a schedule that is a workflow, default routing | History says NotFound for the placeholder, Frontend sends the signal to the workflow | `Unavailable: schedule is a sentinel; please retry after sentinel expires` (`temporal-history/src/engine/scheduler.rs`), so Frontend never asks the workflow |
-| Create a schedule with any `jitter`, even zero. Go's SDK always sends one | accepted | `Unimplemented: unsupported scheduler creation options` (`temporal-history/src/handler/scheduler.rs`) |
+`TestCassandraWorker` needs schedules that are workflows, so
+`evals/config/cassandra-worker.yaml` turns `history.enableCHASMSchedulerCreation`
+off. It pauses and unpauses the schedule through Frontend.
 
-`TestCassandraWorker` needs schedules that are workflows, so it turns
-`history.enableCHASMSchedulerCreation` off. With Rust's History it checks the
-first error, then signals the workflow directly.
+Both tests also run with PostgreSQL as the main store (`MAIN_STORE`). See
+[schedule-jitter.md](schedule-jitter.md) for what Rust's History supports.
 
 ## Statement reuse
 

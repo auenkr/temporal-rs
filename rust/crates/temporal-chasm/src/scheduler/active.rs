@@ -465,12 +465,12 @@ pub(super) fn generate(
         .collect::<Result<Vec<_>, _>>()?;
     let next = at(due)?;
     let wakeup = jittered(s, next)?;
-    let mark = if !tweakables.generator_jitter_fix {
+    let mark = if due > 0 {
+        Some(to_proto_timestamp(fires(due - 1)?))
+    } else if !tweakables.generator_jitter_fix {
         // Go then loses an action if this runs between its boundary and its time.
         let mark = from_proto_timestamp(ctx.data(g)?.last_processed_time.as_ref());
         Some(to_proto_timestamp(now.max(mark)))
-    } else if due > 0 {
-        Some(to_proto_timestamp(fires(due - 1)?))
     } else if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
         s.info.as_ref().ok_or_else(invalid)?.create_time
     } else {

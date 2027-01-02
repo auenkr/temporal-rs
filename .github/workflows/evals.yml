@@ -150,7 +150,7 @@ permissions:
 concurrency:
   # The workflow is CI when that has started the run, so runs by hand are independent of it.
   # Independent focused comparisons can share a frozen SHA without cancelling each other.
-  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}-{1}-{2}-{3}-{4}', inputs.scheduler_timeout_blocker, inputs.scheduler_callback_fault, inputs.scheduler_backoff_handback, inputs.scheduler_backoff_rust, inputs.scheduler_backoff_overdue) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || inputs.scenario == 'scheduler_closed_target' || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
+  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}-{1}-{2}-{3}-{4}', inputs.scheduler_timeout_blocker, inputs.scheduler_callback_fault, inputs.scheduler_backoff_handback, inputs.scheduler_backoff_rust, inputs.scheduler_backoff_overdue) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'scheduler_') || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
   # Let runs on main finish: with several workers pushing, main would otherwise never get a result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
