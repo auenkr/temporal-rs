@@ -8,6 +8,7 @@
 //!   services do.
 
 pub mod client;
+pub mod deadline;
 pub mod errors;
 pub mod factory;
 pub mod inbound;

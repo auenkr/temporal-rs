@@ -9,6 +9,7 @@ pub mod baggage;
 pub mod cache;
 pub mod circuit_breaker;
 pub mod clock;
+pub mod deadline;
 pub mod enums;
 pub mod error;
 pub mod failure;

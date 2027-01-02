@@ -49,6 +49,7 @@ impl GrpcServer {
             })
         });
         let serve = server
+            .layer(temporal_rpc::deadline::DeadlineLayer)
             .layer(temporal_rpc::query_timeout::QueryTimeoutLayer)
             .add_routes(routes)
             .serve_with_incoming_shutdown(connections, draining.clone().cancelled_owned());

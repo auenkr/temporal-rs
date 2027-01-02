@@ -198,6 +198,53 @@ async fn write_completes_without_its_caller() {
     assert_eq!(shard.range_id(), RANGE + 1);
 }
 
+/// The permit of the shard is taken, for example by a write that waits for a locked row.
+#[tokio::test(start_paused = true)]
+async fn caller_that_leaves_before_its_turn_writes_nothing() {
+    let host = Host::new().await;
+    let shard = host.shard().await;
+    host.store.plan("add_tasks", [Plan::Slow(Duration::SECOND)]);
+    let slow = shard.add_tasks(add_request([transfer_task()]));
+    let left = async {
+        tokio::task::yield_now().await;
+        let limit = Duration::from_millis(100).to_std();
+        let write = shard.add_tasks(add_request([transfer_task()]));
+        assert!(tokio::time::timeout(limit, write).await.is_err());
+    };
+    let (slow, ()) = tokio::join!(slow, left);
+    slow.unwrap();
+    tokio::time::sleep(Duration::MINUTE.to_std()).await;
+    assert_eq!(host.store.keys(Category::TRANSFER).len(), 1);
+    shard
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_end_with_their_request_but_get_two_seconds() {
+    for (left, takes, written) in [
+        (1_000, 1_900, true),
+        (1_000, 2_100, false),
+        (5_000, 4_900, true),
+        (5_000, 5_100, false),
+        (30_000, 15_000, true),
+    ] {
+        let host = Host::new().await;
+        let shard = host.shard().await;
+        host.store
+            .plan("add_tasks", [Plan::Slow(Duration::from_millis(takes))]);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(left).to_std();
+        let write = shard.add_tasks(add_request([transfer_task()]));
+        let result = temporal_common::deadline::scope(deadline, write).await;
+        assert_eq!(result.is_ok(), written, "{left} {takes}: {result:?}");
+        assert_eq!(
+            host.store.keys(Category::TRANSFER).len(),
+            usize::from(written)
+        );
+    }
+}
+
 /// Two hosts have the shard. Only the one with the newer range ID can write.
 #[tokio::test(start_paused = true)]
 async fn previous_owner_cannot_write() {
