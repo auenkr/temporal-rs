@@ -372,7 +372,10 @@ mod tests {
 
     #[test]
     fn a_new_start_needs_a_random_request_id() {
-        assert_eq!(ids(&[start("a", 1)], &[start("a", 1), start("b", 1)]), ["b"]);
+        assert_eq!(
+            ids(&[start("a", 1)], &[start("a", 1), start("b", 1)]),
+            ["b"]
+        );
         let mut automatic = start("b", 1);
         automatic.manual = false;
         assert!(ids(&[], &[automatic]).is_empty());
@@ -416,8 +419,7 @@ mod tests {
         assert_eq!(ask(&fresh, 6, 5), Decision::Refuse("changed"));
         // The transaction that readied the start was not committed.
         assert_eq!(ask(&fresh, 7, 4), Decision::Refuse("changed"));
-        let edits: [fn(&mut Permit); 2] =
-            [|p| p.target_id.push('x'), |p| p.source_shard = 4];
+        let edits: [fn(&mut Permit); 2] = [|p| p.target_id.push('x'), |p| p.source_shard = 4];
         for edit in edits {
             let mut other = fresh.clone();
             edit(&mut other);

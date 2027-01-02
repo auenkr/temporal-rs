@@ -876,7 +876,10 @@ impl WorkflowApi {
             )
             .await?
             .release()?;
-        scheduler_marker!("scheduler permit dropped {} occupied {range}", request.request_id);
+        scheduler_marker!(
+            "scheduler permit dropped {} occupied {range}",
+            request.request_id
+        );
         Ok(None)
     }
 
@@ -986,7 +989,9 @@ impl WorkflowApi {
             started
         } else if super::scheduler_grant::permit::required(key) {
             if !c.destination.is_empty() {
-                return Err(Error::NotPorted("permitted start outside the transfer queue"));
+                return Err(Error::NotPorted(
+                    "permitted start outside the transfer queue",
+                ));
             }
             let frontend =
                 frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
