@@ -9,7 +9,7 @@
 //! The exit status is 0 if nothing is missing in the end, 1 if something is and 2 after a failure.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -81,8 +81,8 @@ struct Secondary {
 }
 
 impl Secondary {
-    fn open(config: &PathBuf) -> Result<Self, String> {
-        let mut config = load(&Source::File(config.clone())).map_err(|e| e.to_string())?;
+    fn open(config: &Path) -> Result<Self, String> {
+        let mut config = load(&Source::File(config.to_path_buf())).map_err(|e| e.to_string())?;
         config.validate().map_err(|e| e.to_string())?;
         let store = config.persistence.secondary_visibility_store_config();
         let es = store.elasticsearch;
