@@ -1168,7 +1168,8 @@ def limits_case(kind, first, second):
                     assert not lost.restored.is_set()
                     kept = {target['_id'] for _, target in lost.bulks[-1][0]}
                     lost.restored.set()
-                    assert len(kept) < total, (len(kept), total)
+                    # Go's worker goes on taking one write per retry, and may have them all by now.
+                    assert language == 'go' or len(kept) < total, (len(kept), total)
                     start = time.monotonic()
                     # Rust reads the workflows first, because the store has no record of them. That
                     # includes those of the writes that the full worker never took.
