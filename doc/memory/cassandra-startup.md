@@ -53,6 +53,16 @@ which differs only in `evals/config/cassandra-worker.yaml`.
 | [53213555210](https://github.com/auenkr/temporal-rs/actions/runs/53213555210), [53213555194](https://github.com/auenkr/temporal-rs/actions/runs/53213555194), [53213555354](https://github.com/auenkr/temporal-rs/actions/runs/53213555354), [53213555080](https://github.com/auenkr/temporal-rs/actions/runs/53213555080) | `cassandra-combined.yml`, `cassandra-startup.yml`, `cassandra-restart.yml`, `cassandra-prepared.yml` |
 | [53208950534](https://github.com/auenkr/temporal-rs/actions/runs/53208950534), [53208953640](https://github.com/auenkr/temporal-rs/actions/runs/53208953640), [53208957369](https://github.com/auenkr/temporal-rs/actions/runs/53208957369), [53208960508](https://github.com/auenkr/temporal-rs/actions/runs/53208960508) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight; `history-archival.yml` |
 
+Runs with namespace deletion and paused schedules, all on
+74d75daf3942269aec275d24c53094eebb545da9, which has main at 5e5ea49fb: see
+"Namespace deletion" and "Pausing schedules".
+
+| Run | What |
+| --- | --- |
+| [53248710483](https://github.com/auenkr/temporal-rs/actions/runs/53248710483) | `cassandra-worker-ring.yml`: checks, build, 24 comparisons: ring, lost replies, Worker, schedules, deletion |
+| [53248713666](https://github.com/auenkr/temporal-rs/actions/runs/53248713666), [53248716685](https://github.com/auenkr/temporal-rs/actions/runs/53248716685), [53248719618](https://github.com/auenkr/temporal-rs/actions/runs/53248719618), [53248722370](https://github.com/auenkr/temporal-rs/actions/runs/53248722370) | `cassandra-combined.yml`, `cassandra-startup.yml`, `cassandra-restart.yml`, `cassandra-prepared.yml` |
+| [53248725022](https://github.com/auenkr/temporal-rs/actions/runs/53248725022), [53248727966](https://github.com/auenkr/temporal-rs/actions/runs/53248727966), [53248730527](https://github.com/auenkr/temporal-rs/actions/runs/53248730527) | `matching-cassandra-cluster.yml` with History on one node, on three, with replicas lost in flight |
+
 ## What starts
 
 `reject_unverified` in `rust/crates/temporal-server/src/startup/persistence.rs`
@@ -283,20 +293,18 @@ either.
 
 ## Worker
 
-Two things keep a Rust Worker from running on Cassandra. Most of the Worker is
-missing, so ordinary builds refuse it with every store. And the guard refused
-the parts that exist. Now it lets a Worker start if
+Most of the Worker is missing in Rust. Ordinary builds only accept the isolated
+profile of [worker.md](worker.md), and never on Cassandra. On Cassandra the guard
+lets a Worker start if it is alone in its process,
+the other settings are those that History needs, and its `TEMPORAL_WORKER_*`
+variables are exactly one of these sets (`is_scoped` in `services/worker.rs`):
 
-- it is alone in its process,
-- the build has the feature `worker-batch`,
-- `TEMPORAL_WORKER_BATCH_NAMESPACE` is set, and no other `TEMPORAL_WORKER_*`
-  variable except `TEMPORAL_WORKER_BATCH_PAGE_SIZE`, and
-- the other settings are those that History needs.
+| Build | Variables | Runs |
+| --- | --- | --- |
+| `worker-batch` | `TEMPORAL_WORKER_BATCH_NAMESPACE`, optionally `TEMPORAL_WORKER_BATCH_PAGE_SIZE` | batcher and workflow-based scheduler of one namespace |
+| `eval-live-reclaim` | `TEMPORAL_WORKER_RECLAIM_EVAL` | deletion of one disposable namespace, see below |
 
-This runs the batcher and the workflow-based scheduler of one namespace. Both
-use the other services, and only the check of the system namespace reads
-Cassandra. The global and replication parts use stores directly and stay
-refused (`is_batch_only` in `services/worker.rs`).
+The other global parts, scanners and replication stay refused.
 
 `TestCassandraWorker` lets three Workers follow one another: Go, Rust, Go and
 Go alone with the other services in Go; Rust, Go, Rust and Rust alone with them
@@ -305,19 +313,87 @@ without a Worker. The next one finishes both in about 1 s, and every task of
 them carries its identity. A schedule of every 5 s runs throughout, with actions
 due while there is no Worker. In the end there are 15 actions, exactly 5 s apart.
 
-The next step is the system Worker: the namespace `temporal-system` and the
-parts behind `TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE`. Without them, deleting a
-namespace and the scanners need Go's Worker.
+## Namespace deletion
 
-Two settings in `evals/config/cassandra-worker.yaml` matter elsewhere:
+`TestCassandraNamespaceDeletion` deletes a namespace with 21 runs on three nodes
+with replication factor 3. The workflows run in `temporal-system`, on a task
+queue that only this namespace has. Another namespace has the same workflow IDs.
 
-- New schedules are CHASM by default and need no Worker, so the test turns
-  `history.enableCHASMSchedulerCreation` off.
-- It also turns `history.enableCHASMSchedulerRouting` off. With it, Frontend
-  asks CHASM first and falls back to the workflow on NotFound. On this branch an
-  ordinary Rust History answers `Not yet implemented` to `PatchSchedule`
-  instead, so pausing a workflow-based schedule fails. This does not depend on
-  the store. `main` has changed that handler since; not tested here.
+The Rust side is the existing `eval-live-reclaim` fixture
+(`services/worker/live_reclaim.rs`), now with Cassandra as well. It needs
+`GITHUB_ACTIONS=true`, 127.0.0.1:9042 without user or TLS, the keyspace
+`temporal_worker_eval`, and a namespace `evals-…` whose ID matches. The test
+checks that these are refused: an ordinary build, another Worker part beside it,
+another ID, another name, and `temporal-system`.
+
+1. The parent workflow is queued. Nothing happens without a Worker.
+2. The first Worker is killed (SIGKILL) after it deleted a run, before the
+   heartbeat for it.
+3. Two nodes are killed and come back. The page is queued again as attempt 2.
+4. The second Worker takes the queued attempt and deletes the rest.
+5. Two nodes are killed again while it waits to remove the namespace itself. The
+   time passes, the namespace is still there and the Worker lives.
+6. The nodes come back, and the same process removes the namespace.
+
+| Other services | Workers | Completes a workflow after the first loss | Second Worker deletes the rest after | Namespace removed after the second loss | Requests |
+| --- | --- | --- | --- | --- | --- |
+| Go | Go, Go | 0.1 s | 2.1 s | 0.0 s | 21 of 21 |
+| Go | Go, Rust | 0.1 s | 2.0 s | 0.0 s | 21 of 21 |
+| Go | Rust, Go | 0.1 s | 2.1 s | 0.0 s | 21 of 21 |
+| Go | Rust, Rust | 0.1 s | 2.1 s | 0.0 s | 21 of 21 |
+| Rust | Go, Go | 0.1 s | 2.1 s | 0.0 s | 21 of 21 |
+| Rust | Go, Rust | 0.1 s | 3.1 s | 0.1 s | 21 of 21 |
+| Rust | Rust, Go | 0.1 s | 2.1 s | 0.0 s | 21 of 21 |
+| Rust | Rust, Rust | 0.1 s | 2.1 s | 0.0 s | 21 of 21 |
+
+If the last Worker, of Go, starts right after the second outage, it may find no
+fresh heartbeat but its own. It then never reaches Frontend and exits after a
+minute, as in "Starting servers right after an outage". This happened once, so
+the test waits for fresh heartbeats there too.
+
+One sample each. The times after a loss are counted from when the ring script
+returns, which waits for the nodes itself, so they are no recovery times.
+
+In all eight, each run was requested once and no row of the namespace is left in
+Cassandra or in visibility. The rows of the other namespace are byte for byte the
+same, and one of its workflows still takes a signal. The sorted events, without
+workflow tasks and timers, equal those of a deletion by Go alone without an
+interruption. The result counts 20 deletions instead of 21, with Go too: the
+killed Worker never reported its last one.
+
+If the reply to the removal of the namespace is lost, the next attempt finds
+it gone. `Target::is_removed` takes that as done, and finishes the Cassandra ID
+index if only that is left. No test loses exactly this reply.
+
+What this does not show:
+
+- The public `DeleteNamespace` starts its workflow on `default-worker-tq`, which
+  all system workflows share. The test starts the same workflow on its own queue.
+- If History does not find a run, Go deletes its visibility record. Rust
+  retries. The test therefore waits for visibility before the second Worker.
+- If marking or renaming the namespace commits without being recorded, the
+  fixture refuses the repeated attempt. No outage was placed there.
+
+## Pausing schedules
+
+`evals/config/cassandra-worker.yaml` no longer changes
+`history.enableCHASMSchedulerRouting`. `TestCassandraSchedulePause` uses the
+defaults throughout: History runs the schedule, and no Worker is involved. It is
+paused after 2 actions, makes none for 15 s before and after Frontend, History
+and Matching are replaced, and goes on after that. All four combinations of Go
+and Rust pass.
+
+Rust's scheduler in History has two gaps. Neither depends on the store. They are
+not fixed here. The tests assert them, so they fail once a gap is closed:
+
+| Call | Go | Rust |
+| --- | --- | --- |
+| Pause or change a schedule that is a workflow, default routing | History says NotFound for the placeholder, Frontend sends the signal to the workflow | `Unavailable: schedule is a sentinel; please retry after sentinel expires` (`temporal-history/src/engine/scheduler.rs`), so Frontend never asks the workflow |
+| Create a schedule with any `jitter`, even zero. Go's SDK always sends one | accepted | `Unimplemented: unsupported scheduler creation options` (`temporal-history/src/handler/scheduler.rs`) |
+
+`TestCassandraWorker` needs schedules that are workflows, so it turns
+`history.enableCHASMSchedulerCreation` off. With Rust's History it checks the
+first error, then signals the workflow directly.
 
 ## Statement reuse
 
@@ -370,7 +446,8 @@ runner; p50 / p95 / p99 in ms. "Before" is 6ecdf529b. "2ms" adds 1 ms each way.
 - Rolling upgrades of Cassandra. The changed ID is simulated by the proxy.
 - Restarts that replace Frontend or Matching, or several servers, before fresh heartbeats.
 - Combined processes that are killed instead of stopped.
-- A Worker on three nodes, during an outage, killed, or beside another Worker.
+- The batcher or scheduler of a Worker on three nodes, during an outage or killed.
+- Any two Workers at once.
 - Two hosts with the same role at once, so no shard moves between live servers.
 - Elasticsearch, MySQL and SQLite visibility, dual visibility, global namespaces
   and replication, other consistency levels, the rest of the Worker in Rust, internal
